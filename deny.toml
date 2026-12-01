@@ -1,5 +1,5 @@
 # `cargo deny check`: known vulnerabilities and unmaintained crates (advisories), licences, where
-# crates come from (sources), and duplicates (bans), for everything the crates build with.
+# crates come from (sources), and duplicates (bans), for everything the crate builds with.
 
 [graph]
 all-features = true
@@ -30,7 +30,7 @@ allow = [
 confidence-threshold = 0.9
 
 [licenses.private]
-# The workspace's own crates are not published.
+# This crate is not published.
 ignore = true
 
 [bans]
