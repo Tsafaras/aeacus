@@ -1,0 +1,47 @@
+# prek (or pre-commit): `prek install` sets up every stage below.
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  - repo: builtin
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-merge-conflict
+      - id: check-toml
+      - id: check-yaml
+
+  - repo: https://gitlab.com/arcadia-utopia/git-hooks
+    rev: 0.0.1
+    hooks:
+      - id: conventional-commits
+
+  # The checks of README.md's "Working on it"; the slow ones wait for a push.
+  - repo: local
+    hooks:
+      - id: fmt
+        name: cargo fmt
+        entry: cargo fmt --all --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: lint
+        name: cargo lint
+        entry: cargo lint
+        language: system
+        types_or: [rust, toml]
+        pass_filenames: false
+      - id: test
+        name: cargo test
+        entry: cargo test --all-features
+        language: system
+        types_or: [rust, toml, sql]
+        pass_filenames: false
+        stages: [pre-push]
+      - id: deny
+        name: cargo deny
+        entry: cargo deny check
+        language: system
+        files: ^(Cargo\.(toml|lock)|deny\.toml)$
+        pass_filenames: false
+        stages: [pre-push]
