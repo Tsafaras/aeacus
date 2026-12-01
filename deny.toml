@@ -1,0 +1,45 @@
+# `cargo deny check`: known vulnerabilities and unmaintained crates (advisories), licences, where
+# crates come from (sources), and duplicates (bans), for everything the crates build with.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every advisory is an error; an exception is listed here with its reason.
+ignore = [
+    # chrono is unmaintained (not a vulnerability). The library's timestamps are chrono's: to move
+    # to `time` or `jiff` as a step of its own.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability" },
+]
+
+[licenses]
+# Permissive licences only. A crate under another is a decision: add it here on purpose.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# The workspace's own crates are not published.
+ignore = true
+
+[bans]
+# Two versions of one crate are noise in a tree this size (the telemetry stack brings its own), not errors.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# crates.io alone: no git dependency, no other registry.
+unknown-registry = "deny"
+unknown-git = "deny"
