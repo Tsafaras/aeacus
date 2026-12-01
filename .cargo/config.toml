@@ -2,3 +2,4 @@
 # The checks a change must pass (README.md). `cov` fails under the floor.
 lint = "clippy --all-targets --all-features -- -D warnings"
 cov = "llvm-cov --all-features --fail-under-lines 85"
+xtask = "run --quiet --package xtask --"

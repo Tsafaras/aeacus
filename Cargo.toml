@@ -7,6 +7,9 @@ rust-version = "1.94"
 license = "MIT"
 publish = false
 
+[workspace]
+members = ["xtask"]
+
 [features]
 default = []
 # PostgreSQL: the store, the auth schema it works on, and the claims hook as a function.
