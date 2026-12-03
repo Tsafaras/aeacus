@@ -67,7 +67,7 @@ async fn the_description_and_the_router_have_the_same_routes() {
     let methods: Vec<Arc<dyn SignInMethod>> = vec![Arc::new(code), Arc::new(link)];
     let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
     let service = AuthService::new(
-        AuthConfig::new(ISSUER, SITE),
+        AuthConfig::new(ISSUER, SITE, AUDIENCE),
         store,
         methods,
         Arc::new(SystemClock),

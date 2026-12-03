@@ -106,7 +106,7 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
     // RFC 9068 section 2.2: the claims every access token carries.
     assert_eq!(
         (claims["iss"].as_str(), claims["aud"].as_str(), claims["sub"].as_str()),
-        (Some(ISSUER), Some("authenticated"), Some(user.id.as_str()))
+        (Some(ISSUER), Some(AUDIENCE), Some(user.id.as_str()))
     );
     assert_eq!(claims["client_id"], SITE);
     assert!(claims["jti"].as_str().unwrap().parse::<Uuid>().is_ok());
@@ -138,7 +138,7 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
         (header.alg, header.kid.as_deref(), header.typ.as_deref()),
         (Algorithm::ES256, Some("test-key"), Some("at+jwt"))
     );
-    let verified = h.keys.verify(&Secret::new(token.to_owned()), ISSUER, "authenticated");
+    let verified = h.keys.verify(&Secret::new(token.to_owned()), ISSUER, AUDIENCE);
     assert!(!verified.unwrap().symmetric);
 
     // The code is used up. Used again, it is refused and the session it made is ended (RFC 6749

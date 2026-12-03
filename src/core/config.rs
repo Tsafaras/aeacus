@@ -54,13 +54,14 @@ pub(crate) fn within(name: &str, value: Duration, least: i64, most: i64) -> Resu
 }
 
 impl AuthConfig {
-    /// The defaults, for an issuer and a site.
-    pub fn new(issuer: &str, site_url: &str) -> Self {
+    /// The defaults, for an issuer, a site and an audience. The audience has no default: only the host
+    /// knows what its services call themselves, and a wrong one makes the check of `aud` worthless.
+    pub fn new(issuer: &str, site_url: &str, audience: &str) -> Self {
         Self {
             issuer: issuer.trim_end_matches('/').to_owned(),
             site_url: site_url.to_owned(),
             redirect_allow_list: Vec::new(),
-            audience: "authenticated".to_owned(),
+            audience: audience.to_owned(),
             client_id: site_url.to_owned(),
             admin_roles: vec!["service_role".to_owned()],
             access_token_lifetime: Duration::seconds(3600),
@@ -119,18 +120,26 @@ mod tests {
 
     #[test]
     fn unsafe_or_unworkable_settings_are_refused() {
-        let good = AuthConfig::new("https://auth.example/auth/v1/", "http://localhost:8080");
+        let good = AuthConfig::new(
+            "https://auth.example/auth/v1/",
+            "http://localhost:8080",
+            "https://api.example",
+        );
         assert_eq!(good.issuer, "https://auth.example/auth/v1");
         assert_eq!(good.validate(), Ok(()));
         let refused = |change: fn(&mut AuthConfig)| {
-            let mut config = AuthConfig::new("https://auth.example/auth/v1", "http://localhost:8080");
+            let mut config = AuthConfig::new(
+                "https://auth.example/auth/v1",
+                "http://localhost:8080",
+                "https://api.example",
+            );
             change(&mut config);
             config.validate().unwrap_err()
         };
         assert!(refused(|c| c.issuer = "auth.example".to_owned()).contains("issuer"));
         assert!(refused(|c| c.issuer = "http://auth.example/auth/v1".to_owned()).contains("https"));
         assert_eq!(
-            AuthConfig::new("http://127.0.0.1:9999", "http://localhost:8080").validate(),
+            AuthConfig::new("http://127.0.0.1:9999", "http://localhost:8080", "https://api.example").validate(),
             Ok(())
         );
         assert!(refused(|c| c.site_url = "javascript:alert(1)".to_owned()).contains("site URL"));

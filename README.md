@@ -81,7 +81,7 @@ let link = MagicLink::new(
     MagicLinkSettings::default(), // fifteen minutes; its code five
 )?;
 let service = AuthService::new(
-    AuthConfig::new("https://example.com/auth/v1", "https://example.com"),
+    AuthConfig::new("https://example.com/auth/v1", "https://example.com", "https://api.example.com"),
     store,
     vec![Arc::new(code), Arc::new(link)],
     Arc::new(SystemClock),
@@ -174,7 +174,7 @@ A JWT access token as RFC 9068 profiles it, signed with ES256.
 | claim | `email` | the user's address | OpenID Connect Core section 5.1 |
 | claim | `app_metadata`, `user_metadata` | the user's, as the hook leaves them | RFC 9068 section 2.2.2: the host's own, for its services alone |
 
-There is no `acr`: see the departures below. A session keeps its steps in `auth.sessions.amr`, each
+There is no `acr`: see the deviations below. A session keeps its steps in `auth.sessions.amr`, each
 `{"method", "amr", "at"}`: the method's name, its RFC 8176 value, its time. A second factor (TOTP) would
 add a step with its own time; the token's `amr` lists each step's value once, and its `auth_time` is the
 newest step's.
@@ -189,7 +189,7 @@ section 3.12): it is never a user's token, and a user's token is never an admin 
 It too must have an `exp`, a number (RFC 7519 section 4.1.4: a NumericDate), not passed: a key without
 one would never expire.
 
-**Departures from the standards**, each for a reason:
+**Deviations from the standards**, each for a reason:
 
 - **ES256 only**, where RFC 9068 section 2.1 says servers "MUST include RS256" among their algorithms:
   one asymmetric algorithm, chosen by the key, is the smaller surface (RFC 8725 section 3.2 lets an
@@ -209,7 +209,7 @@ one would never expire.
   authentication", so no NIST assurance level (`aal1`, as before) is honest for an e-mailed code or link.
   It comes when a second factor gives it meaning.
 - **`aud` is a setting, not a `resource` parameter** (RFC 9068 section 3): there is no authorization
-  request to carry one; the default resource indicator is `AuthConfig::audience`.
+  request to carry one. The host names its services in `AuthConfig::audience`, which has no default.
 
 ## What it holds to
 

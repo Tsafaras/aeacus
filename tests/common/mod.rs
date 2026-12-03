@@ -45,6 +45,8 @@ pub const STRANGER_JWKS: &str = r#"[{"kty":"EC","crv":"P-256","alg":"ES256","key
 pub const ADMIN_SECRET: &str = "the-admin-secret-of-these-tests-0123456789";
 pub const ISSUER: &str = "https://auth.example.test/auth/v1";
 pub const SITE: &str = "http://localhost:8080";
+/// What the host's services call themselves: the tokens' `aud`.
+pub const AUDIENCE: &str = "https://api.example.test";
 pub const LANDING: &str = "http://localhost:8080/auth/callback";
 
 /// What a host application ties to the auth schema: accounts that go with their user
@@ -341,7 +343,7 @@ impl Harness {
             return None;
         };
         let pool = postgres::connect(url, 5).await.unwrap();
-        let mut config = AuthConfig::new(ISSUER, SITE);
+        let mut config = AuthConfig::new(ISSUER, SITE, AUDIENCE);
         config.redirect_allow_list = vec![Pattern::new("https://app.example.test/**").unwrap()];
         config.emails_per_hour = 1000;
         configure(&mut config);

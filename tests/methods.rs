@@ -342,7 +342,7 @@ async fn a_host_that_names_no_method_is_refused() {
     let make = |methods: Vec<Arc<dyn SignInMethod>>| {
         let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
         AuthService::new(
-            AuthConfig::new(ISSUER, SITE),
+            AuthConfig::new(ISSUER, SITE, AUDIENCE),
             store.clone(),
             methods,
             Arc::new(SystemClock),

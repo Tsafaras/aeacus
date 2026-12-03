@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{ADMIN_SECRET, ISSUER, JWKS, Later, Outbox, SITE, database_url};
+use super::{ADMIN_SECRET, AUDIENCE, ISSUER, JWKS, Later, Outbox, SITE, database_url};
 
 /// What the address a probe names is, or what is true of the server, when the probe is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,7 +371,7 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation) -> 
     )
     .unwrap();
     let service = AuthService::new(
-        AuthConfig::new(ISSUER, SITE),
+        AuthConfig::new(ISSUER, SITE, AUDIENCE),
         store.clone(),
         parts.iter().map(|part| part.method(store, mailer.clone())).collect(),
         Arc::new(SystemClock),
