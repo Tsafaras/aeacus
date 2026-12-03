@@ -15,7 +15,7 @@ core                              framework-free: what every way to sign in shar
  │   └─ Core                      what a method is given: Core::sign_in, the one way to a session
  │                                (banned check, claims hook, tokens, audit entry); a second factor
  │                                (TOTP) would be a step of it
- ├─ input                         the checks of what clients send (an address, PKCE, a role)
+ ├─ input                         the checks of what clients send (an address, PKCE, an account role)
  ├─ template                      an e-mail's subject and body, its variables checked when it is made
  ├─ expiry                        what has run out, and when it is deleted: the rules
  ├─ audit                         what an audit entry is, and what it may hold
@@ -121,8 +121,10 @@ A method's routes exist only when the host names the method: `/email-code*` with
 body: there is no sign-up, password, anonymous or phone sign-in, OAuth, MFA or SSO.
 
 A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at", "refresh_token",
-"user"}`. A user is `{"id", "email", "confirmed_at", "role", "user_metadata", "app_metadata",
-"banned_until", "last_sign_in_at", "created_at", "updated_at"}`, the times RFC 3339 or `null`.
+"user"}`. A user is `{"id", "email", "confirmed_at", "user_metadata", "app_metadata",
+"banned_until", "last_sign_in_at", "created_at", "updated_at"}`, the times RFC 3339 or `null`. A user
+has no role: a host that wants one in its tokens adds it in its hook (RFC 9068 section 2.2.3.1 names
+the claim `roles`).
 
 A refusal is an RFC 9457 problem, `Content-Type: application/problem+json`:
 
@@ -136,6 +138,63 @@ A refusal is an RFC 9457 problem, `Content-Type: application/problem+json`:
 `refresh_token_invalid`, `refresh_token_reused`, `email_taken`, `hook_refused`, `server_error`. A
 database's own refusal that is the caller's to read (a trigger's, a constraint's) is told under
 `database` (`{"code", "message", "detail"?, "hint"?}`) of a `server_error`.
+
+## The access token
+
+A JWT access token as RFC 9068 profiles it, signed with ES256.
+
+| Part | Name | Value | Standard |
+|---|---|---|---|
+| header | `alg` | `ES256`, the signing key's | RFC 7515 section 4.1.1; RFC 8725 section 3.1 |
+| header | `kid` | the signing key's, in the JWKS | RFC 7515 section 4.1.4 |
+| header | `typ` | `at+jwt` | RFC 9068 section 2.1; RFC 8725 section 3.11 |
+| claim | `iss` | `AuthConfig::issuer` | RFC 9068 section 2.2; RFC 7519 section 4.1.1 |
+| claim | `exp` | `iat` plus `access_token_lifetime` | RFC 9068 section 2.2; RFC 7519 section 4.1.4 |
+| claim | `aud` | `AuthConfig::audience`: the host's services | RFC 9068 sections 2.2 and 3; RFC 7519 section 4.1.3 |
+| claim | `sub` | the user's id | RFC 9068 section 2.2; RFC 7519 section 4.1.2 |
+| claim | `client_id` | `AuthConfig::client_id`, the site URL unless named | RFC 9068 section 2.2; RFC 8693 section 4.3 |
+| claim | `iat` | when the token was signed | RFC 9068 section 2.2; RFC 7519 section 4.1.6 |
+| claim | `jti` | a random UUID, new to each token | RFC 9068 section 2.2; RFC 7519 section 4.1.7 |
+| claim | `auth_time` | when the user proved itself: the session's newest step, the same at every renewal | RFC 9068 section 2.2.1; OpenID Connect Core section 2 |
+| claim | `amr` | the RFC 8176 value of each step of the session: `otp` for a code and for a link | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2 |
+| claim | `sid` | the session's id | OpenID Connect Front-Channel Logout 1.0 section 3 (IANA JWT claims registry) |
+| claim | `email` | the user's address | OpenID Connect Core section 5.1 |
+| claim | `app_metadata`, `user_metadata` | the user's, as the hook leaves them | RFC 9068 section 2.2.2: the host's own, for its services alone |
+
+There is no `acr`: see the departures below. A session keeps its steps in `auth.sessions.amr`, each
+`{"method", "amr", "at"}`: the method's name, its RFC 8176 value, its time. A second factor (TOTP) would
+add a step with its own time; the token's `amr` lists each step's value once, and its `auth_time` is the
+newest step's.
+
+**Checking a token**, as a host's services should (RFC 9068 section 4, RFC 8725), and as the crate's own
+bearer check does: the key is the JWKS's by `kid`, and the algorithm the key's (ES256), never the
+header's to choose, so `none` and HS256 are refused; `typ` is `at+jwt` or `application/at+jwt`, in any
+case; `iss` is exactly the issuer; `aud` holds the audience; `exp`, `sub` and `sid` are present and `exp`
+not passed. The crate's own check further finds the user and the session still there and the user not
+banned. An admin key (HS256, the shared secret) is a kind of its own, told apart by its key (RFC 8725
+section 3.12): it is never a user's token, and a user's token is never an admin key, whatever its claims.
+
+**Departures from the standards**, each for a reason:
+
+- **ES256 only**, where RFC 9068 section 2.1 says servers "MUST include RS256" among their algorithms:
+  one asymmetric algorithm, chosen by the key, is the smaller surface (RFC 8725 section 3.2 lets an
+  application choose); a resource server's library that verifies ES256 needs nothing more.
+- **`client_id` names no registered OAuth client**: the API has no client registration, and the one
+  client there is, the host's application, is named by a setting. RFC 8693 section 4.3 defines it as
+  "the client identifier of the OAuth 2.0 client that requested the token"; the host's application is
+  that client, under a name the host chooses.
+- **`amr` is `otp` for a link too.** RFC 8176's registry has no value for a secret e-mailed and opened.
+  A code is a one-time password as RFC 4949 defines one ("each password is used only once as
+  authentication information"); a link's token is the same kind of secret, carried in a URL instead of
+  typed, so `otp` is the least wrong of the registered values (OpenID Connect Core section 2: values
+  "SHOULD be from those registered").
+- **No `acr`.** OpenID Connect Core section 2 asks for a value with an agreed meaning, an absolute URI or
+  an RFC 6711 name; `0` there means "no confidence that the same person is actually there", which is
+  not true either. NIST SP 800-63B-4 section 3.1.3.1 says "Email SHALL NOT be used for out-of-band
+  authentication", so no NIST assurance level (`aal1`, as before) is honest for an e-mailed code or link.
+  It comes when a second factor gives it meaning.
+- **`aud` is a setting, not a `resource` parameter** (RFC 9068 section 3): there is no authorization
+  request to carry one; the default resource indicator is `AuthConfig::audience`.
 
 ## What it holds to
 
@@ -160,6 +219,7 @@ database's own refusal that is the caller's to read (a trigger's, a constraint's
   only by its own routes, so a proof made for one method is never accepted by another.
 - **Asymmetric tokens only.** Access tokens are signed with ES256. A shared secret only verifies an admin
   key, and a token signed with it is nobody's; the algorithm is the key's, never the token's to choose.
+  Only an admin key is an admin's: a user's token is not, whatever role its hook gives it.
 - **Single use, decided by the database.** A link's token, a code, a link's code and a refresh token are
   each used up by the statement that deletes or locks their row: of two requests at once, one wins. Each
   method keeps its proofs in tables of its own, which no other method's store reads. A
@@ -170,8 +230,10 @@ database's own refusal that is the caller's to read (a trigger's, a constraint's
   Only hashes are kept, so the token issued before can't be given again: it gets a new one, a sibling,
   and nothing is revoked, so every racer holds a live token. Otherwise every refresh token of the
   session, siblings too, is revoked.
-- **A user's account is the hook's to name.** The hook may add claims and change the user's own; it may
-  not change `sub`, `iss`, `exp`, `iat` or `session_id`.
+- **A user's account is the hook's to name.** The hook is told the token's claims (above). It may add
+  claims and change the user's own; it may not change `sub`, `iss`, `exp`, `iat`, `jti`, `sid`, `amr`
+  or `auth_time`, nor add a `typ` (the header's); it may name more audiences in `aud` but not drop
+  ours, and must leave a `client_id`. Otherwise the token is not signed (`server_error`).
 - **What has run out is deleted, and nothing a session needs.** `AuthService::delete_expired` applies
   the rules of `core/expiry.rs`, then each method deletes from its own tables by its own
   (`SignInMethod::delete_expired`), a batch at a time; a host
@@ -279,8 +341,9 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
   - With both on, each keeps its own: a code asked for leaves a link not yet used as it was, and a link
     a code (the interval still allows one e-mail at a time). A new code replaces the code before, a new
     link the link before; using one ends the user's others of its method, not the other method's.
-- A session's `amr` and the hook's `authentication_method` are its method's name (`email_code`,
-  `magic_link`); a renewal tells the hook `token_refresh`.
+- A session's steps and the hook's `authentication_method` name its method (`email_code`,
+  `magic_link`); a renewal tells the hook `token_refresh`. The token's `amr` is each method's RFC 8176
+  value (`SignInMethod::amr`).
 - A session may be for a role, which its client names as `account_role` where the session is made
   (`/email-code/verify`, `/magic-link/session`, `/magic-link/verify`) or renewed (`/session/refresh`: the
   session's from then on). It is a short plain word (lower-case letters, digits, `_`), kept with the
@@ -310,8 +373,8 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | Owner | Table | Columns |
 |---|---|---|
 | core | `migrations` | `owner`, `step`, `applied_at`: each step applied |
-| core | `users` | `id`, `email` (one user to an address, in any case), `role`, `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `created_at`, `updated_at` |
-| core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, so a second factor adds one), `account_role`, `created_at`, `refreshed_at` |
+| core | `users` | `id`, `email` (one user to an address, in any case), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `created_at`, `updated_at` |
+| core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, `{"method", "amr", "at"}`, so a second factor adds one), `account_role`, `created_at`, `refreshed_at` |
 | core | `refresh_tokens` | `id`, `token_hash`, `session_id`, `parent_hash`, `created_at`, `revoked_at`: hashes only (SHA-256) |
 | core | `audit_log_entries` | `id`, `payload`, `ip_address`, `created_at` |
 | `email_code` | `email_codes` | `user_id`, `confirmation`, `code_hash`, `attempts`, `created_at`: a sign-in's code and a confirmation's, a user's one of each |
@@ -351,8 +414,9 @@ A way to sign in is a type that implements `methods::SignInMethod`, in the crate
 code; the core and the router are not changed to add one. `tests/methods.rs` has a whole one, as short as a method
 can be. A method gives:
 
-- **its name** (`name`): what `amr`, the audit log and `GET /settings` call it. Two methods of one name
-  are refused when the service is made.
+- **its name** (`name`): what a session's steps, the audit log and `GET /settings` call it. Two methods
+  of one name are refused when the service is made.
+- **its `amr` value** (`amr`): what a token's `amr` says of it, a value of RFC 8176's registry.
 - **its routes** (`routes`, with the `axum` feature): pairs of a path and a handler, under a prefix of
   its own. Each must be in `openapi.json`, or `tests/openapi.rs` fails.
 - **its proof**: a type of its own that implements `methods::Proof`: whose it is, and `redeem`, the one

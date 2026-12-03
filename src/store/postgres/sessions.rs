@@ -19,14 +19,10 @@ pub(super) async fn create_session(
     new: &NewSession,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    let amr = [AmrEntry {
-        method: new.method.clone(),
-        timestamp: now.timestamp(),
-    }];
     sqlx::query("INSERT INTO sessions (id, user_id, amr, account_role, created_at) VALUES ($1, $2, $3, $4, $5)")
         .bind(new.id)
         .bind(new.user_id)
-        .bind(SqlJson(&amr))
+        .bind(SqlJson([&new.step]))
         .bind(&new.account_role)
         .bind(now)
         .execute(&mut *connection)

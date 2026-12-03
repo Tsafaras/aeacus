@@ -11,7 +11,6 @@ CREATE TABLE auth.migrations (
 CREATE TABLE auth.users (
     id uuid PRIMARY KEY,
     email text NOT NULL,
-    role text NOT NULL,
     -- When the address was confirmed.
     confirmed_at timestamptz,
     -- When an e-mail was last sent to the address, by any method: one in an interval.
@@ -30,7 +29,8 @@ CREATE UNIQUE INDEX users_email_key ON auth.users (lower(email));
 CREATE TABLE auth.sessions (
     id uuid PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
-    -- How it was authenticated, newest first: [{"method", "timestamp"}]. A second factor adds a step.
+    -- How it was authenticated, a step each, newest first: [{"method", "amr", "at"}], `amr` the
+    -- step's RFC 8176 value and `at` its time in seconds. A second factor adds a step.
     amr jsonb NOT NULL,
     -- The role its client named, told to the hook at every token of it.
     account_role text CHECK (char_length(account_role) <= 64),

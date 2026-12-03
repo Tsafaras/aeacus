@@ -14,7 +14,6 @@ pub type Json = Map<String, Value>;
 #[derive(Debug, Clone)]
 pub struct User {
     pub id: Uuid,
-    pub role: String,
     pub email: String,
     /// When the address was confirmed.
     pub confirmed_at: Option<DateTime<Utc>>,
@@ -36,7 +35,6 @@ impl Serialize for User {
             "id": self.id,
             "email": self.email,
             "confirmed_at": time(&self.confirmed_at),
-            "role": self.role,
             "user_metadata": self.user_metadata,
             "app_metadata": self.app_metadata,
             "banned_until": time(&self.banned_until),
@@ -58,11 +56,16 @@ impl User {
     }
 }
 
-/// One way a session was authenticated, as a token's `amr` lists it and the store keeps it.
+/// A step of a session's authentication, as the store keeps it: a second factor adds one, with its own
+/// time. A token's `amr` lists the steps' `amr` values, its `auth_time` the newest step's `at`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AmrEntry {
+    /// The method's name ([`crate::methods::SignInMethod::name`]).
     pub method: String,
-    pub timestamp: i64,
+    /// The method's RFC 8176 value ([`crate::methods::SignInMethod::amr`]).
+    pub amr: String,
+    /// When it was taken, in seconds since the epoch.
+    pub at: i64,
 }
 
 /// A session as a client receives it. Not `Debug`-printable in full: the tokens are secrets.

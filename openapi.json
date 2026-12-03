@@ -11,7 +11,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "A user's access token, or for `/admin/*` an admin key (a token whose `role` is an admin role)."
+        "description": "A user's access token (RFC 9068: ES256, typed `at+jwt`, its `iss` this server and its `aud` the configured audience), or for `/admin/*` an admin key: a token signed with the shared secret (HS256) whose `role` is an admin role."
       }
     },
     "responses": {
@@ -96,7 +96,6 @@
           "id",
           "email",
           "confirmed_at",
-          "role",
           "user_metadata",
           "app_metadata",
           "banned_until",
@@ -119,9 +118,6 @@
               "null"
             ],
             "format": "date-time"
-          },
-          "role": {
-            "type": "string"
           },
           "user_metadata": {
             "type": "object"
@@ -165,7 +161,8 @@
         ],
         "properties": {
           "access_token": {
-            "type": "string"
+            "type": "string",
+            "description": "An RFC 9068 JWT access token: header `alg` ES256, `kid`, `typ` `at+jwt`; claims `iss`, `exp`, `aud`, `sub`, `client_id`, `iat`, `jti`, `auth_time`, `amr` (RFC 8176 values), `sid`, `email`, `app_metadata`, `user_metadata`, and what the host's hook adds. The README has the table."
           },
           "token_type": {
             "const": "bearer"
@@ -378,9 +375,6 @@
           },
           "app_metadata": {
             "type": "object"
-          },
-          "role": {
-            "type": "string"
           },
           "ban_duration": {
             "type": "string",
@@ -759,7 +753,7 @@
         }
       },
       "patch": {
-        "summary": "A user changed: metadata, role, confirmed, banned.",
+        "summary": "A user changed: metadata, confirmed, banned.",
         "security": [
           {
             "bearer": []

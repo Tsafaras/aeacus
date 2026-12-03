@@ -1,6 +1,10 @@
 //! Signing keys from JWKs: private ES256 keys, the one whose
 //! `key_ops` has `sign` signing, all of them published and accepted. A shared secret (HS256) is only
 //! ever verified, for the admin key; it signs nothing.
+//!
+//! Two kinds of token, told apart as RFC 8725 section 3.12 asks, by their keys: an access token
+//! (RFC 9068), ES256 under a published key's `kid`, typed `at+jwt`, its `iss` and `aud` ours; and an
+//! admin key, HS256 under the shared secret, which is nobody's access token.
 
 use std::collections::HashMap;
 
@@ -32,7 +36,10 @@ impl std::fmt::Debug for JwkKeys {
     }
 }
 
-/// The shortest shared secret taken: HS256's own key size.
+/// An access token's `typ` (RFC 9068 section 2.1).
+pub const ACCESS_TOKEN_TYPE: &str = "at+jwt";
+
+/// The shortest shared secret taken: HS256's own key size (RFC 7518 section 3.2, RFC 8725 section 3.5).
 const SHARED_SECRET_BYTES: usize = 32;
 
 impl JwkKeys {
@@ -116,6 +123,8 @@ impl Keys for JwkKeys {
     fn sign(&self, claims: &Json) -> Result<Secret<String>, AuthError> {
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some(self.signing_kid.clone());
+        // RFC 9068 section 2.1: "the typ value used SHOULD be at+jwt".
+        header.typ = Some(ACCESS_TOKEN_TYPE.to_owned());
         jsonwebtoken::encode(&header, claims, &self.signing)
             .map(Secret::new)
             .map_err(|error| {
@@ -124,26 +133,45 @@ impl Keys for JwkKeys {
             })
     }
 
-    fn verify(&self, token: &Secret<String>) -> Result<VerifiedToken, String> {
+    fn verify(&self, token: &Secret<String>, issuer: &str, audience: &str) -> Result<VerifiedToken, String> {
         let token = token.expose();
         if token.split('.').count() != 3 {
             return Err("token is malformed: token contains an invalid number of segments".to_owned());
         }
         let header = jsonwebtoken::decode_header(token).map_err(|_| "token is malformed".to_owned())?;
-        // The algorithm is the key's, never the token's to choose: a published key is no HS256 secret.
-        let (key, symmetric) = match (
+        // The algorithm is the key's, never the token's to choose (RFC 8725 section 3.1): a key found by
+        // its `kid` is ES256's, the shared secret HS256's, and `none` neither.
+        let (key, algorithm, symmetric) = match (
             header.alg,
             header.kid.as_deref().and_then(|kid| self.verifying.get(kid)),
         ) {
-            (Algorithm::ES256, Some(key)) => (key, false),
-            (Algorithm::HS256, None) => (self.shared.as_ref().ok_or("token is unverifiable")?, true),
+            (Algorithm::ES256, Some(key)) => (key, Algorithm::ES256, false),
+            (Algorithm::HS256, None) => (
+                self.shared.as_ref().ok_or("token is unverifiable")?,
+                Algorithm::HS256,
+                true,
+            ),
             _ => return Err("token is unverifiable".to_owned()),
         };
-        let mut validation = Validation::new(header.alg);
-        // Only the signature here: the service checks `exp` against its own clock.
-        validation.required_spec_claims.clear();
+        let mut validation = Validation::new(algorithm);
+        // `exp` the service checks against its own clock, which tests move.
         validation.validate_exp = false;
-        validation.validate_aud = false;
+        if symmetric {
+            // An admin key: the host's, with no `iss` or `aud` of ours.
+            validation.required_spec_claims.clear();
+            validation.validate_aud = false;
+        } else {
+            // RFC 9068 section 4: `typ` is `at+jwt`, case aside (RFC 7515 section 4.1.9), with or
+            // without its `application/`.
+            let typ = header.typ.as_deref().unwrap_or_default().to_ascii_lowercase();
+            if typ != ACCESS_TOKEN_TYPE && typ != format!("application/{ACCESS_TOKEN_TYPE}") {
+                return Err("token is not an access token: typ is not at+jwt".to_owned());
+            }
+            // Section 4 and RFC 8725 sections 3.8 and 3.9: `iss` exactly ours, ours among the `aud`.
+            validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+            validation.set_issuer(&[issuer]);
+            validation.set_audience(&[audience]);
+        }
         match jsonwebtoken::decode::<Json>(token, key, &validation) {
             Ok(data) => Ok(VerifiedToken {
                 claims: data.claims,
@@ -151,6 +179,9 @@ impl Keys for JwkKeys {
             }),
             Err(error) => Err(match error.kind() {
                 ErrorKind::InvalidSignature => "token signature is invalid".to_owned(),
+                ErrorKind::InvalidIssuer => "token has invalid claims: iss is not this server".to_owned(),
+                ErrorKind::InvalidAudience => "token has invalid claims: aud is not this server's".to_owned(),
+                ErrorKind::MissingRequiredClaim(claim) => format!("missing {claim} claim"),
                 _ => "token is malformed".to_owned(),
             }),
         }
@@ -180,8 +211,11 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    const ISS: &str = "https://auth.example/auth/v1";
+    const AUD: &str = "https://api.example";
+
     fn claims() -> Json {
-        serde_json::from_value(serde_json::json!({"sub": "someone", "exp": 1})).unwrap()
+        serde_json::from_value(serde_json::json!({"sub": "someone", "exp": 1, "iss": ISS, "aud": AUD})).unwrap()
     }
 
     #[test]
@@ -190,11 +224,46 @@ pub(crate) mod tests {
         let token = keys.sign(&claims()).unwrap();
         let header = jsonwebtoken::decode_header(token.expose()).unwrap();
         assert_eq!(
-            (header.alg, header.kid.as_deref()),
-            (Algorithm::ES256, Some("test-key"))
+            (header.alg, header.kid.as_deref(), header.typ.as_deref()),
+            (Algorithm::ES256, Some("test-key"), Some("at+jwt"))
         );
-        let verified = keys.verify(&token).unwrap();
+        let verified = keys.verify(&token, ISS, AUD).unwrap();
         assert_eq!((verified.claims, verified.symmetric), (claims(), false));
+    }
+
+    /// RFC 9068 section 4, what a resource server checks: the type, the issuer, the audience.
+    #[test]
+    fn an_access_token_is_held_to_its_type_issuer_and_audience() {
+        let keys = test_keys();
+        let es256 = |typ: Option<&str>, claims: serde_json::Value| {
+            let mut header = Header::new(Algorithm::ES256);
+            header.kid = Some("test-key".to_owned());
+            header.typ = typ.map(str::to_owned);
+            Secret::new(jsonwebtoken::encode(&header, &claims, &keys.signing).unwrap())
+        };
+        let good = serde_json::json!(claims());
+        for typ in ["at+jwt", "AT+JWT", "application/at+jwt"] {
+            assert!(keys.verify(&es256(Some(typ), good.clone()), ISS, AUD).is_ok(), "{typ}");
+        }
+        for typ in [None, Some("JWT"), Some("jwt"), Some("secevent+jwt")] {
+            let refused = keys.verify(&es256(typ, good.clone()), ISS, AUD).unwrap_err();
+            assert!(refused.contains("typ"), "{typ:?}: {refused}");
+        }
+        let with = |name: &str, value: serde_json::Value| {
+            let mut changed = good.clone();
+            changed[name] = value;
+            keys.verify(&es256(Some("at+jwt"), changed), ISS, AUD)
+        };
+        assert!(with("iss", "https://other.example".into()).unwrap_err().contains("iss"));
+        assert!(with("iss", format!("{ISS}/").into()).unwrap_err().contains("iss"));
+        assert!(with("aud", "https://other.example".into()).unwrap_err().contains("aud"));
+        assert!(with("aud", serde_json::json!(["https://other.example", AUD])).is_ok());
+        for missing in ["iss", "aud", "sub", "exp"] {
+            let mut without = good.clone();
+            without.as_object_mut().unwrap().remove(missing);
+            let refused = keys.verify(&es256(Some("at+jwt"), without), ISS, AUD).unwrap_err();
+            assert_eq!(refused, format!("missing {missing} claim"));
+        }
     }
 
     #[test]
@@ -217,16 +286,20 @@ pub(crate) mod tests {
             header.kid = kid.map(str::to_owned);
             Secret::new(jsonwebtoken::encode(&header, &claims(), &EncodingKey::from_secret(secret).unwrap()).unwrap())
         };
-        assert!(keys.verify(&hs256(TEST_SECRET.as_bytes(), None)).unwrap().symmetric);
+        assert!(
+            keys.verify(&hs256(TEST_SECRET.as_bytes(), None), ISS, AUD)
+                .unwrap()
+                .symmetric
+        );
         assert_eq!(
-            keys.verify(&hs256(b"another-secret-of-thirty-two-bytes-at-least", None))
+            keys.verify(&hs256(b"another-secret-of-thirty-two-bytes-at-least", None), ISS, AUD)
                 .unwrap_err(),
             "token signature is invalid"
         );
         // The classic confusion: HS256 under the published key's name, with that key as the secret.
         let published = serde_json::to_vec(&keys.jwks()["keys"][0]).unwrap();
         assert_eq!(
-            keys.verify(&hs256(&published, Some("test-key"))).unwrap_err(),
+            keys.verify(&hs256(&published, Some("test-key")), ISS, AUD).unwrap_err(),
             "token is unverifiable"
         );
     }
@@ -236,7 +309,7 @@ pub(crate) mod tests {
         let keys = test_keys();
         let token = keys.sign(&claims()).unwrap();
         let parts: Vec<&str> = token.expose().split('.').collect();
-        let none = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","kid":"test-key","typ":"JWT"}"#);
+        let none = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","kid":"test-key","typ":"at+jwt"}"#);
         for forged in [
             format!("{none}.{}.", parts[1]),
             format!("{}.{}.", parts[0], parts[1]),
@@ -248,7 +321,7 @@ pub(crate) mod tests {
             ),
             "no-token".to_owned(),
         ] {
-            assert!(keys.verify(&Secret::new(forged)).is_err());
+            assert!(keys.verify(&Secret::new(forged), ISS, AUD).is_err());
         }
         let without = JwkKeys::from_json(&Secret::new(TEST_JWKS.to_owned()), None).unwrap();
         let mut header = Header::new(Algorithm::HS256);
@@ -258,7 +331,7 @@ pub(crate) mod tests {
             &claims(),
             &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
         );
-        assert!(without.verify(&Secret::new(hs256.unwrap())).is_err());
+        assert!(without.verify(&Secret::new(hs256.unwrap()), ISS, AUD).is_err());
     }
 
     #[test]

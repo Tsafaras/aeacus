@@ -134,7 +134,7 @@ impl Core {
     ) -> Result<Session, AuthError> {
         trail.set("method", method.name());
         let signed_in = match proof {
-            Ok(proof) => self.make_session(method.name(), &proof, account_role, &mut trail).await,
+            Ok(proof) => self.make_session(method, &proof, account_role, &mut trail).await,
             Err(refused) => Err(refused),
         };
         self.outcome(origin, "signed_in", "sign_in_refused", trail, &signed_in)
@@ -144,7 +144,7 @@ impl Core {
 
     async fn make_session(
         &self,
-        method: &'static str,
+        method: &dyn SignInMethod,
         proof: &dyn Proof,
         account_role: Option<String>,
         trail: &mut Trail,
@@ -166,14 +166,16 @@ impl Core {
             id: Uuid::new_v4(),
             user_id: user.id,
             refresh_token_hash: sha256_hex(&refresh_token),
-            method: method.to_owned(),
+            step: AmrEntry {
+                method: method.name().to_owned(),
+                amr: method.amr().to_owned(),
+                at: now.timestamp(),
+            },
             account_role,
         };
-        let amr = [AmrEntry {
-            method: method.to_owned(),
-            timestamp: now.timestamp(),
-        }];
-        let minted = self.mint(&user, session.id, &amr, method, session.account_role.as_deref(), now);
+        let steps = [session.step.clone()];
+        let method = method.name();
+        let minted = self.mint(&user, session.id, &steps, method, session.account_role.as_deref(), now);
         let (access_token, expires_at) = minted.await?;
         trail.set("session_id", session.id.to_string());
         let redeemed = proof.redeem(session, now).await;
@@ -205,29 +207,43 @@ impl Core {
     }
 
     /// The claims of an access token, after the hook has had its say. The hook may add claims and change
-    /// the user's own; it may not change whose token it is, who issued it, for which session or for how long.
+    /// the user's own; it may not change whose token it is, who issued it, which token it is, for which
+    /// session, for how long, or how and when the user proved itself.
     async fn customized_claims(
         &self,
         user: &User,
         session_id: Uuid,
-        amr: &[AmrEntry],
+        steps: &[AmrEntry],
         method: &str,
         account_role: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(Json, i64), AuthError> {
         let expires_at = (now + self.config.access_token_lifetime).timestamp();
+        // RFC 8176 values, each once: the claim says which methods, the store which steps and when.
+        let mut amr: Vec<&str> = Vec::new();
+        for step in steps {
+            if !amr.contains(&step.amr.as_str()) {
+                amr.push(&step.amr);
+            }
+        }
         let claims = json!({
-            "aal": "aal1",
-            "amr": amr,
-            "app_metadata": user.app_metadata,
-            "aud": self.config.audience,
-            "email": user.email,
-            "exp": expires_at,
-            "iat": now.timestamp(),
+            // RFC 9068 section 2.2: what every access token carries.
             "iss": self.config.issuer,
-            "role": user.role,
-            "session_id": session_id,
+            "exp": expires_at,
+            "aud": self.config.audience,
             "sub": user.id,
+            "client_id": self.config.client_id,
+            "iat": now.timestamp(),
+            "jti": Uuid::new_v4(),
+            // Section 2.2.1, as OpenID Connect Core section 2 defines them: the same at every renewal.
+            "auth_time": steps.iter().map(|step| step.at).max(),
+            "amr": amr,
+            // OpenID Connect Front-Channel Logout 1.0 section 3: the session's id.
+            "sid": session_id,
+            // OpenID Connect Core section 5.1.
+            "email": user.email,
+            // The host's own, for its services alone (RFC 9068 section 2.2.2).
+            "app_metadata": user.app_metadata,
             "user_metadata": user.user_metadata,
         });
         let Value::Object(claims) = claims else {
@@ -242,10 +258,15 @@ impl Core {
         };
         let customized = self.hook.customize(input).await?;
         let kept = |name: &str| customized.get(name) == claims.get(name);
-        let present = |name: &str| customized.contains_key(name);
-        if !["sub", "iss", "exp", "iat", "session_id"].into_iter().all(kept)
-            || !["aud", "email", "role", "aal"].into_iter().all(present)
-        {
+        // `typ` is the header's (RFC 9068 section 2.1): a claim of that name is refused, not signed.
+        let protected = ["sub", "iss", "exp", "iat", "jti", "sid", "amr", "auth_time", "typ"];
+        // The hook may name more audiences, but ours stays among them: the bearer check holds to it.
+        let audience = customized.get("aud");
+        let ours = audience.is_some_and(|aud| Some(aud) == claims.get("aud"))
+            || audience
+                .and_then(Value::as_array)
+                .is_some_and(|all| all.iter().any(|aud| aud == &self.config.audience));
+        if !protected.into_iter().all(kept) || !ours || !customized.contains_key("client_id") {
             tracing::error!(user_id = %user.id, "the claims hook removed or changed a claim it must keep");
             return Err(AuthError::internal(
                 "output claims do not conform to the expected schema",
@@ -258,20 +279,25 @@ impl Core {
         &self,
         user: &User,
         session_id: Uuid,
-        amr: &[AmrEntry],
+        steps: &[AmrEntry],
         method: &str,
         account_role: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(Secret<String>, i64), AuthError> {
-        let customized = self.customized_claims(user, session_id, amr, method, account_role, now);
+        let customized = self.customized_claims(user, session_id, steps, method, account_role, now);
         let (claims, expires_at) = customized.await?;
         Ok((self.keys.sign(&claims)?, expires_at))
     }
 
-    /// A bearer's claims, if its signature holds and it hasn't expired.
+    /// A bearer's claims, if its signature holds, it is an access token of ours (or an admin key), and
+    /// it hasn't expired.
     fn bearer_claims(&self, bearer: Option<&Secret<String>>) -> Result<VerifiedToken, AuthError> {
         let bearer = bearer.ok_or_else(|| AuthError::new(401, "token_missing", "A bearer token is required"))?;
-        let verified = self.keys.verify(bearer).map_err(|why| token_invalid(&why))?;
+        let config = &self.config;
+        let verified = self
+            .keys
+            .verify(bearer, &config.issuer, &config.audience)
+            .map_err(|why| token_invalid(&why))?;
         let expired = verified
             .claims
             .get("exp")
@@ -301,9 +327,9 @@ impl Core {
         let user_id: Uuid = claim("sub")
             .parse()
             .map_err(|_| token_invalid("sub claim must be a UUID"))?;
-        let session_id: Uuid = claim("session_id")
+        let session_id: Uuid = claim("sid")
             .parse()
-            .map_err(|_| token_invalid("session_id claim must be a UUID"))?;
+            .map_err(|_| token_invalid("sid claim must be a UUID"))?;
         let user = self
             .store
             .user_by_id(user_id)
@@ -324,13 +350,15 @@ impl Core {
         Ok(Authenticated { user, session_id })
     }
 
-    /// Whether a bearer is an admin's: a token whose `role` is an admin role, signed with a key of ours.
-    /// A caller who is not one leaves an audit entry, with the user if the bearer was a user's token.
+    /// Whether a bearer is an admin's: an admin key, signed with the shared secret, whose `role` is an
+    /// admin role. A user's access token never is, whatever claims its hook gave it (RFC 8725 section
+    /// 3.12: the two kinds are told apart by their keys). A caller who is not one leaves an audit entry,
+    /// with the user if the bearer was a user's token.
     pub async fn authorize_admin(&self, origin: Origin, bearer: Option<&Secret<String>>) -> Result<(), AuthError> {
         let mut trail = Trail::default();
         let allowed = self.bearer_claims(bearer).and_then(|verified| {
             let claim = |name: &str| verified.claims.get(name).and_then(Value::as_str).unwrap_or_default();
-            if self.config.admin_roles.iter().any(|admin| admin == claim("role")) {
+            if verified.symmetric && self.config.admin_roles.iter().any(|admin| admin == claim("role")) {
                 return Ok(());
             }
             if let Ok(user) = claim("sub").parse() {
@@ -384,7 +412,6 @@ pub struct AdminUserRequest {
     pub confirmed: Option<bool>,
     pub user_metadata: Option<Json>,
     pub app_metadata: Option<Json>,
-    pub role: Option<String>,
     /// How long the user is banned for, as `1h30m`; `none` lifts a ban.
     pub ban_duration: Option<String>,
 }
@@ -518,7 +545,7 @@ impl AuthService {
         }
         let session_id = owner.session_id;
         trail.set("session_id", session_id.to_string());
-        let amr = store
+        let steps = store
             .session_amr(session_id)
             .await
             .map_err(store_failed(failed))?
@@ -529,7 +556,7 @@ impl AuthService {
             trail.set("account_role", role.as_str());
         }
         // Signed before the swap: a hook's refusal leaves the refresh token, and the session's role, as they were.
-        let minted = core.mint(&owner.user, session_id, &amr, "token_refresh", account_role, now);
+        let minted = core.mint(&owner.user, session_id, &steps, "token_refresh", account_role, now);
         let (access_token, expires_at) = minted.await?;
         let replacement = new_refresh_token()?;
         let rotation = store
@@ -696,16 +723,11 @@ impl AuthService {
     /// `POST /admin/users`: a user for an address, confirmed if the admin says so.
     #[tracing::instrument(skip_all)]
     pub async fn admin_create_user(&self, origin: Origin, request: AdminUserRequest) -> Result<User, AuthError> {
-        let config = &self.core.config;
         let mut app_metadata = request.app_metadata.unwrap_or_default();
         app_metadata.insert("provider".to_owned(), "email".into());
         app_metadata.insert("providers".to_owned(), json!(["email"]));
         let new = NewUser {
             id: Uuid::new_v4(),
-            role: request
-                .role
-                .filter(|role| !role.trim().is_empty())
-                .unwrap_or_else(|| config.default_role.clone()),
             email: input::email(&text(request.email))?,
             confirmed: request.confirmed.unwrap_or(false),
             user_metadata: request.user_metadata.unwrap_or_default(),
@@ -753,7 +775,6 @@ impl AuthService {
         let change = UserChange {
             user_metadata: request.user_metadata,
             app_metadata: request.app_metadata,
-            role: request.role.filter(|role| !role.trim().is_empty()),
             confirm: request.confirmed.unwrap_or(false),
             banned_until: self.ban(request.ban_duration.as_deref())?,
         };
@@ -761,7 +782,6 @@ impl AuthService {
         let changed: Vec<Value> = [
             ("user_metadata", change.user_metadata.is_some()),
             ("app_metadata", change.app_metadata.is_some()),
-            ("role", change.role.is_some()),
             ("confirmed", change.confirm),
             ("banned", matches!(change.banned_until, Some(Some(_)))),
             ("ban_lifted", matches!(change.banned_until, Some(None))),

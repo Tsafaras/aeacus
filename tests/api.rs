@@ -22,13 +22,14 @@ use axum::http::StatusCode;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
-use jsonwebtoken::Algorithm;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use p256::pkcs8::EncodePrivateKey;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 const LINK_REFUSED: &str = "The link is wrong, used or has run out";
 /// What a user is shown by, in order.
-const USER_FIELDS: [&str; 10] = [
+const USER_FIELDS: [&str; 9] = [
     "app_metadata",
     "banned_until",
     "confirmed_at",
@@ -36,7 +37,6 @@ const USER_FIELDS: [&str; 10] = [
     "email",
     "id",
     "last_sign_in_at",
-    "role",
     "updated_at",
     "user_metadata",
 ];
@@ -106,28 +106,43 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
     let claims = claims_of(token);
     assert_eq!(claims["exp"], session["expires_at"]);
     assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 3600);
+    // RFC 9068 section 2.2: the claims every access token carries.
     assert_eq!(
         (claims["iss"].as_str(), claims["aud"].as_str(), claims["sub"].as_str()),
         (Some(ISSUER), Some("authenticated"), Some(user.id.as_str()))
     );
-    assert_eq!(
-        (claims["role"].as_str(), claims["aal"].as_str()),
-        (Some("authenticated"), Some("aal1"))
-    );
-    assert_eq!(claims["amr"][0]["method"], "magic_link");
-    assert!(claims.get("phone").is_none() && claims.get("is_anonymous").is_none());
+    assert_eq!(claims["client_id"], SITE);
+    assert!(claims["jti"].as_str().unwrap().parse::<Uuid>().is_ok());
+    // Section 2.2.1: when and how the user proved itself; RFC 8176's value for a link's secret.
+    assert_eq!(claims["auth_time"], claims["iat"]);
+    assert_eq!(claims["amr"], json!(["otp"]));
+    // The session's id as `sid`, its own row's.
+    let sid: Uuid = claims["sid"].as_str().unwrap().parse().unwrap();
+    let owner: String = sqlx::query_scalar("SELECT user_id::text FROM sessions WHERE id = $1")
+        .bind(sid)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(owner, user.id);
+    assert_eq!(claims["email"], user.email.as_str());
+    // Nothing of another server's: no role, no assurance level that the methods don't reach.
+    for gone in ["role", "aal", "acr", "session_id", "phone", "is_anonymous", "typ"] {
+        assert!(claims.get(gone).is_none(), "{gone}");
+    }
     assert_eq!(
         claims["app_metadata"],
         json!({"provider": "email", "providers": ["email"]})
     );
     assert_eq!(claims["user_metadata"], json!({"email_verified": true})); // the name is the session's, not the token's
     assert_eq!(session["user"]["user_metadata"]["first_name"], "Maria");
+    // The header: ES256 under the published key's name, typed as an access token (RFC 9068 section 2.1).
     let header = jsonwebtoken::decode_header(token).unwrap();
     assert_eq!(
-        (header.alg, header.kid.as_deref()),
-        (Algorithm::ES256, Some("test-key"))
+        (header.alg, header.kid.as_deref(), header.typ.as_deref()),
+        (Algorithm::ES256, Some("test-key"), Some("at+jwt"))
     );
-    assert!(!h.keys.verify(&Secret::new(token.to_owned())).unwrap().symmetric);
+    let verified = h.keys.verify(&Secret::new(token.to_owned()), ISSUER, "authenticated");
+    assert!(!verified.unwrap().symmetric);
 
     // The code is used up, and so is the link.
     assert_eq!(
@@ -576,8 +591,8 @@ async fn a_confirmation_is_resent_only_to_a_user_waiting_for_one() {
     assert_eq!(confirmed["user_metadata"]["email_verified"], true);
     let session = h.exchange(&query["code"], &verifier).await.ok().clone();
     assert_eq!(
-        claims_of(session["access_token"].as_str().unwrap())["amr"][0]["method"],
-        "magic_link"
+        claims_of(session["access_token"].as_str().unwrap())["amr"],
+        json!(["otp"])
     );
 
     // Nothing is sent, and nothing said, to a confirmed user or to no user.
@@ -711,14 +726,27 @@ async fn a_session_is_renewed_and_its_refresh_token_replaced() {
     let user = h.user(json!({})).await;
     let session = h.sign_in(&user).await;
     let before = claims_of(session["access_token"].as_str().unwrap());
-    assert_eq!(before["amr"][0]["method"], "magic_link");
+    assert_eq!(before["amr"], json!(["otp"]));
+    // The session keeps its steps: the method's name, its RFC 8176 value, its time.
+    let steps: Value = sqlx::query_scalar("SELECT amr FROM sessions WHERE id = $1::uuid")
+        .bind(before["sid"].as_str().unwrap())
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        steps,
+        json!([{"method": "magic_link", "amr": "otp", "at": before["auth_time"]}])
+    );
 
     h.advance(5);
     let renewed = h.refresh(&session["refresh_token"]).await.ok().clone();
     assert_ne!(renewed["refresh_token"], session["refresh_token"]);
     let after = claims_of(renewed["access_token"].as_str().unwrap());
-    assert_eq!(after["session_id"], before["session_id"]);
-    assert_eq!(after["amr"], before["amr"]);
+    // A renewal is the same authentication (RFC 9068 section 2.2.1), in a token of its own.
+    for kept in ["sid", "amr", "auth_time", "sub", "client_id"] {
+        assert_eq!(after[kept], before[kept], "{kept}");
+    }
+    assert_ne!(after["jti"], before["jti"]);
     assert_eq!(after["iat"].as_i64().unwrap(), before["iat"].as_i64().unwrap() + 5);
     assert_eq!(renewed["user"]["id"], user.id.as_str());
     h.refresh(&renewed["refresh_token"]).await.ok();
@@ -1036,6 +1064,13 @@ async fn a_token_nobody_signed_is_nobody_s() {
             parts[1],
             parts[2]
         ),
+        // An algorithm other than the key's, its signature kept.
+        format!(
+            "{}.{}.{}",
+            encoded(json!({"alg": "ES384", "kid": "test-key", "typ": "at+jwt"})),
+            parts[1],
+            parts[2]
+        ),
     ];
     for forged in forgeries {
         let refused = put(forged.clone()).await;
@@ -1045,6 +1080,28 @@ async fn a_token_nobody_signed_is_nobody_s() {
                 .starts_with("The bearer token is invalid: "),
             "{forged}"
         );
+    }
+    // Signed with our key, and still no access token of ours (RFC 9068 section 4): another type, an
+    // issuer or an audience not ours. The same, typed and ours, is taken.
+    let with = |name: &str, value: Value| {
+        let mut changed = claims.clone();
+        changed[name] = value;
+        changed
+    };
+    let ours = es256(Some("at+jwt"), &claims);
+    h.as_user(&ours, "PATCH", "/me", json!({})).await.ok();
+    for (typ, changed, why) in [
+        (None, claims.clone(), "typ"),
+        (Some("JWT"), claims.clone(), "typ"),
+        (Some("secevent+jwt"), claims.clone(), "typ"),
+        (Some("at+jwt"), with("iss", json!("https://other.example.test")), "iss"),
+        (Some("at+jwt"), with("iss", json!(format!("{ISSUER}/"))), "iss"),
+        (Some("at+jwt"), with("aud", json!("someone-else")), "aud"),
+        (Some("at+jwt"), with("aud", json!(["someone-else"])), "aud"),
+    ] {
+        let refused = put(es256(typ, &changed)).await;
+        let said = refused.refused(401, "token_invalid");
+        assert!(said.contains(why), "{typ:?} {why}: {said}");
     }
     // The admin key is no user's token either.
     put(h.admin_key()).await.refused(401, "token_invalid");
@@ -1246,6 +1303,32 @@ async fn a_hook_cannot_take_a_token_over_or_leave_it_empty() {
         .unwrap();
         assert_eq!(left, (0, 1), "{function}");
     }
+    // Each claim the hook must keep, written over: `typ` is the header's, and the hook names no
+    // audience without ours.
+    let h = harness!(|_| {}, Some("public.hook_takes_over"));
+    for claim in [
+        "sub",
+        "iss",
+        "exp",
+        "iat",
+        "jti",
+        "sid",
+        "amr",
+        "auth_time",
+        "typ",
+        "aud",
+    ] {
+        let user = h.user(json!({"app_metadata": {"take": claim}})).await;
+        let link = h.generate(&user).await;
+        let verify = h.verify_link(&link["token"]).await;
+        assert_eq!(verify.status.as_u16(), 500, "{claim}: {}", verify.text);
+    }
+    // The user's own it may change.
+    let user = h.user(json!({"app_metadata": {"take": "email"}})).await;
+    let link = h.generate(&user).await;
+    let session = h.verify_link(&link["token"]).await.ok().clone();
+    let claims = claims_of(session["access_token"].as_str().unwrap());
+    assert_eq!(claims["email"], "00000000-0000-4000-8000-000000000001");
     let pool = postgres::connect(database_url().unwrap(), 1).await.unwrap();
     for name in ["hook", "public.hook; DROP TABLE users", "public.\"hook\"", "a.b.c"] {
         assert!(PgFunctionHook::new(pool.clone(), name).is_err(), "{name}");
@@ -1349,6 +1432,11 @@ async fn only_an_admin_key_is_an_admin() {
             .refused(403, "not_admin"),
         "Only an admin may do this"
     );
+    // Nor whatever role a hook gives it: only the shared secret makes an admin key.
+    let mut claims = claims_of(renewed["access_token"].as_str().unwrap());
+    claims["role"] = json!("service_role");
+    let token_with_role = h.keys.sign(claims.as_object().unwrap()).unwrap().into_inner();
+    list(token_with_role).await.refused(403, "not_admin");
     // The role without the secret, the secret without the role, a key past its time.
     list(hs256(
         "another-secret-of-thirty-two-bytes-or-more",
@@ -1404,7 +1492,6 @@ async fn an_admin_makes_changes_and_deletes_users() {
     let mut fields: Vec<&str> = created.as_object().unwrap().keys().map(String::as_str).collect();
     fields.sort_unstable();
     assert_eq!(fields, USER_FIELDS);
-    assert_eq!(created["role"], "authenticated");
     assert!(created["confirmed_at"].is_string());
     assert!(created["banned_until"].is_null() && created["last_sign_in_at"].is_null());
     assert_eq!(
@@ -1448,7 +1535,15 @@ async fn an_admin_makes_changes_and_deletes_users() {
         h.admin("GET", &path, Value::Null).await.ok()["confirmed_at"],
         created["confirmed_at"]
     );
-    let changed = h.admin("PATCH", &path, json!({"user_metadata": {"first_name": "Eleni", "last_name": "Pappa"}, "app_metadata": {"plan": "free"}, "role": "authenticated"})).await.ok().clone();
+    let changed = h
+        .admin(
+            "PATCH",
+            &path,
+            json!({"user_metadata": {"first_name": "Eleni", "last_name": "Pappa"}, "app_metadata": {"plan": "free"}}),
+        )
+        .await
+        .ok()
+        .clone();
     assert_eq!(
         changed["user_metadata"],
         json!({"email_verified": true, "first_name": "Eleni", "last_name": "Pappa"})
@@ -1647,7 +1742,7 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
         assert!(entry.get("email").is_none(), "{entry}");
     }
     // The details are plain: a session's id, the names of what changed (never a name itself).
-    let session_id = &claims_of(token)["session_id"];
+    let session_id = &claims_of(token)["sid"];
     assert_eq!(&of("signed_in")["session_id"], session_id);
     assert_eq!(of("signed_in")["method"], "magic_link");
     assert_eq!(of("signed_out")["scope"], "this");
@@ -1764,4 +1859,14 @@ async fn a_refusal_is_a_problem_in_json() {
     let code = h.verify_code("nobody@example.test", "123456").await;
     assert_eq!(code.headers["content-type"], "application/problem+json");
     assert_eq!(code.body["type"], "about:blank");
+}
+
+/// A token signed with the tests' key, of the type named: what only this server should be able to make.
+fn es256(typ: Option<&str>, claims: &Value) -> String {
+    let private = URL_SAFE_NO_PAD.decode(PRIVATE_PART).unwrap();
+    let der = p256::SecretKey::from_slice(&private).unwrap().to_pkcs8_der().unwrap();
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some("test-key".to_owned());
+    header.typ = typ.map(str::to_owned);
+    jsonwebtoken::encode(&header, claims, &EncodingKey::from_ec_der(der.as_bytes())).unwrap()
 }

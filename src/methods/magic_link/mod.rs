@@ -39,7 +39,7 @@ pub mod store;
 
 use store::{AfterLink, MagicLinkStore, NewFlow, Redeemed};
 
-/// The method's name: in a session's `amr`, the audit log and `GET /settings`.
+/// The method's name: in a session's steps, the audit log and `GET /settings`.
 pub const NAME: &str = "magic_link";
 /// The variables its e-mails' templates may use.
 pub const VARIABLES: &[&str] = &["link", "email", "site_url", "redirect_to", "lifetime_minutes"];
@@ -622,6 +622,12 @@ impl Proof for TradeProof {
 impl SignInMethod for MagicLink {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    /// `otp`: no value of RFC 8176's registry names a secret e-mailed and opened. The link's token is
+    /// a secret good once, like a code; only it is carried in a URL, not typed (README, departures).
+    fn amr(&self) -> &'static str {
+        "otp"
     }
 
     /// How long a link is good for, and the wait before another to the same address.

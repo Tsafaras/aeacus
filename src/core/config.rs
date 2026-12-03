@@ -16,11 +16,13 @@ pub struct AuthConfig {
     pub site_url: String,
     /// The other pages a link may land at.
     pub redirect_allow_list: Vec<Pattern>,
-    /// The `aud` of users and of their tokens.
+    /// Its tokens' `aud`: the resource indicator of the host's services (RFC 9068 section 3), which the
+    /// bearer check and a resource server hold a token to (section 4).
     pub audience: String,
-    /// The `role` a new user gets.
-    pub default_role: String,
-    /// The `role` claims that make a token an admin's.
+    /// Its tokens' `client_id` (RFC 9068 section 2.2): the host's application, the one client there
+    /// is, since the API takes no client registration. The site URL unless named.
+    pub client_id: String,
+    /// The `role` claims that make an admin key (a token signed with the shared secret) an admin's.
     pub admin_roles: Vec<String>,
     pub access_token_lifetime: Duration,
     /// The wait between two e-mails to one address, whichever method sends them.
@@ -59,7 +61,7 @@ impl AuthConfig {
             site_url: site_url.to_owned(),
             redirect_allow_list: Vec::new(),
             audience: "authenticated".to_owned(),
-            default_role: "authenticated".to_owned(),
+            client_id: site_url.to_owned(),
             admin_roles: vec!["service_role".to_owned()],
             access_token_lifetime: Duration::seconds(3600),
             email_interval: Duration::seconds(60),
@@ -88,15 +90,11 @@ impl AuthConfig {
         if Url::parse(&self.issuer).is_ok_and(|url| url.scheme() != "https" && !url.host_str().is_some_and(local)) {
             return Err("the issuer must be an https URL (http only on localhost)".to_owned());
         }
-        if self.audience.is_empty() || self.default_role.is_empty() {
-            return Err("the audience and the default role must be set".to_owned());
+        if self.audience.is_empty() || self.client_id.is_empty() {
+            return Err("the audience and the client id must be set".to_owned());
         }
-        if self
-            .admin_roles
-            .iter()
-            .any(|role| role.is_empty() || *role == self.default_role)
-        {
-            return Err("an admin role must be set and must not be the role users get".to_owned());
+        if self.admin_roles.iter().any(String::is_empty) {
+            return Err("an admin role must not be empty".to_owned());
         }
         within("access token lifetime", self.access_token_lifetime, 30, DAY)?;
         within("wait between two e-mails to an address", self.email_interval, 1, DAY)?;
@@ -137,7 +135,8 @@ mod tests {
         );
         assert!(refused(|c| c.site_url = "javascript:alert(1)".to_owned()).contains("site URL"));
         assert!(refused(|c| c.issuer.push_str("?x=1")).contains("query"));
-        assert!(refused(|c| c.admin_roles = vec!["authenticated".to_owned()]).contains("admin role"));
+        assert!(refused(|c| c.admin_roles = vec![String::new()]).contains("admin role"));
+        assert!(refused(|c| c.client_id.clear()).contains("client id"));
         assert!(refused(|c| c.access_token_lifetime = Duration::days(30)).contains("access token"));
         assert!(refused(|c| c.email_interval = Duration::seconds(0)).contains("e-mails"));
         assert!(refused(|c| c.refresh_reuse_interval = Duration::hours(1)).contains("reuse"));

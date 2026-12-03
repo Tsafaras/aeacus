@@ -104,6 +104,11 @@ impl SignInMethod for Fake {
         "fake"
     }
 
+    // Whoever asks is present, and that is all it checks: RFC 8176 section 2's `user`.
+    fn amr(&self) -> &'static str {
+        "user"
+    }
+
     fn settings(&self, _: &AuthConfig) -> Value {
         json!({"trusts": "anyone"})
     }
@@ -155,11 +160,11 @@ async fn a_method_of_the_host_s_own_is_added_without_changing_the_core() {
     let off = h.ask_code(&user.email).await;
     assert_eq!((off.status, off.text.as_str()), (StatusCode::NOT_FOUND, ""));
 
-    // Its route gives a session made the one way: its name in `amr`, the hook's say, renewable.
+    // Its route gives a session made the one way: its value in `amr`, the hook's say, renewable.
     let body = json!({"email": user.email, "account_role": "student"});
     let session = h.call("POST", "/fake/sign-in", body).await.ok().clone();
     let claims = claims_of(session["access_token"].as_str().unwrap());
-    assert_eq!(claims["amr"][0]["method"], "fake");
+    assert_eq!(claims["amr"], json!(["user"]));
     assert_eq!(claims["account_id"], account.as_str());
     h.refresh(&session["refresh_token"]).await.ok();
     let audit = h.audit(&user.id).await;
@@ -205,19 +210,27 @@ async fn both_e_mail_methods_sign_in_on_one_server() {
     // By code.
     h.ask_code(&user.email).await.ok();
     let by_code = h.verify_code(&user.email, &h.code_to(&user.email)).await.ok().clone();
-    assert_eq!(
-        claims_of(by_code["access_token"].as_str().unwrap())["amr"][0]["method"],
-        "email_code"
-    );
+    // Each is `otp` in the token; the session's step names the method.
+    let method = |session: &Value| {
+        let claims = claims_of(session["access_token"].as_str().unwrap());
+        assert_eq!(claims["amr"], json!(["otp"]));
+        let sid = claims["sid"].as_str().unwrap().to_owned();
+        let pool = h.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT amr -> 0 ->> 'method' FROM sessions WHERE id = $1::uuid")
+                .bind(sid)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(method(&by_code).await, "email_code");
 
     // By link, a minute on: the interval is the address's, whichever method sends.
     h.advance(61);
     let (code, verifier) = h.opened_link(&user).await;
     let by_link = h.exchange(&code, &verifier).await.ok().clone();
-    assert_eq!(
-        claims_of(by_link["access_token"].as_str().unwrap())["amr"][0]["method"],
-        "magic_link"
-    );
+    assert_eq!(method(&by_link).await, "magic_link");
 
     // Each method keeps its own: a link asked for after a code leaves the code good, and the link too.
     h.advance(61);

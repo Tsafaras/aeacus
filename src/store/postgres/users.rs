@@ -13,7 +13,7 @@ use crate::store::{EmailClaim, NewUser, UserChange, Users};
 
 macro_rules! user_columns {
     () => {
-        "id, role, email, confirmed_at, email_sent_at, last_sign_in_at, app_metadata, user_metadata, created_at, \
+        "id, email, confirmed_at, email_sent_at, last_sign_in_at, app_metadata, user_metadata, created_at, \
          updated_at, banned_until"
     };
 }
@@ -28,7 +28,6 @@ fn object(value: Value) -> Json {
 fn user_of(row: &sqlx::postgres::PgRow) -> Result<User, sqlx::Error> {
     Ok(User {
         id: row.try_get("id")?,
-        role: row.try_get("role")?,
         email: row.try_get("email")?,
         confirmed_at: row.try_get("confirmed_at")?,
         email_sent_at: row.try_get("email_sent_at")?,
@@ -128,11 +127,10 @@ impl Users for PgStore {
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         let inserted = sqlx::query(
-            "INSERT INTO users (id, role, email, app_metadata, user_metadata, created_at, updated_at, banned_until) \
-             VALUES ($1, $2, $3, $4, $5, $6, $6, $7)",
+            "INSERT INTO users (id, email, app_metadata, user_metadata, created_at, updated_at, banned_until) \
+             VALUES ($1, $2, $3, $4, $5, $5, $6)",
         )
         .bind(new.id)
-        .bind(new.role.trim())
         .bind(&new.email)
         .bind(Value::Object(new.app_metadata))
         .bind(Value::Object(new.user_metadata))
@@ -166,15 +164,6 @@ impl Users for PgStore {
         }
         // Each part its own statement, naming only its column: a trigger on a column fires when that
         // column is written.
-        if let Some(role) = change.role {
-            sqlx::query("UPDATE users SET role = $2, updated_at = $3 WHERE id = $1")
-                .bind(id)
-                .bind(role.trim())
-                .bind(now)
-                .execute(&mut *tx)
-                .await
-                .map_err(failed)?;
-        }
         if change.confirm {
             confirm(&mut tx, id, now).await.map_err(failed)?;
         }

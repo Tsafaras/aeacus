@@ -45,10 +45,13 @@ pub struct VerifiedToken {
 
 /// The signing keys: access tokens are signed asymmetrically, and the public halves published.
 pub trait Keys: Send + Sync {
+    /// An access token of these claims, its header typed `at+jwt` (RFC 9068 section 2.1).
     fn sign(&self, claims: &Json) -> Result<Secret<String>, AuthError>;
-    /// Checks a token's signature only (not its `exp`). The error says what was wrong, in words that hold
-    /// nothing of the token.
-    fn verify(&self, token: &Secret<String>) -> Result<VerifiedToken, String>;
+    /// Checks a token's signature by the algorithm of the key that made it, and, for an access token,
+    /// its `typ`, that `iss` is `issuer` and that `aud` holds `audience` (RFC 9068 section 4); not its
+    /// `exp`. An admin key, signed with the shared secret, is checked for its signature alone. The
+    /// error says what was wrong, in words that hold nothing of the token.
+    fn verify(&self, token: &Secret<String>, issuer: &str, audience: &str) -> Result<VerifiedToken, String>;
     /// The JWKS document.
     fn jwks(&self) -> serde_json::Value;
 }
@@ -57,7 +60,10 @@ pub trait Keys: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct HookInput {
     pub user_id: Uuid,
+    /// The token's claims, the standard ones and the crate's: the hook may add claims and change the
+    /// user's own, never `sub`, `iss`, `exp`, `iat`, `jti`, `sid`, `amr` or `auth_time`, nor add `typ`.
     pub claims: Json,
+    /// The name of the method that made the session, or `token_refresh` at a renewal.
     pub authentication_method: String,
     /// The role the session's client named, if it named one: the hook's to accept, with the account it
     /// stands for, or to refuse.

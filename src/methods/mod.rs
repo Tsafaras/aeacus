@@ -26,8 +26,11 @@ pub mod magic_link;
 /// A way to sign in, as the service holds it.
 #[async_trait]
 pub trait SignInMethod: Send + Sync {
-    /// Its name: a session's `amr`, the `method` of its audit entries, its key in `GET /settings`.
+    /// Its name: the `method` of its audit entries and of a session's steps, its key in `GET /settings`.
     fn name(&self) -> &'static str;
+    /// What a token's `amr` says of it: a value of the IANA registry RFC 8176 section 6.1 made, since
+    /// OpenID Connect Core section 2 says the values "SHOULD be from those registered".
+    fn amr(&self) -> &'static str;
     /// What `GET /settings` says of it: its terms, the same for everyone.
     fn settings(&self, config: &AuthConfig) -> Value;
     /// Deletes what it keeps that has run out by `now`, once kept `kept` more, in its own tables and a

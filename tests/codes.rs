@@ -87,7 +87,8 @@ async fn a_code_is_e_mailed_typed_and_gives_a_session_once() {
     );
     assert_eq!(session["user"]["id"], user.id.as_str());
     let claims = claims_of(session["access_token"].as_str().unwrap());
-    assert_eq!(claims["amr"][0]["method"], "email_code");
+    // A code used once: RFC 8176's `otp`.
+    assert_eq!(claims["amr"], json!(["otp"]));
     assert_eq!(
         (&claims["account_id"], &claims["account_role"]),
         (&json!(account), &json!("student"))

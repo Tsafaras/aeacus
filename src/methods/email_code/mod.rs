@@ -43,7 +43,7 @@ pub mod store;
 
 use store::EmailCodeStore;
 
-/// The method's name: in a session's `amr`, the audit log and `GET /settings`.
+/// The method's name: in a session's steps, the audit log and `GET /settings`.
 pub const NAME: &str = "email_code";
 /// The variables its e-mail's template may use.
 pub const VARIABLES: &[&str] = &["code", "email", "site_url", "lifetime_minutes"];
@@ -340,6 +340,12 @@ impl Proof for CodeProof {
 impl SignInMethod for EmailCode {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    /// `otp`: a code used once is a one-time password as RFC 4949 defines it ("each password is used
+    /// only once as authentication information"), which RFC 8176 section 2 names `otp`.
+    fn amr(&self) -> &'static str {
+        "otp"
     }
 
     /// How long a code is good for, the tries it allows, and the wait before another to the same address:

@@ -81,9 +81,11 @@ BEGIN
     END IF;
     RETURN jsonb_set(event, '{claims}', claims);
 END $$;
--- Hooks that misbehave.
+-- Hooks that misbehave. This one writes over the claim the user's app_metadata names as `take`, `sub`
+-- if none.
 CREATE FUNCTION public.hook_takes_over(event jsonb) RETURNS jsonb LANGUAGE sql AS $$
-    SELECT jsonb_set(event, '{claims,sub}', '"00000000-0000-4000-8000-000000000001"') $$;
+    SELECT jsonb_set(event, ARRAY['claims', coalesce(event #>> '{claims,app_metadata,take}', 'sub')],
+        '"00000000-0000-4000-8000-000000000001"') $$;
 CREATE FUNCTION public.hook_says_nothing(event jsonb) RETURNS jsonb LANGUAGE sql AS $$ SELECT '{}'::jsonb $$;
 CREATE FUNCTION public.hook_breaks(event jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION 'the hook broke'; END $$;

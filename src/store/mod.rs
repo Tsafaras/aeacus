@@ -32,7 +32,8 @@ pub struct NewSession {
     pub user_id: Uuid,
     /// The hash of its first refresh token: the store never sees the token.
     pub refresh_token_hash: Secret<String>,
-    pub method: String,
+    /// How it was authenticated: its first step.
+    pub step: AmrEntry,
     /// The role its client named: kept with the session, and told to the hook at every token of it.
     pub account_role: Option<String>,
 }
@@ -57,7 +58,6 @@ pub enum Rotation {
 #[derive(Debug, Clone)]
 pub struct NewUser {
     pub id: Uuid,
-    pub role: String,
     pub email: String,
     pub confirmed: bool,
     pub user_metadata: Json,
@@ -70,7 +70,6 @@ pub struct NewUser {
 pub struct UserChange {
     pub user_metadata: Option<Json>,
     pub app_metadata: Option<Json>,
-    pub role: Option<String>,
     pub confirm: bool,
     /// `Some(None)` lifts a ban.
     pub banned_until: Option<Option<DateTime<Utc>>>,
