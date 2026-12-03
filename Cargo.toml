@@ -59,6 +59,14 @@ required-features = ["axum", "postgres"]
 name = "logs"
 required-features = ["axum", "postgres"]
 
+[[test]]
+name = "methods"
+required-features = ["axum", "postgres"]
+
+[[test]]
+name = "openapi"
+required-features = ["axum", "postgres"]
+
 [lints.rust]
 unsafe_code = "forbid"
 

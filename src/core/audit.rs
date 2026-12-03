@@ -2,11 +2,11 @@
 //! The entries answer two questions: whether someone tried to get in, and why someone who should get
 //! in can't.
 //!
-//! An entry holds its time, its action, the login's id where there is one, a reason where something
+//! An entry holds its time, its action, the user's id where there is one, a reason where something
 //! was refused, and a few plain details (a session's id, the names of the keys changed). It never
 //! holds a token, a code, a link or an e-mail's text: a [`crate::Secret`] can't be written into one.
-//! It holds an e-mail address only where no login id can say who it was about (an address nobody has
-//! a login for), and the client's address only where the host names a header it trusts for it.
+//! It holds an e-mail address only where no user id can say who it was about (an address nobody has
+//! a user for), and the client's address only where the host names a header it trusts for it.
 
 use std::net::IpAddr;
 
@@ -27,8 +27,8 @@ pub struct Origin {
 pub enum Who {
     #[default]
     Unknown,
-    Login(Uuid),
-    /// An e-mail address that no login has.
+    User(Uuid),
+    /// An e-mail address that no user has.
     Address(String),
 }
 
@@ -42,10 +42,10 @@ pub struct Trail {
 }
 
 impl Trail {
-    /// A trail about a login.
-    pub fn of(login: Uuid) -> Self {
+    /// A trail about a user.
+    pub fn of(user: Uuid) -> Self {
         Self {
-            who: Who::Login(login),
+            who: Who::User(user),
             ..Self::default()
         }
     }
@@ -78,12 +78,12 @@ pub struct AuditEntry {
 }
 
 impl AuditEntry {
-    /// The entry's JSON: `action`, then `login_id` or `email`, `reason`, and the details.
+    /// The entry's JSON: `action`, then `user_id` or `email`, `reason`, and the details.
     pub fn payload(&self) -> Value {
         let mut payload = self.details.clone();
         payload.insert("action".to_owned(), self.action.into());
         match &self.who {
-            Who::Login(id) => payload.insert("login_id".to_owned(), id.to_string().into()),
+            Who::User(id) => payload.insert("user_id".to_owned(), id.to_string().into()),
             Who::Address(email) => payload.insert("email".to_owned(), email.as_str().into()),
             Who::Unknown => None,
         };
@@ -101,7 +101,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_entry_names_a_login_by_its_id_or_by_its_address_never_both() {
+    fn an_entry_names_a_user_by_its_id_or_by_its_address_never_both() {
         let entry = |who: Who, reason| AuditEntry {
             at: Utc::now(),
             action: "sign_in_refused",
@@ -112,8 +112,8 @@ mod tests {
         };
         let id = Uuid::nil();
         assert_eq!(
-            entry(Who::Login(id), Some("expired")).payload(),
-            json!({"action": "sign_in_refused", "login_id": id.to_string(), "reason": "expired", "method": "email_link"})
+            entry(Who::User(id), Some("expired")).payload(),
+            json!({"action": "sign_in_refused", "user_id": id.to_string(), "reason": "expired", "method": "email_link"})
         );
         assert_eq!(
             entry(Who::Address("a@b.c".to_owned()), None).payload(),
@@ -125,6 +125,6 @@ mod tests {
         );
         let mut trail = Trail::of(id);
         assert_eq!(trail.refuse("banned", 403), 403);
-        assert_eq!((trail.who, trail.reason), (Who::Login(id), Some("banned")));
+        assert_eq!((trail.who, trail.reason), (Who::User(id), Some("banned")));
     }
 }

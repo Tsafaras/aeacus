@@ -1,4 +1,4 @@
-//! What only e-mailed codes keep: a login's code, as its one-time token, and the tries at it.
+//! What only e-mailed codes keep: a user's code, as its one-time token, and the tries at it.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -10,18 +10,18 @@ use crate::core::secret::Secret;
 use crate::methods::LinkKind;
 use crate::store::NewSession;
 
-/// One try at a login's e-mailed code: the code's stored hash, and how many tries this makes.
+/// One try at a user's e-mailed code: the code's stored hash, and how many tries this makes.
 #[derive(Debug, Clone)]
 pub struct CodeAttempt {
     pub token_hash: Secret<String>,
     pub attempts: u32,
 }
 
-/// A code is kept where a link's token is (a login's one-time token of a kind), so a new code replaces
+/// A code is kept where a link's token is (a user's one-time token of a kind), so a new code replaces
 /// a link, and a link a code.
 #[async_trait]
 pub trait EmailCodeStore: Send + Sync {
-    /// Replaces the login's one-time token of this kind with the code's hash, and stamps when it was sent.
+    /// Replaces the user's one-time token of this kind with the code's hash, and stamps when it was sent.
     async fn save_code(
         &self,
         user: &User,
@@ -29,7 +29,7 @@ pub trait EmailCodeStore: Send + Sync {
         code_hash: &Secret<String>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
-    /// Counts one try at the login's e-mailed code of this kind, in the same step as it reads the code's
+    /// Counts one try at the user's e-mailed code of this kind, in the same step as it reads the code's
     /// hash, so that tries made at once are each counted: None when no code is waiting.
     async fn code_attempt(
         &self,

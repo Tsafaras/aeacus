@@ -1,51 +1,110 @@
-//! Signing in by a code e-mailed to the login's address and typed into the app: six digits, and no
-//! link.
+//! Signing in by a code e-mailed to the user's address and typed into the app: six digits, and no
+//! link. Its routes: `POST /email-code` (a code to sign in with), `POST /email-code/resend` (the
+//! confirmation's code again) and `POST /email-code/verify` (the code typed, for a session).
 //!
 //! What keeps six digits safe:
 //! - the code comes from the operating system's generator, each of the million codes as likely as any;
-//! - only its hash is stored, as the login's one-time token (so a new code replaces the one before);
+//! - only its hash is stored, as the user's one-time token (so a new code replaces the one before);
 //! - it is good once, and for a set time;
 //! - it allows a set number of tries, counted by the store before the code is even compared, so that
 //!   tries made at once are each counted; after them it is dead, and the right code is refused too;
 //! - the comparison takes the same time whatever the code;
-//! - every refusal reads the same, so that a guess learns nothing: not whether the address has a login,
+//! - every refusal reads the same, so that a guess learns nothing: not whether the address has a user,
 //!   nor whether a code is waiting, nor how close it was.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rand::TryRng;
 use rand::rngs::SysRng;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha224};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{Checked, LinkKind, Proof, SignInMethod, StartRequest, recipient};
-use crate::core::audit::{Trail, Who};
-use crate::core::config::AuthConfig;
+use super::{LinkKind, Proof, SignInMethod, fits, recipient};
+use crate::core::audit::{Origin, Trail, Who};
+use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
-use crate::core::model::User;
-use crate::core::ports::{EmailKind, SignInEmail};
+use crate::core::input::{self, text};
+use crate::core::model::{Session, User};
+use crate::core::ports::{Email, Mailer};
 use crate::core::secret::Secret;
 use crate::core::service::Core;
-use crate::store::NewSession;
+use crate::core::template::EmailTemplate;
+use crate::store::{Expired, NewSession};
 
+#[cfg(feature = "axum")]
+mod http;
 pub mod store;
 
 use store::EmailCodeStore;
 
+/// The method's name: in a session's `amr`, the audit log and `GET /settings`.
+pub const NAME: &str = "email_code";
+/// The variables its e-mail's template may use.
+pub const VARIABLES: &[&str] = &["code", "email", "site_url", "lifetime_minutes"];
 pub const CODE_DIGITS: u32 = 6;
-/// What marks a login's one-time token as a code's hash: one a link's token is never taken for.
+/// What marks a user's one-time token as a code's hash: one a link's token is never taken for.
 pub const CODE_PREFIX: &str = "code_";
-const REFUSED: &str = "Token has expired or is invalid";
 
-/// Codes: e-mailed, and accepted, only when this is the way to sign in by e-mail (`enabled`).
-#[derive(Clone)]
+/// How long a code is good for, and the tries it allows.
+#[derive(Debug, Clone, Copy)]
+pub struct EmailCodeSettings {
+    pub lifetime: Duration,
+    /// After this many tries, right or wrong, the code is dead.
+    pub attempts: u32,
+}
+
+impl EmailCodeSettings {
+    /// Refuses settings that aren't safe, saying which.
+    pub fn validate(&self) -> Result<(), String> {
+        // A code of six digits is guessed one time in a million a try: few tries, and not for long.
+        within("e-mailed code's lifetime", self.lifetime, 60, 3600)?;
+        if !(1..=10).contains(&self.attempts) {
+            return Err("the tries an e-mailed code allows must be between 1 and 10".to_owned());
+        }
+        Ok(())
+    }
+}
+
+impl Default for EmailCodeSettings {
+    fn default() -> Self {
+        Self {
+            lifetime: Duration::seconds(600),
+            attempts: 5,
+        }
+    }
+}
+
+/// Codes: their store, the mailer, the e-mail's template (a sign-in's and a confirmation's alike) and
+/// the settings.
 pub struct EmailCode {
-    pub enabled: bool,
-    pub store: Arc<dyn EmailCodeStore>,
+    store: Arc<dyn EmailCodeStore>,
+    mailer: Arc<dyn Mailer>,
+    template: EmailTemplate,
+    settings: EmailCodeSettings,
+}
+
+/// `POST /email-code` and `POST /email-code/resend`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CodeRequest {
+    pub email: Option<String>,
+}
+
+/// `POST /email-code/verify`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct VerifyCodeRequest {
+    pub email: Option<String>,
+    pub code: Option<Secret<String>>,
+    /// The code is a confirmation's (`POST /email-code/resend`): it confirms the address too.
+    pub confirmation: Option<bool>,
+    /// The role the session is for.
+    pub account_role: Option<String>,
 }
 
 /// A code from random 32-bit numbers: each code as likely as any other. A number at or over the largest
@@ -75,53 +134,100 @@ fn stored(email: &str, code: &Secret<String>) -> Secret<String> {
 }
 
 fn refused() -> AuthError {
-    AuthError::forbidden("otp_expired", REFUSED)
+    AuthError::new(401, "code_invalid", "The code is wrong or has run out")
 }
 
-#[async_trait]
-impl SignInMethod for EmailCode {
-    fn sends_email(&self) -> bool {
-        self.enabled
-    }
-
-    /// How long a code is good for, the tries it allows, and the wait before another to the same address.
-    fn email_terms(&self, config: &AuthConfig) -> Value {
-        json!({
-            "lifetime": config.email_code_lifetime.num_seconds(),
-            "max_attempts": config.email_code_attempts,
-            "interval": config.email_interval.num_seconds(),
+impl EmailCode {
+    /// The method, with its store, the mailer, the template of its e-mail (made with [`VARIABLES`]) and
+    /// its settings, which are refused if they aren't safe.
+    pub fn new(
+        store: Arc<dyn EmailCodeStore>,
+        mailer: Arc<dyn Mailer>,
+        template: EmailTemplate,
+        settings: EmailCodeSettings,
+    ) -> Result<Self, String> {
+        settings.validate()?;
+        fits(&template, VARIABLES)?;
+        Ok(Self {
+            store,
+            mailer,
+            template,
+            settings,
         })
     }
 
-    fn handles(&self, proof: &Proof) -> bool {
-        matches!(proof, Proof::Code { .. })
+    /// `POST /email-code`: e-mails a user's confirmed address a code, once the request is answered. A
+    /// malformed request is refused; any other gets the one answer.
+    #[tracing::instrument(skip_all)]
+    pub fn request(
+        self: &Arc<Self>,
+        core: &Arc<Core>,
+        origin: Origin,
+        request: CodeRequest,
+    ) -> Result<Value, AuthError> {
+        self.ask(core, origin, request, false)
     }
 
-    /// E-mails a code. A PKCE challenge, which a client made for links may send, is not used: the code
-    /// is typed into the app that asked for it, and there is no browser to hand anything over from.
-    #[tracing::instrument(name = "email_code.start", skip_all, fields(verification_type = request.verification_type))]
-    async fn start(&self, core: &Core, request: StartRequest, trail: &mut Trail) -> Result<(), AuthError> {
-        trail.set("method", "email_code");
-        let Some(to) = recipient(core, &request, trail).await? else {
+    /// `POST /email-code/resend`: the confirmation's code again, to a user whose address is not confirmed
+    /// yet, once the request is answered, as `POST /email-code` is.
+    #[tracing::instrument(skip_all)]
+    pub fn resend(
+        self: &Arc<Self>,
+        core: &Arc<Core>,
+        origin: Origin,
+        request: CodeRequest,
+    ) -> Result<Value, AuthError> {
+        self.ask(core, origin, request, true)
+    }
+
+    /// Answers a well-formed request for an e-mail, and leaves the rest to the background: finding the
+    /// user, the limits, the e-mail and the audit entry, which records what truly happened. The answer is
+    /// made before the address is looked at, so it is the same, and as quick, for every address.
+    fn ask(
+        self: &Arc<Self>,
+        core: &Arc<Core>,
+        origin: Origin,
+        request: CodeRequest,
+        confirmation: bool,
+    ) -> Result<Value, AuthError> {
+        let email = input::email(&text(request.email))?;
+        let mut trail = Trail::default().with("method", NAME);
+        if confirmation {
+            trail.set("sent", "confirmation");
+        }
+        let (method, work_core) = (self.clone(), core.clone());
+        core.after_answer(async move {
+            let asked = method.send(&work_core, &email, confirmation, &mut trail).await;
+            let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
+            work_core.outcome(origin, done, refused, trail, &asked).await;
+        });
+        Ok(self.settings(&core.config))
+    }
+
+    /// E-mails a code: the trail is told who asked and why nothing was sent; an error is the store's.
+    async fn send(&self, core: &Core, email: &str, confirmation: bool, trail: &mut Trail) -> Result<(), AuthError> {
+        let Some(to) = recipient(core, email, confirmation, trail).await? else {
             return Ok(());
         };
         let code = new_code()?;
-        // The code before, if any, is replaced: one code to a login.
+        // The code before, if any, is replaced: one code to a user.
         self.store
             .save_code(&to.user, to.kind, &stored(&to.user.email, &code), to.now)
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending email code"))?;
-        let email = SignInEmail {
-            kind: EmailKind::Code,
+        let minutes = self.settings.lifetime.num_minutes().to_string();
+        let html = self.template.render(&[
+            ("code", code.expose()),
+            ("email", &to.user.email),
+            ("site_url", &core.config.site_url),
+            ("lifetime_minutes", &minutes),
+        ]);
+        let email = Email {
             to: to.user.email.clone(),
-            link: Secret::new(String::new()),
-            otp: code,
-            token_hash: Secret::new(String::new()),
-            site_url: core.config.site_url.clone(),
-            redirect_to: String::new(),
-            lifetime: core.config.email_code_lifetime,
+            subject: self.template.subject().to_owned(),
+            html: Secret::new(html),
         };
-        if let Err(error) = core.mailer.send(email).await {
+        if let Err(error) = self.mailer.send(email).await {
             tracing::error!(user_id = %to.user.id, error, "sending a code failed");
             return trail.refuse("send_failed", Ok(()));
         }
@@ -129,26 +235,42 @@ impl SignInMethod for EmailCode {
         Ok(())
     }
 
-    async fn check(&self, core: &Core, proof: &Proof, trail: &mut Trail) -> Result<Checked, AuthError> {
-        if !self.enabled {
-            return Err(trail.refuse(
-                "codes_off",
-                AuthError::unprocessable("otp_disabled", "Sign-in by e-mailed code is not enabled"),
-            ));
-        }
-        let Proof::Code {
-            verification_type,
-            email,
-            code,
-        } = proof
-        else {
-            return Err(AuthError::validation("Verify requires a token"));
+    /// `POST /email-code/verify`: a session for the code of an e-mail, with the address it went to. Once.
+    #[tracing::instrument(skip_all)]
+    pub async fn verify(&self, core: &Core, origin: Origin, request: VerifyCodeRequest) -> Result<Session, AuthError> {
+        let mut trail = Trail::default();
+        let (proof, account_role) = match input::role(request.account_role) {
+            Ok(role) => {
+                let kind = if request.confirmation.unwrap_or(false) {
+                    LinkKind::Confirmation
+                } else {
+                    LinkKind::Recovery
+                };
+                let code = request.code.filter(|code| !code.expose().is_empty());
+                let proof = match code {
+                    // Nothing typed is not a try.
+                    None => Err(AuthError::validation("A code is required")),
+                    Some(code) => match input::email(&text(request.email)) {
+                        Ok(email) => self.check(core, &email, &code, kind, &mut trail).await,
+                        Err(refused) => Err(refused),
+                    },
+                };
+                (proof, role)
+            }
+            Err(refused) => (Err(refused), None),
         };
-        let kind = match verification_type.as_str() {
-            "email" | "magiclink" => LinkKind::Recovery,
-            "signup" => LinkKind::Confirmation,
-            _ => return Err(AuthError::validation("Invalid email verification type")),
-        };
+        core.sign_in(origin, self, proof, account_role, trail).await
+    }
+
+    /// Checks a code without using it up: [`Core::sign_in`] does that as the session is made.
+    async fn check(
+        &self,
+        core: &Core,
+        email: &str,
+        code: &Secret<String>,
+        kind: LinkKind,
+        trail: &mut Trail,
+    ) -> Result<CodeProof, AuthError> {
         let now = core.clock.now();
         let failed = |error| AuthError::from_store(error, "Database error verifying code");
         let found = core
@@ -157,27 +279,27 @@ impl SignInMethod for EmailCode {
             .await
             .map_err(failed)?;
         trail.who = match &found {
-            Some(user) => Who::Login(user.id),
-            None => Who::Address(email.clone()),
+            Some(user) => Who::User(user.id),
+            None => Who::Address(email.to_owned()),
         };
         // The try is counted first, whatever the code: no more than the allowed number are ever compared.
-        // An address without a login runs the same statement, for an id no login has.
-        let login = found.as_ref().map_or(Uuid::nil(), |user| user.id);
-        let attempt = self.store.code_attempt(login, kind, now).await.map_err(failed)?;
+        // An address without a user runs the same statement, for an id no user has.
+        let user_id = found.as_ref().map_or(Uuid::nil(), |user| user.id);
+        let attempt = self.store.code_attempt(user_id, kind, now).await.map_err(failed)?;
         let Some(user) = found else {
-            return Err(trail.refuse("no_login", refused()));
+            return Err(trail.refuse("no_user", refused()));
         };
         let Some(attempt) = attempt else {
             return Err(trail.refuse("no_code", refused()));
         };
-        if attempt.attempts > core.config.email_code_attempts {
+        if attempt.attempts > self.settings.attempts {
             return Err(trail.refuse("too_many_attempts", refused()));
         }
         let sent_at = match kind {
             LinkKind::Recovery => user.recovery_sent_at,
             LinkKind::Confirmation => user.confirmation_sent_at,
         };
-        if sent_at.is_none_or(|sent| now > sent + core.config.email_code_lifetime) {
+        if sent_at.is_none_or(|sent| now > sent + self.settings.lifetime) {
             return Err(trail.refuse("expired", refused()));
         }
         let given = stored(&user.email, code);
@@ -185,29 +307,73 @@ impl SignInMethod for EmailCode {
         if !bool::from(right) {
             return Err(trail.refuse("wrong_code", refused()));
         }
-        // Only to whoever holds the right code is a ban told.
-        if user.is_banned(now) {
-            return Err(trail.refuse("banned", AuthError::forbidden("user_banned", "User is banned")));
-        }
+        // Only to whoever holds the right code is a ban told: the core checks it next.
         let confirms = kind == LinkKind::Confirmation || !user.is_confirmed();
-        Ok(Checked {
+        Ok(CodeProof {
+            store: self.store.clone(),
             user,
             kind,
             token: attempt.token_hash,
             confirms,
         })
     }
+}
 
-    async fn redeem(
-        &self,
-        checked: &Checked,
-        session: NewSession,
-        now: DateTime<Utc>,
-    ) -> Result<Option<User>, StoreError> {
-        let Checked {
-            kind, token, confirms, ..
-        } = checked;
-        self.store.redeem_code(*kind, token, *confirms, session, now).await
+/// A right code, not yet used up.
+struct CodeProof {
+    store: Arc<dyn EmailCodeStore>,
+    user: User,
+    kind: LinkKind,
+    /// The user's one-time token as the store keeps it.
+    token: Secret<String>,
+    confirms: bool,
+}
+
+#[async_trait]
+impl Proof for CodeProof {
+    fn user(&self) -> &User {
+        &self.user
+    }
+
+    fn confirms(&self) -> bool {
+        self.confirms
+    }
+
+    async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+        self.store
+            .redeem_code(self.kind, &self.token, self.confirms, session, now)
+            .await
+    }
+
+    fn used_up(&self) -> AuthError {
+        refused()
+    }
+}
+
+impl SignInMethod for EmailCode {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    /// How long a code is good for, the tries it allows, and the wait before another to the same address:
+    /// the answer to whoever asks for one, the same for every address.
+    fn settings(&self, config: &AuthConfig) -> Value {
+        json!({
+            "lifetime": self.settings.lifetime.num_seconds(),
+            "max_attempts": self.settings.attempts,
+            "interval": config.email_interval.num_seconds(),
+        })
+    }
+
+    fn expired(&self, now: DateTime<Utc>, kept: Duration) -> Vec<Expired> {
+        vec![Expired::LinkTokens {
+            saved_before: now - self.settings.lifetime - kept,
+        }]
+    }
+
+    #[cfg(feature = "axum")]
+    fn routes(self: Arc<Self>, core: Arc<Core>) -> Vec<(&'static str, axum::routing::MethodRouter)> {
+        http::routes(self, core)
     }
 }
 
@@ -246,6 +412,24 @@ mod tests {
         assert_eq!(from(&[4_294_000_000, u32::MAX, 42]), ("000042".to_owned(), 0));
         // The generator failing is an error, never a code.
         assert_eq!(code_from(|| Err::<u32, _>("no entropy")).err(), Some("no entropy"));
+    }
+
+    #[test]
+    fn unsafe_settings_are_refused() {
+        let good = EmailCodeSettings::default();
+        assert_eq!(good.validate(), Ok(()));
+        let long = EmailCodeSettings {
+            lifetime: Duration::days(1),
+            ..good
+        };
+        assert!(long.validate().unwrap_err().contains("e-mailed code"));
+        for attempts in [0, 1000] {
+            let settings = EmailCodeSettings { attempts, ..good };
+            assert!(settings.validate().unwrap_err().contains("tries"));
+        }
+        // A template made for another e-mail.
+        let template = EmailTemplate::new("Your code", "{{ link }}", &["link"]).unwrap();
+        assert!(fits(&template, VARIABLES).unwrap_err().contains("{{ link }}"));
     }
 
     /// Codes from the operating system's generator: every digit in every place about a tenth of the time.

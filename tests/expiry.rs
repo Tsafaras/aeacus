@@ -33,22 +33,22 @@ async fn refresh_tokens(h: &Harness, token: &Value) -> i64 {
     count(h, query, token.as_str().unwrap()).await
 }
 
-async fn sessions(h: &Harness, login: &Login) -> i64 {
-    count(h, "SELECT count(*) FROM sessions WHERE user_id = $1::uuid", &login.id).await
+async fn sessions(h: &Harness, user: &User) -> i64 {
+    count(h, "SELECT count(*) FROM sessions WHERE user_id = $1::uuid", &user.id).await
 }
 
-async fn flows(h: &Harness, login: &Login) -> i64 {
-    count(h, "SELECT count(*) FROM flow_state WHERE user_id = $1::uuid", &login.id).await
+async fn flows(h: &Harness, user: &User) -> i64 {
+    count(h, "SELECT count(*) FROM flow_state WHERE user_id = $1::uuid", &user.id).await
 }
 
-async fn link_tokens(h: &Harness, login: &Login) -> i64 {
+async fn link_tokens(h: &Harness, user: &User) -> i64 {
     let query = "SELECT count(*) FROM one_time_tokens WHERE user_id = $1::uuid";
-    count(h, query, &login.id).await
+    count(h, query, &user.id).await
 }
 
 /// A session renewed twice: its first two refresh tokens revoked, its third current.
-async fn renewed_twice(h: &Harness, login: &Login) -> [Value; 3] {
-    let first = h.sign_in(login).await["refresh_token"].clone();
+async fn renewed_twice(h: &Harness, user: &User) -> [Value; 3] {
+    let first = h.sign_in(user).await["refresh_token"].clone();
     let second = h.refresh(&first).await.ok()["refresh_token"].clone();
     let third = h.refresh(&second).await.ok()["refresh_token"].clone();
     [first, second, third]
@@ -58,8 +58,8 @@ async fn renewed_twice(h: &Harness, login: &Login) -> [Value; 3] {
 async fn a_revoked_refresh_token_goes_after_its_time_and_a_live_session_stays() {
     let _one = ONE_AT_A_TIME.lock().await;
     let h = harness!();
-    let (login, other) = (h.login(json!({})).await, h.login(json!({})).await);
-    let [first, second, current] = renewed_twice(&h, &login).await;
+    let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
+    let [first, second, current] = renewed_twice(&h, &user).await;
     let [reused, _, _] = renewed_twice(&h, &other).await;
 
     // A second before its time is up, a revoked token is there, and its reuse is detected as ever.
@@ -67,7 +67,7 @@ async fn a_revoked_refresh_token_goes_after_its_time_and_a_live_session_stays() 
     h.service.delete_expired(HOUR).await.unwrap();
     assert_eq!(refresh_tokens(&h, &first).await, 1);
     assert_eq!(refresh_tokens(&h, &second).await, 1);
-    h.refresh(&reused).await.refused(400, "refresh_token_already_used");
+    h.refresh(&reused).await.refused(401, "refresh_token_reused");
     // At the very second, still.
     h.advance(1);
     h.service.delete_expired(HOUR).await.unwrap();
@@ -80,16 +80,16 @@ async fn a_revoked_refresh_token_goes_after_its_time_and_a_live_session_stays() 
     assert_eq!(refresh_tokens(&h, &first).await, 0);
     assert_eq!(refresh_tokens(&h, &second).await, 0);
     assert_eq!(refresh_tokens(&h, &current).await, 1);
-    assert_eq!(sessions(&h, &login).await, 1);
+    assert_eq!(sessions(&h, &user).await, 1);
     // A deleted token is one nobody knows: no session for it, and the live session is as it was.
-    h.refresh(&first).await.refused(400, "refresh_token_not_found");
+    h.refresh(&first).await.refused(401, "refresh_token_invalid");
     let renewed = h.refresh(&current).await.ok().clone();
-    assert_eq!(renewed["user"]["id"], login.id.as_str());
+    assert_eq!(renewed["user"]["id"], user.id.as_str());
 
     // However long it is left alone, a session that can be renewed is.
     h.advance(10 * REVOKED_KEPT);
     h.service.delete_expired(HOUR).await.unwrap();
-    assert_eq!(sessions(&h, &login).await, 1);
+    assert_eq!(sessions(&h, &user).await, 1);
     h.refresh(&renewed["refresh_token"]).await.ok();
 }
 
@@ -97,30 +97,30 @@ async fn a_revoked_refresh_token_goes_after_its_time_and_a_live_session_stays() 
 async fn a_session_goes_only_when_nothing_can_renew_it() {
     let _one = ONE_AT_A_TIME.lock().await;
     let h = harness!();
-    let (login, live) = (h.login(json!({})).await, h.login(json!({})).await);
-    let [first, _, current] = renewed_twice(&h, &login).await;
+    let (user, live) = (h.user(json!({})).await, h.user(json!({})).await);
+    let [first, _, current] = renewed_twice(&h, &user).await;
     let kept = h.sign_in(&live).await;
 
     // Reuse outside the interval revokes every refresh token of the session: nothing renews it now.
     h.advance(11);
-    h.refresh(&first).await.refused(400, "refresh_token_already_used");
+    h.refresh(&first).await.refused(401, "refresh_token_reused");
     h.advance(11);
-    h.refresh(&current).await.refused(400, "refresh_token_already_used");
+    h.refresh(&current).await.refused(401, "refresh_token_reused");
 
     // It stays while its tokens do, so that each of them is still answered as used.
     h.service.delete_expired(HOUR).await.unwrap();
-    assert_eq!(sessions(&h, &login).await, 1);
+    assert_eq!(sessions(&h, &user).await, 1);
     h.advance(REVOKED_KEPT - 12);
     h.service.delete_expired(HOUR).await.unwrap();
-    assert_eq!((sessions(&h, &login).await, refresh_tokens(&h, &current).await), (1, 1));
-    h.refresh(&current).await.refused(400, "refresh_token_already_used");
+    assert_eq!((sessions(&h, &user).await, refresh_tokens(&h, &current).await), (1, 1));
+    h.refresh(&current).await.refused(401, "refresh_token_reused");
 
     // A second after its last token's time, that token goes (the earlier ones went at theirs) and the
     // session with it.
     h.advance(2);
     let deleted = h.service.delete_expired(HOUR).await.unwrap();
     assert!(deleted.sessions >= 1 && deleted.refresh_tokens >= 1, "{deleted:?}");
-    assert_eq!((sessions(&h, &login).await, refresh_tokens(&h, &current).await), (0, 0));
+    assert_eq!((sessions(&h, &user).await, refresh_tokens(&h, &current).await), (0, 0));
     let claims: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM mfa_amr_claims c WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = c.session_id)",
     )
@@ -138,7 +138,7 @@ async fn a_session_goes_only_when_nothing_can_renew_it() {
 async fn a_flow_whose_code_was_never_traded_goes_a_day_after_it_ran_out() {
     let _one = ONE_AT_A_TIME.lock().await;
     let h = harness!();
-    let (unopened, opened) = (h.login(json!({})).await, h.login(json!({})).await);
+    let (unopened, opened) = (h.user(json!({})).await, h.user(json!({})).await);
     h.ask_link(&unopened.email, &pkce().1).await.ok();
     let (code, verifier) = h.opened_link(&opened).await;
 
@@ -146,18 +146,18 @@ async fn a_flow_whose_code_was_never_traded_goes_a_day_after_it_ran_out() {
     h.advance(300 + EXPIRED_KEPT - 1);
     h.service.delete_expired(HOUR).await.unwrap();
     assert_eq!((flows(&h, &opened).await, flows(&h, &unopened).await), (1, 1));
-    h.exchange(&code, &verifier).await.refused(422, "flow_state_expired");
+    h.exchange(&code, &verifier).await.refused(401, "link_code_expired");
     h.advance(2);
     h.service.delete_expired(HOUR).await.unwrap();
     assert_eq!((flows(&h, &opened).await, flows(&h, &unopened).await), (0, 1));
-    h.exchange(&code, &verifier).await.refused(404, "flow_state_not_found");
+    h.exchange(&code, &verifier).await.refused(401, "link_code_invalid");
 
     // A link lasts fifteen minutes; the flow of one never opened, a day more.
     h.advance(600 - 2);
     h.service.delete_expired(HOUR).await.unwrap();
     assert_eq!(flows(&h, &unopened).await, 1);
     // One just made is not touched.
-    let fresh = h.login(json!({})).await;
+    let fresh = h.user(json!({})).await;
     h.ask_link(&fresh.email, &pkce().1).await.ok();
     h.advance(2);
     let deleted = h.service.delete_expired(HOUR).await.unwrap();
@@ -172,11 +172,11 @@ async fn a_flow_whose_code_was_never_traded_goes_a_day_after_it_ran_out() {
 async fn a_link_s_token_never_used_goes_a_day_after_the_link_ran_out() {
     let _one = ONE_AT_A_TIME.lock().await;
     let h = harness!();
-    let login = h.login(json!({})).await;
-    h.ask_link(&login.email, &pkce().1).await.ok();
-    let link = h.link_to(&login.email);
+    let user = h.user(json!({})).await;
+    h.ask_link(&user.email, &pkce().1).await.ok();
+    let link = h.link_to(&user.email);
     let copy = |h: &Harness| {
-        let (pool, id) = (h.pool.clone(), login.id.clone());
+        let (pool, id) = (h.pool.clone(), user.id.clone());
         async move {
             sqlx::query_scalar::<_, String>("SELECT recovery_token FROM users WHERE id = $1::uuid")
                 .bind(id)
@@ -188,36 +188,22 @@ async fn a_link_s_token_never_used_goes_a_day_after_the_link_ran_out() {
 
     h.advance(900 + EXPIRED_KEPT - 1);
     h.service.delete_expired(HOUR).await.unwrap();
-    assert_eq!(link_tokens(&h, &login).await, 1);
+    assert_eq!(link_tokens(&h, &user).await, 1);
     assert!(copy(&h).await.starts_with("pkce_"));
     // One just made is not touched: an admin's link, good for a session.
-    let fresh = h.login(json!({})).await;
-    let generated = h
-        .admin(
-            "POST",
-            "/admin/generate_link",
-            json!({"type": "magiclink", "email": fresh.email}),
-        )
-        .await
-        .ok()
-        .clone();
+    let fresh = h.user(json!({})).await;
+    let generated = h.generate(&fresh).await;
 
     h.advance(2);
     let deleted = h.service.delete_expired(HOUR).await.unwrap();
     assert!(deleted.link_tokens >= 1, "{deleted:?}");
-    assert_eq!(link_tokens(&h, &login).await, 0);
-    // The login's own row keeps no copy of it either.
+    assert_eq!(link_tokens(&h, &user).await, 0);
+    // The user's own row keeps no copy of it either.
     assert_eq!(copy(&h).await, "");
     // The link is answered as it was the moment it ran out.
-    assert_eq!(h.open(&link).await.landing().1["error_code"], "otp_expired");
+    assert_eq!(h.open(&link).await.landing().1["error"], "link_invalid");
     assert_eq!(link_tokens(&h, &fresh).await, 1);
-    h.call(
-        "POST",
-        "/verify",
-        json!({"type": "magiclink", "token_hash": generated["hashed_token"]}),
-    )
-    .await
-    .ok();
+    h.verify_link(&generated["token"]).await.ok();
 }
 
 async fn audit_entries_older_than(h: &Harness, age: chrono::Duration) -> i64 {
@@ -261,7 +247,7 @@ async fn no_audit_entry_is_ever_older_than_ninety_days_nor_deleted_long_before()
         // this run. A second older: it would be over 90 days old before the next run, so it goes now.
         audit_entry_aged(&h, &young, retention - interval - second).await;
         audit_entry_aged(&h, &old, retention - interval + second).await;
-        let login = h.login(json!({})).await;
+        let user = h.user(json!({})).await;
 
         // The run at start.
         let deleted = h.service.delete_expired(interval).await.unwrap();
@@ -272,7 +258,7 @@ async fn no_audit_entry_is_ever_older_than_ninety_days_nor_deleted_long_before()
         for _ in 0..40 {
             // Until just before the next run: nothing is older than 90 days, to the second.
             h.advance(interval.num_seconds() - 1);
-            h.sign_in(&login).await;
+            h.sign_in(&user).await;
             assert_eq!(audit_entries_older_than(&h, retention).await, 0);
             h.advance(1);
             assert_eq!(audit_entries_older_than(&h, retention).await, 0);
@@ -280,9 +266,9 @@ async fn no_audit_entry_is_ever_older_than_ninety_days_nor_deleted_long_before()
             // And none went that the next run could still have deleted in time.
             assert_eq!(audit_entries_older_than(&h, retention - interval).await, 0);
         }
-        // The entries of the login's sign-ins, days younger than that, were never touched.
+        // The entries of the user's sign-ins, days younger than that, were never touched.
         assert_eq!(
-            h.audited(&login.id)
+            h.audited(&user.id)
                 .await
                 .iter()
                 .filter(|said| *said == "signed_in")

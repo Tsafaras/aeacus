@@ -6,9 +6,9 @@ use chrono::{DateTime, Utc};
 use sqlx::Row;
 use uuid::Uuid;
 
-use super::logins::user;
 use super::one_time_tokens::token_type;
 use super::sessions::create_session;
+use super::users::user;
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::User;

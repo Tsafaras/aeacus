@@ -4,7 +4,7 @@
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::core::error::AuthError;
@@ -83,33 +83,17 @@ impl ClaimsHook for NoHook {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EmailKind {
-    /// A link that signs in.
-    MagicLink,
-    /// A link that confirms the address, and signs in.
-    Confirmation,
-    /// A code to type, and no link.
-    Code,
-}
-
-/// An e-mail to sign in with: a link, or a code to type. Its link, code and hash are secrets. An
-/// e-mail with a code has no link and no hash: both are empty.
+/// An e-mail as its method made it: the template rendered. Its body holds a code or a link, so it is
+/// a secret.
 #[derive(Debug, Clone)]
-pub struct SignInEmail {
-    pub kind: EmailKind,
+pub struct Email {
     pub to: String,
-    pub link: Secret<String>,
-    pub otp: Secret<String>,
-    pub token_hash: Secret<String>,
-    pub site_url: String,
-    pub redirect_to: String,
-    /// How long the link or the code is good for.
-    pub lifetime: Duration,
+    pub subject: String,
+    pub html: Secret<String>,
 }
 
 #[async_trait]
 pub trait Mailer: Send + Sync {
     /// Sends it, or says why not (in words that hold nothing of the e-mail).
-    async fn send(&self, email: SignInEmail) -> Result<(), String>;
+    async fn send(&self, email: Email) -> Result<(), String>;
 }

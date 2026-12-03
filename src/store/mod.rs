@@ -1,4 +1,4 @@
-//! Where logins, sessions and the audit log are kept: the core's traits. What only one way to sign in
+//! Where users, sessions and the audit log are kept: the core's traits. What only one way to sign in
 //! keeps is that method's own trait (`methods::*::store`); a backend implements both kinds.
 //!
 //! Each method of a store is one atomic step: where single use matters (a link, a code, a refresh
@@ -56,7 +56,7 @@ pub struct NewUser {
     pub banned_until: Option<DateTime<Utc>>,
 }
 
-/// A change to a login. In the metadata, a key with `null` is removed and any other is set.
+/// A change to a user. In the metadata, a key with `null` is removed and any other is set.
 #[derive(Debug, Clone, Default)]
 pub struct UserChange {
     pub user_metadata: Option<Json>,
@@ -94,14 +94,14 @@ pub enum Expired {
     AuditEntries { written_before: DateTime<Utc> },
 }
 
-/// The logins.
+/// The users.
 #[async_trait]
-pub trait Logins: Send + Sync {
+pub trait Users: Send + Sync {
     async fn user_by_id(&self, id: Uuid) -> Result<Option<User>, StoreError>;
     async fn user_by_email(&self, email: &str, aud: &str) -> Result<Option<User>, StoreError>;
-    /// A page of logins, newest first, without their identities.
+    /// A page of users, newest first, without their identities.
     async fn list_users(&self, aud: &str, page: u64, per_page: u64) -> Result<Vec<User>, StoreError>;
-    /// A login with its e-mail identity, or None when the address is taken.
+    /// A user with its e-mail identity, or None when the address is taken.
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
     async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
     /// Whether there was one to delete.
@@ -145,6 +145,6 @@ pub trait Expiry: Send + Sync {
 }
 
 /// The core's store: all of the above, which is what the service holds.
-pub trait Store: Logins + Sessions + AuditLog + Expiry {}
+pub trait Store: Users + Sessions + AuditLog + Expiry {}
 
-impl<T: Logins + Sessions + AuditLog + Expiry + ?Sized> Store for T {}
+impl<T: Users + Sessions + AuditLog + Expiry + ?Sized> Store for T {}

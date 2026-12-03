@@ -41,52 +41,38 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
 
     let h = harness!();
     let mut secrets: Vec<String> = vec![ADMIN_SECRET.to_owned(), PRIVATE_PART.to_owned(), h.admin_key()];
-    let login = h.login(json!({"password": "the-password-of-this-test"})).await;
+    let user = h.user(json!({"password": "the-password-of-this-test"})).await;
     secrets.push("the-password-of-this-test".to_owned());
 
     // By e-mail, with PKCE.
     let (verifier, challenge) = pkce();
-    h.ask_link(&login.email, &challenge).await.ok();
+    h.ask_link(&user.email, &challenge).await.ok();
     let message = h.outbox.sent.lock().unwrap().last().unwrap().clone();
-    let link = h.link_to(&login.email);
+    let link = h.link_to(&user.email);
     let (_, query, _) = h.open(&link).await.landing();
     let code = query["code"].clone();
-    h.exchange(&code, &pkce().0).await.refused(400, "bad_code_verifier");
+    h.exchange(&code, &pkce().0).await.refused(401, "verifier_mismatch");
     let session = h.exchange(&code, &verifier).await.ok().clone();
-    secrets.extend([
-        verifier,
-        challenge,
-        code,
-        link,
-        message.link.expose().clone(),
-        message.otp.expose().clone(),
-    ]);
-    secrets.push(message.token_hash.expose().trim_start_matches("pkce_").to_owned());
+    secrets.extend([verifier, challenge, code, link, message.html.expose().clone()]);
+    let token = message
+        .html
+        .expose()
+        .split("token=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    secrets.push(token.trim_start_matches("pkce_").to_owned());
     // By an admin's link, in a browser and by its hash.
     for _ in 0..2 {
-        let generated = h
-            .admin(
-                "POST",
-                "/admin/generate_link",
-                json!({"type": "magiclink", "email": login.email}),
-            )
-            .await
-            .ok()
-            .clone();
-        let path = generated["action_link"].as_str().unwrap().strip_prefix(ISSUER).unwrap();
+        let generated = h.generate(&user).await;
+        let path = generated["link"].as_str().unwrap().strip_prefix(ISSUER).unwrap();
         let (_, _, fragment) = h.open(path).await.landing();
-        assert_eq!(h.open(path).await.landing().2["error_code"], "otp_expired");
+        assert_eq!(h.open(path).await.landing().2["error"], "link_invalid");
         secrets.extend([fragment["access_token"].clone(), fragment["refresh_token"].clone()]);
-        secrets.extend(
-            ["action_link", "hashed_token", "email_otp"].map(|name| generated[name].as_str().unwrap().to_owned()),
-        );
-        h.call(
-            "POST",
-            "/verify",
-            json!({"type": "magiclink", "token_hash": generated["hashed_token"]}),
-        )
-        .await
-        .refused(403, "otp_expired");
+        secrets.extend(["link", "token"].map(|name| generated[name].as_str().unwrap().to_owned()));
+        h.verify_link(&generated["token"]).await.refused(401, "link_invalid");
     }
     // Renewed, reused, used, signed out; and refused in every way.
     let token = session["access_token"].as_str().unwrap().to_owned();
@@ -95,50 +81,52 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
     h.advance(11);
     h.refresh(&session["refresh_token"])
         .await
-        .refused(400, "refresh_token_already_used");
-    h.as_user(&token, "PUT", "/user", json!({"data": {"account_role": "student"}}))
-        .await
-        .ok();
-    h.as_user(&token, "PUT", "/user", json!({"data": {"first_name": "x".repeat(201)}}))
-        .await;
-    let forged = hs256(ADMIN_SECRET, &claims_of(&token));
-    h.as_user(&forged, "PUT", "/user", json!({}))
-        .await
-        .refused(403, "bad_jwt");
-    h.call(
-        "POST",
-        "/token?grant_type=password",
-        json!({"email": login.email, "password": "the-password-of-this-test"}),
+        .refused(401, "refresh_token_reused");
+    h.as_user(
+        &token,
+        "PATCH",
+        "/me",
+        json!({"user_metadata": {"account_role": "student"}}),
+    )
+    .await
+    .ok();
+    h.as_user(
+        &token,
+        "PATCH",
+        "/me",
+        json!({"user_metadata": {"first_name": "x".repeat(201)}}),
     )
     .await;
-    h.as_user(&token, "POST", "/logout?scope=local", Value::Null).await;
-    h.as_user(&token, "PUT", "/user", json!({}))
+    let forged = hs256(ADMIN_SECRET, &claims_of(&token));
+    h.as_user(&forged, "PATCH", "/me", json!({}))
         .await
-        .refused(403, "session_not_found");
+        .refused(401, "token_invalid");
+    h.as_user(&token, "DELETE", "/session?scope=this", Value::Null).await;
+    h.as_user(&token, "PATCH", "/me", json!({}))
+        .await
+        .refused(401, "session_ended");
     h.outbox.broken.store(true, Ordering::SeqCst);
     h.advance(61);
-    h.ask_link(&login.email, &pkce().1).await.ok();
+    h.ask_link(&user.email, &pkce().1).await.ok();
     for answer in [&session, &renewed, &again] {
         secrets.extend(["access_token", "refresh_token"].map(|name| answer[name].as_str().unwrap().to_owned()));
     }
     secrets.push(forged);
-    h.admin("DELETE", &format!("/admin/users/{}", login.id), Value::Null)
-        .await
-        .ok();
+    let deleted = h
+        .admin("DELETE", &format!("/admin/users/{}", user.id), Value::Null)
+        .await;
+    assert_eq!(deleted.status.as_u16(), 204);
 
-    // By an e-mailed code, on a server of its own: asked for, mistyped, typed.
-    let coded = harness!(
-        |config| config.email_sign_in = aeacus::EmailSignIn::Code,
-        Some("public.token_hook")
-    );
-    let typist = coded.login(json!({})).await;
+    // By an e-mailed code, on a server with codes alone: asked for, mistyped, typed.
+    let coded = harness!(|_| {}, Some("public.token_hook"), Methods::CODE);
+    let typist = coded.user(json!({})).await;
     coded.ask_code(&typist.email).await.ok();
     let code = coded.code_to(&typist.email);
     let mistyped = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
     coded
         .verify_code(&typist.email, &mistyped)
         .await
-        .refused(403, "otp_expired");
+        .refused(401, "code_invalid");
     let by_code = coded.verify_code(&typist.email, &code).await.ok().clone();
     let kept: String = sqlx::query_scalar("SELECT recovery_token FROM users WHERE id = $1::uuid")
         .bind(&typist.id)
@@ -171,7 +159,7 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
             "a secret of the run is in the audit log"
         );
     }
-    assert!(!audited.contains("eyJ") && !audited.contains(&login.email), "{audited}");
+    assert!(!audited.contains("eyJ") && !audited.contains(&user.email), "{audited}");
 
     let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     // The run was recorded: what happened and to whom is there.
@@ -181,10 +169,10 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         "signed in",
         "refresh token reused",
         "link refused",
-        "login created",
+        "user created",
         "sending a link failed",
     ];
-    for expected in expected.into_iter().chain([login.id.as_str()]) {
+    for expected in expected.into_iter().chain([user.id.as_str()]) {
         assert!(logged.contains(expected), "{expected:?} is not in the log");
     }
     for secret in &secrets {

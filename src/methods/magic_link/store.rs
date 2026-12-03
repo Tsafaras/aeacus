@@ -1,4 +1,4 @@
-//! What only links keep: a login's link token, as its one-time token, and the PKCE flows a link's code
+//! What only links keep: a user's link token, as its one-time token, and the PKCE flows a link's code
 //! is traded in.
 
 use async_trait::async_trait;
@@ -34,7 +34,7 @@ pub struct FlowState {
 #[derive(Debug, Clone)]
 pub enum AfterLink {
     Session(NewSession),
-    /// The auth code of the login's latest flow of this method is issued.
+    /// The auth code of the user's latest flow of this method is issued.
     AuthCode {
         authentication_method: String,
     },
@@ -48,11 +48,11 @@ pub enum Redeemed {
     NoFlow,
 }
 
-/// A link's token is kept where a code is (a login's one-time token of a kind), so a new link replaces
+/// A link's token is kept where a code is (a user's one-time token of a kind), so a new link replaces
 /// a code, and a code a link.
 #[async_trait]
 pub trait MagicLinkStore: Send + Sync {
-    /// Replaces the login's token of this kind, stamps when it was sent, and keeps the flow if any.
+    /// Replaces the user's token of this kind, stamps when it was sent, and keeps the flow if any.
     async fn save_link_token(
         &self,
         user: &User,

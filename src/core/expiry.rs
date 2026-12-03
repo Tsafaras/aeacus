@@ -28,19 +28,17 @@ pub struct Deleted {
 /// - **A session** goes once it has no refresh token left: only a refresh token renews a session, so
 ///   nothing can renew this one. A session that can still be renewed has its current token, which the
 ///   rule above keeps, and so stays.
-/// - **A flow** (the PKCE half of a link) goes `expired_retention` after it ran out: after its link's
-///   lifetime if the link was never opened, after its code's lifetime if the code was never traded.
-/// - **A link's or a code's one-time token** goes `expired_retention` after the longer of a link's
-///   lifetime and an e-mailed code's. A used one is deleted as it is used.
-///
+/// - **What a method keeps** goes by the method's rules ([`crate::methods::SignInMethod::expired`]),
+///   `expired_retention` after it ran out: a link's flow and token, a code. The one-time tokens of
+///   links and codes are kept together, so of the methods' rules for them the one that keeps them
+///   longest is applied. A used one is deleted as it is used.
 /// - **An audit entry** is never older than `audit_retention`, so it goes before it gets there: at
 ///   this run if it would pass that age before the next one (`next_run_in` from now). The earliest an
 ///   entry goes is therefore at the age of `audit_retention` less `next_run_in`.
 ///
 /// What ran out is kept for `expired_retention` so that a client late with it is still told it has
 /// expired, not that it never was.
-pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> [Expired; 5] {
-    let kept = config.expired_retention;
+pub fn rules(config: &AuthConfig, methods: &[Expired], now: DateTime<Utc>, next_run_in: Duration) -> Vec<Expired> {
     // The invariant: just before any run, no audit entry is older than `audit_retention`. An entry
     // written at or after `now + next_run_in - audit_retention` is at most `audit_retention` old when
     // the next run starts, which deletes it then if it must; any entry written before that would be
@@ -51,18 +49,39 @@ pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> 
         .checked_add_signed(next_run_in.max(Duration::zero()))
         .unwrap_or(DateTime::<Utc>::MAX_UTC);
     let written_before = next_run - config.audit_retention;
-    [
+    let mut rules = vec![
         Expired::RevokedRefreshTokens {
             revoked_before: now - config.revoked_refresh_token_retention,
         },
         Expired::SessionsWithoutRefreshToken,
-        Expired::Flows {
-            unopened_before: now - config.link_lifetime - kept,
-            code_issued_before: now - config.code_lifetime - kept,
-        },
-        Expired::LinkTokens {
-            saved_before: now - config.link_lifetime.max(config.email_code_lifetime) - kept,
-        },
-        Expired::AuditEntries { written_before },
-    ]
+    ];
+    for rule in methods {
+        // Two rules for one kind of row: the earlier times, so that each method's rows are kept as long
+        // as it says.
+        let same = rules
+            .iter_mut()
+            .find(|held| std::mem::discriminant(*held) == std::mem::discriminant(rule));
+        match (same, rule) {
+            (Some(Expired::LinkTokens { saved_before }), Expired::LinkTokens { saved_before: other }) => {
+                *saved_before = (*saved_before).min(*other);
+            }
+            (
+                Some(Expired::Flows {
+                    unopened_before,
+                    code_issued_before,
+                }),
+                Expired::Flows {
+                    unopened_before: unopened,
+                    code_issued_before: issued,
+                },
+            ) => {
+                *unopened_before = (*unopened_before).min(*unopened);
+                *code_issued_before = (*code_issued_before).min(*issued);
+            }
+            (Some(_), _) => {}
+            (None, rule) => rules.push(*rule),
+        }
+    }
+    rules.push(Expired::AuditEntries { written_before });
+    rules
 }

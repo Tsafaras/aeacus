@@ -1,5 +1,6 @@
 //! What the API's tests share: a database of the run's own with the `auth` schema and a host
-//! application's ties, a server on it, an outbox for its e-mail, a clock to move, and its callers.
+//! application's ties, a server on it with the ways to sign in a test names, an outbox for its e-mail,
+//! a clock to move, and its callers.
 
 #![allow(dead_code)] // each test binary uses its own part of this
 
@@ -7,10 +8,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use aeacus::core::ports::{Background, ClaimsHook, Clock, Mailer, NoHook, SignInEmail, Work};
+use aeacus::core::ports::{Background, ClaimsHook, Clock, Email, Mailer, NoHook, Work};
 use aeacus::core::redirect::Pattern;
+use aeacus::core::template::EmailTemplate;
+use aeacus::methods::{email_code, magic_link};
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
-use aeacus::{AuthConfig, AuthService, JwkKeys, Secret};
+use aeacus::{
+    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Secret, SignInMethod,
+};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
@@ -40,11 +45,10 @@ pub const ISSUER: &str = "https://auth.example.test/auth/v1";
 pub const SITE: &str = "http://localhost:8080";
 pub const LANDING: &str = "http://localhost:8080/auth/callback";
 
-/// What a host application ties to the auth schema: accounts that go with their login
+/// What a host application ties to the auth schema: accounts that go with their user
 /// (cascade) or hold on to it (restrict), a trigger on the names in user metadata, and the hook, which
-/// keeps names out of tokens, names the login's account of the role its session is for, refuses a role
-/// the login has no account of, and would refuse a password in words of its own if it were ever asked
-/// about one.
+/// keeps names out of tokens, names the user's account of the role its session is for, and refuses a
+/// role the user has no account of.
 pub const HOST_APPLICATION: &str = r#"
 CREATE TABLE public.accounts (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -67,9 +71,6 @@ DECLARE
     chosen text := event ->> 'account_role';
     account uuid;
 BEGIN
-    IF event ->> 'authentication_method' = 'password' THEN
-        RETURN jsonb_build_object('error', jsonb_build_object('http_code', 403, 'message', 'Passwords are not used'));
-    END IF;
     SELECT id INTO account FROM public.accounts WHERE auth_user_id = (event ->> 'user_id')::uuid AND role = chosen;
     IF chosen IS NOT NULL AND account IS NULL THEN
         RETURN jsonb_build_object('error', jsonb_build_object('http_code', 403, 'message', 'No account of this role'));
@@ -146,13 +147,13 @@ impl Clock for TestClock {
 
 #[derive(Default)]
 pub struct Outbox {
-    pub sent: Mutex<Vec<SignInEmail>>,
+    pub sent: Mutex<Vec<Email>>,
     pub broken: AtomicBool,
 }
 
 #[async_trait]
 impl Mailer for Outbox {
-    async fn send(&self, email: SignInEmail) -> Result<(), String> {
+    async fn send(&self, email: Email) -> Result<(), String> {
         if self.broken.load(Ordering::SeqCst) {
             return Err("the mail server is away".to_owned());
         }
@@ -192,13 +193,14 @@ pub struct Answer {
 }
 
 impl Answer {
+    /// A refusal: an RFC 9457 problem with this status and code. Its title.
     pub fn refused(&self, status: u16, code: &str) -> &str {
         assert_eq!(self.status.as_u16(), status, "{}", self.text);
-        assert_eq!(self.body["error_code"], code, "{}", self.text);
-        assert_eq!(self.body["code"], status);
-        assert_eq!(self.headers["x-auth-error-code"], code);
-        assert_eq!(self.headers["content-type"], "application/json");
-        self.body["msg"].as_str().unwrap()
+        assert_eq!(self.body["code"], code, "{}", self.text);
+        assert_eq!(self.body["status"], status);
+        assert_eq!(self.body["type"], "about:blank");
+        assert_eq!(self.headers["content-type"], "application/problem+json");
+        self.body["title"].as_str().unwrap()
     }
 
     pub fn ok(&self) -> &Value {
@@ -221,6 +223,8 @@ impl Answer {
 pub struct Harness {
     pub app: Router,
     pub service: Arc<AuthService>,
+    pub code: Option<Arc<EmailCode>>,
+    pub link: Option<Arc<MagicLink>>,
     pub clock: Arc<TestClock>,
     pub outbox: Arc<Outbox>,
     pub later: Arc<Later>,
@@ -228,7 +232,7 @@ pub struct Harness {
     pub keys: Arc<JwkKeys>,
 }
 
-pub struct Login {
+pub struct User {
     pub id: String,
     pub email: String,
 }
@@ -253,13 +257,53 @@ pub fn hs256(secret: &str, claims: &Value) -> String {
     .unwrap()
 }
 
+/// The ways to sign in a test's server has.
+pub struct Methods {
+    pub code: bool,
+    pub link: bool,
+    /// Methods of the test's own, made on the server's store.
+    pub others: fn(&Arc<PgStore>) -> Vec<Arc<dyn SignInMethod>>,
+}
+
+impl Methods {
+    pub const BOTH: Self = Self {
+        code: true,
+        link: true,
+        others: |_| Vec::new(),
+    };
+    pub const CODE: Self = Self {
+        code: true,
+        link: false,
+        others: |_| Vec::new(),
+    };
+    pub const LINK: Self = Self {
+        code: false,
+        link: true,
+        others: |_| Vec::new(),
+    };
+}
+
+/// The test templates: each e-mail is its code, or its link, alone.
+pub const CODE_SUBJECT: &str = "Your code";
+pub const LINK_SUBJECT: &str = "Sign in";
+pub const CONFIRMATION_SUBJECT: &str = "Confirm your address";
+
 impl Harness {
+    /// A server with both ways to sign in by e-mail.
     pub async fn new() -> Option<Self> {
         Self::with(|_| {}, Some("public.token_hook")).await
     }
 
-    /// A server of the test's own on the run's database, or None when there is none to test against.
     pub async fn with(configure: impl FnOnce(&mut AuthConfig), hook: Option<&str>) -> Option<Self> {
+        Self::with_methods(configure, hook, Methods::BOTH).await
+    }
+
+    /// A server of the test's own on the run's database, or None when there is none to test against.
+    pub async fn with_methods(
+        configure: impl FnOnce(&mut AuthConfig),
+        hook: Option<&str>,
+        methods: Methods,
+    ) -> Option<Self> {
         let Some(url) = database_url() else {
             eprintln!("skipped: AUTH_TEST_DATABASE_URL is not set");
             return None;
@@ -284,12 +328,34 @@ impl Harness {
         };
         let store = Arc::new(PgStore::new(pool.clone()));
         let later = Arc::new(Later::default());
-        let (mailer, time) = (outbox.clone(), clock.clone());
-        let service = AuthService::new(config, store, mailer, time, keys.clone(), hook, later.clone()).unwrap();
+        let mailer: Arc<dyn Mailer> = outbox.clone();
+        let code = methods.code.then(|| {
+            let template = EmailTemplate::new(CODE_SUBJECT, "{{ code }}", email_code::VARIABLES).unwrap();
+            let settings = EmailCodeSettings::default();
+            Arc::new(EmailCode::new(store.clone(), mailer.clone(), template, settings).unwrap())
+        });
+        let link = methods.link.then(|| {
+            let template = |subject| EmailTemplate::new(subject, "{{ link }}", magic_link::VARIABLES).unwrap();
+            let (sign_in, confirmation) = (template(LINK_SUBJECT), template(CONFIRMATION_SUBJECT));
+            let settings = MagicLinkSettings::default();
+            Arc::new(MagicLink::new(store.clone(), mailer.clone(), sign_in, confirmation, settings).unwrap())
+        });
+        let mut named: Vec<Arc<dyn SignInMethod>> = Vec::new();
+        if let Some(code) = &code {
+            named.push(code.clone());
+        }
+        if let Some(link) = &link {
+            named.push(link.clone());
+        }
+        named.extend((methods.others)(&store));
+        let time = clock.clone();
+        let service = AuthService::new(config, store, named, time, keys.clone(), hook, later.clone()).unwrap();
         let service = Arc::new(service);
         Some(Self {
             app: aeacus::http::router(service.clone()),
             service,
+            code,
+            link,
             clock,
             outbox,
             later,
@@ -359,113 +425,97 @@ impl Harness {
         self.as_user(&self.admin_key(), method, path, body).await
     }
 
-    pub async fn login(&self, attributes: Value) -> Login {
+    pub async fn user(&self, attributes: Value) -> User {
         let email = format!("test-{}@example.test", Uuid::new_v4().simple());
-        let mut body = json!({"email": email, "email_confirm": true});
+        let mut body = json!({"email": email, "confirmed": true});
         body.as_object_mut()
             .unwrap()
             .extend(attributes.as_object().cloned().unwrap_or_default());
         let created = self.admin("POST", "/admin/users", body).await;
-        Login {
+        User {
             id: created.ok()["id"].as_str().unwrap().to_owned(),
             email,
         }
     }
 
-    /// A session without an e-mail: an admin's link, verified by its hash.
-    pub async fn sign_in(&self, login: &Login) -> Value {
-        let link = self
-            .admin(
-                "POST",
-                "/admin/generate_link",
-                json!({"type": "magiclink", "email": login.email}),
-            )
-            .await;
-        let hash = link.ok()["hashed_token"].clone();
-        self.call("POST", "/verify", json!({"type": "magiclink", "token_hash": hash}))
+    /// An admin's link for a user, e-mailed to nobody.
+    pub async fn generate(&self, user: &User) -> Value {
+        self.admin("POST", "/admin/magic-links", json!({"email": user.email}))
             .await
             .ok()
             .clone()
     }
 
+    /// An admin's link's token posted for a session.
+    pub async fn verify_link(&self, token: &Value) -> Answer {
+        self.call("POST", "/magic-link/verify", json!({"token": token})).await
+    }
+
+    /// A session without an e-mail: an admin's link, verified by its token.
+    pub async fn sign_in(&self, user: &User) -> Value {
+        let link = self.generate(user).await;
+        self.verify_link(&link["token"]).await.ok().clone()
+    }
+
     /// The same, for a role: the session, or the hook's refusal.
-    pub async fn sign_in_as(&self, login: &Login, role: &str) -> Answer {
-        let link = self
-            .admin(
-                "POST",
-                "/admin/generate_link",
-                json!({"type": "magiclink", "email": login.email}),
-            )
-            .await;
-        let hash = link.ok()["hashed_token"].clone();
-        let body = json!({"type": "magiclink", "token_hash": hash, "account_role": role});
-        self.call("POST", "/verify", body).await
+    pub async fn sign_in_as(&self, user: &User, role: &str) -> Answer {
+        let link = self.generate(user).await;
+        let body = json!({"token": link["token"], "account_role": role});
+        self.call("POST", "/magic-link/verify", body).await
     }
 
     /// A session renewed for a role, which it is for from then on.
     pub async fn refresh_as(&self, refresh_token: &Value, role: &str) -> Answer {
         self.call(
             "POST",
-            "/token?grant_type=refresh_token",
+            "/session/refresh",
             json!({"refresh_token": refresh_token, "account_role": role}),
         )
         .await
     }
 
     pub async fn refresh(&self, refresh_token: &Value) -> Answer {
-        self.call(
-            "POST",
-            "/token?grant_type=refresh_token",
-            json!({"refresh_token": refresh_token}),
-        )
-        .await
-    }
-
-    pub async fn ask_link(&self, email: &str, challenge: &str) -> Answer {
-        let body =
-            json!({"email": email, "create_user": false, "code_challenge": challenge, "code_challenge_method": "s256"});
-        self.call(
-            "POST",
-            "/otp?redirect_to=http%3A%2F%2Flocalhost%3A8080%2Fauth%2Fcallback",
-            body,
-        )
-        .await
-    }
-
-    /// Asks for a code as the app does: no PKCE, no page to land at.
-    pub async fn ask_code(&self, email: &str) -> Answer {
-        self.call("POST", "/otp", json!({"email": email, "create_user": false}))
+        self.call("POST", "/session/refresh", json!({"refresh_token": refresh_token}))
             .await
     }
 
-    /// The code of the last e-mail to an address.
-    pub fn code_to(&self, email: &str) -> String {
+    /// Asks for a link as an app does: with PKCE, to land at its page.
+    pub async fn ask_link(&self, email: &str, challenge: &str) -> Answer {
+        let body = json!({"email": email, "code_challenge": challenge, "code_challenge_method": "s256", "redirect_to": LANDING});
+        self.call("POST", "/magic-link", body).await
+    }
+
+    /// Asks for a code as the app does.
+    pub async fn ask_code(&self, email: &str) -> Answer {
+        self.call("POST", "/email-code", json!({"email": email})).await
+    }
+
+    /// The last e-mail to an address.
+    pub fn last_to(&self, email: &str) -> Email {
         let sent = self.outbox.sent.lock().unwrap();
         let message = sent.iter().rev().find(|message| message.to == email);
-        message.expect("no e-mail").otp.expose().clone()
+        message.expect("no e-mail").clone()
+    }
+
+    /// The code of the last e-mail to an address (the test template is the code alone).
+    pub fn code_to(&self, email: &str) -> String {
+        let message = self.last_to(email);
+        assert_eq!(message.subject, CODE_SUBJECT);
+        message.html.expose().clone()
     }
 
     /// A code typed, as the app sends it.
     pub async fn verify_code(&self, email: &str, code: &str) -> Answer {
-        self.call(
-            "POST",
-            "/verify",
-            json!({"type": "email", "email": email, "token": code}),
-        )
-        .await
+        self.call("POST", "/email-code/verify", json!({"email": email, "code": code}))
+            .await
     }
 
-    /// The path and query of the last link e-mailed to an address.
+    /// The path and query of the last link e-mailed to an address (the test template is the link alone,
+    /// HTML-escaped).
     pub fn link_to(&self, email: &str) -> String {
-        let sent = self.outbox.sent.lock().unwrap();
-        let link = sent
-            .iter()
-            .rev()
-            .find(|message| message.to == email)
-            .expect("no e-mail")
-            .link
-            .expose()
-            .clone();
+        let message = self.last_to(email);
+        assert_ne!(message.subject, CODE_SUBJECT);
+        let link = message.html.expose().replace("&amp;", "&");
         link.strip_prefix(ISSUER)
             .expect("a link starts at the issuer")
             .to_owned()
@@ -488,26 +538,26 @@ impl Harness {
     pub async fn exchange(&self, code: &str, verifier: &str) -> Answer {
         self.call(
             "POST",
-            "/token?grant_type=pkce",
-            json!({"auth_code": code, "code_verifier": verifier}),
+            "/magic-link/session",
+            json!({"code": code, "code_verifier": verifier}),
         )
         .await
     }
 
     /// A link asked for and opened: the code it landed with, and the verifier.
-    pub async fn opened_link(&self, login: &Login) -> (String, String) {
+    pub async fn opened_link(&self, user: &User) -> (String, String) {
         let (verifier, challenge) = pkce();
-        assert_eq!(self.ask_link(&login.email, &challenge).await.ok(), &link_terms());
-        let (_, query, _) = self.open(&self.link_to(&login.email)).await.landing();
+        assert_eq!(self.ask_link(&user.email, &challenge).await.ok(), &link_terms());
+        let (_, query, _) = self.open(&self.link_to(&user.email)).await.landing();
         (query["code"].clone(), verifier)
     }
 
-    /// The audit entries about a login (by its id) or about an address no login has: each entry's
+    /// The audit entries about a user (by its id) or about an address no user has: each entry's
     /// payload, with the address it was recorded from as `ip`.
     pub async fn audit(&self, who: &str) -> Vec<Value> {
         sqlx::query_scalar(
             "SELECT payload::jsonb || jsonb_build_object('ip', ip_address) FROM audit_log_entries \
-             WHERE payload ->> 'login_id' = $1 OR payload ->> 'email' = $1 ORDER BY created_at",
+             WHERE payload ->> 'user_id' = $1 OR payload ->> 'email' = $1 ORDER BY created_at",
         )
         .bind(who)
         .fetch_all(&self.pool)
@@ -515,7 +565,7 @@ impl Harness {
         .unwrap()
     }
 
-    /// What the entries about a login say happened: each action, with its reason after a colon.
+    /// What the entries about a user say happened: each action, with its reason after a colon.
     pub async fn audited(&self, who: &str) -> Vec<String> {
         let mut said: Vec<String> = self
             .audit(who)
@@ -530,10 +580,17 @@ impl Harness {
         said
     }
 
-    pub async fn add_account(&self, login: &Login, role: &str) -> String {
+    /// The same, but for the user's creation by the admin.
+    pub async fn told(&self, who: &str) -> Vec<String> {
+        let mut said = self.audited(who).await;
+        said.retain(|said| said != "user_created");
+        said
+    }
+
+    pub async fn add_account(&self, user: &User, role: &str) -> String {
         let id: Uuid =
             sqlx::query_scalar("INSERT INTO public.accounts (auth_user_id, role) VALUES ($1::uuid, $2) RETURNING id")
-                .bind(&login.id)
+                .bind(&user.id)
                 .bind(role)
                 .fetch_one(&self.pool)
                 .await
@@ -552,6 +609,12 @@ macro_rules! harness {
     };
     ($configure:expr, $hook:expr) => {
         match $crate::common::Harness::with($configure, $hook).await {
+            Some(harness) => harness,
+            None => return,
+        }
+    };
+    ($configure:expr, $hook:expr, $methods:expr) => {
+        match $crate::common::Harness::with_methods($configure, $hook, $methods).await {
             Some(harness) => harness,
             None => return,
         }

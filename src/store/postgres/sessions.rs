@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::logins::user;
+use super::users::user;
 use super::{INSTANCE, PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::AmrEntry;

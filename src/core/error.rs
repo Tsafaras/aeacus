@@ -1,4 +1,5 @@
-//! What a caller is refused with: a status, a code and a message.
+//! What a caller is refused with: a status, a code and a title, which the HTTP API answers as an
+//! RFC 9457 problem.
 
 use std::fmt;
 
@@ -36,7 +37,7 @@ pub enum StoreError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthError {
     pub status: u16,
-    /// The `error_code`. None for an error a hook made up, which has none.
+    /// The `code` a client switches on.
     pub code: Option<&'static str>,
     pub message: String,
     /// The database's own error, when it is the caller's to read.
@@ -58,7 +59,7 @@ impl AuthError {
     }
 
     pub fn validation(message: impl Into<String>) -> Self {
-        Self::new(400, "validation_failed", message)
+        Self::new(400, "invalid_request", message)
     }
 
     pub fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
@@ -74,7 +75,7 @@ impl AuthError {
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(500, "unexpected_failure", message)
+        Self::new(500, "server_error", message)
     }
 
     /// A store's failure during `doing` ("Error updating user"): logged here, once, and answered as a

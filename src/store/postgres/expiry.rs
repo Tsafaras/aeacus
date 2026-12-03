@@ -70,7 +70,7 @@ impl Expiry for PgStore {
 }
 
 impl PgStore {
-    /// The tokens, and the copy of each a login's own row keeps.
+    /// The tokens, and the copy of each a user's own row keeps.
     async fn delete_link_tokens(&self, saved_before: DateTime<Utc>, limit: i64) -> Result<u64, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         let gone = sqlx::query(

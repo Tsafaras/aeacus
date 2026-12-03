@@ -1,15 +1,15 @@
-//! A sign-in server as a library: logins made by an admin, who sign in by e-mail (a code typed into
-//! the app, or a link opened and its code traded for a session with PKCE), sessions renewed with
+//! A sign-in server as a library: users made by an admin, who sign in by e-mail (a code typed into
+//! the app, a link opened and its code traded for a session with PKCE, or both), sessions renewed with
 //! rotating refresh tokens, ES256 access tokens whose claims a hook of the host application completes.
 //! Its tables are in the `auth` schema.
 //!
 //! Three parts. The core ([`core`]) is [`AuthService`] and everything every way to sign in shares,
-//! framework-free, given everything outside it as a trait: the store ([`store`]), and the mailer, the
-//! clock, the signing keys and the claims hook ([`core::ports`]). Sign-in methods ([`methods`]) are
-//! modules behind one interface ([`methods::SignInMethod`]), each with a store trait for what only it
-//! keeps. Optional features add what a server is made of: `postgres` (the store, the schema it works
-//! on, the hook as a function), `smtp` (the mailer) and `axum` (the HTTP API as a `Router`). E-mail
-//! templates ([`core::template`]) are the core's, for any mailer to render.
+//! framework-free, given everything outside it as a trait: the store ([`store`]), and the clock, the
+//! signing keys, the claims hook and the background ([`core::ports`]). Sign-in methods ([`methods`]) are
+//! units a host builds, each with its store trait, its settings, its e-mail and its routes, and names
+//! to the service; the core makes every session ([`core::service::Core::sign_in`]). Optional features
+//! add what a server is made of: `postgres` (the store, the schema it works on, the hook as a function),
+//! `smtp` (the mailer) and `axum` (the HTTP API as a `Router`).
 //!
 //! Tokens, codes, links and keys are [`Secret`]s: they have no `Display`, and their `Debug` says
 //! nothing, so they reach no log line or span.
@@ -22,8 +22,11 @@ pub mod methods;
 pub mod smtp;
 pub mod store;
 
-pub use crate::core::config::{AuthConfig, EmailSignIn};
+pub use crate::core::config::AuthConfig;
 pub use crate::core::error::AuthError;
 pub use crate::core::keys::JwkKeys;
 pub use crate::core::secret::Secret;
 pub use crate::core::service::AuthService;
+pub use crate::methods::email_code::{EmailCode, EmailCodeSettings};
+pub use crate::methods::magic_link::{MagicLink, MagicLinkSettings};
+pub use crate::methods::{Proof, SignInMethod};

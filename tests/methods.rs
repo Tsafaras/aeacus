@@ -1,0 +1,308 @@
+//! The sign-in methods as units: both e-mail methods on one server, one without the other, a host
+//! that names none, and a method that exists only here, added without a line of the core changed.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::sync::Arc;
+
+use aeacus::core::audit::{Trail, Who};
+use aeacus::core::error::StoreError;
+use aeacus::core::model::User as Account;
+use aeacus::core::ports::{NoHook, SystemClock};
+use aeacus::core::service::Core;
+use aeacus::http::{origin, parse, refuse, respond};
+use aeacus::methods::LinkKind;
+use aeacus::methods::magic_link::store::{AfterLink, MagicLinkStore, Redeemed};
+use aeacus::store::NewSession;
+use aeacus::store::postgres::PgStore;
+use aeacus::{AuthConfig, AuthError, AuthService, JwkKeys, Proof, Secret, SignInMethod};
+use async_trait::async_trait;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::{MethodRouter, post};
+use chrono::{DateTime, Utc};
+use common::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+// --- a method of the test's own -----------------------------------------------------------------------
+
+/// A way to sign in that trusts whoever names an address: one route, `POST /fake/sign-in`. What it
+/// uses up is a one-time token it saves itself, through the links' store, which `PgStore` has.
+struct Fake {
+    store: Arc<PgStore>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct FakeRequest {
+    email: Option<String>,
+    account_role: Option<String>,
+}
+
+fn fake_refused() -> AuthError {
+    AuthError::new(401, "fake_refused", "Nobody of that address")
+}
+
+impl Fake {
+    async fn check(&self, core: &Core, email: &str, trail: &mut Trail) -> Result<FakeProof, AuthError> {
+        let found = core.store.user_by_email(email, &core.config.audience).await;
+        let found = found.map_err(|error| AuthError::from_store(error, "Database error finding user"))?;
+        let Some(user) = found else {
+            trail.who = Who::Address(email.to_owned());
+            return Err(trail.refuse("no_user", fake_refused()));
+        };
+        let token = Secret::new(format!("fake_{}", Uuid::new_v4().simple()));
+        let saved = self
+            .store
+            .save_link_token(&user, LinkKind::Recovery, &token, None, core.clock.now())
+            .await;
+        saved.map_err(|error| AuthError::from_store(error, "Database error saving token"))?;
+        Ok(FakeProof {
+            store: self.store.clone(),
+            user,
+            token,
+        })
+    }
+}
+
+struct FakeProof {
+    store: Arc<PgStore>,
+    user: Account,
+    token: Secret<String>,
+}
+
+#[async_trait]
+impl Proof for FakeProof {
+    fn user(&self) -> &Account {
+        &self.user
+    }
+
+    async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<Account>, StoreError> {
+        let then = AfterLink::Session(session);
+        let redeemed = self
+            .store
+            .redeem_link_token(LinkKind::Recovery, &self.token, false, then, now)
+            .await?;
+        Ok(match redeemed {
+            Some(Redeemed::Session(user)) => Some(*user),
+            _ => None,
+        })
+    }
+
+    fn used_up(&self) -> AuthError {
+        fake_refused()
+    }
+}
+
+impl SignInMethod for Fake {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    fn settings(&self, _: &AuthConfig) -> Value {
+        json!({"trusts": "anyone"})
+    }
+
+    fn routes(self: Arc<Self>, core: Arc<Core>) -> Vec<(&'static str, MethodRouter)> {
+        vec![("/fake/sign-in", post(fake_sign_in).with_state((self, core)))]
+    }
+}
+
+async fn fake_sign_in(
+    State((method, core)): State<(Arc<Fake>, Arc<Core>)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request: FakeRequest = match parse(&body) {
+        Ok(request) => request,
+        Err(error) => return refuse(error),
+    };
+    let mut trail = Trail::default();
+    let email = request.email.unwrap_or_default();
+    let proof = method.check(&core, &email, &mut trail).await;
+    let from = origin(&core.config, &headers);
+    let session = core
+        .sign_in(from, method.as_ref(), proof, request.account_role, trail)
+        .await;
+    respond(session.map(|session| session.to_json()))
+}
+
+const WITH_FAKE: Methods = Methods {
+    code: false,
+    link: true,
+    others: |store| vec![Arc::new(Fake { store: store.clone() })],
+};
+
+/// The acceptance test of a method as a unit: one made here, in a test file, is named by the host and
+/// works, and every session it makes is the core's, with the core's ban check, hook and audit entry.
+#[tokio::test]
+async fn a_method_of_the_host_s_own_is_added_without_changing_the_core() {
+    let h = harness!(|_| {}, Some("public.token_hook"), WITH_FAKE);
+    let user = h.user(json!({})).await;
+    let account = h.add_account(&user, "student").await;
+
+    // It is on: in the settings, by its terms; codes, not named, are not.
+    let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
+    assert_eq!(
+        settings,
+        json!({"methods": {"magic_link": link_terms(), "fake": {"trusts": "anyone"}}})
+    );
+    let off = h.ask_code(&user.email).await;
+    assert_eq!((off.status, off.text.as_str()), (StatusCode::NOT_FOUND, ""));
+
+    // Its route gives a session made the one way: its name in `amr`, the hook's say, renewable.
+    let body = json!({"email": user.email, "account_role": "student"});
+    let session = h.call("POST", "/fake/sign-in", body).await.ok().clone();
+    let claims = claims_of(session["access_token"].as_str().unwrap());
+    assert_eq!(claims["amr"][0]["method"], "fake");
+    assert_eq!(claims["account_id"], account.as_str());
+    h.refresh(&session["refresh_token"]).await.ok();
+    let audit = h.audit(&user.id).await;
+    let signed_in = audit.iter().find(|entry| entry["action"] == "signed_in").unwrap();
+    assert_eq!(
+        (&signed_in["method"], &signed_in["account_role"]),
+        (&json!("fake"), &json!("student"))
+    );
+
+    // The core refuses for it: a role the hook won't have, a banned user. Its own refusal is its own.
+    let teacher = json!({"email": user.email, "account_role": "teacher"});
+    h.call("POST", "/fake/sign-in", teacher)
+        .await
+        .refused(403, "hook_refused");
+    let nobody = json!({"email": "nobody@example.test"});
+    h.call("POST", "/fake/sign-in", nobody)
+        .await
+        .refused(401, "fake_refused");
+    let path = format!("/admin/users/{}", user.id);
+    h.admin("PATCH", &path, json!({"ban_duration": "1h"})).await.ok();
+    let banned = h.call("POST", "/fake/sign-in", json!({"email": user.email})).await;
+    assert_eq!(banned.refused(403, "user_banned"), "The user is banned");
+    assert_eq!(
+        h.told(&user.id).await,
+        [
+            "sign_in_refused:banned",
+            "sign_in_refused:hook_refused",
+            "signed_in",
+            "token_refreshed",
+            "user_changed"
+        ]
+    );
+    assert_eq!(h.audited("nobody@example.test").await, ["sign_in_refused:no_user"]);
+}
+
+// --- the e-mail methods, together and apart -----------------------------------------------------------
+
+#[tokio::test]
+async fn both_e_mail_methods_sign_in_on_one_server() {
+    let h = harness!();
+    let user = h.user(json!({})).await;
+
+    // By code.
+    h.ask_code(&user.email).await.ok();
+    let by_code = h.verify_code(&user.email, &h.code_to(&user.email)).await.ok().clone();
+    assert_eq!(
+        claims_of(by_code["access_token"].as_str().unwrap())["amr"][0]["method"],
+        "email_code"
+    );
+
+    // By link, a minute on: the interval is the address's, whichever method sends.
+    h.advance(61);
+    let (code, verifier) = h.opened_link(&user).await;
+    let by_link = h.exchange(&code, &verifier).await.ok().clone();
+    assert_eq!(
+        claims_of(by_link["access_token"].as_str().unwrap())["amr"][0]["method"],
+        "magic_link"
+    );
+
+    // A user has one sign-in token at a time: a link asked for after a code replaces the code, and a
+    // code after a link the link.
+    h.advance(61);
+    h.ask_code(&user.email).await.ok();
+    let code = h.code_to(&user.email);
+    h.advance(61);
+    h.ask_link(&user.email, &pkce().1).await.ok();
+    let link = h.link_to(&user.email);
+    h.verify_code(&user.email, &code).await.refused(401, "code_invalid");
+    h.advance(61);
+    h.ask_code(&user.email).await.ok();
+    let (_, query, _) = h.open(&link).await.landing();
+    assert_eq!(query["error"], "link_invalid");
+    h.verify_code(&user.email, &h.code_to(&user.email)).await.ok();
+}
+
+/// A method's routes exist only if the host named it: the other's are a 404 that says nothing else.
+#[tokio::test]
+async fn a_server_with_one_method_has_no_route_of_the_other() {
+    let links = [
+        ("POST", "/magic-link"),
+        ("POST", "/magic-link/resend"),
+        ("GET", "/magic-link/open?token=x"),
+        ("POST", "/magic-link/session"),
+        ("POST", "/magic-link/verify"),
+        ("POST", "/admin/magic-links"),
+    ];
+    let codes = [
+        ("POST", "/email-code"),
+        ("POST", "/email-code/resend"),
+        ("POST", "/email-code/verify"),
+    ];
+    for (methods, gone, named, terms) in [
+        (Methods::CODE, &links[..], "email_code", code_terms()),
+        (Methods::LINK, &codes[..], "magic_link", link_terms()),
+    ] {
+        let h = harness!(|_| {}, None, methods);
+        for (method, path) in gone {
+            let key = format!("Bearer {}", h.admin_key());
+            let answer = h.send(method, path, &[("authorization", &key)], Some("{}")).await;
+            assert_eq!(
+                (answer.status, answer.text.as_str()),
+                (StatusCode::NOT_FOUND, ""),
+                "{path}"
+            );
+        }
+        let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
+        assert_eq!(settings, json!({"methods": {named: terms}}));
+        // The method that is on works.
+        let user = h.user(json!({})).await;
+        if named == "email_code" {
+            h.ask_code(&user.email).await.ok();
+            h.verify_code(&user.email, &h.code_to(&user.email)).await.ok();
+        } else {
+            h.sign_in(&user).await;
+        }
+    }
+}
+
+/// A host names at least one method, and no two of one name.
+#[tokio::test]
+async fn a_host_that_names_no_method_is_refused() {
+    let Some(url) = database_url() else { return };
+    let store = Arc::new(PgStore::new(sqlx::PgPool::connect_lazy(url).unwrap()));
+    let make = |methods: Vec<Arc<dyn SignInMethod>>| {
+        let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
+        AuthService::new(
+            AuthConfig::new(ISSUER, SITE),
+            store.clone(),
+            methods,
+            Arc::new(SystemClock),
+            Arc::new(keys),
+            Arc::new(NoHook),
+            Arc::new(Later::default()),
+        )
+        .map(|_| ())
+    };
+    assert!(make(Vec::new()).unwrap_err().contains("at least one"));
+    let fake = || -> Arc<dyn SignInMethod> { Arc::new(Fake { store: store.clone() }) };
+    assert!(
+        make(vec![fake(), fake()])
+            .unwrap_err()
+            .contains("two sign-in methods are named fake")
+    );
+    assert_eq!(make(vec![fake()]), Ok(()));
+}

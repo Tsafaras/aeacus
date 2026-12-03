@@ -16,10 +16,10 @@ mod audit;
 mod email_code;
 mod expiry;
 mod hook;
-mod logins;
 mod magic_link;
 mod one_time_tokens;
 mod sessions;
+mod users;
 
 pub use hook::PgFunctionHook;
 

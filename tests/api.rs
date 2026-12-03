@@ -4,8 +4,9 @@
 //!
 //! Needs `AUTH_TEST_DATABASE_URL`, a superuser's URL (it makes a database): without it every test here
 //! passes without running. Most of these try to break something: a link, a code or a refresh token
-//! used twice, another browser's verifier, an expired link, a banned login, a password, a token
-//! nobody signed, an account named by its client, more e-mail than allowed.
+//! used twice, another browser's verifier, an expired link, a banned user, a token nobody signed, an
+//! account named by its client, more e-mail than allowed. `tests/codes.rs` has codes, `tests/methods.rs`
+//! the methods together and apart, `tests/openapi.rs` the description of the routes.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -24,6 +25,21 @@ use common::*;
 use jsonwebtoken::Algorithm;
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+const LINK_REFUSED: &str = "The link is wrong, used or has run out";
+/// What a user is shown by, in order.
+const USER_FIELDS: [&str; 10] = [
+    "app_metadata",
+    "banned_until",
+    "confirmed_at",
+    "created_at",
+    "email",
+    "id",
+    "last_sign_in_at",
+    "role",
+    "updated_at",
+    "user_metadata",
+];
 
 // --- the schema --------------------------------------------------------------------------------------
 
@@ -44,28 +60,20 @@ async fn migrate_makes_the_schema_once() {
 #[tokio::test]
 async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
     let h = harness!();
-    let login = h.login(json!({"user_metadata": {"first_name": "Maria"}})).await;
+    let user = h.user(json!({"user_metadata": {"first_name": "Maria"}})).await;
     let (verifier, challenge) = pkce();
 
-    assert_eq!(h.ask_link(&login.email, &challenge).await.ok(), &link_terms());
-    let link = h.link_to(&login.email);
-    assert!(link.starts_with("/verify?token=pkce_"), "{link}");
-    assert!(link.ends_with(&format!("&type=magiclink&redirect_to={LANDING}")));
+    assert_eq!(h.ask_link(&user.email, &challenge).await.ok(), &link_terms());
+    let link = h.link_to(&user.email);
+    assert!(link.starts_with("/magic-link/open?token=pkce_"), "{link}");
+    assert!(link.ends_with(&format!("&redirect_to={LANDING}")));
     let hash = link.split("token=pkce_").nth(1).unwrap().split('&').next().unwrap();
     assert!(hash.len() == 56 && hash.chars().all(|c| c.is_ascii_hexdigit()));
 
     // The link's token, posted instead of opened, is no way round the verifier.
-    let posted = h
-        .call(
-            "POST",
-            "/verify",
-            json!({"type": "magiclink", "token_hash": format!("pkce_{hash}")}),
-        )
-        .await;
-    posted.refused(403, "otp_expired");
-    h.call("POST", "/verify", json!({"type": "magiclink", "token_hash": hash}))
-        .await
-        .refused(403, "otp_expired");
+    let posted = h.verify_link(&json!(format!("pkce_{hash}"))).await;
+    assert_eq!(posted.refused(401, "link_invalid"), LINK_REFUSED);
+    h.verify_link(&json!(hash)).await.refused(401, "link_invalid");
 
     // Opening it lands on the app's page with the code, and nothing else.
     let opened = h.open(&link).await;
@@ -83,14 +91,14 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
     // Another browser's verifier is refused, and the code is still good afterwards.
     let wrong = h.exchange(code, &pkce().0).await;
     assert_eq!(
-        wrong.refused(400, "bad_code_verifier"),
-        "code challenge does not match previously saved code verifier"
+        wrong.refused(401, "verifier_mismatch"),
+        "The code verifier does not match the challenge"
     );
 
     let session = h.exchange(code, &verifier).await.ok().clone();
     assert_eq!(session["token_type"], "bearer");
     assert_eq!(session["expires_in"], 3600);
-    assert_eq!(session["user"]["email"], login.email.as_str());
+    assert_eq!(session["user"]["email"], user.email.as_str());
     assert!(session["user"]["last_sign_in_at"].is_string());
     assert_eq!(session["refresh_token"].as_str().unwrap().len(), 12);
     let token = session["access_token"].as_str().unwrap();
@@ -99,7 +107,7 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
     assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 3600);
     assert_eq!(
         (claims["iss"].as_str(), claims["aud"].as_str(), claims["sub"].as_str()),
-        (Some(ISSUER), Some("authenticated"), Some(login.id.as_str()))
+        (Some(ISSUER), Some("authenticated"), Some(user.id.as_str()))
     );
     assert_eq!(
         (
@@ -109,7 +117,7 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
         ),
         (Some("authenticated"), Some("aal1"), Some(""))
     );
-    assert_eq!(claims["amr"][0]["method"], "magiclink");
+    assert_eq!(claims["amr"][0]["method"], "magic_link");
     assert_eq!(claims["is_anonymous"], false);
     assert_eq!(
         claims["app_metadata"],
@@ -126,17 +134,13 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
 
     // The code is used up, and so is the link.
     assert_eq!(
-        h.exchange(code, &verifier).await.refused(404, "flow_state_not_found"),
-        "invalid flow state, no valid flow state found"
+        h.exchange(code, &verifier).await.refused(401, "link_code_invalid"),
+        "The link's code is not one, or is used"
     );
     let (page, query, fragment) = h.open(&link).await.landing();
     let expired = HashMap::from([
-        ("error".to_owned(), "access_denied".to_owned()),
-        ("error_code".to_owned(), "otp_expired".to_owned()),
-        (
-            "error_description".to_owned(),
-            "Email link is invalid or has expired".to_owned(),
-        ),
+        ("error".to_owned(), "link_invalid".to_owned()),
+        ("error_description".to_owned(), LINK_REFUSED.to_owned()),
     ]);
     assert_eq!((page.as_str(), &query), (LANDING, &expired));
     assert_eq!(fragment, expired);
@@ -145,31 +149,27 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
 #[tokio::test]
 async fn a_code_is_good_only_once_its_link_was_opened_and_for_five_minutes() {
     let h = harness!();
-    let login = h.login(json!({})).await;
+    let user = h.user(json!({})).await;
     let (verifier, challenge) = pkce();
-    h.ask_link(&login.email, &challenge).await.ok();
+    h.ask_link(&user.email, &challenge).await.ok();
 
     // The code exists from when the link was asked for; before the link is opened it trades for nothing.
     let unopened: String = sqlx::query_scalar("SELECT auth_code FROM flow_state WHERE user_id = $1::uuid")
-        .bind(&login.id)
+        .bind(&user.id)
         .fetch_one(&h.pool)
         .await
         .unwrap();
-    h.exchange(&unopened, &verifier)
-        .await
-        .refused(404, "flow_state_not_found");
+    h.exchange(&unopened, &verifier).await.refused(401, "link_code_invalid");
 
-    let (_, query, _) = h.open(&h.link_to(&login.email)).await.landing();
+    let (_, query, _) = h.open(&h.link_to(&user.email)).await.landing();
     assert_eq!(query["code"], unopened);
     h.advance(301);
     assert_eq!(
-        h.exchange(&unopened, &verifier)
-            .await
-            .refused(422, "flow_state_expired"),
-        "invalid flow state, flow state has expired"
+        h.exchange(&unopened, &verifier).await.refused(401, "link_code_expired"),
+        "The link's code has run out"
     );
 
-    let other = h.login(json!({})).await;
+    let other = h.user(json!({})).await;
     let (code, verifier) = h.opened_link(&other).await;
     h.advance(290);
     h.exchange(&code, &verifier).await.ok();
@@ -178,45 +178,40 @@ async fn a_code_is_good_only_once_its_link_was_opened_and_for_five_minutes() {
 #[tokio::test]
 async fn a_link_lasts_fifteen_minutes_and_is_good_once() {
     let h = harness!();
-    let login = h.login(json!({})).await;
+    let user = h.user(json!({})).await;
     let generate = || {
         h.admin(
             "POST",
-            "/admin/generate_link",
-            json!({"type": "magiclink", "email": login.email, "redirect_to": LANDING}),
+            "/admin/magic-links",
+            json!({"email": user.email, "redirect_to": LANDING}),
         )
     };
 
     let link = generate().await.ok().clone();
-    assert_eq!(link["verification_type"], "magiclink");
+    let mut fields: Vec<&str> = link.as_object().unwrap().keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["link", "redirect_to", "token", "user"]);
     assert_eq!(link["redirect_to"], LANDING);
-    assert_eq!(link["email_otp"].as_str().unwrap().len(), 6);
-    let hash = link["hashed_token"].as_str().unwrap();
+    let token = link["token"].as_str().unwrap();
     assert_eq!(
-        link["action_link"],
-        format!("{ISSUER}/verify?token={hash}&type=magiclink&redirect_to={LANDING}")
+        link["link"],
+        format!("{ISSUER}/magic-link/open?token={token}&redirect_to={LANDING}")
     );
-    assert_eq!(link["id"], login.id.as_str());
+    assert_eq!(link["user"]["id"], user.id.as_str());
     h.advance(890);
-    let verify = |hash: Value| h.call("POST", "/verify", json!({"type": "magiclink", "token_hash": hash}));
-    verify(link["hashed_token"].clone()).await.ok();
+    h.verify_link(&link["token"]).await.ok();
     assert_eq!(
-        verify(link["hashed_token"].clone()).await.refused(403, "otp_expired"),
-        "Email link is invalid or has expired"
+        h.verify_link(&link["token"]).await.refused(401, "link_invalid"),
+        LINK_REFUSED
     );
 
     let late = generate().await.ok().clone();
     h.advance(901);
-    verify(late["hashed_token"].clone()).await.refused(403, "otp_expired");
+    h.verify_link(&late["token"]).await.refused(401, "link_invalid");
 
     // Opened in a browser, an admin's link (no PKCE) lands with the session in the fragment; once.
     let link = generate().await.ok().clone();
-    let path = link["action_link"]
-        .as_str()
-        .unwrap()
-        .strip_prefix(ISSUER)
-        .unwrap()
-        .to_owned();
+    let path = link["link"].as_str().unwrap().strip_prefix(ISSUER).unwrap().to_owned();
     let (page, query, fragment) = h.open(&path).await.landing();
     let mut names: Vec<&str> = fragment.keys().map(String::as_str).collect();
     names.sort_unstable();
@@ -227,51 +222,33 @@ async fn a_link_lasts_fifteen_minutes_and_is_good_once() {
             "expires_at",
             "expires_in",
             "refresh_token",
-            "token_type",
-            "type"
+            "token_type"
         ]
     );
-    assert_eq!(
-        (page.as_str(), query.len(), fragment["type"].as_str()),
-        (LANDING, 0, "magiclink")
-    );
+    assert_eq!((page.as_str(), query.len()), (LANDING, 0));
     let (_, query, fragment) = h.open(&path).await.landing();
-    assert_eq!((query.len(), fragment["error_code"].as_str()), (0, "otp_expired"));
+    assert_eq!((query.len(), fragment["error"].as_str()), (0, "link_invalid"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_or_a_code_used_twice_at_once_makes_one_session() {
     let h = harness!();
-    let login = h.login(json!({})).await;
-    let link = h
-        .admin(
-            "POST",
-            "/admin/generate_link",
-            json!({"type": "magiclink", "email": login.email}),
-        )
-        .await
-        .ok()
-        .clone();
-    let verify = || {
-        h.call(
-            "POST",
-            "/verify",
-            json!({"type": "magiclink", "token_hash": link["hashed_token"]}),
-        )
-    };
+    let user = h.user(json!({})).await;
+    let link = h.generate(&user).await;
+    let verify = || h.verify_link(&link["token"]);
     let (first, second, third) = tokio::join!(verify(), verify(), verify());
     let mut statuses = [first.status.as_u16(), second.status.as_u16(), third.status.as_u16()];
     statuses.sort_unstable();
-    assert_eq!(statuses, [200, 403, 403]);
+    assert_eq!(statuses, [200, 401, 401]);
 
     h.advance(61);
-    let (code, verifier) = h.opened_link(&login).await;
+    let (code, verifier) = h.opened_link(&user).await;
     let (first, second) = tokio::join!(h.exchange(&code, &verifier), h.exchange(&code, &verifier));
     let mut statuses = [first.status.as_u16(), second.status.as_u16()];
     statuses.sort_unstable();
-    assert_eq!(statuses, [200, 404]);
+    assert_eq!(statuses, [200, 401]);
     let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1::uuid")
-        .bind(&login.id)
+        .bind(&user.id)
         .fetch_one(&h.pool)
         .await
         .unwrap();
@@ -279,20 +256,20 @@ async fn a_link_or_a_code_used_twice_at_once_makes_one_session() {
 }
 
 #[tokio::test]
-async fn a_link_is_e_mailed_to_a_confirmed_login_only() {
+async fn a_link_is_e_mailed_to_a_confirmed_user_only() {
     let h = harness!();
     let (_, challenge) = pkce();
 
     // Sign-up is closed, whatever the client asks for: nothing is sent, and nothing said of it.
     let nobody = format!("nobody-{}@example.test", Uuid::new_v4().simple());
     assert_eq!(h.ask_link(&nobody, &challenge).await.ok(), &link_terms());
-    let would_sign_up = h.call("POST", "/otp", json!({"email": nobody, "create_user": true}));
+    let would_sign_up = h.call("POST", "/magic-link", json!({"email": nobody, "create_user": true}));
     assert_eq!(would_sign_up.await.ok(), &link_terms());
-    let unconfirmed = h.login(json!({"email_confirm": false})).await;
+    let unconfirmed = h.user(json!({"confirmed": false})).await;
     assert_eq!(h.ask_link(&unconfirmed.email, &challenge).await.ok(), &link_terms());
     assert_eq!(h.emails_to(&nobody) + h.emails_to(&unconfirmed.email), 0);
     assert_eq!(
-        h.audited(&unconfirmed.id).await[1..],
+        h.told(&unconfirmed.id).await[..],
         ["sign_in_request_refused:not_confirmed"]
     );
     let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE email = $1")
@@ -303,70 +280,66 @@ async fn a_link_is_e_mailed_to_a_confirmed_login_only() {
     assert_eq!(users, 0);
 
     // What isn't a request for a link.
-    let bad_json = h.send("POST", "/otp", &[], Some("{not json")).await;
+    let bad_json = h.send("POST", "/magic-link", &[], Some("{not json")).await;
     assert!(
         bad_json
-            .refused(400, "bad_json")
-            .starts_with("Could not parse request body as JSON: ")
+            .refused(400, "invalid_json")
+            .starts_with("The body is not the JSON asked for: ")
     );
     assert_eq!(
-        h.call("POST", "/otp", json!({}))
+        h.call("POST", "/magic-link", json!({}))
             .await
-            .refused(400, "validation_failed"),
-        "One of email or phone must be set"
+            .refused(400, "invalid_request"),
+        "An email address is required"
     );
-    h.call("POST", "/otp", json!({"phone": "+306900000000"}))
+    // A phone is no address.
+    h.call("POST", "/magic-link", json!({"phone": "+306900000000"}))
         .await
-        .refused(400, "phone_provider_disabled");
-    h.call(
-        "POST",
-        "/otp",
-        json!({"email": "a@example.test", "phone": "+306900000000"}),
-    )
-    .await
-    .refused(400, "validation_failed");
-    h.call("POST", "/otp", json!({"email": "not-an-address"}))
+        .refused(400, "invalid_request");
+    h.call("POST", "/magic-link", json!({"email": "not-an-address"}))
         .await
-        .refused(400, "validation_failed");
+        .refused(400, "invalid_request");
     let half = h
         .call(
             "POST",
-            "/otp",
+            "/magic-link",
             json!({"email": "a@example.test", "code_challenge": challenge}),
         )
         .await;
     assert_eq!(
-        half.refused(400, "validation_failed"),
-        "PKCE flow requires code_challenge_method and code_challenge"
+        half.refused(400, "invalid_request"),
+        "code_challenge and code_challenge_method go together"
     );
     let plain = json!({"email": "a@example.test", "code_challenge": challenge, "code_challenge_method": "plain"});
-    h.call("POST", "/otp", plain).await.refused(400, "validation_failed");
+    h.call("POST", "/magic-link", plain)
+        .await
+        .refused(400, "invalid_request");
 
     // The address is found whatever its case, and the link goes to the address on record.
-    let login = h.login(json!({})).await;
-    h.ask_link(&login.email.to_uppercase(), &challenge).await.ok();
-    assert_eq!(h.emails_to(&login.email), 1);
+    let user = h.user(json!({})).await;
+    h.ask_link(&user.email.to_uppercase(), &challenge).await.ok();
+    assert_eq!(h.emails_to(&user.email), 1);
 }
 
 #[tokio::test]
 async fn e_mail_is_limited_by_address_and_by_the_hour() {
     let h = harness!(|config| config.emails_per_hour = 3, Some("public.token_hook"));
     let (_, challenge) = pkce();
-    let login = h.login(json!({})).await;
+    let user = h.user(json!({})).await;
 
     // One link to an address a minute: an e-mailed one, or an admin's.
-    h.ask_link(&login.email, &challenge).await.ok();
+    h.ask_link(&user.email, &challenge).await.ok();
     h.advance(1);
-    h.ask_link(&login.email, &challenge).await.ok();
+    h.ask_link(&user.email, &challenge).await.ok();
     // Half a second from the end of the minute is still too soon.
     *h.clock.0.lock().unwrap() += chrono::Duration::milliseconds(58_500);
-    h.ask_link(&login.email, &challenge).await.ok();
-    assert_eq!(h.emails_to(&login.email), 1);
+    h.ask_link(&user.email, &challenge).await.ok();
+    assert_eq!(h.emails_to(&user.email), 1);
     h.advance(1);
-    h.ask_link(&login.email, &challenge).await.ok();
-    assert_eq!(h.emails_to(&login.email), 2);
+    h.ask_link(&user.email, &challenge).await.ok();
+    assert_eq!(h.emails_to(&user.email), 2);
     assert_eq!(
-        h.audited(&login.id).await[1..],
+        h.told(&user.id).await[..],
         [
             "sign_in_request_refused:too_soon",
             "sign_in_request_refused:too_soon",
@@ -374,118 +347,101 @@ async fn e_mail_is_limited_by_address_and_by_the_hour() {
             "sign_in_requested"
         ]
     );
-    let other = h.login(json!({})).await;
-    h.admin(
-        "POST",
-        "/admin/generate_link",
-        json!({"type": "magiclink", "email": other.email}),
-    )
-    .await
-    .ok();
+    let other = h.user(json!({})).await;
+    h.generate(&other).await;
     h.ask_link(&other.email, &challenge).await.ok();
     assert_eq!(h.emails_to(&other.email), 0);
 
     // Three e-mails an hour, all addresses together; the allowance comes back one an hour.
-    h.ask_link(&h.login(json!({})).await.email, &challenge).await.ok();
-    let fourth = h.login(json!({})).await;
+    h.ask_link(&h.user(json!({})).await.email, &challenge).await.ok();
+    let fourth = h.user(json!({})).await;
     assert_eq!(h.ask_link(&fourth.email, &challenge).await.ok(), &link_terms());
     assert_eq!(h.emails_to(&fourth.email), 0);
     h.advance(3601);
     h.ask_link(&fourth.email, &challenge).await.ok();
     assert_eq!(h.emails_to(&fourth.email), 1);
-    let fifth = h.login(json!({})).await;
+    let fifth = h.user(json!({})).await;
     h.ask_link(&fifth.email, &challenge).await.ok();
     assert_eq!(h.emails_to(&fifth.email), 0);
-    assert_eq!(
-        h.audited(&fifth.id).await[1..],
-        ["sign_in_request_refused:hourly_limit"]
-    );
+    assert_eq!(h.told(&fifth.id).await[..], ["sign_in_request_refused:hourly_limit"]);
 }
 
 #[tokio::test]
 async fn a_mail_server_that_is_away_is_told_to_the_audit_log_alone() {
     let h = harness!();
-    let login = h.login(json!({})).await;
+    let user = h.user(json!({})).await;
     h.outbox.broken.store(true, Ordering::SeqCst);
-    assert_eq!(h.ask_link(&login.email, &pkce().1).await.ok(), &link_terms());
-    assert_eq!(h.emails_to(&login.email), 0);
-    assert_eq!(h.audited(&login.id).await[1..], ["sign_in_request_refused:send_failed"]);
+    assert_eq!(h.ask_link(&user.email, &pkce().1).await.ok(), &link_terms());
+    assert_eq!(h.emails_to(&user.email), 0);
+    assert_eq!(h.told(&user.id).await[..], ["sign_in_request_refused:send_failed"]);
 }
 
 /// Whether an e-mail was sent is not for whoever asks to learn. Every way a well-formed request can
-/// end is answered the same, to the byte, by link and by code, on `/otp` and on `/resend`; what truly
+/// end is answered the same, to the byte, by link and by code, asking and asking again; what truly
 /// happened is in the audit log.
 #[tokio::test]
 async fn asking_for_an_e_mail_is_answered_the_same_whatever_becomes_of_it() {
-    for mode in [aeacus::EmailSignIn::Link, aeacus::EmailSignIn::Code] {
-        let h = harness!(
-            |config| {
-                config.email_sign_in = mode;
-                config.emails_per_hour = 4;
-            },
-            None
-        );
+    for (route, expected) in [("/magic-link", link_terms()), ("/email-code", code_terms())] {
+        let h = harness!(|config| config.emails_per_hour = 4, None);
         let nobody = format!("nobody-{}@example.test", Uuid::new_v4().simple());
-        let unconfirmed = h.login(json!({"email_confirm": false})).await;
-        let banned = h.login(json!({"ban_duration": "1h"})).await;
+        let unconfirmed = h.user(json!({"confirmed": false})).await;
+        let banned = h.user(json!({"ban_duration": "1h"})).await;
         let (fine, hurried, unlucky, late) = (
-            h.login(json!({})).await,
-            h.login(json!({})).await,
-            h.login(json!({})).await,
-            h.login(json!({})).await,
+            h.user(json!({})).await,
+            h.user(json!({})).await,
+            h.user(json!({})).await,
+            h.user(json!({})).await,
         );
         let ask = async |path: &str, email: &str| {
-            let body = json!({"type": "signup", "email": email, "create_user": false});
+            let body = json!({"email": email, "create_user": false});
             let answer = h.call("POST", path, body).await;
             let mut headers: Vec<String> = answer.headers.iter().map(|header| format!("{header:?}")).collect();
             headers.sort();
             (answer.status.as_u16(), headers, answer.text)
         };
+        let resend = format!("{route}/resend");
         let mut answers = Vec::new();
-        answers.push(ask("/otp", &fine.email).await);
-        answers.push(ask("/otp", &nobody).await);
-        answers.push(ask("/otp", &unconfirmed.email).await);
-        answers.push(ask("/otp", &banned.email).await);
+        answers.push(ask(route, &fine.email).await);
+        answers.push(ask(route, &nobody).await);
+        answers.push(ask(route, &unconfirmed.email).await);
+        answers.push(ask(route, &banned.email).await);
+        // One e-mail to an address in the interval, by either method.
         h.ask_code(&hurried.email).await.ok();
-        answers.push(ask("/otp", &hurried.email).await);
+        answers.push(ask(route, &hurried.email).await);
         h.outbox.broken.store(true, Ordering::SeqCst);
-        answers.push(ask("/otp", &unlucky.email).await);
+        answers.push(ask(route, &unlucky.email).await);
         h.outbox.broken.store(false, Ordering::SeqCst);
         // The hour's four e-mails are spent (the one that failed too).
-        answers.push(ask("/otp", &late.email).await);
+        answers.push(ask(route, &late.email).await);
         // A confirmation: sent, asked for too soon, and asked for by those with nothing to confirm.
         h.advance(3601);
-        answers.push(ask("/resend", &unconfirmed.email).await);
-        answers.push(ask("/resend", &unconfirmed.email).await);
-        answers.push(ask("/resend", &fine.email).await);
-        answers.push(ask("/resend", &nobody).await);
+        answers.push(ask(&resend, &unconfirmed.email).await);
+        answers.push(ask(&resend, &unconfirmed.email).await);
+        answers.push(ask(&resend, &fine.email).await);
+        answers.push(ask(&resend, &nobody).await);
 
-        let expected = match mode {
-            aeacus::EmailSignIn::Link => link_terms(),
-            aeacus::EmailSignIn::Code => code_terms(),
-        };
         let headers = vec![
             format!("(\"content-length\", \"{}\")", expected.to_string().len()),
             "(\"content-type\", \"application/json\")".to_owned(),
         ];
         for answer in &answers {
-            assert_eq!(answer, &(200, headers.clone(), expected.to_string()));
+            assert_eq!(answer, &(200, headers.clone(), expected.to_string()), "{route}");
         }
 
         // What truly happened to each.
-        let sent = |login: &Login| h.emails_to(&login.email);
+        let sent = |user: &User| h.emails_to(&user.email);
         assert_eq!(
             [sent(&fine), sent(&banned), sent(&hurried), sent(&unconfirmed)],
             [1, 1, 1, 1]
         );
         assert_eq!(sent(&unlucky) + sent(&late) + h.emails_to(&nobody), 0);
         let refused = |reason: &str| format!("sign_in_request_refused:{reason}");
-        let told = async |who: &str| h.audited(who).await.split_off(1);
+        let told = async |who: &str| h.told(who).await;
         let asked = "sign_in_requested".to_owned();
         assert_eq!(told(&fine.id).await, [refused("nothing_to_confirm"), asked.clone()]);
         assert_eq!(
             h.audited(&nobody).await,
-            [refused("no_login"), refused("nothing_to_confirm")]
+            [refused("no_user"), refused("nothing_to_confirm")]
         );
         assert_eq!(
             told(&unconfirmed.id).await,
@@ -499,48 +455,49 @@ async fn asking_for_an_e_mail_is_answered_the_same_whatever_becomes_of_it() {
 }
 
 /// The answer is made before the address is looked at, so no address answers slower than another: the
-/// service's two calls are not `async` (they can wait for neither the store nor the mailer), and with
-/// the work they leave behind not yet run, nothing has been read, written or sent.
+/// methods' calls are not `async` (they can wait for neither the store nor the mailer), and with the
+/// work they leave behind not yet run, nothing has been read, written or sent.
 #[tokio::test]
 async fn asking_for_an_e_mail_is_answered_before_anything_is_done_about_it() {
-    let h = harness!(|config| config.email_sign_in = aeacus::EmailSignIn::Code, None);
-    let login = h.login(json!({})).await;
+    let h = harness!(|_| {}, None);
+    let user = h.user(json!({})).await;
     h.later.held.store(true, Ordering::SeqCst);
     let origin = aeacus::core::audit::Origin::default();
+    let (code, link, core) = (h.code.clone().unwrap(), h.link.clone().unwrap(), h.service.core());
     let request = |email: &str| serde_json::from_value(json!({"email": email})).unwrap();
-    let known: Result<Value, _> = h.service.request_link(origin, request(&login.email), None, None);
-    let unknown: Result<Value, _> = h
-        .service
-        .request_link(origin, request("nobody@example.test"), None, None);
+    let known: Result<Value, _> = code.request(core, origin, request(&user.email));
+    let unknown: Result<Value, _> = code.request(core, origin, request("nobody@example.test"));
     assert_eq!((known.unwrap(), unknown.unwrap()), (code_terms(), code_terms()));
-    let resent: Result<Value, _> = h.service.resend(
-        origin,
-        serde_json::from_value(json!({"type": "signup", "email": login.email})).unwrap(),
-        None,
-        None,
-    );
+    let resent: Result<Value, _> = code.resend(core, origin, request(&user.email));
     assert_eq!(resent.unwrap(), code_terms());
+    let asked = || serde_json::from_value(json!({"email": user.email})).unwrap();
+    let linked: Result<Value, _> = link.request(core, origin, asked(), None);
+    assert_eq!(linked.unwrap(), link_terms());
+    let relinked: Result<Value, _> = link.resend(core, origin, asked(), None);
+    assert_eq!(relinked.unwrap(), link_terms());
 
     // Over HTTP too: answered, and nothing done yet.
-    assert_eq!(h.ask_code(&login.email).await.ok(), &code_terms());
-    assert_eq!(h.later.work.lock().unwrap().len(), 4);
+    assert_eq!(h.ask_code(&user.email).await.ok(), &code_terms());
+    assert_eq!(h.later.work.lock().unwrap().len(), 6);
     let stamped = || async {
         sqlx::query_scalar::<_, bool>("SELECT recovery_sent_at IS NOT NULL FROM users WHERE id = $1::uuid")
-            .bind(&login.id)
+            .bind(&user.id)
             .fetch_one(&h.pool)
             .await
             .unwrap()
     };
-    assert_eq!((h.emails_to(&login.email), stamped().await), (0, false));
-    assert_eq!(h.audited(&login.id).await, ["login_created"]);
+    assert_eq!((h.emails_to(&user.email), stamped().await), (0, false));
+    assert_eq!(h.audited(&user.id).await, ["user_created"]);
 
     // Then the work: one e-mail, the rest too soon after it.
     h.finish_work().await;
-    assert_eq!((h.emails_to(&login.email), stamped().await), (1, true));
+    assert_eq!((h.emails_to(&user.email), stamped().await), (1, true));
     assert_eq!(
-        h.audited(&login.id).await[1..],
+        h.told(&user.id).await[..],
         [
             "sign_in_request_refused:nothing_to_confirm",
+            "sign_in_request_refused:nothing_to_confirm",
+            "sign_in_request_refused:too_soon",
             "sign_in_request_refused:too_soon",
             "sign_in_requested"
         ]
@@ -548,71 +505,72 @@ async fn asking_for_an_e_mail_is_answered_before_anything_is_done_about_it() {
 }
 
 #[tokio::test]
-async fn a_confirmation_is_resent_only_to_a_login_waiting_for_one() {
+async fn a_confirmation_is_resent_only_to_a_user_waiting_for_one() {
     let h = harness!();
-    let login = h.login(json!({"email_confirm": false})).await;
+    let user = h.user(json!({"confirmed": false})).await;
     let (verifier, challenge) = pkce();
     let resend = |email: &str| {
-        let body =
-            json!({"type": "signup", "email": email, "code_challenge": challenge, "code_challenge_method": "s256"});
-        h.call(
-            "POST",
-            "/resend?redirect_to=http%3A%2F%2Flocalhost%3A8080%2Fauth%2Fcallback",
-            body,
-        )
+        let body = json!({"email": email, "code_challenge": challenge, "code_challenge_method": "s256",
+            "redirect_to": LANDING});
+        h.call("POST", "/magic-link/resend", body)
     };
 
-    assert_eq!(resend(&login.email).await.ok(), &link_terms());
-    let link = h.link_to(&login.email);
-    assert!(link.contains(&format!("&type=signup&redirect_to={LANDING}")));
-    assert_eq!(resend(&login.email).await.ok(), &link_terms());
-    assert_eq!(h.emails_to(&login.email), 1);
+    assert_eq!(resend(&user.email).await.ok(), &link_terms());
+    assert_eq!(h.last_to(&user.email).subject, CONFIRMATION_SUBJECT);
+    let link = h.link_to(&user.email);
+    assert!(
+        link.contains(&format!("&confirmation=true&redirect_to={LANDING}")),
+        "{link}"
+    );
+    assert_eq!(resend(&user.email).await.ok(), &link_terms());
+    assert_eq!(h.emails_to(&user.email), 1);
     let (_, query, _) = h.open(&link).await.landing();
 
     // Opening it confirmed the address; its code is a session's.
     let confirmed = h
-        .admin("GET", &format!("/admin/users/{}", login.id), Value::Null)
+        .admin("GET", &format!("/admin/users/{}", user.id), Value::Null)
         .await
         .ok()
         .clone();
-    assert!(confirmed["email_confirmed_at"].is_string());
+    assert!(confirmed["confirmed_at"].is_string());
     assert_eq!(confirmed["user_metadata"]["email_verified"], true);
-    assert_eq!(confirmed["identities"][0]["identity_data"]["email_verified"], true);
+    let identity: Value = sqlx::query_scalar("SELECT identity_data FROM identities WHERE user_id = $1::uuid")
+        .bind(&user.id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(identity["email_verified"], true);
     let session = h.exchange(&query["code"], &verifier).await.ok().clone();
     assert_eq!(
         claims_of(session["access_token"].as_str().unwrap())["amr"][0]["method"],
-        "email/signup"
+        "magic_link"
     );
 
-    // Nothing is sent, and nothing said, to a confirmed login or to no login.
+    // Nothing is sent, and nothing said, to a confirmed user or to no user.
     h.advance(61);
-    assert_eq!(resend(&login.email).await.ok(), &link_terms());
+    assert_eq!(resend(&user.email).await.ok(), &link_terms());
     assert_eq!(resend("nobody@example.test").await.ok(), &link_terms());
-    assert_eq!(h.emails_to(&login.email) + h.emails_to("nobody@example.test"), 1);
-    h.call("POST", "/resend", json!({"type": "sms", "phone": "+30690"}))
+    assert_eq!(h.emails_to(&user.email) + h.emails_to("nobody@example.test"), 1);
+    h.call("POST", "/magic-link/resend", json!({"phone": "+30690"}))
         .await
-        .refused(400, "validation_failed");
-    h.call("POST", "/resend", json!({"type": "signup"}))
+        .refused(400, "invalid_request");
+    h.call("POST", "/magic-link/resend", json!({}))
         .await
-        .refused(400, "validation_failed");
-    h.call(
-        "POST",
-        "/resend",
-        json!({"type": "signup", "email": "a@example.test", "phone": "+30690"}),
-    )
-    .await
-    .refused(400, "validation_failed");
+        .refused(400, "invalid_request");
+    h.call("POST", "/magic-link/resend", json!({"email": "not-an-address"}))
+        .await
+        .refused(400, "invalid_request");
 }
 
 #[tokio::test]
 async fn a_link_lands_on_an_allowed_page_or_on_the_site() {
     let h = harness!();
-    let login = h.login(json!({})).await;
+    let user = h.user(json!({})).await;
     let generate = |redirect: &str| {
         h.admin(
             "POST",
-            "/admin/generate_link",
-            json!({"type": "magiclink", "email": login.email, "redirect_to": redirect}),
+            "/admin/magic-links",
+            json!({"email": user.email, "redirect_to": redirect}),
         )
     };
 
@@ -620,11 +578,11 @@ async fn a_link_lands_on_an_allowed_page_or_on_the_site() {
     assert_eq!(allowed["redirect_to"], "https://app.example.test/auth/callback");
     let foreign = generate("https://elsewhere.example/auth/callback").await.ok().clone();
     assert_eq!(foreign["redirect_to"], SITE);
-    assert!(!foreign["action_link"].as_str().unwrap().contains("elsewhere.example"));
+    assert!(!foreign["link"].as_str().unwrap().contains("elsewhere.example"));
 
     // A link tampered with to land elsewhere lands on the site; so does one asked for from elsewhere.
     let allowed = generate("https://app.example.test/auth/callback").await.ok().clone();
-    let path = allowed["action_link"].as_str().unwrap().strip_prefix(ISSUER).unwrap();
+    let path = allowed["link"].as_str().unwrap().strip_prefix(ISSUER).unwrap();
     let tampered = path.replace(
         "https://app.example.test/auth/callback",
         "https://elsewhere.example/steal",
@@ -633,93 +591,78 @@ async fn a_link_lands_on_an_allowed_page_or_on_the_site() {
     assert_eq!(page, SITE);
     assert!(fragment.contains_key("access_token"));
     h.advance(61);
-    let asked = json!({"email": login.email, "create_user": false});
-    h.call(
-        "POST",
-        "/otp?redirect_to=https%3A%2F%2Felsewhere.example%2Fsteal",
-        asked.clone(),
-    )
-    .await
-    .ok();
-    assert!(h.link_to(&login.email).ends_with(&format!("&redirect_to={SITE}")));
+    let asked = json!({"email": user.email, "redirect_to": "https://elsewhere.example/steal"});
+    h.call("POST", "/magic-link", asked).await.ok();
+    assert!(h.link_to(&user.email).ends_with(&format!("&redirect_to={SITE}")));
     // The page the request came from, when the request names none.
     h.advance(61);
-    h.send("POST", "/otp", &[("referer", LANDING)], Some(&asked.to_string()))
+    let asked = json!({"email": user.email});
+    h.send("POST", "/magic-link", &[("referer", LANDING)], Some(&asked.to_string()))
         .await
         .ok();
-    assert!(h.link_to(&login.email).ends_with(&format!("&redirect_to={LANDING}")));
+    assert!(h.link_to(&user.email).ends_with(&format!("&redirect_to={LANDING}")));
 }
 
 #[tokio::test]
 async fn a_link_that_can_t_be_verified_is_refused_in_words() {
     let h = harness!();
-    let verify = |body: Value| h.call("POST", "/verify", body);
+    let verify = |body: Value| h.call("POST", "/magic-link/verify", body);
     assert_eq!(
-        verify(json!({"token_hash": "x"}))
+        verify(json!({})).await.refused(400, "invalid_request"),
+        "A token is required"
+    );
+    verify(json!({"token": "x", "account_role": "Teacher!"}))
+        .await
+        .refused(400, "invalid_request");
+    verify(json!({"token": "x", "confirmation": "yes"}))
+        .await
+        .refused(400, "invalid_json");
+    assert_eq!(
+        verify(json!({"token": "never-given"}))
             .await
-            .refused(400, "validation_failed"),
-        "Verify requires a verification type"
+            .refused(401, "link_invalid"),
+        LINK_REFUSED
     );
-    verify(json!({"type": "magiclink"}))
+    verify(json!({"token": "never-given", "confirmation": true}))
         .await
-        .refused(400, "validation_failed");
-    // Where sign-in is by link, a code is not taken (tests/codes.rs is where it is).
-    let by_code = verify(json!({"type": "email", "email": "a@example.test", "token": "123456"})).await;
-    assert_eq!(
-        by_code.refused(422, "otp_disabled"),
-        "Sign-in by e-mailed code is not enabled"
-    );
-    let with_both = verify(json!({"type": "magiclink", "token_hash": "x", "email": "a@example.test"})).await;
-    assert_eq!(
-        with_both.refused(400, "validation_failed"),
-        "Only the token_hash and type should be provided"
-    );
-    verify(json!({"type": "email", "token": "123456", "token_hash": "x"}))
+        .refused(401, "link_invalid");
+    h.send("POST", "/magic-link/verify", &[], Some("{not json"))
         .await
-        .refused(400, "validation_failed");
-    verify(json!({"type": "sms", "token_hash": "x"}))
-        .await
-        .refused(400, "validation_failed");
-    verify(json!({"type": "magiclink", "token_hash": "never-given"}))
-        .await
-        .refused(403, "otp_expired");
-    h.send("POST", "/verify", &[], Some("{not json"))
-        .await
-        .refused(400, "bad_json");
+        .refused(400, "invalid_json");
 
-    h.open("/verify?token=abc").await.refused(400, "validation_failed");
-    h.open("/verify?type=magiclink").await.refused(400, "validation_failed");
-    let (page, query, fragment) = h.open("/verify?token=abc&type=nope").await.landing();
+    h.open("/magic-link/open").await.refused(400, "invalid_request");
+    h.open("/magic-link/open?confirmation=true")
+        .await
+        .refused(400, "invalid_request");
+    h.open("/magic-link/open?token=abc&confirmation=maybe")
+        .await
+        .refused(400, "invalid_request");
+    let (page, query, fragment) = h.open("/magic-link/open?token=abc").await.landing();
     assert_eq!(
-        (
-            page.as_str(),
-            query.len(),
-            fragment["error"].as_str(),
-            fragment["error_code"].as_str()
-        ),
-        (SITE, 0, "invalid_request", "validation_failed")
+        (page.as_str(), query.len(), fragment["error"].as_str()),
+        (SITE, 0, "link_invalid")
     );
-    let (_, query, fragment) = h.open("/verify?token=pkce_abc&type=magiclink").await.landing();
+    let (_, query, fragment) = h.open("/magic-link/open?token=pkce_abc").await.landing();
     assert_eq!(
-        (query["error_code"].as_str(), fragment["error"].as_str()),
-        ("otp_expired", "access_denied")
+        (query["error"].as_str(), fragment["error_description"].as_str()),
+        ("link_invalid", LINK_REFUSED)
     );
 
     // A link whose flow is gone lands refused, and is not used up by that.
-    let login = h.login(json!({})).await;
-    h.ask_link(&login.email, &pkce().1).await.ok();
+    let user = h.user(json!({})).await;
+    h.ask_link(&user.email, &pkce().1).await.ok();
     sqlx::query("DELETE FROM flow_state WHERE user_id = $1::uuid")
-        .bind(&login.id)
+        .bind(&user.id)
         .execute(&h.pool)
         .await
         .unwrap();
-    let (_, query, _) = h.open(&h.link_to(&login.email)).await.landing();
+    let (_, query, _) = h.open(&h.link_to(&user.email)).await.landing();
     assert_eq!(
-        (query["error"].as_str(), query["error_code"].as_str()),
-        ("invalid_request", "flow_state_not_found")
+        (query["error"].as_str(), query["error_description"].as_str()),
+        ("link_without_flow", "No sign-in is waiting for this link")
     );
     let tokens: i64 = sqlx::query_scalar("SELECT count(*) FROM one_time_tokens WHERE user_id = $1::uuid")
-        .bind(&login.id)
+        .bind(&user.id)
         .fetch_one(&h.pool)
         .await
         .unwrap();
@@ -731,10 +674,10 @@ async fn a_link_that_can_t_be_verified_is_refused_in_words() {
 #[tokio::test]
 async fn a_session_is_renewed_and_its_refresh_token_replaced() {
     let h = harness!();
-    let login = h.login(json!({})).await;
-    let session = h.sign_in(&login).await;
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
     let before = claims_of(session["access_token"].as_str().unwrap());
-    assert_eq!(before["amr"][0]["method"], "otp");
+    assert_eq!(before["amr"][0]["method"], "magic_link");
 
     h.advance(5);
     let renewed = h.refresh(&session["refresh_token"]).await.ok().clone();
@@ -743,14 +686,14 @@ async fn a_session_is_renewed_and_its_refresh_token_replaced() {
     assert_eq!(after["session_id"], before["session_id"]);
     assert_eq!(after["amr"], before["amr"]);
     assert_eq!(after["iat"].as_i64().unwrap(), before["iat"].as_i64().unwrap() + 5);
-    assert_eq!(renewed["user"]["id"], login.id.as_str());
+    assert_eq!(renewed["user"]["id"], user.id.as_str());
     h.refresh(&renewed["refresh_token"]).await.ok();
 
     // What was never a refresh token.
     let unknown = h.refresh(&json!("abcdefghijkl")).await;
     assert_eq!(
-        unknown.refused(400, "refresh_token_not_found"),
-        "Invalid Refresh Token: Refresh Token Not Found"
+        unknown.refused(401, "refresh_token_invalid"),
+        "The refresh token is unknown"
     );
     for malformed in [
         json!("never-given"),
@@ -760,20 +703,20 @@ async fn a_session_is_renewed_and_its_refresh_token_replaced() {
         Value::Null,
     ] {
         assert_eq!(
-            h.refresh(&malformed).await.refused(400, "validation_failed"),
-            "Refresh token is not valid"
+            h.refresh(&malformed).await.refused(400, "invalid_request"),
+            "The refresh token is not one"
         );
     }
-    h.send("POST", "/token?grant_type=refresh_token", &[], Some("{not json"))
+    h.send("POST", "/session/refresh", &[], Some("{not json"))
         .await
-        .refused(400, "bad_json");
+        .refused(400, "invalid_json");
 }
 
 #[tokio::test]
 async fn a_refresh_token_sent_again_renews_only_as_an_answer_lost() {
     let h = harness!();
-    let login = h.login(json!({})).await;
-    let session = h.sign_in(&login).await;
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
 
     // Twice within the interval: the same new refresh token, and a token each.
     let first = h.refresh(&session["refresh_token"]).await.ok().clone();
@@ -789,11 +732,11 @@ async fn a_refresh_token_sent_again_renews_only_as_an_answer_lost() {
     h.advance(11);
     let reused = h.refresh(&session["refresh_token"]).await;
     assert_eq!(
-        reused.refused(400, "refresh_token_already_used"),
-        "Invalid Refresh Token: Already Used"
+        reused.refused(401, "refresh_token_reused"),
+        "The refresh token was used already: the session's are revoked"
     );
     let live: i64 = sqlx::query_scalar("SELECT count(*) FROM refresh_tokens WHERE user_id = $1 AND NOT revoked")
-        .bind(&login.id)
+        .bind(&user.id)
         .fetch_one(&h.pool)
         .await
         .unwrap();
@@ -801,16 +744,16 @@ async fn a_refresh_token_sent_again_renews_only_as_an_answer_lost() {
     h.advance(11);
     h.refresh(&third["refresh_token"])
         .await
-        .refused(400, "refresh_token_already_used");
+        .refused(401, "refresh_token_reused");
     h.refresh(&first["refresh_token"])
         .await
-        .refused(400, "refresh_token_already_used");
+        .refused(401, "refresh_token_reused");
     // The access token already issued lasts its hour.
     h.as_user(
         third["access_token"].as_str().unwrap(),
-        "PUT",
-        "/user",
-        json!({"data": {}}),
+        "PATCH",
+        "/me",
+        json!({"user_metadata": {}}),
     )
     .await
     .ok();
@@ -819,8 +762,8 @@ async fn a_refresh_token_sent_again_renews_only_as_an_answer_lost() {
 #[tokio::test(flavor = "multi_thread")]
 async fn renewals_racing_get_the_same_refresh_token() {
     let h = harness!();
-    let login = h.login(json!({})).await;
-    let session = h.sign_in(&login).await;
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
     let token = &session["refresh_token"];
     let (a, b, c, d) = tokio::join!(h.refresh(token), h.refresh(token), h.refresh(token), h.refresh(token));
     let issued: Vec<Value> = [a, b, c, d]
@@ -829,7 +772,7 @@ async fn renewals_racing_get_the_same_refresh_token() {
         .collect();
     assert!(issued.iter().all(|token| token == &issued[0]), "{issued:?}");
     let live: i64 = sqlx::query_scalar("SELECT count(*) FROM refresh_tokens WHERE user_id = $1 AND NOT revoked")
-        .bind(&login.id)
+        .bind(&user.id)
         .fetch_one(&h.pool)
         .await
         .unwrap();
@@ -839,18 +782,18 @@ async fn renewals_racing_get_the_same_refresh_token() {
 // --- who may not sign in -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_banned_login_keeps_no_session_and_gets_no_new_one() {
+async fn a_banned_user_keeps_no_session_and_gets_no_new_one() {
     let h = harness!();
-    let login = h.login(json!({})).await;
-    let session = h.sign_in(&login).await;
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
     let token = session["access_token"].as_str().unwrap();
     h.advance(61);
-    let (code, verifier) = h.opened_link(&login).await;
+    let (code, verifier) = h.opened_link(&user).await;
 
     let banned = h
         .admin(
-            "PUT",
-            &format!("/admin/users/{}", login.id),
+            "PATCH",
+            &format!("/admin/users/{}", user.id),
             json!({"ban_duration": "1h"}),
         )
         .await
@@ -859,57 +802,43 @@ async fn a_banned_login_keeps_no_session_and_gets_no_new_one() {
     assert!(banned["banned_until"].is_string());
 
     assert_eq!(
-        h.refresh(&session["refresh_token"]).await.refused(400, "user_banned"),
-        "Invalid Refresh Token: User Banned"
+        h.refresh(&session["refresh_token"]).await.refused(403, "user_banned"),
+        "The refresh token's user is banned"
     );
     assert_eq!(
-        h.as_user(token, "PUT", "/user", json!({"data": {}}))
+        h.as_user(token, "PATCH", "/me", json!({"user_metadata": {}}))
             .await
             .refused(403, "user_banned"),
-        "User is banned"
+        "The user is banned"
     );
-    h.as_user(token, "POST", "/logout?scope=local", Value::Null)
+    h.as_user(token, "DELETE", "/session?scope=this", Value::Null)
         .await
         .refused(403, "user_banned");
     // The code of a link opened before the ban.
     h.exchange(&code, &verifier).await.refused(403, "user_banned");
     // A link, even an admin's: refused when verified, and when opened.
-    let link = h
-        .admin(
-            "POST",
-            "/admin/generate_link",
-            json!({"type": "magiclink", "email": login.email}),
-        )
-        .await
-        .ok()
-        .clone();
-    h.call(
-        "POST",
-        "/verify",
-        json!({"type": "magiclink", "token_hash": link["hashed_token"]}),
-    )
-    .await
-    .refused(403, "user_banned");
+    let link = h.generate(&user).await;
+    h.verify_link(&link["token"]).await.refused(403, "user_banned");
     let (page, query, fragment) = h
-        .open(link["action_link"].as_str().unwrap().strip_prefix(ISSUER).unwrap())
+        .open(link["link"].as_str().unwrap().strip_prefix(ISSUER).unwrap())
         .await
         .landing();
     assert_eq!(
         (
             page.as_str(),
             query.len(),
-            fragment["error_code"].as_str(),
+            fragment["error"].as_str(),
             fragment["error_description"].as_str()
         ),
-        (SITE, 0, "user_banned", "User is banned")
+        (SITE, 0, "user_banned", "The user is banned")
     );
     // It is still e-mailed a link, which lands refused: asking tells nobody of the ban.
     h.advance(61);
-    h.ask_link(&login.email, &pkce().1).await.ok();
-    let (_, query, _) = h.open(&h.link_to(&login.email)).await.landing();
-    assert_eq!(query["error_code"], "user_banned");
+    h.ask_link(&user.email, &pkce().1).await.ok();
+    let (_, query, _) = h.open(&h.link_to(&user.email)).await.landing();
+    assert_eq!(query["error"], "user_banned");
     let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1::uuid")
-        .bind(&login.id)
+        .bind(&user.id)
         .fetch_one(&h.pool)
         .await
         .unwrap();
@@ -917,122 +846,80 @@ async fn a_banned_login_keeps_no_session_and_gets_no_new_one() {
 
     // The ban over, or lifted, it signs in again.
     h.admin(
-        "PUT",
-        &format!("/admin/users/{}", login.id),
+        "PATCH",
+        &format!("/admin/users/{}", user.id),
         json!({"ban_duration": "none"}),
     )
     .await
     .ok();
     h.refresh(&session["refresh_token"]).await.ok();
     h.admin(
-        "PUT",
-        &format!("/admin/users/{}", login.id),
+        "PATCH",
+        &format!("/admin/users/{}", user.id),
         json!({"ban_duration": "1h"}),
     )
     .await
     .ok();
     h.advance(3601);
-    h.sign_in(&login).await;
+    h.sign_in(&user).await;
 }
 
+/// No user has a password: one given to the admin API is not kept, and there is no route to try one.
 #[tokio::test]
-async fn a_password_gets_no_token() {
+async fn a_password_is_never_kept_nor_tried() {
     let h = harness!();
-    // A password given when the login is made is thrown away.
-    let login = h.login(json!({"password": "a-password-nobody-keeps"})).await;
+    let user = h.user(json!({"password": "a-password-nobody-keeps"})).await;
     let stored: Option<String> = sqlx::query_scalar("SELECT encrypted_password FROM users WHERE id = $1::uuid")
-        .bind(&login.id)
+        .bind(&user.id)
         .fetch_one(&h.pool)
         .await
         .unwrap();
     assert_eq!(stored.as_deref(), Some(""));
-
-    // One refusal, to the byte, for a login and for an address nobody has: the hook, which would
-    // refuse a login's password in words of its own, is not asked.
-    let answered = h
-        .call(
-            "POST",
-            "/token?grant_type=password",
-            json!({"email": login.email, "password": "a-password-nobody-keeps"}),
-        )
-        .await;
-    assert_eq!(
-        answered.refused(400, "invalid_credentials"),
-        "Invalid login credentials"
-    );
-    let nobody = h
-        .call(
-            "POST",
-            "/token?grant_type=password",
-            json!({"email": "nobody@example.test", "password": "x"}),
-        )
-        .await;
-    assert_eq!(
-        (nobody.status, &nobody.headers, &nobody.text),
-        (answered.status, &answered.headers, &answered.text)
-    );
-    h.call("POST", "/token?grant_type=password", json!({"password": "x"}))
-        .await
-        .refused(400, "validation_failed");
-    h.call(
-        "POST",
-        "/token?grant_type=password",
-        json!({"email": "a@b.c", "phone": "+30", "password": "x"}),
-    )
-    .await
-    .refused(400, "validation_failed");
-    assert_eq!(
-        h.call("POST", "/token?grant_type=id_token", json!({}))
-            .await
-            .refused(400, "invalid_credentials"),
-        "unsupported_grant_type"
-    );
-    h.call("POST", "/token", json!({}))
-        .await
-        .refused(400, "invalid_credentials");
-    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1::uuid")
-        .bind(&login.id)
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    assert_eq!(sessions, 0);
+    for path in ["/token?grant_type=password", "/token", "/session"] {
+        let tried = h
+            .call(
+                "POST",
+                path,
+                json!({"email": user.email, "password": "a-password-nobody-keeps"}),
+            )
+            .await;
+        assert!(matches!(tried.status.as_u16(), 404 | 405), "{path}");
+        assert_eq!(tried.text, "", "{path}");
+    }
 }
 
-// --- a login's own calls -----------------------------------------------------------------------------
+// --- a user's own calls -----------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_token_nobody_signed_is_nobody_s() {
     let h = harness!();
-    let login = h.login(json!({})).await;
-    let session = h.sign_in(&login).await;
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
     let token = session["access_token"].as_str().unwrap();
     let claims = claims_of(token);
     let parts: Vec<&str> = token.split('.').collect();
     let h = &h;
     let put = |bearer: String| async move {
-        h.as_user(&bearer, "PUT", "/user", json!({"data": {"hacked": true}}))
+        h.as_user(&bearer, "PATCH", "/me", json!({"user_metadata": {"hacked": true}}))
             .await
     };
     let encoded = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
 
-    let none = h.send("PUT", "/user", &[], Some("{}")).await;
-    assert_eq!(
-        none.refused(401, "no_authorization"),
-        "This endpoint requires a valid Bearer token"
-    );
-    h.send("PUT", "/user", &[("authorization", token)], Some("{}"))
+    let none = h.send("PATCH", "/me", &[], Some("{}")).await;
+    assert_eq!(none.refused(401, "token_missing"), "A bearer token is required");
+    h.send("PATCH", "/me", &[("authorization", token)], Some("{}"))
         .await
-        .refused(401, "no_authorization");
-    h.send("POST", "/logout", &[("authorization", "Basic abc")], None)
+        .refused(401, "token_missing");
+    h.send("DELETE", "/session", &[("authorization", "Basic abc")], None)
         .await
-        .refused(401, "no_authorization");
+        .refused(401, "token_missing");
 
     let garbage = put("no-token".to_owned()).await;
     assert_eq!(
-        garbage.refused(403, "bad_jwt"),
-        "invalid JWT: unable to parse or verify signature, token is malformed: token contains an invalid number of segments"
+        garbage.refused(401, "token_invalid"),
+        "The bearer token is invalid: token is malformed: token contains an invalid number of segments"
     );
-    // The login's own claims: signed with the shared secret, with the published key as a secret, unsigned,
+    // The user's own claims: signed with the shared secret, with the published key as a secret, unsigned,
     // signed by another key under ours' name, or changed after signing.
     let published = h.keys.jwks()["keys"][0].to_string();
     let stranger = JwkKeys::from_json(&Secret::new(STRANGER_JWKS.to_owned()), None).unwrap();
@@ -1060,15 +947,15 @@ async fn a_token_nobody_signed_is_nobody_s() {
         let refused = put(forged.clone()).await;
         assert!(
             refused
-                .refused(403, "bad_jwt")
-                .starts_with("invalid JWT: unable to parse or verify signature"),
+                .refused(401, "token_invalid")
+                .starts_with("The bearer token is invalid: "),
             "{forged}"
         );
     }
-    // The admin key is no login's token either.
-    put(h.admin_key()).await.refused(403, "bad_jwt");
+    // The admin key is no user's token either.
+    put(h.admin_key()).await.refused(401, "token_invalid");
     let unhacked = h
-        .admin("GET", &format!("/admin/users/{}", login.id), Value::Null)
+        .admin("GET", &format!("/admin/users/{}", user.id), Value::Null)
         .await
         .ok()
         .clone();
@@ -1080,38 +967,39 @@ async fn a_token_nobody_signed_is_nobody_s() {
     h.advance(2);
     let expired = put(token.to_owned()).await;
     assert_eq!(
-        expired.refused(403, "bad_jwt"),
-        "invalid JWT: unable to parse or verify signature, token has invalid claims: token is expired"
+        expired.refused(401, "token_invalid"),
+        "The bearer token is invalid: token has invalid claims: token is expired"
     );
     let renewed = h.refresh(&session["refresh_token"]).await.ok().clone();
 
-    // A token of ours for a login that is gone.
-    h.admin("DELETE", &format!("/admin/users/{}", login.id), Value::Null)
-        .await
-        .ok();
+    // A token of ours for a user that is gone.
+    let deleted = h
+        .admin("DELETE", &format!("/admin/users/{}", user.id), Value::Null)
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
     let gone = put(renewed["access_token"].as_str().unwrap().to_owned()).await;
-    assert_eq!(
-        gone.refused(403, "user_not_found"),
-        "User from sub claim in JWT does not exist"
-    );
+    assert_eq!(gone.refused(401, "user_not_found"), "The token's user no longer exists");
 }
 
 #[tokio::test]
 async fn metadata_is_saved_over_the_keys_held_and_nothing_else_is_the_client_s() {
     let h = harness!();
-    let login = h
-        .login(json!({"user_metadata": {"first_name": "Maria", "last_name": "Pappa"}}))
+    let user = h
+        .user(json!({"user_metadata": {"first_name": "Maria", "last_name": "Pappa"}}))
         .await;
-    let session = h.sign_in(&login).await;
+    let session = h.sign_in(&user).await;
     let token = session["access_token"].as_str().unwrap();
-    let put = |body: Value| h.as_user(token, "PUT", "/user", body);
+    let put = |body: Value| h.as_user(token, "PATCH", "/me", body);
 
-    let chosen = put(json!({"data": {"account_role": "student"}})).await.ok().clone();
+    let chosen = put(json!({"user_metadata": {"account_role": "student"}}))
+        .await
+        .ok()
+        .clone();
     assert_eq!(
         chosen["user_metadata"],
         json!({"account_role": "student", "email_verified": true, "first_name": "Maria", "last_name": "Pappa"})
     );
-    let renamed = put(json!({"data": {"first_name": "Eleni", "last_name": null}}))
+    let renamed = put(json!({"user_metadata": {"first_name": "Eleni", "last_name": null}}))
         .await
         .ok()
         .clone();
@@ -1120,48 +1008,47 @@ async fn metadata_is_saved_over_the_keys_held_and_nothing_else_is_the_client_s()
         json!({"account_role": "student", "email_verified": true, "first_name": "Eleni"})
     );
     assert_eq!(put(json!({})).await.ok()["user_metadata"], renamed["user_metadata"]);
-    assert_eq!(put(json!({"data": {}})).await.ok()["id"], login.id.as_str());
+    assert_eq!(put(json!({"user_metadata": {}})).await.ok()["id"], user.id.as_str());
 
-    // The host application's trigger refuses: PostgreSQL's error, in a shape of its own.
-    let long = put(json!({"data": {"first_name": "x".repeat(201)}})).await;
-    assert_eq!(long.status.as_u16(), 500);
+    // The host application's trigger refuses: PostgreSQL's error, told as the problem's `database`.
+    let long = put(json!({"user_metadata": {"first_name": "x".repeat(201)}})).await;
+    assert_eq!(long.refused(500, "server_error"), "Error updating user");
     assert_eq!(
-        long.body,
+        long.body["database"],
         json!({"code": "23514", "message": "a name is 200 characters at most"})
     );
-    assert_eq!(long.headers["x-auth-error-code"], "unexpected_failure");
     assert_eq!(put(json!({})).await.ok()["user_metadata"]["first_name"], "Eleni");
 
-    // Its address, a password, another login's rows: not the client's to write.
+    // Its address, a password, another user's rows: not the client's to write.
     for body in [
         json!({"email": "other@example.test"}),
         json!({"password": "a-new-password"}),
         json!({"phone": "+30690"}),
     ] {
-        put(body).await.refused(400, "validation_failed");
+        put(body).await.refused(400, "invalid_request");
     }
     h.send(
-        "PUT",
-        "/user",
+        "PATCH",
+        "/me",
         &[("authorization", &format!("Bearer {token}"))],
         Some("{not json"),
     )
     .await
-    .refused(400, "bad_json");
+    .refused(400, "invalid_json");
     let row: (String, Option<String>) =
         sqlx::query_as("SELECT email, encrypted_password FROM users WHERE id = $1::uuid")
-            .bind(&login.id)
+            .bind(&user.id)
             .fetch_one(&h.pool)
             .await
             .unwrap();
-    assert_eq!(row, (login.email.clone(), Some(String::new())));
+    assert_eq!(row, (user.email.clone(), Some(String::new())));
 }
 
 #[tokio::test]
 async fn a_session_is_for_the_role_its_client_named_and_the_hook_accepted() {
     let h = harness!();
-    let login = h.login(json!({"user_metadata": {"first_name": "Maria"}})).await;
-    let student = h.add_account(&login, "student").await;
+    let user = h.user(json!({"user_metadata": {"first_name": "Maria"}})).await;
+    let student = h.add_account(&user, "student").await;
     let claims = |session: &Value| claims_of(session["access_token"].as_str().unwrap());
     let account = |claims: &Value| {
         let named = |name: &str| claims[name].as_str().map(str::to_owned);
@@ -1169,10 +1056,10 @@ async fn a_session_is_for_the_role_its_client_named_and_the_hook_accepted() {
     };
 
     // No role named: a session for no account, whatever the client wrote into its metadata.
-    let unnamed = h.sign_in(&login).await;
+    let unnamed = h.sign_in(&user).await;
     let forged = "00000000-0000-4000-8000-000000000001";
-    let data = json!({"data": {"account_id": forged, "account_role": "student"}});
-    h.as_user(unnamed["access_token"].as_str().unwrap(), "PUT", "/user", data)
+    let data = json!({"user_metadata": {"account_id": forged, "account_role": "student"}});
+    h.as_user(unnamed["access_token"].as_str().unwrap(), "PATCH", "/me", data)
         .await
         .ok();
     let unnamed = h.refresh(&unnamed["refresh_token"]).await.ok().clone();
@@ -1180,16 +1067,16 @@ async fn a_session_is_for_the_role_its_client_named_and_the_hook_accepted() {
     assert_eq!(claims(&unnamed)["user_metadata"]["account_id"], forged);
 
     // Named as the session is made: the hook's account of it, at every renewal too.
-    let as_student = h.sign_in_as(&login, "student").await.ok().clone();
+    let as_student = h.sign_in_as(&user, "student").await.ok().clone();
     let held = (Some(student.clone()), Some("student".to_owned()));
     assert_eq!(account(&claims(&as_student)), held);
     let as_student = h.refresh(&as_student["refresh_token"]).await.ok().clone();
     assert_eq!(account(&claims(&as_student)), held);
 
-    // A role the login has no account of: the hook's refusal, and no session. Not a role's name: ours.
-    let refused = h.sign_in_as(&login, "teacher").await;
+    // A role the user has no account of: the hook's refusal, and no session. Not a role's name: ours.
+    let refused = h.sign_in_as(&user, "teacher").await;
     assert_eq!(refused.refused(403, "hook_refused"), "No account of this role");
-    h.sign_in_as(&login, "Teacher!").await.refused(400, "validation_failed");
+    h.sign_in_as(&user, "Teacher!").await.refused(400, "invalid_request");
 
     // Refused at a renewal, the session keeps its refresh token and its role.
     h.refresh_as(&as_student["refresh_token"], "teacher")
@@ -1198,9 +1085,9 @@ async fn a_session_is_for_the_role_its_client_named_and_the_hook_accepted() {
     let as_student = h.refresh(&as_student["refresh_token"]).await.ok().clone();
     assert_eq!(account(&claims(&as_student)), held);
 
-    // Named at a renewal, once the login has the account: this session's from then on, and no other's.
-    let teacher = h.add_account(&login, "teacher").await;
-    let other = h.sign_in_as(&login, "student").await.ok().clone();
+    // Named at a renewal, once the user has the account: this session's from then on, and no other's.
+    let teacher = h.add_account(&user, "teacher").await;
+    let other = h.sign_in_as(&user, "student").await.ok().clone();
     let as_teacher = h.refresh_as(&as_student["refresh_token"], "teacher").await.ok().clone();
     let taught = (Some(teacher), Some("teacher".to_owned()));
     assert_eq!(account(&claims(&as_teacher)), taught);
@@ -1217,7 +1104,7 @@ async fn a_session_is_for_the_role_its_client_named_and_the_hook_accepted() {
         assert!(!claims.contains("Maria") && !claims.contains("first_name"));
     }
     // What was named is in the audit log.
-    let audit = h.audit(&login.id).await;
+    let audit = h.audit(&user.id).await;
     let named = |action: &str| {
         let roles = audit.iter().filter(|entry| entry["action"] == action);
         roles
@@ -1231,11 +1118,11 @@ async fn a_session_is_for_the_role_its_client_named_and_the_hook_accepted() {
 #[tokio::test]
 async fn a_link_s_code_is_traded_for_a_session_of_the_role_named() {
     let h = harness!();
-    let login = h.login(json!({})).await;
-    let account = h.add_account(&login, "student").await;
-    let (code, verifier) = h.opened_link(&login).await;
-    let body = json!({"auth_code": code, "code_verifier": verifier, "account_role": "student"});
-    let session = h.call("POST", "/token?grant_type=pkce", body).await.ok().clone();
+    let user = h.user(json!({})).await;
+    let account = h.add_account(&user, "student").await;
+    let (code, verifier) = h.opened_link(&user).await;
+    let body = json!({"code": code, "code_verifier": verifier, "account_role": "student"});
+    let session = h.call("POST", "/magic-link/session", body).await.ok().clone();
     let claims = claims_of(session["access_token"].as_str().unwrap());
     assert_eq!(
         (&claims["account_id"], &claims["account_role"]),
@@ -1251,30 +1138,16 @@ async fn a_hook_cannot_take_a_token_over_or_leave_it_empty() {
         "public.hook_breaks",
     ] {
         let h = harness!(|_| {}, Some(function));
-        let login = h.login(json!({})).await;
-        let link = h
-            .admin(
-                "POST",
-                "/admin/generate_link",
-                json!({"type": "magiclink", "email": login.email}),
-            )
-            .await
-            .ok()
-            .clone();
-        let verify = h
-            .call(
-                "POST",
-                "/verify",
-                json!({"type": "magiclink", "token_hash": link["hashed_token"]}),
-            )
-            .await;
+        let user = h.user(json!({})).await;
+        let link = h.generate(&user).await;
+        let verify = h.verify_link(&link["token"]).await;
         assert_eq!(verify.status.as_u16(), 500, "{function}: {}", verify.text);
         assert!(!verify.text.contains("access_token"));
         // Nothing was used up or made by the attempt.
         let left: (i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM sessions WHERE user_id = $1::uuid), (SELECT count(*) FROM one_time_tokens WHERE user_id = $1::uuid)",
         )
-        .bind(&login.id)
+        .bind(&user.id)
         .fetch_one(&h.pool)
         .await
         .unwrap();
@@ -1289,17 +1162,13 @@ async fn a_hook_cannot_take_a_token_over_or_leave_it_empty() {
 #[tokio::test]
 async fn signing_out_ends_this_session_the_others_or_all() {
     let h = harness!();
-    let login = h.login(json!({})).await;
-    let (here, elsewhere, third) = (
-        h.sign_in(&login).await,
-        h.sign_in(&login).await,
-        h.sign_in(&login).await,
-    );
+    let user = h.user(json!({})).await;
+    let (here, elsewhere, third) = (h.sign_in(&user).await, h.sign_in(&user).await, h.sign_in(&user).await);
     let token = |session: &Value| session["access_token"].as_str().unwrap().to_owned();
-    let gone = "Session from session_id claim in JWT does not exist";
+    let gone = "The token's session has ended";
 
     let signed_out = h
-        .as_user(&token(&here), "POST", "/logout?scope=local", Value::Null)
+        .as_user(&token(&here), "DELETE", "/session?scope=this", Value::Null)
         .await;
     assert_eq!(
         (signed_out.status, signed_out.text.as_str()),
@@ -1308,43 +1177,45 @@ async fn signing_out_ends_this_session_the_others_or_all() {
     assert_eq!(
         h.refresh(&here["refresh_token"])
             .await
-            .refused(400, "refresh_token_not_found"),
-        "Invalid Refresh Token: Refresh Token Not Found"
+            .refused(401, "refresh_token_invalid"),
+        "The refresh token is unknown"
     );
     assert_eq!(
-        h.as_user(&token(&here), "PUT", "/user", json!({}))
+        h.as_user(&token(&here), "PATCH", "/me", json!({}))
             .await
-            .refused(403, "session_not_found"),
+            .refused(401, "session_ended"),
         gone
     );
-    h.as_user(&token(&here), "POST", "/logout?scope=local", Value::Null)
+    h.as_user(&token(&here), "DELETE", "/session?scope=this", Value::Null)
         .await
-        .refused(403, "session_not_found");
+        .refused(401, "session_ended");
     h.refresh(&elsewhere["refresh_token"]).await.ok();
 
-    h.as_user(&token(&elsewhere), "POST", "/logout?scope=nowhere", Value::Null)
+    h.as_user(&token(&elsewhere), "DELETE", "/session?scope=nowhere", Value::Null)
         .await
-        .refused(400, "validation_failed");
+        .refused(400, "invalid_request");
     assert_eq!(
-        h.as_user(&token(&elsewhere), "POST", "/logout?scope=others", Value::Null)
+        h.as_user(&token(&elsewhere), "DELETE", "/session?scope=others", Value::Null)
             .await
             .status,
         StatusCode::NO_CONTENT
     );
-    h.as_user(&token(&third), "PUT", "/user", json!({}))
+    h.as_user(&token(&third), "PATCH", "/me", json!({}))
         .await
-        .refused(403, "session_not_found");
-    h.as_user(&token(&elsewhere), "PUT", "/user", json!({})).await.ok();
-    let fourth = h.sign_in(&login).await;
+        .refused(401, "session_ended");
+    h.as_user(&token(&elsewhere), "PATCH", "/me", json!({})).await.ok();
+    let fourth = h.sign_in(&user).await;
     assert_eq!(
-        h.as_user(&token(&fourth), "POST", "/logout", Value::Null).await.status,
+        h.as_user(&token(&fourth), "DELETE", "/session", Value::Null)
+            .await
+            .status,
         StatusCode::NO_CONTENT
     );
-    h.as_user(&token(&elsewhere), "PUT", "/user", json!({}))
+    h.as_user(&token(&elsewhere), "PATCH", "/me", json!({}))
         .await
-        .refused(403, "session_not_found");
+        .refused(401, "session_ended");
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM refresh_tokens WHERE user_id = $1")
-        .bind(&login.id)
+        .bind(&user.id)
         .fetch_one(&h.pool)
         .await
         .unwrap();
@@ -1356,8 +1227,8 @@ async fn signing_out_ends_this_session_the_others_or_all() {
 #[tokio::test]
 async fn only_an_admin_key_is_an_admin() {
     let h = harness!();
-    let login = h.login(json!({})).await;
-    let session = h.sign_in(&login).await;
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
     let h = &h;
     let list = |bearer: String| async move { h.as_user(&bearer, "GET", "/admin/users?per_page=1", Value::Null).await };
     let far = h.clock.now().timestamp() + 3600;
@@ -1365,21 +1236,23 @@ async fn only_an_admin_key_is_an_admin() {
     let none = h
         .send("GET", "/admin/users?per_page=1", &[("apikey", &h.admin_key())], None)
         .await;
-    assert_eq!(
-        none.refused(401, "no_authorization"),
-        "This endpoint requires a valid Bearer token"
-    );
-    // A login's token, whatever its metadata says.
+    assert_eq!(none.refused(401, "token_missing"), "A bearer token is required");
+    // A user's token, whatever its metadata says.
     let token = session["access_token"].as_str().unwrap();
-    h.as_user(token, "PUT", "/user", json!({"data": {"role": "service_role"}}))
-        .await
-        .ok();
+    h.as_user(
+        token,
+        "PATCH",
+        "/me",
+        json!({"user_metadata": {"role": "service_role"}}),
+    )
+    .await
+    .ok();
     let renewed = h.refresh(&session["refresh_token"]).await.ok().clone();
     assert_eq!(
         list(renewed["access_token"].as_str().unwrap().to_owned())
             .await
             .refused(403, "not_admin"),
-        "User not allowed"
+        "Only an admin may do this"
     );
     // The role without the secret, the secret without the role, a key past its time.
     list(hs256(
@@ -1387,7 +1260,7 @@ async fn only_an_admin_key_is_an_admin() {
         &json!({"role": "service_role", "exp": far}),
     ))
     .await
-    .refused(403, "bad_jwt");
+    .refused(401, "token_invalid");
     list(hs256(ADMIN_SECRET, &json!({"role": "authenticated", "exp": far})))
         .await
         .refused(403, "not_admin");
@@ -1396,12 +1269,12 @@ async fn only_an_admin_key_is_an_admin() {
         .refused(403, "not_admin");
     list(hs256(ADMIN_SECRET, &json!({"role": "service_role", "exp": far - 7200})))
         .await
-        .refused(403, "bad_jwt");
+        .refused(401, "token_invalid");
     for (method, path) in [
         ("POST", "/admin/users"),
-        ("POST", "/admin/generate_link"),
+        ("POST", "/admin/magic-links"),
         ("GET", "/admin/users/x"),
-        ("PUT", "/admin/users/x"),
+        ("PATCH", "/admin/users/x"),
         ("DELETE", "/admin/users/x"),
     ] {
         h.as_user(token, method, path, json!({}))
@@ -1410,39 +1283,35 @@ async fn only_an_admin_key_is_an_admin() {
     }
 
     let listed = list(h.admin_key()).await.ok().clone();
-    assert_eq!(
-        (listed["aud"].as_str(), listed["users"].as_array().unwrap().len()),
-        (Some("authenticated"), 1)
-    );
-    assert!(listed["users"][0]["identities"].is_null());
+    let fields: Vec<&str> = listed.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!((fields, listed["users"].as_array().unwrap().len()), (vec!["users"], 1));
+    assert_eq!(listed["users"][0].as_object().unwrap().len(), USER_FIELDS.len());
     // A key with no `exp` at all, as some are made.
     list(hs256(ADMIN_SECRET, &json!({"role": "service_role"}))).await.ok();
     h.admin("GET", "/admin/users?per_page=many", Value::Null)
         .await
-        .refused(400, "validation_failed");
+        .refused(400, "invalid_request");
     h.admin("GET", "/admin/users?page=2&per_page=100000", Value::Null)
         .await
         .ok();
 }
 
 #[tokio::test]
-async fn an_admin_makes_changes_and_deletes_logins() {
+async fn an_admin_makes_changes_and_deletes_users() {
     let h = harness!();
     let email = format!("Admin-Made-{}@Example.Test", Uuid::new_v4().simple());
-    let body = json!({"email": email, "email_confirm": true, "user_metadata": {"first_name": "Maria"}});
+    let body = json!({"email": email, "confirmed": true, "user_metadata": {"first_name": "Maria"}});
 
     let created = h.admin("POST", "/admin/users", body.clone()).await.ok().clone();
     let id = created["id"].as_str().unwrap().to_owned();
     assert_eq!(created["email"], email.to_lowercase());
-    assert_eq!(
-        (
-            created["aud"].as_str(),
-            created["role"].as_str(),
-            created["phone"].as_str()
-        ),
-        (Some("authenticated"), Some("authenticated"), Some(""))
-    );
-    assert!(created["email_confirmed_at"].is_string() && created.get("confirmed_at").is_none());
+    // A user is shown by these alone.
+    let mut fields: Vec<&str> = created.as_object().unwrap().keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, USER_FIELDS);
+    assert_eq!(created["role"], "authenticated");
+    assert!(created["confirmed_at"].is_string());
+    assert!(created["banned_until"].is_null() && created["last_sign_in_at"].is_null());
     assert_eq!(
         created["user_metadata"],
         json!({"email_verified": true, "first_name": "Maria"})
@@ -1451,18 +1320,21 @@ async fn an_admin_makes_changes_and_deletes_logins() {
         created["app_metadata"],
         json!({"provider": "email", "providers": ["email"]})
     );
-    let identity = &created["identities"][0];
+    // Its e-mail identity, as the store keeps it.
+    let identity: (String, String, String, Value) =
+        sqlx::query_as("SELECT provider_id, provider, email, identity_data FROM identities WHERE user_id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
     assert_eq!(
+        identity,
         (
-            identity["id"].as_str(),
-            identity["provider"].as_str(),
-            identity["email"].as_str()
-        ),
-        (Some(id.as_str()), Some("email"), Some(email.to_lowercase().as_str()))
-    );
-    assert_eq!(
-        identity["identity_data"],
-        json!({"email": email.to_lowercase(), "email_verified": false, "phone_verified": false, "sub": id})
+            id.clone(),
+            "email".to_owned(),
+            email.to_lowercase(),
+            json!({"email": email.to_lowercase(), "email_verified": false, "phone_verified": false, "sub": id})
+        )
     );
     // The row's token columns are empty, not NULL.
     let row: (String, String, String, String, Uuid) = sqlx::query_as(
@@ -1479,71 +1351,73 @@ async fn an_admin_makes_changes_and_deletes_logins() {
 
     // The address is taken, in any case.
     let taken = h.admin("POST", "/admin/users", body.clone()).await;
-    assert_eq!(
-        taken.refused(422, "email_exists"),
-        "A user with this email address has already been registered"
-    );
+    assert_eq!(taken.refused(409, "email_taken"), "A user has this address already");
     let shouted = json!({"email": email.to_uppercase()});
     h.admin("POST", "/admin/users", shouted)
         .await
-        .refused(422, "email_exists");
+        .refused(409, "email_taken");
     h.admin("POST", "/admin/users", json!({}))
         .await
-        .refused(400, "validation_failed");
+        .refused(400, "invalid_request");
     h.admin("POST", "/admin/users", json!({"phone": "+30690"}))
         .await
-        .refused(400, "phone_provider_disabled");
+        .refused(400, "invalid_request");
     h.admin(
         "POST",
         "/admin/users",
         json!({"email": "x@example.test", "ban_duration": "a while"}),
     )
     .await
-    .refused(400, "validation_failed");
+    .refused(400, "invalid_request");
     let key = format!("Bearer {}", h.admin_key());
     let as_admin = [("authorization", key.as_str())];
     h.send("POST", "/admin/users", &as_admin, Some("{not json"))
         .await
-        .refused(400, "bad_json");
+        .refused(400, "invalid_json");
 
     // Found, changed.
     let path = format!("/admin/users/{id}");
     assert_eq!(
         h.admin("GET", &path, Value::Null).await.ok()["confirmed_at"],
-        created["email_confirmed_at"]
+        created["confirmed_at"]
     );
-    let changed = h.admin("PUT", &path, json!({"user_metadata": {"first_name": "Eleni", "last_name": "Pappa"}, "app_metadata": {"plan": "free"}, "role": "authenticated"})).await.ok().clone();
+    let changed = h.admin("PATCH", &path, json!({"user_metadata": {"first_name": "Eleni", "last_name": "Pappa"}, "app_metadata": {"plan": "free"}, "role": "authenticated"})).await.ok().clone();
     assert_eq!(
         changed["user_metadata"],
         json!({"email_verified": true, "first_name": "Eleni", "last_name": "Pappa"})
     );
     assert_eq!(changed["app_metadata"]["plan"], "free");
-    h.admin("PUT", &path, json!({"email": "other@example.test"}))
+    h.admin("PATCH", &path, json!({"email": "other@example.test"}))
         .await
-        .refused(400, "validation_failed");
-    h.admin("PUT", &path, json!({"ban_duration": "soon"}))
+        .refused(400, "invalid_request");
+    h.admin("PATCH", &path, json!({"ban_duration": "soon"}))
         .await
-        .refused(400, "validation_failed");
+        .refused(400, "invalid_request");
     let long = h
-        .admin("PUT", &path, json!({"user_metadata": {"first_name": "x".repeat(201)}}))
+        .admin(
+            "PATCH",
+            &path,
+            json!({"user_metadata": {"first_name": "x".repeat(201)}}),
+        )
         .await;
-    assert_eq!((long.status.as_u16(), long.body["code"].as_str()), (500, Some("23514")));
-    let unconfirmed = h.login(json!({"email_confirm": false})).await;
+    long.refused(500, "server_error");
+    assert_eq!(long.body["database"]["code"], "23514");
+    let unconfirmed = h.user(json!({"confirmed": false})).await;
     let confirmed = h
         .admin(
-            "PUT",
+            "PATCH",
             &format!("/admin/users/{}", unconfirmed.id),
-            json!({"email_confirm": true}),
+            json!({"confirmed": true}),
         )
         .await
         .ok()
         .clone();
-    assert!(confirmed["email_confirmed_at"].is_string());
+    assert!(confirmed["confirmed_at"].is_string());
     for missing in [
         "/admin/users/not-a-uuid",
         "/admin/users/00000000-0000-4000-8000-00000000dead",
     ] {
-        for method in ["GET", "PUT", "DELETE"] {
+        for method in ["GET", "PATCH", "DELETE"] {
             assert_eq!(
                 h.admin(method, missing, json!({})).await.status.as_u16(),
                 404,
@@ -1552,62 +1426,45 @@ async fn an_admin_makes_changes_and_deletes_logins() {
         }
     }
 
-    // A link for a login only, of the one kind.
-    h.admin(
-        "POST",
-        "/admin/generate_link",
-        json!({"type": "magiclink", "email": "nobody@example.test"}),
-    )
-    .await
-    .refused(404, "user_not_found");
-    h.admin(
-        "POST",
-        "/admin/generate_link",
-        json!({"type": "signup", "email": email}),
-    )
-    .await
-    .refused(400, "validation_failed");
-    h.admin("POST", "/admin/generate_link", json!({"type": "magiclink"}))
+    // A link for a user only.
+    let nobody = h
+        .admin("POST", "/admin/magic-links", json!({"email": "nobody@example.test"}))
+        .await;
+    assert_eq!(nobody.refused(404, "user_not_found"), "No user has this address");
+    h.admin("POST", "/admin/magic-links", json!({}))
         .await
-        .refused(400, "validation_failed");
+        .refused(400, "invalid_request");
 
     // Deleted with everything of it, unless the host application holds on to it.
-    let login = Login {
+    let user = User {
         id: id.clone(),
         email: email.to_lowercase(),
     };
-    h.sign_in(&login).await;
-    h.add_account(&login, "student").await;
+    h.sign_in(&user).await;
+    h.add_account(&user, "student").await;
     sqlx::query("INSERT INTO public.keepers (auth_user_id) VALUES ($1::uuid)")
         .bind(&id)
         .execute(&h.pool)
         .await
         .unwrap();
     let held = h.admin("DELETE", &path, Value::Null).await;
-    assert_eq!(held.status.as_u16(), 500);
+    assert_eq!(held.refused(500, "server_error"), "Database error deleting user");
+    let database = &held.body["database"];
     // foreign_key_violation, or since PostgreSQL 18 restrict_violation.
-    assert!(["23503", "23001"].contains(&held.body["code"].as_str().unwrap()));
+    assert!(["23503", "23001"].contains(&database["code"].as_str().unwrap()));
     assert!(
-        held.body["message"]
+        database["message"]
             .as_str()
             .unwrap()
             .contains("keepers_auth_user_id_fkey")
     );
-    assert!(held.body["detail"].as_str().unwrap().contains(&id));
-    h.send("DELETE", &path, &as_admin, None).await;
+    assert!(database["detail"].as_str().unwrap().contains(&id));
     sqlx::query("DELETE FROM public.keepers")
         .execute(&h.pool)
         .await
         .unwrap();
-    h.admin("DELETE", &path, json!({"should_soft_delete": true}))
-        .await
-        .refused(400, "validation_failed");
-    assert_eq!(
-        h.admin("DELETE", &path, json!({"should_soft_delete": false}))
-            .await
-            .ok(),
-        &json!({})
-    );
+    let deleted = h.send("DELETE", &path, &as_admin, None).await;
+    assert_eq!((deleted.status, deleted.text.as_str()), (StatusCode::NO_CONTENT, ""));
     let left: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM users WHERE id = $1::uuid), (SELECT count(*) FROM identities WHERE user_id = $1::uuid), \
          (SELECT count(*) FROM sessions WHERE user_id = $1::uuid), (SELECT count(*) FROM public.accounts WHERE auth_user_id = $1::uuid)",
@@ -1621,7 +1478,7 @@ async fn an_admin_makes_changes_and_deletes_logins() {
         h.admin("DELETE", &path, Value::Null)
             .await
             .refused(404, "user_not_found"),
-        "User not found"
+        "No such user"
     );
 }
 
@@ -1632,91 +1489,66 @@ async fn an_admin_makes_changes_and_deletes_logins() {
 #[tokio::test]
 async fn what_matters_to_security_leaves_an_audit_entry() {
     let h = harness!();
-    let login = h.login(json!({})).await;
+    let user = h.user(json!({})).await;
     let (verifier, challenge) = pkce();
 
     // Asked for a link, too soon for another, and for an address nobody has.
-    h.ask_link(&login.email, &challenge).await.ok();
-    h.ask_link(&login.email, &challenge).await.ok();
+    h.ask_link(&user.email, &challenge).await.ok();
+    h.ask_link(&user.email, &challenge).await.ok();
     let stranger = format!("nobody-{}@example.test", Uuid::new_v4().simple());
     h.ask_link(&stranger, &challenge).await.ok();
     // Opened, traded with another browser's verifier, then with its own.
-    let (_, query, _) = h.open(&h.link_to(&login.email)).await.landing();
+    let (_, query, _) = h.open(&h.link_to(&user.email)).await.landing();
     h.exchange(&query["code"], &pkce().0)
         .await
-        .refused(400, "bad_code_verifier");
+        .refused(401, "verifier_mismatch");
     let session = h.exchange(&query["code"], &verifier).await.ok().clone();
     let token = session["access_token"].as_str().unwrap();
-    // Renewed, a used token sent again, metadata changed, a password tried, the admin's door tried.
+    // Renewed, a used token sent again, metadata changed, the admin's door tried.
     let renewed = h.refresh(&session["refresh_token"]).await.ok().clone();
     h.refresh(&renewed["refresh_token"]).await.ok();
     h.advance(11);
     h.refresh(&session["refresh_token"])
         .await
-        .refused(400, "refresh_token_already_used");
-    let named = json!({"data": {"account_role": "student", "first_name": "Maria"}});
-    h.as_user(token, "PUT", "/user", named).await.ok();
-    h.call(
-        "POST",
-        "/token?grant_type=password",
-        json!({"email": login.email, "password": "guess"}),
-    )
-    .await;
-    h.call(
-        "POST",
-        "/token?grant_type=password",
-        json!({"email": stranger, "password": "guess"}),
-    )
-    .await
-    .refused(400, "invalid_credentials");
+        .refused(401, "refresh_token_reused");
+    let named = json!({"user_metadata": {"account_role": "student", "first_name": "Maria"}});
+    h.as_user(token, "PATCH", "/me", named).await.ok();
     h.as_user(token, "GET", "/admin/users", Value::Null)
         .await
         .refused(403, "not_admin");
-    h.as_user(token, "POST", "/logout?scope=local", Value::Null).await;
-    // An admin's link: good once, then expired, then for a banned login.
-    let kept = h.sign_in(&login).await;
-    let generate = || {
-        h.admin(
-            "POST",
-            "/admin/generate_link",
-            json!({"type": "magiclink", "email": login.email}),
-        )
-    };
-    let late = generate().await.ok()["hashed_token"].clone();
+    h.as_user(token, "DELETE", "/session?scope=this", Value::Null).await;
+    // An admin's link: good once, then expired, then for a banned user.
+    let kept = h.sign_in(&user).await;
+    let late = h.generate(&user).await["token"].clone();
     h.advance(901);
-    h.call("POST", "/verify", json!({"type": "magiclink", "token_hash": late}))
-        .await
-        .refused(403, "otp_expired");
-    let path = format!("/admin/users/{}", login.id);
+    h.verify_link(&late).await.refused(401, "link_invalid");
+    let path = format!("/admin/users/{}", user.id);
     h.admin(
-        "PUT",
+        "PATCH",
         &path,
         json!({"ban_duration": "1h", "app_metadata": {"plan": "x"}}),
     )
     .await
     .ok();
-    let banned = generate().await.ok()["hashed_token"].clone();
-    h.call("POST", "/verify", json!({"type": "magiclink", "token_hash": banned}))
-        .await
-        .refused(403, "user_banned");
-    h.refresh(&kept["refresh_token"]).await.refused(400, "user_banned");
-    h.admin("DELETE", &path, Value::Null).await.ok();
+    let banned = h.generate(&user).await["token"].clone();
+    h.verify_link(&banned).await.refused(403, "user_banned");
+    h.refresh(&kept["refresh_token"]).await.refused(403, "user_banned");
+    assert_eq!(
+        h.admin("DELETE", &path, Value::Null).await.status,
+        StatusCode::NO_CONTENT
+    );
 
     assert_eq!(
-        h.audited(&login.id).await,
+        h.audited(&user.id).await,
         [
             "admin_refused:not_admin",
             "link_generated",
             "link_generated",
             "link_generated",
             "link_opened",
-            "login_changed",
-            "login_created",
-            "login_deleted",
-            "refresh_token_reuse_detected:refresh_token_already_used",
+            "refresh_token_reuse_detected:refresh_token_reused",
             "sign_in_refused:banned",
             "sign_in_refused:expired",
-            "sign_in_refused:password",
             "sign_in_refused:wrong_verifier",
             "sign_in_request_refused:too_soon",
             "sign_in_requested",
@@ -1726,16 +1558,16 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
             "token_refresh_refused:banned",
             "token_refreshed",
             "token_refreshed",
+            "user_changed",
+            "user_created",
+            "user_deleted",
             "user_metadata_changed",
         ]
     );
-    // An address is written only where there is no login to name: the stranger's, never the login's.
-    assert_eq!(
-        h.audited(&stranger).await,
-        ["sign_in_refused:password", "sign_in_request_refused:no_login"]
-    );
-    assert!(h.audit(&login.email).await.is_empty());
-    let entries = h.audit(&login.id).await;
+    // An address is written only where there is no user to name: the stranger's, never the user's.
+    assert_eq!(h.audited(&stranger).await, ["sign_in_request_refused:no_user"]);
+    assert!(h.audit(&user.email).await.is_empty());
+    let entries = h.audit(&user.id).await;
     let of = |action: &str| {
         entries
             .iter()
@@ -1743,23 +1575,25 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
             .unwrap_or_else(|| panic!("{action}"))
     };
     for entry in &entries {
-        // No client address unless the settings name a header for it; and never the login's address.
+        // No client address unless the settings name a header for it; and never the user's address.
         assert_eq!(entry["ip"], "", "{entry}");
         assert!(entry.get("email").is_none(), "{entry}");
     }
     // The details are plain: a session's id, the names of what changed (never a name itself).
     let session_id = &claims_of(token)["session_id"];
     assert_eq!(&of("signed_in")["session_id"], session_id);
-    assert_eq!(of("signed_in")["method"], "magiclink");
-    assert_eq!(of("signed_out")["scope"], "local");
+    assert_eq!(of("signed_in")["method"], "magic_link");
+    assert_eq!(of("signed_out")["scope"], "this");
     assert_eq!(
         of("user_metadata_changed")["keys"],
         json!(["account_role", "first_name"])
     );
     assert!(!entries.iter().any(|entry| entry.to_string().contains("Maria")));
-    assert_eq!(of("login_changed")["changed"], json!(["app_metadata", "banned"]));
-    assert_eq!(of("login_created")["by"], "admin");
-    assert_eq!(of("sign_in_requested")["method"], "email_link");
+    assert_eq!(of("user_changed")["changed"], json!(["app_metadata", "banned"]));
+    assert_eq!(of("user_created")["by"], "admin");
+    assert_eq!(of("sign_in_requested")["method"], "magic_link");
+    assert_eq!(of("link_opened")["method"], "magic_link");
+    assert_eq!(of("sign_in_refused")["method"], "magic_link");
 }
 
 #[tokio::test]
@@ -1772,7 +1606,7 @@ async fn a_client_s_address_is_recorded_only_from_the_header_the_settings_trust(
         let h = &h;
         async move {
             let body = json!({"email": email, "create_user": false}).to_string();
-            h.send("POST", "/otp", &headers, Some(&body)).await.ok();
+            h.send("POST", "/email-code", &headers, Some(&body)).await.ok();
             h.audit(&email).await[0]["ip"].clone()
         }
     };
@@ -1806,24 +1640,16 @@ async fn the_keys_the_settings_and_the_health_are_public() {
     );
     assert!(key.get("d").is_none() && !jwks.text.contains(PRIVATE_PART));
 
+    // The ways to sign in that are on, each with its terms.
     let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
     assert_eq!(
-        (
-            settings["disable_signup"].as_bool(),
-            settings["mailer_autoconfirm"].as_bool()
-        ),
-        (Some(true), Some(false))
-    );
-    assert_eq!(
-        (
-            settings["external"]["email"].as_bool(),
-            settings["external"]["anonymous_users"].as_bool()
-        ),
-        (Some(true), Some(false))
+        settings,
+        json!({"methods": {"email_code": code_terms(), "magic_link": link_terms()}})
     );
     assert!(h.send("GET", "/health", &[], None).await.ok()["version"].is_string());
 
-    // No other route: no sign-up, OAuth, MFA or SSO.
+    // No other route, and a route that isn't there says nothing else: no sign-up, OAuth, MFA or SSO,
+    // and none of the routes this API had before.
     for path in [
         "/signup",
         "/authorize",
@@ -1832,16 +1658,43 @@ async fn the_keys_the_settings_and_the_health_are_public() {
         "/recover",
         "/magiclink",
         "/invite",
+        "/otp",
+        "/verify",
+        "/token",
+        "/logout",
+        "/user",
+        "/resend",
+        "/admin/generate_link",
         "/",
     ] {
+        let answer = h.send("POST", path, &[], Some("{}")).await;
         assert_eq!(
-            h.send("POST", path, &[], Some("{}")).await.status,
-            StatusCode::NOT_FOUND,
+            (answer.status, answer.text.as_str()),
+            (StatusCode::NOT_FOUND, ""),
             "{path}"
         );
     }
     assert_eq!(
-        h.send("GET", "/user", &[], None).await.status,
+        h.send("GET", "/me", &[], None).await.status,
         StatusCode::METHOD_NOT_ALLOWED
     );
+}
+
+/// A refusal is an RFC 9457 problem: its type, its status, the code a client switches on, its title.
+#[tokio::test]
+async fn a_refusal_is_a_problem_in_json() {
+    let h = harness!();
+    let refused = h.send("PATCH", "/me", &[], Some("{}")).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused.headers["content-type"], "application/problem+json");
+    assert_eq!(
+        refused.body,
+        json!({"type": "about:blank", "status": 401, "code": "token_missing", "title": "A bearer token is required"})
+    );
+    // No header repeats the code.
+    assert!(refused.headers.get("x-auth-error-code").is_none());
+    // Every route refuses so: a method's too.
+    let code = h.verify_code("nobody@example.test", "123456").await;
+    assert_eq!(code.headers["content-type"], "application/problem+json");
+    assert_eq!(code.body["type"], "about:blank");
 }

@@ -5,18 +5,9 @@ use url::Url;
 
 use crate::core::redirect::Pattern;
 
-/// Which of the two ways to sign in by e-mail is on. One is, never both: a client asks for "an
-/// e-mail", and the server sends the kind this says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EmailSignIn {
-    /// A link to open, whose code the app trades for a session (PKCE).
-    Link,
-    /// A short code to type into the app, and no link.
-    Code,
-}
-
-/// What the service is set up with. There is no setting for sign-up, passwords, anonymous users or
-/// confirming addresses unproven: the service has none of them.
+/// What the service is set up with: what every way to sign in shares. Each method has its own settings
+/// (`methods::*`), checked when it is made. There is no setting for sign-up, passwords, anonymous users
+/// or confirming addresses unproven: the service has none of them.
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
     /// Where clients find the server: its tokens' `iss` and the start of the links it e-mails.
@@ -25,24 +16,14 @@ pub struct AuthConfig {
     pub site_url: String,
     /// The other pages a link may land at.
     pub redirect_allow_list: Vec<Pattern>,
-    /// The `aud` of logins and of their tokens.
+    /// The `aud` of users and of their tokens.
     pub audience: String,
-    /// The `role` a new login gets.
+    /// The `role` a new user gets.
     pub default_role: String,
     /// The `role` claims that make a token an admin's.
     pub admin_roles: Vec<String>,
     pub access_token_lifetime: Duration,
-    /// How long an e-mailed link is good for.
-    pub link_lifetime: Duration,
-    /// How long a link's code is good for, from when the link was opened.
-    pub code_lifetime: Duration,
-    /// How a login signs in by e-mail.
-    pub email_sign_in: EmailSignIn,
-    /// How long an e-mailed code is good for.
-    pub email_code_lifetime: Duration,
-    /// How many tries an e-mailed code allows: after that many, right or wrong, it is dead.
-    pub email_code_attempts: u32,
-    /// The wait between two e-mails to one address.
+    /// The wait between two e-mails to one address, whichever method sends them.
     pub email_interval: Duration,
     /// How long a used refresh token still renews (two requests racing).
     pub refresh_reuse_interval: Duration,
@@ -59,7 +40,16 @@ pub struct AuthConfig {
     pub client_address_header: Option<String>,
 }
 
-const DAY: i64 = 86_400;
+pub(crate) const DAY: i64 = 86_400;
+
+/// A length of time held to its range, or why not: for a setting of the core's or of a method's.
+pub(crate) fn within(name: &str, value: Duration, least: i64, most: i64) -> Result<(), String> {
+    if (least..=most).contains(&value.num_seconds()) {
+        Ok(())
+    } else {
+        Err(format!("the {name} must be between {least} and {most} seconds"))
+    }
+}
 
 impl AuthConfig {
     /// The defaults, for an issuer and a site.
@@ -72,11 +62,6 @@ impl AuthConfig {
             default_role: "authenticated".to_owned(),
             admin_roles: vec!["service_role".to_owned()],
             access_token_lifetime: Duration::seconds(3600),
-            link_lifetime: Duration::seconds(900),
-            code_lifetime: Duration::seconds(300),
-            email_sign_in: EmailSignIn::Link,
-            email_code_lifetime: Duration::seconds(600),
-            email_code_attempts: 5,
             email_interval: Duration::seconds(60),
             refresh_reuse_interval: Duration::seconds(10),
             emails_per_hour: 30,
@@ -111,23 +96,9 @@ impl AuthConfig {
             .iter()
             .any(|role| role.is_empty() || *role == self.default_role)
         {
-            return Err("an admin role must be set and must not be the role logins get".to_owned());
+            return Err("an admin role must be set and must not be the role users get".to_owned());
         }
-        let within = |name: &str, value: Duration, least: i64, most: i64| {
-            if (least..=most).contains(&value.num_seconds()) {
-                Ok(())
-            } else {
-                Err(format!("the {name} must be between {least} and {most} seconds"))
-            }
-        };
         within("access token lifetime", self.access_token_lifetime, 30, DAY)?;
-        within("link lifetime", self.link_lifetime, 60, DAY)?;
-        within("code lifetime", self.code_lifetime, 30, 3600)?;
-        // A code of six digits is guessed one time in a million a try: few tries, and not for long.
-        within("e-mailed code's lifetime", self.email_code_lifetime, 60, 3600)?;
-        if !(1..=10).contains(&self.email_code_attempts) {
-            return Err("the tries an e-mailed code allows must be between 1 and 10".to_owned());
-        }
         within("wait between two e-mails to an address", self.email_interval, 1, DAY)?;
         within("refresh token reuse interval", self.refresh_reuse_interval, 0, 60)?;
         // A revoked token deleted is a reuse no longer detected: never sooner than a month.
@@ -168,13 +139,9 @@ mod tests {
         assert!(refused(|c| c.issuer.push_str("?x=1")).contains("query"));
         assert!(refused(|c| c.admin_roles = vec!["authenticated".to_owned()]).contains("admin role"));
         assert!(refused(|c| c.access_token_lifetime = Duration::days(30)).contains("access token"));
-        assert!(refused(|c| c.link_lifetime = Duration::seconds(0)).contains("link lifetime"));
         assert!(refused(|c| c.email_interval = Duration::seconds(0)).contains("e-mails"));
         assert!(refused(|c| c.refresh_reuse_interval = Duration::hours(1)).contains("reuse"));
         assert!(refused(|c| c.audience.clear()).contains("audience"));
-        assert!(refused(|c| c.email_code_lifetime = Duration::days(1)).contains("e-mailed code"));
-        assert!(refused(|c| c.email_code_attempts = 0).contains("tries"));
-        assert!(refused(|c| c.email_code_attempts = 1000).contains("tries"));
         assert!(refused(|c| c.revoked_refresh_token_retention = Duration::days(29)).contains("revoked refresh token"));
         assert!(refused(|c| c.expired_retention = Duration::seconds(-1)).contains("run out"));
         assert!(refused(|c| c.audit_retention = Duration::hours(1)).contains("audit"));

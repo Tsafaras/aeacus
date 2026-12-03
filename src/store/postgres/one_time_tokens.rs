@@ -1,12 +1,12 @@
-//! A login's one-time tokens (`one_time_tokens`, and a copy in its own row), which e-mailed codes and
-//! links share: one of a kind to a login, whichever method saved it. Each method's store reaches them
+//! A user's one-time tokens (`one_time_tokens`, and a copy in its own row), which e-mailed codes and
+//! links share: one of a kind to a user, whichever method saved it. Each method's store reaches them
 //! through these two steps.
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use super::logins::{confirm, user};
 use super::sessions::create_session;
+use super::users::{confirm, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::User;
@@ -46,7 +46,7 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        // One token of a kind to a login: the one before is gone.
+        // One token of a kind to a user: the one before is gone.
         sqlx::query("DELETE FROM one_time_tokens WHERE user_id = $1 AND token_type = $2::one_time_token_type")
             .bind(user.id)
             .bind(token_type(kind))

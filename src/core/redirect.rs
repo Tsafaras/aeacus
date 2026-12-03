@@ -101,18 +101,19 @@ fn encode(pairs: &[(&str, &str)]) -> String {
     Serializer::new(String::new()).extend_pairs(sorted).finish()
 }
 
-/// A link to the verify endpoint, as written into an e-mail.
-pub fn action_link(issuer: &str, token: &str, verification_type: &str, redirect_to: &str) -> String {
+/// A magic link, as written into an e-mail: where it is opened, its token, whether it confirms an
+/// address, and where it lands.
+pub fn action_link(issuer: &str, token: &str, confirmation: bool, redirect_to: &str) -> String {
     // A redirect already encoded by its caller is taken as it is; one with `&`, `=` or `#` is not.
     let redirect = if redirect_to.contains(['&', '=', '#']) {
         query_escape(redirect_to)
     } else {
         redirect_to.to_owned()
     };
+    let confirmation = if confirmation { "&confirmation=true" } else { "" };
     format!(
-        "{issuer}/verify?token={}&type={}&redirect_to={redirect}",
-        query_escape(token),
-        query_escape(verification_type)
+        "{issuer}/magic-link/open?token={}{confirmation}&redirect_to={redirect}",
+        query_escape(token)
     )
 }
 
@@ -205,12 +206,15 @@ mod tests {
             action_link(
                 "https://a.example/auth/v1",
                 "pkce_abc",
-                "magiclink",
+                false,
                 "http://localhost:8080/auth/callback"
             ),
-            "https://a.example/auth/v1/verify?token=pkce_abc&type=magiclink&redirect_to=http://localhost:8080/auth/callback"
+            "https://a.example/auth/v1/magic-link/open?token=pkce_abc&redirect_to=http://localhost:8080/auth/callback"
         );
-        assert!(action_link("i", "t", "signup", "http://x/?a=b").ends_with("redirect_to=http%3A%2F%2Fx%2F%3Fa%3Db"));
+        assert_eq!(
+            action_link("i", "t", true, "http://x/?a=b"),
+            "i/magic-link/open?token=t&confirmation=true&redirect_to=http%3A%2F%2Fx%2F%3Fa%3Db"
+        );
         let error = [
             ("error", "access_denied"),
             ("error_description", "Email link is invalid or has expired"),

@@ -1,4 +1,4 @@
-//! The logins, in `users` with an e-mail identity each in `identities`.
+//! The users, in `users` with an e-mail identity each in `identities`.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -9,9 +9,9 @@ use uuid::Uuid;
 use super::{INSTANCE, PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::{Identity, Json, User};
-use crate::store::{Logins, NewUser, UserChange};
+use crate::store::{NewUser, UserChange, Users};
 
-// A login's columns, with the ones the schema leaves nullable read as empty.
+// A user's columns, with the ones the schema leaves nullable read as empty.
 macro_rules! user_columns {
     () => {
         "id, COALESCE(aud, '') AS aud, COALESCE(role, '') AS role, COALESCE(email, '') AS email, \
@@ -83,7 +83,7 @@ pub(super) async fn user(connection: &mut PgConnection, id: Uuid) -> Result<Opti
     Ok(Some(user))
 }
 
-/// A login confirmed: the address confirmed, the metadata saying so, the pending tokens gone.
+/// A user confirmed: the address confirmed, the metadata saying so, the pending tokens gone.
 pub(super) async fn confirm(connection: &mut PgConnection, id: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE users SET confirmation_token = '', email_confirmed_at = $2, updated_at = $2, \
@@ -110,7 +110,7 @@ fn split(patch: Json) -> (Value, Vec<String>) {
     )
 }
 #[async_trait]
-impl Logins for PgStore {
+impl Users for PgStore {
     async fn user_by_id(&self, id: Uuid) -> Result<Option<User>, StoreError> {
         let mut connection = self.pool.acquire().await.map_err(failed)?;
         user(&mut connection, id).await.map_err(failed)

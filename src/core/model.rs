@@ -1,4 +1,4 @@
-//! A login and its session, as the store keeps them and as the API shows them.
+//! A user and its session, as the store keeps them and as the API shows them.
 
 use chrono::{DateTime, Utc};
 use serde::{Serialize, Serializer};
@@ -9,37 +9,49 @@ use crate::core::secret::Secret;
 
 pub type Json = Map<String, Value>;
 
-/// A login: a row of `users`, with its identities.
-#[derive(Debug, Clone, Serialize)]
+/// A user: a row of `users`, with its identities. The API shows a few of its fields (its `Serialize`);
+/// the rest are the store's.
+#[derive(Debug, Clone)]
 pub struct User {
     pub id: Uuid,
     pub aud: String,
     pub role: String,
     pub email: String,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "optional_time")]
     pub email_confirmed_at: Option<DateTime<Utc>>,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "optional_time")]
     pub invited_at: Option<DateTime<Utc>>,
     pub phone: String,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "optional_time")]
     pub confirmation_sent_at: Option<DateTime<Utc>>,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "optional_time")]
     pub confirmed_at: Option<DateTime<Utc>>,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "optional_time")]
     pub recovery_sent_at: Option<DateTime<Utc>>,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "optional_time")]
     pub last_sign_in_at: Option<DateTime<Utc>>,
     pub app_metadata: Json,
     pub user_metadata: Json,
-    /// None where they were not read (a list of logins), shown as `null`.
+    /// None where they were not read (a list of users).
     pub identities: Option<Vec<Identity>>,
-    #[serde(serialize_with = "time")]
     pub created_at: DateTime<Utc>,
-    #[serde(serialize_with = "time")]
     pub updated_at: DateTime<Utc>,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "optional_time")]
     pub banned_until: Option<DateTime<Utc>>,
     pub is_anonymous: bool,
+}
+
+impl Serialize for User {
+    /// What a client is shown of a user.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let time = |at: &Option<DateTime<Utc>>| at.as_ref().map(format_time);
+        serde_json::json!({
+            "id": self.id,
+            "email": self.email,
+            "confirmed_at": time(&self.email_confirmed_at),
+            "role": self.role,
+            "user_metadata": self.user_metadata,
+            "app_metadata": self.app_metadata,
+            "banned_until": time(&self.banned_until),
+            "last_sign_in_at": time(&self.last_sign_in_at),
+            "created_at": format_time(&self.created_at),
+            "updated_at": format_time(&self.updated_at),
+        })
+        .serialize(serializer)
+    }
 }
 
 impl User {
@@ -52,11 +64,11 @@ impl User {
     }
 }
 
-/// How a login signs in: a row of `identities`. Only e-mail here.
+/// How a user signs in: a row of `identities`. Only e-mail here.
 #[derive(Debug, Clone, Serialize)]
 pub struct Identity {
     pub identity_id: Uuid,
-    /// The provider's id of the login, which for e-mail is the login's own.
+    /// The provider's id of the user, which for e-mail is the user's own.
     pub id: String,
     pub user_id: Uuid,
     pub identity_data: Json,
@@ -102,7 +114,7 @@ impl Session {
     }
 }
 
-/// A time as Go writes one (RFC 3339, the fraction without its trailing zeros).
+/// A time in RFC 3339, the fraction without its trailing zeros.
 pub fn format_time(at: &DateTime<Utc>) -> String {
     let fraction = format!("{:09}", at.timestamp_subsec_nanos());
     let fraction = fraction.trim_end_matches('0');

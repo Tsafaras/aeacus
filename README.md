@@ -1,63 +1,86 @@
 # aeacus
 
-A sign-in server as a library, with its HTTP API and its tables in
-the `auth` schema: logins made by an admin, who sign in by e-mail (a code sent to the login's confirmed
-address and typed into the app, or a link sent there, opened, and its code traded for a session with
-PKCE: the settings say which), sessions renewed with refresh tokens used once, ES256 access tokens whose
-claims a hook of the host application completes. Nothing in it is a host's own: names, URLs, templates and the hook are
-configuration.
+A sign-in server as a library, with its HTTP API and its tables in the `auth` schema: users made by an
+admin, who sign in by e-mail (a code sent to the user's confirmed address and typed into the app, or a
+link sent there, opened, and its code traded for a session with PKCE: the host names which, or both),
+sessions renewed with refresh tokens used once, ES256 access tokens whose claims a hook of the host
+application completes. Nothing in it is a host's own: names, URLs, templates and the hook are configuration.
 
 ## Shape
 
 ```
 core                              framework-free: what every way to sign in shares
- ├─ AuthService (service.rs)      every use case of the API
- │   └─ Core                      the one way to a session: banned check, claims hook, audit;
- │                                a second factor (TOTP) is planned here
+ ├─ AuthService (service.rs)      the methods the host named, and the use cases they share: a session
+ │                                renewed and ended, a user's metadata, the admin's calls, the settings
+ │   └─ Core                      what a method is given: Core::sign_in, the one way to a session
+ │                                (banned check, claims hook, tokens, audit entry); a second factor
+ │                                (TOTP) would be a step of it
+ ├─ input                         the checks of what clients send (an address, PKCE, a role)
+ ├─ template                      an e-mail's subject and body, its variables checked when it is made
  ├─ expiry                        what has run out, and when it is deleted: the rules
  ├─ audit                         what an audit entry is, and what it may hold
  └─ ports                         everything outside but the store, each a trait
-     ├─ Mailer                    an e-mail with a code, or with a link             smtp::SmtpMailer
+     ├─ Mailer                    sends an e-mail its method rendered                smtp::SmtpMailer
      ├─ Clock                     the time                                          core::ports::SystemClock
      ├─ Keys                      signs tokens, verifies them, publishes the JWKS   core::keys::JwkKeys
      ├─ Background                runs what a request leaves to do once answered    the host's runtime
      └─ ClaimsHook                the host's say over a token's claims              store::postgres::PgFunctionHook, core::ports::NoHook
-methods::SignInMethod             how to sign in, each a module with a store trait for what only it keeps
- ├─ email_code                    a code e-mailed and typed                         email_code::store::EmailCodeStore
- ├─ magic_link                    a link e-mailed and opened, its code traded       magic_link::store::MagicLinkStore
- └─ passkey, OAuth/OIDC, API key  planned
-store                             the core's store traits: Logins, Sessions, AuditLog, Expiry (together: Store)
+methods                           the ways to sign in, each one unit (SignInMethod) with its name, its
+ │                                settings, its store trait, its e-mail, its routes and its Proof
+ ├─ email_code::EmailCode         a code e-mailed and typed                         email_code::store::EmailCodeStore
+ ├─ magic_link::MagicLink         a link e-mailed and opened, its code traded       magic_link::store::MagicLinkStore
+ └─ passkey, OAuth/OIDC, API key  planned: a module each, beside these
+store                             the core's store traits: Users, Sessions, AuditLog, Expiry (together: Store)
  ├─ postgres::PgStore             all of them, and each method's, a file to each
  └─ SQLite                        planned
-http::router                      the API (routes shared by the methods)
+http                              the core's routes and each named method's, as an axum Router
 smtp::SmtpMailer                  the mailer
 ```
 
-The core has no feature; it has the e-mail templates (`core::template::EmailTemplate`: a subject and the
-template's text, checked when made, rendered by any `Mailer`). What a server is made of is optional:
+A method is what a host builds and hands to the service: `EmailCode::new(store, mailer, template,
+settings)`, `MagicLink::new(store, mailer, sign_in, confirmation, settings)`. It checks its settings and
+its templates when it is made, and brings its routes; the core gives it one thing, `Core::sign_in`:
+"this user has proved itself this way; make the session". A method of the host's own is made the same
+way (`tests/methods.rs` adds one, in a test file, with no change to the core or to `http.rs`).
+
+The core has no feature. What a server is made of is optional:
 
 | Feature | Adds |
 |---|---|
 | `postgres` | `store::postgres`: `PgStore` on the `auth` schema's tables; `migrate`, which makes the schema (`schema/schema.sql`) where there is none; `PgFunctionHook` |
-| `smtp` | `SmtpMailer`: each e-mail its `core::template::EmailTemplate`, rendered, sent as HTML |
-| `axum` | `http::router`: the API as an axum `Router`, to serve or to nest |
+| `smtp` | `SmtpMailer`: sends each e-mail as HTML |
+| `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`) |
 
 ```rust
-use aeacus::core::ports::{EmailKind, SystemClock};
+use aeacus::core::ports::{Mailer, SystemClock};
 use aeacus::core::template::EmailTemplate;
+use aeacus::methods::{email_code, magic_link};
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
-use aeacus::{AuthConfig, AuthService, EmailSignIn, JwkKeys};
+use aeacus::{AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings};
 
-let code = EmailTemplate::new("Your code", &std::fs::read_to_string("code.html")?)?;
-let mut config = AuthConfig::new("https://example.com/auth/v1", "https://example.com");
-config.email_sign_in = EmailSignIn::Code; // or Link, with templates for MagicLink and Confirmation
 let pool = postgres::connect(&database_url, 10).await?;
 postgres::migrate(&pool).await?;
+let store = Arc::new(PgStore::new(pool.clone()));
+let mailer: Arc<dyn Mailer> = Arc::new(SmtpMailer::new("smtp://mail:25", "App <app@example.com>")?);
+// Each method with what it needs; a host names one, or both.
+let code = EmailCode::new(
+    store.clone(),
+    mailer.clone(),
+    EmailTemplate::new("Your code", &std::fs::read_to_string("code.html")?, email_code::VARIABLES)?,
+    EmailCodeSettings::default(), // ten minutes, five tries
+)?;
+let link = MagicLink::new(
+    store.clone(),
+    mailer,
+    EmailTemplate::new("Sign in", &std::fs::read_to_string("link.html")?, magic_link::VARIABLES)?,
+    EmailTemplate::new("Confirm your address", &std::fs::read_to_string("confirm.html")?, magic_link::VARIABLES)?,
+    MagicLinkSettings::default(), // fifteen minutes; its code five
+)?;
 let service = AuthService::new(
-    config,
-    Arc::new(PgStore::new(pool.clone())),
-    Arc::new(SmtpMailer::new("smtp://mail:25", "App <app@example.com>", HashMap::from([(EmailKind::Code, code)]))?),
+    AuthConfig::new("https://example.com/auth/v1", "https://example.com"),
+    store,
+    vec![Arc::new(code), Arc::new(link)],
     Arc::new(SystemClock),
     Arc::new(JwkKeys::from_json(&jwks, Some(&admin_secret))?),
     Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?),
@@ -68,99 +91,143 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 
 ## The API
 
-`POST /otp`, `GET /verify`, `POST /verify`, `POST /token?grant_type=pkce|refresh_token|password`, `PUT /user`,
-`POST /logout`, `POST /resend`, `GET /health`, `GET /settings`, `GET /.well-known/jwks.json`, and for an admin
-key `POST` and `GET /admin/users`, `GET`, `PUT` and `DELETE /admin/users/{id}`, `POST /admin/generate_link`.
-`contracts/auth` in the host application's repository is the suite that holds its statuses, error codes, messages, headers
-and bodies. Every other route is a 404: there is no sign-up, password, anonymous or phone sign-in, OAuth,
-MFA or SSO.
+`openapi.json` describes it (OpenAPI 3.1), and `tests/openapi.rs` holds the router to it, route for route.
+
+| Route | What it does |
+|---|---|
+| `GET /health` | the server's name and version |
+| `GET /settings` | the ways to sign in that are on, each with its terms: `{"methods": {"email_code": {...}, "magic_link": {...}}}` |
+| `GET /.well-known/jwks.json` | the public keys |
+| `POST /session/refresh` | `{"refresh_token", "account_role"?}`: the session renewed |
+| `DELETE /session?scope=this\|others\|all` | signs out (`all` unless named); 204 |
+| `PATCH /me` | `{"user_metadata"}`: the caller's metadata, over the keys held |
+| `POST /email-code` | `{"email"}`: a code e-mailed; answers the code's terms |
+| `POST /email-code/resend` | `{"email"}`: the confirmation's code again |
+| `POST /email-code/verify` | `{"email", "code", "confirmation"?, "account_role"?}`: a session |
+| `POST /magic-link` | `{"email", "code_challenge"?, "code_challenge_method"?, "redirect_to"?}`: a link e-mailed; answers the link's terms |
+| `POST /magic-link/resend` | the same: the confirmation's link again |
+| `GET /magic-link/open?token&confirmation?&redirect_to` | the link opened: a 303 to the landing page |
+| `POST /magic-link/session` | `{"code", "code_verifier", "account_role"?}`: an opened link's code, for a session |
+| `POST /magic-link/verify` | `{"token", "confirmation"?, "account_role"?}`: an admin's link's token, for a session |
+| `GET`, `POST /admin/users` | a page of users (`?page&per_page`); a user made |
+| `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed; deleted (204) |
+| `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link for a user, answered and e-mailed to nobody |
+
+A method's routes exist only when the host names the method: `/email-code*` with `EmailCode`,
+`/magic-link*` and `/admin/magic-links` with `MagicLink`. Any route that does not exist is a 404 with no
+body: there is no sign-up, password, anonymous or phone sign-in, OAuth, MFA or SSO.
+
+A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at", "refresh_token",
+"user"}`. A user is `{"id", "email", "confirmed_at", "role", "user_metadata", "app_metadata",
+"banned_until", "last_sign_in_at", "created_at", "updated_at"}`, the times RFC 3339 or `null`.
+
+A refusal is an RFC 9457 problem, `Content-Type: application/problem+json`:
+
+```json
+{"type": "about:blank", "status": 401, "code": "code_invalid", "title": "The code is wrong or has run out"}
+```
+
+`code` is what a client switches on: `invalid_request`, `invalid_json`, `token_missing`,
+`token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`,
+`link_invalid`, `link_without_flow`, `link_code_invalid`, `link_code_expired`, `verifier_mismatch`,
+`refresh_token_invalid`, `refresh_token_reused`, `email_taken`, `hook_refused`, `server_error`. A
+database's own refusal that is the caller's to read (a trigger's, a constraint's) is told under
+`database` (`{"code", "message", "detail"?, "hint"?}`) of a `server_error`.
 
 ## What it holds to
 
-- **No password, no sign-up, no anonymous login.** There is no setting for any. A password grant gets
-  `invalid_credentials`, the same for a login's address and for one nobody has (the hook is not asked);
-  a password given to the admin API is thrown away.
-- **Asking for an e-mail tells nothing about the address.** `POST /otp` and `POST /resend` refuse a
-  malformed request (400: what the request is, not whose address it names) and give every other the
-  same 200, to the byte: whether the address has a login, whether it is confirmed or banned, whether
-  it asked too soon, whether the hour's allowance is spent, whether the mail server answered. The body
-  is the settings', the same for everyone (below). **Nor does the time it takes**: the answer is made
-  before the address is looked at. The two calls are not `async`; they hand the rest (finding the
-  login, the limits, the code saved, the e-mail, the audit entry) to `core::ports::Background`, which the
-  host runs on its runtime, since the library starts no task. So no address answers slower than
-  another by a query, a write or an SMTP exchange. The limits hold all the same, silently, and the
-  audit log records what truly became of each request: that is where to look when someone says no
-  e-mail came. A send that fails is logged as an error too. The hour's allowance is never an answer
-  either: it is consulted only when an e-mail would be sent, so a refusal would say the address has a
-  login.
+- **No password, no sign-up, no anonymous user.** There is no setting and no route for any; a password
+  given to the admin API is not kept.
+- **Asking for an e-mail tells nothing about the address.** `POST /email-code`, `POST /magic-link` and
+  their `/resend` refuse a malformed request (400: what the request is, not whose address it names) and
+  give every other the same 200, to the byte: whether the address has a user, whether it is confirmed
+  or banned, whether it asked too soon, whether the hour's allowance is spent, whether the mail server
+  answered. The body is the method's terms, the same for everyone (below). **Nor does the time it
+  takes**: the answer is made before the address is looked at. The calls are not `async`
+  (`EmailCode::request`, `MagicLink::request`, and their `resend`); they hand the rest (finding the user,
+  the limits, the token saved, the e-mail, the audit entry) to `core::ports::Background`, which the host
+  runs on its runtime, since the library starts no task. So no address answers slower than another by a
+  query, a write or an SMTP exchange. The limits hold all the same, silently, and the audit log records
+  what truly became of each request: that is where to look when someone says no e-mail came. A send
+  that fails is logged as an error too. The hour's allowance is never an answer either: it is consulted
+  only when an e-mail would be sent, so a refusal would say the address has a user.
+- **One way to a session.** A method checks its proof and hands it to `Core::sign_in`, which refuses a
+  banned user, signs the token (the hook having its say), has the proof used up as the session is made,
+  and writes the audit entry. A method has no other way to a session; its proof is its own type, taken
+  only by its own routes, so a proof made for one method is never accepted by another.
 - **Asymmetric tokens only.** Access tokens are signed with ES256. A shared secret only verifies an admin
-  key, and a token signed with it is nobody's login; the algorithm is the key's, never the token's to choose.
-- **Single use, decided by the database.** A link's token, a code and a refresh token are each used up by
-  the statement that deletes or locks their row: of two requests at once, one wins. A token is signed
-  before its link or code is used up and thrown away if that fails, so a hook's refusal uses nothing up.
+  key, and a token signed with it is nobody's; the algorithm is the key's, never the token's to choose.
+- **Single use, decided by the database.** A link's token, a code, a link's code and a refresh token are
+  each used up by the statement that deletes or locks their row: of two requests at once, one wins. A
+  token is signed before its proof is used up and thrown away if that fails, so a hook's refusal uses
+  nothing up.
 - **Refresh token reuse is detected.** A used token still renews as an answer lost (it is
   the parent of the current one) or within the reuse interval; otherwise every refresh token of the session
   is revoked.
-- **A login's account is the hook's to name.** The hook may add claims and change the login's own; it may
+- **A user's account is the hook's to name.** The hook may add claims and change the user's own; it may
   not change `sub`, `iss`, `exp`, `iat` or `session_id`.
 - **What has run out is deleted, and nothing a session needs.** `AuthService::delete_expired` applies
-  the rules of `core/expiry.rs`, a batch at a time; a host calls it on a schedule (the library starts no task).
-  A revoked refresh token is kept a year by default, because detecting reuse needs its row: for that
-  long, a revoked token sent again revokes the session's others, and the client of a stolen session may
-  come back only after months away. Once deleted it is a token nobody knows, which gets no session either.
-  A token that is not revoked is never deleted, and a session goes only when it has no refresh token left.
+  the rules of `core/expiry.rs` and each method's (`SignInMethod::expired`), a batch at a time; a host
+  calls it on a schedule (the library starts no task). A revoked refresh token is kept a year by default,
+  because detecting reuse needs its row: for that long, a revoked token sent again revokes the session's
+  others, and the client of a stolen session may come back only after months away. Once deleted it is a
+  token nobody knows, which gets no session either. A token that is not revoked is never deleted, and a
+  session goes only when it has no refresh token left.
 - **An e-mailed code is six digits made safe by everything around it** (`methods/email_code/`): it
   comes from the operating system's generator, every code as likely as any; only its hash is stored; it
-  is good once, for `email_code_lifetime` (ten minutes); a new code replaces the one before; it allows
-  `email_code_attempts` tries (five), each counted by the database before the code is compared, so tries
-  made at once are each counted, and after them the right code is refused too; the comparison takes the
-  same time whatever the code; and every refusal is the same `otp_expired`, to the byte, whether the
-  address has no login, no code is waiting, or the code is wrong, expired, used or dead. A banned login
-  is told so only for the right code. A dead code is not told apart either: to say so without saying
-  the address has a login, an address without one would have to die of the same tries, which means
-  keeping tries for every address anyone types. A client is told the tries a code allows when it asks
-  for one, and counts. The hash of a code is no link token: it can't be posted to
-  `/verify` as a `token_hash`, where tries are not counted.
+  is good once, for `EmailCodeSettings::lifetime` (ten minutes); a new code replaces the one before; it
+  allows `EmailCodeSettings::attempts` tries (five), each counted by the database before the code is
+  compared, so tries made at once are each counted, and after them the right code is refused too; the
+  comparison takes the same time whatever the code; and every refusal is the same `code_invalid`, to
+  the byte, whether the address has no user, no code is waiting, or the code is wrong, expired, used,
+  dead, or used up by another request a moment before. A banned user is told so only for the right
+  code. A dead code is not told apart either: to say so without saying the address has a user, an
+  address without one would have to die of the same tries, which means keeping tries for every address
+  anyone types. A client is told the tries a code allows when it asks for one, and counts. The hash of a
+  code is no link's token: posted to `/magic-link/verify` or opened at `/magic-link/open`, where tries
+  are not counted, it is refused (`link_invalid`).
   **The odds**: a code is guessed in its five tries one time in 200 000. A new code can be asked for an
   address once in `email_interval` (a minute), so whoever keeps asking and guessing gets five tries a
-  minute: 0.03 % an hour, 0.7 % in a day of it, each minute an e-mail in the login's inbox; all addresses
+  minute: 0.03 % an hour, 0.7 % in a day of it, each minute an e-mail in the user's inbox; all addresses
   together are held to `emails_per_hour` e-mails, which at 30 is 150 tries an hour.
-- **A link's token is 224 random bits**, from the same generator: nothing of it follows from the address
-  or from the six digits a template may show beside the link, which open nothing.
-- **E-mail is limited**: one e-mail to an address in an interval, and so many an hour in all. Past
-  either, nothing is sent and nothing is said.
+- **A link's token is 224 random bits**, from the same generator: nothing of it follows from the address.
+- **E-mail is limited**: one e-mail to an address in an interval, whichever method sends it, and so many
+  an hour in all. Past either, nothing is sent and nothing is said.
 - **Links land only where allowed**: on the site, or a page of the allow list.
-- **Nothing secret is logged.** Tokens, codes, links, hashes and keys are `Secret`s, which print as
-  `[redacted]`; spans record ids and outcomes. `tests/logs.rs` listens to a whole run and looks for them.
-- **An unsafe configuration is refused** (`AuthConfig::validate`, `JwkKeys::from_json`): no ES256 signing
-  key, a short shared secret, an issuer over plain HTTP that isn't local, lifetimes out of range.
+- **Nothing secret is logged.** Tokens, codes, links, hashes, e-mails' bodies and keys are `Secret`s,
+  which print as `[redacted]`; spans record ids and outcomes. `tests/logs.rs` listens to a whole run and
+  looks for them.
+- **An unsafe configuration is refused** (`AuthConfig::validate`, each method's settings when it is
+  made, `JwkKeys::from_json`): no ES256 signing key, a short shared secret, an issuer over plain HTTP
+  that isn't local, lifetimes and tries out of range, no method named, two methods of one name.
 
 ## The audit log
 
 An entry in `auth.audit_log_entries` for each event below: `created_at` is its time, `payload` its JSON
-(`action`, `login_id`, `reason` and the details named here), `ip_address` the client's address or empty.
-They answer whether someone tried to get in, and why someone who should get in can't.
+(`action`, `user_id`, `reason` and the details named here), `ip_address` the client's address or empty.
+They answer whether someone tried to get in, and why someone who should get in can't. Every sign-in
+entry names its method (`email_code`, `magic_link`, or the host's own) as `method`.
 
 | `action` | Written when | `reason`, details |
 |---|---|---|
 | `sign_in_requested` | a sign-in or confirmation e-mail was sent | `method`; `sent: confirmation` for a confirmation |
-| `sign_in_request_refused` | one was asked for and not sent (the answer was the same) | `no_login`, `not_confirmed`, `too_soon` (the address's interval), `hourly_limit`, `send_failed`, `nothing_to_confirm` |
-| `link_opened` | an e-mailed link was opened, and landed with its code | |
+| `sign_in_request_refused` | one was asked for and not sent (the answer was the same) | `no_user`, `not_confirmed`, `too_soon` (the address's interval), `hourly_limit`, `send_failed`, `nothing_to_confirm` |
+| `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
 | `signed_in` | a session was made | `session_id`, `method`; `account_role` if one was named |
-| `sign_in_refused` | a link, a code or a password got no session | a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_login`, `expired`, `banned`, `codes_off`; a link: `unknown_or_used`, `expired`, `banned`, `link_token_posted`, `no_flow`, `link_not_opened`, `flow_expired`, `wrong_verifier`, `links_off`; `password`; or the error code answered |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `not_a_link` (a code's hash given as a link's token), `no_flow`, `link_not_opened`, `flow_expired`, `wrong_verifier`; or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session's were revoked | `session_id` |
-| `user_metadata_changed` | a login saved metadata | `keys`: the names of the keys, not their values |
-| `signed_out` | | `session_id`, `scope` |
-| `admin_refused` | the admin API was called without an admin key | the error code; the login, if the bearer was a login's token |
-| `login_created`, `login_changed`, `login_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name |
+| `user_metadata_changed` | a user saved metadata | `keys`: the names of the keys, not their values |
+| `signed_out` | | `session_id`, `scope` (`this`, `others`, `all`) |
+| `admin_refused` | the admin API was called without an admin key | the error code; the user, if the bearer was a user's token |
+| `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name |
 
 - **Nothing secret is in an entry**: no token, code, link, hash or e-mail text, and no metadata value.
-- **An e-mail address only for want of an id.** An entry about a login names it by `login_id`. Only where
-  no login has the address someone typed is the address itself kept, as `email`: without it, "nothing
+- **An e-mail address only for want of an id.** An entry about a user names it by `user_id`. Only where
+  no user has the address someone typed is the address itself kept, as `email`: without it, "nothing
   arrives" and "someone is trying addresses" could not be told from the log.
-- **A link or token nobody knows names nobody**: it is recorded, with no login.
+- **A link or token nobody knows names nobody**: it is recorded, with no user.
 - **A malformed request leaves no entry**: it attempted nothing.
 - **The client's address only from a header the host trusts** (`AuthConfig::client_address_header`; by
   default none is recorded). A client writes any header it likes, so a header says where a request came
@@ -177,43 +244,68 @@ They answer whether someone tried to get in, and why someone who should get in c
 
 ## Behaviour to know
 
-- One way to sign in by e-mail is on (`AuthConfig::email_sign_in`), and `POST /otp` sends its e-mail: a
-  code, or a link. Its 200, and `POST /resend`'s, says what the settings say of any such e-mail, in
-  seconds: `{"lifetime", "max_attempts", "interval"}` for a code (how long it is good for, the tries it
+- The host names the ways to sign in (`AuthService::new`), one or both e-mail methods; with none the
+  service is refused. Asking for an e-mail answers the method's terms, in seconds, as `GET /settings`
+  does: `{"lifetime", "max_attempts", "interval"}` for a code (how long it is good for, the tries it
   allows, the wait before another to the same address), `{"lifetime", "interval"}` for a link. A client
   shows and counts by these; none of it is about the address.
-  - **By code**: the e-mail has the code and no link. `POST /verify` with `{"type": "email", "email",
-    "token"}` answers a session. A PKCE
-    challenge and a `redirect_to` on `POST /otp` are accepted and not used: the code is typed into the
-    app that asked, and nothing is handed over from a browser. `POST /resend` e-mails a code too, which
-    confirms the address when verified with `"type": "signup"`. `GET /verify` opens no link: every one
-    lands refused (`otp_disabled`).
-  - **By link**: `GET /verify` opens the link; a code posted to `/verify` is refused (422 `otp_disabled`).
-  - Either way `POST /verify` with `{"type": "magiclink", "token_hash"}` takes the token of an admin's
-    generated link, never the token of a PKCE link (which would give a session without the verifier).
-- A session may be for a role, which its client names as `account_role` where the session is made (`POST
-  /verify`, `POST /token?grant_type=pkce`) or renewed (`grant_type=refresh_token`: the session's from then
-  on). It is a short plain word (lower-case letters, digits, `_`), kept with the session and told to the
-  hook at every token of it; what roles there are is the hook's to say. A link opened in a browser names
-  none.
-- A refusal is `{"code": <status>, "error_code", "msg"}`, its code in the `x-auth-error-code` header too;
-  the hook's refusal keeps the hook's status and words, under `hook_refused`.
+  - **By code**: the e-mail has the code and no link. `POST /email-code/verify` with `{"email", "code"}`
+    answers a session. `POST /email-code/resend` e-mails the confirmation's code, which confirms the
+    address when verified with `"confirmation": true`.
+  - **By link**: the e-mail has a link to `/magic-link/open` (with `confirmation=true` for a
+    confirmation's). Asked for with a PKCE challenge, the opened link lands with `?code=`, which the app
+    trades with its verifier at `POST /magic-link/session`; without one, it lands with the session in the
+    fragment. A refusal lands with `error` (the code) and `error_description` (the title), in the
+    fragment, and for PKCE in the query too.
+  - `POST /magic-link/verify` with `{"token"}` takes the token of an admin's link
+    (`POST /admin/magic-links`), never the token of a PKCE link (which would give a session without the
+    verifier) and never a code's hash.
+  - With both on, a user has one sign-in token at a time: a code asked for replaces a link not yet
+    used, and a link a code.
+- A session's `amr` and the hook's `authentication_method` are its method's name (`email_code`,
+  `magic_link`); a renewal tells the hook `token_refresh`.
+- A session may be for a role, which its client names as `account_role` where the session is made
+  (`/email-code/verify`, `/magic-link/session`, `/magic-link/verify`) or renewed (`/session/refresh`: the
+  session's from then on). It is a short plain word (lower-case letters, digits, `_`), kept with the
+  session and told to the hook at every token of it; what roles there are is the hook's to say. A link
+  opened in a browser names none.
+- The hook's refusal keeps the hook's status and title, under `hook_refused`.
 - PKCE with `S256` only (`plain` is refused). A link's code trades for a session only once its link was opened.
-- A password is never stored or checked: `grant_type=password` answers `invalid_credentials`, whatever
-  the password and the address.
-- `POST /admin/generate_link` makes `magiclink` links only, and no login for an address without one (404).
-- The admin API changes no login's e-mail, phone or password; `PUT /user` changes user metadata only.
+- The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only.
 - Refresh tokens are the twelve-character ones kept in `auth.refresh_tokens`; any other kind is refused.
 - A link's token or a code is saved before its e-mail is sent: if sending fails, the address waits out
   its interval.
 - A host that stops should let `Background`'s work end first, or an e-mail it answered for is lost.
 - No user agent or address is kept on a session.
-- Templates use `{{ .ConfirmationURL }}`, `.Token`, `.TokenHash`, `.Email`, `.SiteURL`, `.RedirectTo` and
-  `.LifetimeMinutes` (in a code's e-mail `.Token` is the code, and the link's three are empty;
-  `.LifetimeMinutes` is how long the code or the link is good for by the settings, in whole minutes,
-  rounded down);
-  any other template action is an error when the template is made (`EmailTemplate::new`), not a sent
-  e-mail. The host gives a template's text, not a URL.
+- Each method declares its template variables, and a template using any other is refused when it is
+  made (`EmailTemplate::new`), not a sent e-mail; values are HTML-escaped. `email_code::VARIABLES`:
+  `{{ code }}`, `{{ email }}`, `{{ site_url }}`, `{{ lifetime_minutes }}`. `magic_link::VARIABLES`:
+  `{{ link }}`, `{{ email }}`, `{{ site_url }}`, `{{ redirect_to }}`, `{{ lifetime_minutes }}`.
+  `lifetime_minutes` is how long the code or the link is good for, in whole minutes, rounded down. The
+  host gives a template's text, not a URL.
+
+## Writing a method
+
+A way to sign in is a type that implements `methods::SignInMethod`, in the crate or in the host's own
+code; the core and the router are not changed to add one. `tests/methods.rs` has a whole one, as short as a method
+can be. A method gives:
+
+- **its name** (`name`): what `amr`, the audit log and `GET /settings` call it. Two methods of one name
+  are refused when the service is made.
+- **its routes** (`routes`, with the `axum` feature): pairs of a path and a handler, under a prefix of
+  its own. Each must be in `openapi.json`, or `tests/openapi.rs` fails.
+- **its proof**: a type of its own that implements `methods::Proof`: whose it is, and `redeem`, the one
+  store call that uses it up and makes the session. Only the method's own routes can make one, so no
+  other method's proof is taken for it.
+- **its records**: a store trait of its own, beside the method (`email_code::store::EmailCodeStore`),
+  which a backend implements. What runs out is named by `expired`, for `delete_expired` to delete.
+- **its settings** (`settings`): what a client may read of it, the same for everyone.
+
+A handler checks what was sent and hands the proof, or the refusal, to `Core::sign_in`. That is the
+only way to a session: the ban check, the claims hook, the tokens and the audit entry are the core's,
+once, for every method. What a method must hold to is under "What it holds to": one refusal for every
+cause, the store deciding what is used once, and no answer that depends on whether an address has a
+user.
 
 ## Working on it
 
@@ -232,7 +324,7 @@ cargo cov                   # the tests under cargo-llvm-cov, failing under 85 %
 `unsafe` is forbidden, and `unwrap`, `expect` and `panic!` are denied outside tests (the crate's lints,
 `Cargo.toml` and `clippy.toml`).
 
-The API's tests (`tests/`) run against a real PostgreSQL: they make a database of their own on the server
+The API's tests (`tests/`) are its contract, with `openapi.json`: they run against a real PostgreSQL: they make a database of their own on the server
 `AUTH_TEST_DATABASE_URL` names, as a superuser, make the `auth` schema in it and drop it at the next run.
 Without the variable they pass without running, and the coverage is far under its floor:
 
