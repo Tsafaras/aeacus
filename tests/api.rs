@@ -1150,7 +1150,7 @@ async fn a_banned_user_keeps_no_session_and_gets_no_new_one() {
             .refused(403, "user_banned"),
         "The user is banned"
     );
-    h.as_user(access, "DELETE", "/session?scope=this", Value::Null)
+    h.as_user(access, "DELETE", "/session?scope=others", Value::Null)
         .await
         .refused(403, "user_banned");
     // The code of a link opened before the ban.
@@ -1572,13 +1572,10 @@ async fn signing_out_ends_this_session_the_others_or_all() {
     let token = |session: &Value| session["access_token"].as_str().unwrap().to_owned();
     let gone = "The token's session has ended";
 
-    let signed_out = h
-        .as_user(&token(&here), "DELETE", "/session?scope=this", Value::Null)
-        .await;
-    assert_eq!(
-        (signed_out.status, signed_out.text.as_str()),
-        (StatusCode::NO_CONTENT, "")
-    );
+    // This session ends by revoking its refresh token (RFC 7009).
+    let refresh = here["refresh_token"].as_str().unwrap();
+    let signed_out = h.revoke(&format!("token={refresh}")).await;
+    assert_eq!((signed_out.status, signed_out.text.as_str()), (StatusCode::OK, ""));
     assert_eq!(
         h.refresh(&here["refresh_token"])
             .await
@@ -1591,14 +1588,18 @@ async fn signing_out_ends_this_session_the_others_or_all() {
             .refused(401, "session_ended"),
         gone
     );
-    h.as_user(&token(&here), "DELETE", "/session?scope=this", Value::Null)
+    h.as_user(&token(&here), "DELETE", "/session", Value::Null)
         .await
         .refused(401, "session_ended");
     h.refresh(&elsewhere["refresh_token"]).await.ok();
 
-    h.as_user(&token(&elsewhere), "DELETE", "/session?scope=nowhere", Value::Null)
-        .await
-        .refused(400, "invalid_request");
+    // `this` is no scope: revoking is the one way to end the caller's own session.
+    for scope in ["nowhere", "this"] {
+        let path = format!("/session?scope={scope}");
+        h.as_user(&token(&elsewhere), "DELETE", &path, Value::Null)
+            .await
+            .refused(400, "invalid_request");
+    }
     assert_eq!(
         h.as_user(&token(&elsewhere), "DELETE", "/session?scope=others", Value::Null)
             .await
@@ -1627,6 +1628,127 @@ async fn signing_out_ends_this_session_the_others_or_all() {
     .await
     .unwrap();
     assert_eq!(left, 0);
+}
+
+/// The answer to a revocation, as a client sees it: status, headers, body.
+fn seen(answer: &Answer) -> (StatusCode, Vec<(String, String)>, String) {
+    let mut headers: Vec<(String, String)> = answer
+        .headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+        .collect();
+    headers.sort();
+    (answer.status, headers, answer.text.clone())
+}
+
+/// RFC 7009 section 2.1: revoking a refresh token ends its session, with its refresh tokens and its
+/// access tokens; the user's other sessions go on. The audit entry keeps the session, not the token.
+#[tokio::test]
+async fn a_refresh_token_revoked_ends_its_session() {
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    let (session, other) = (h.sign_in(&user).await, h.sign_in(&user).await);
+    let (access, refresh) = (
+        session["access_token"].as_str().unwrap(),
+        session["refresh_token"].as_str().unwrap(),
+    );
+
+    // Hinted as the other type: the hint is not needed (section 2.1).
+    let revoked = h.revoke(&format!("token={refresh}&token_type_hint=access_token")).await;
+    assert_eq!((revoked.status, revoked.text.as_str()), (StatusCode::OK, ""));
+    assert!(revoked.not_stored() && revoked.headers.get("content-type").is_none());
+    h.as_user(access, "PATCH", "/me", json!({}))
+        .await
+        .refused(401, "session_ended");
+    h.refresh(&session["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+    h.refresh(&other["refresh_token"]).await.ok();
+
+    let sid = claims_of(access)["sid"].clone();
+    let audit = h.audit(&user.id).await;
+    let entry = audit.iter().find(|entry| entry["action"] == "signed_out").unwrap();
+    assert_eq!(
+        (&entry["session_id"], &entry["revoked"]),
+        (&sid, &json!("refresh_token"))
+    );
+    assert!(!entry.to_string().contains(refresh), "{entry}");
+}
+
+/// RFC 7009 section 2.1 lets an access token's revocation revoke more: it ends its session too, once
+/// verified as the bearer check verifies it.
+#[tokio::test]
+async fn an_access_token_revoked_ends_its_session() {
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    let (session, other) = (h.sign_in(&user).await, h.sign_in(&user).await);
+    let access = session["access_token"].as_str().unwrap();
+
+    assert_eq!(h.revoke(&format!("token={access}")).await.status, StatusCode::OK);
+    h.as_user(access, "PATCH", "/me", json!({}))
+        .await
+        .refused(401, "session_ended");
+    h.refresh(&session["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+    let still = other["access_token"].as_str().unwrap();
+    h.as_user(still, "PATCH", "/me", json!({})).await.ok();
+    let audit = h.audit(&user.id).await;
+    let entry = audit.iter().find(|entry| entry["action"] == "signed_out").unwrap();
+    assert_eq!(entry["revoked"], "access_token");
+}
+
+/// RFC 7009 section 2.2: a 200 for a token that was live, already revoked, malformed or unknown, the
+/// same to the byte. What does not verify as an access token of ours, an expired one included, ends
+/// nothing. A request without one token is malformed (RFC 6749 section 5.2).
+#[tokio::test]
+async fn every_token_revoked_is_answered_the_same() {
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
+    let refresh = session["refresh_token"].as_str().unwrap().to_owned();
+    let live = h.revoke(&format!("token={refresh}")).await;
+
+    let expiring = h.sign_in(&user).await;
+    let expired = expiring["access_token"].as_str().unwrap();
+    h.advance(3601);
+    let forged = hs256(ADMIN_SECRET, &claims_of(expired));
+    let admin_key = h.admin_key();
+    for form in [
+        format!("token={refresh}"),
+        format!("token={}", session["access_token"].as_str().unwrap()),
+        format!("token={}", "ab".repeat(32)),
+        "token=not%20a%20token&token_type_hint=refresh_token".to_owned(),
+        "token=a.b.c&token_type_hint=something_else".to_owned(),
+        format!("token={expired}"),
+        format!("token={forged}"),
+        format!("token={admin_key}"),
+    ] {
+        assert_eq!(seen(&h.revoke(&form).await), seen(&live), "{form}");
+    }
+    // The expired access token ended nothing.
+    h.refresh(&expiring["refresh_token"]).await.ok();
+    let ended = h.audit(&user.id).await;
+    assert_eq!(ended.iter().filter(|entry| entry["action"] == "signed_out").count(), 1);
+
+    // The form is decoded: a token sent percent-encoded is the token.
+    let fresh = h.sign_in(&user).await;
+    let encoded: String = fresh["refresh_token"]
+        .as_str()
+        .unwrap()
+        .bytes()
+        .map(|byte| format!("%{byte:02X}"))
+        .collect();
+    assert_eq!(seen(&h.revoke(&format!("token={encoded}")).await), seen(&live));
+    h.refresh(&fresh["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+
+    for form in ["", "token=", "token_type_hint=refresh_token", "token=a&token=b"] {
+        let refused = h.revoke(form).await;
+        refused.refused(400, "invalid_request");
+        assert!(refused.not_stored(), "{form}");
+    }
 }
 
 // --- the admin's calls -------------------------------------------------------------------------------
@@ -1913,7 +2035,7 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
     h.as_user(token, "GET", "/admin/users", Value::Null)
         .await
         .refused(403, "not_admin");
-    h.as_user(token, "DELETE", "/session?scope=this", Value::Null).await;
+    assert_eq!(h.revoke(&format!("token={token}")).await.status, StatusCode::OK);
     // Another session, renewed, and a used token of it sent again, which ends it.
     let other = h.sign_in(&user).await;
     let next = h.refresh(&other["refresh_token"]).await.ok().clone();
@@ -1995,7 +2117,7 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
     let signed_in = |entry: &&Value| entry["action"] == "signed_in" && &entry["session_id"] == session_id;
     assert!(entries.iter().any(|entry| signed_in(&entry)), "{entries:?}");
     assert_eq!(of("signed_in")["method"], "magic_link");
-    assert_eq!(of("signed_out")["scope"], "this");
+    assert_eq!(of("signed_out")["revoked"], "access_token");
     assert_eq!(
         of("user_metadata_changed")["keys"],
         json!(["account_role", "first_name"])

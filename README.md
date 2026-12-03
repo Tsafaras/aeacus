@@ -112,7 +112,8 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET /settings` | the ways to sign in that are on, each with its terms: `{"methods": {"email_code": {...}, "magic_link": {...}}}` |
 | `GET /.well-known/jwks.json` | the public keys |
 | `POST /session/refresh` | `{"refresh_token", "account_role"?}`: the session renewed |
-| `DELETE /session?scope=this\|others\|all` | signs out (`all` unless named); 204 |
+| `POST /session/revoke` | a form, `token=…&token_type_hint=…`: RFC 7009's revocation, the way to sign out (below); 200, no body |
+| `DELETE /session?scope=others\|all` | ends the caller's other sessions, or all the user's (`all` unless named); 204 |
 | `PATCH /me` | `{"user_metadata"}`: the caller's metadata, over the keys held |
 | `GET /me/identities` | the caller's ways in: `{"identities": [{"id", "kind", "subject", "created_at"}]}`, oldest first |
 | `DELETE /me/identities/{id}` | one of them removed, after a fresh proof, never the last (204) |
@@ -161,14 +162,44 @@ would quote it. A database's own refusal is told under `database` (`{"code", "me
 purpose (SQLSTATE `P0001`, `RAISE EXCEPTION`'s, or `PTxxx`): a constraint's own error names the row it
 met, a user's id among them, and is not told.
 
-Every answer of a route that can carry a token or a code (`/session/refresh`, `/email-code/verify`,
-`/magic-link/open`, `/magic-link/session`, `/magic-link/verify`, `/admin/magic-links`), its refusals
-too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1: "in any response
-containing tokens, credentials, or other sensitive information"), so its headers say nothing of which
-it was. A list of ways in carries no secret (an address, a credential's id, an account at a provider)
+Every answer of a route that can carry a token or a code (`/session/refresh`, `/session/revoke`,
+`/email-code/verify`, `/magic-link/open`, `/magic-link/session`, `/magic-link/verify`,
+`/admin/magic-links`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
+section 5.1: "in any response containing tokens, credentials, or other sensitive information"), so its
+headers say nothing of which it was. A list of ways in carries no secret (an address, a credential's id, an account at a provider)
 and is not marked: it answers only a request with `Authorization`, and a shared cache "MUST NOT use a
 cached response to a request with an Authorization header field to satisfy any subsequent request"
 (RFC 9111 section 3.5).
+
+**Signing out is revoking a token** (RFC 7009). `POST /session/revoke` takes a form
+(`application/x-www-form-urlencoded`, as section 2.1 defines the request, unlike the rest of the API):
+`token`, once, and `token_type_hint`, which is ignored, since the type is told by the token itself
+(section 2.1: the server "MAY ignore this parameter"). A refresh token of a session (live, or revoked
+by a renewal) ends that session: its refresh tokens go with it, and the bearer check refuses its access
+tokens (`session_ended`), as section 2.1 says the server "SHOULD also invalidate all access tokens
+based on the same authorization grant". An access token ends its session too ("the server MAY revoke
+the respective refresh token as well"), once verified exactly as the bearer check verifies one (key,
+algorithm, `typ`, `iss`, `aud`, an `exp` not passed); an admin key is no access token. **An expired
+access token ends nothing**: it is already "an invalid token", for which section 2.2 answers 200
+because "the purpose of the revocation request, invalidating the particular token, is already
+achieved"; its session is ended with its refresh token. Every token, live, already revoked, expired,
+malformed or unknown, is answered the same 200 with no body (section 2.2), `no-store`; a token nobody
+has is looked for once, by its hash, whatever its shape. Both types are supported, so
+`unsupported_token_type` (section 2.2.1) is never answered. A request without exactly one `token` is
+refused, `invalid_request` (400; RFC 6749 section 5.2: "missing a required parameter", "repeats a
+parameter").
+
+**There is no client authentication.** Section 2.1 has the server validate "the client credentials
+(in case of a confidential client)" and check that the token "was issued to the client making the
+revocation request". The crate's clients are public, with no registration and no credentials (its one
+`client_id` is a setting, above), so there is nothing to validate, and every token was issued to the
+one client there is: holding the token is what allows revoking it. A refresh token's holder could end
+its session anyway, by using it twice.
+
+`DELETE /session` keeps what RFC 7009 does not cover: ending the caller's other sessions (`others`)
+or all of them (`all`), with its bearer token. OWASP ASVS 5.0 requirement 7.4.3 asks for "the option
+to terminate all other active sessions after a successful change or removal of any authentication
+factor".
 
 ## The access token
 
@@ -228,6 +259,10 @@ one would never expire.
   honest for an e-mailed code or link. It comes when a second factor gives it meaning.
 - **`aud` is a setting, not a `resource` parameter** (RFC 9068 section 3): there is no authorization
   request to carry one. The host names its services in `AuthConfig::audience`, which has no default.
+- **A revocation's refusal is a problem**, where RFC 7009 section 2.2.1 says its "error presentation
+  conforms to" RFC 6749 section 5.2 (a JSON object with `error`): its `code` is the `error` value
+  (`invalid_request`), as every refusal of the API carries it, so a client switches on one field
+  everywhere.
 
 ## What it holds to
 
@@ -389,7 +424,7 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
 | `user_metadata_changed` | a user saved metadata | `keys`: the names of the keys, not their values |
-| `signed_out` | | `session_id`, `scope` (`this`, `others`, `all`) |
+| `signed_out` | a session ended: revoked, or by `DELETE /session` | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session` |
 | `identity_added`, `identity_removed` | a way in was added to a user or removed | `kind`, `identity_id`, `by`: `user`, `admin`, `sign_in` (a vouched address linked it), `address_confirmed` (removed as a vouched address confirmed the user's) |
 | `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_not_found`, `last_identity` |
 | `admin_refused` | the admin API was called without an admin key | the error code; the user, if the bearer was a user's token |
@@ -542,6 +577,9 @@ documentation when there is one.
 - **Keep one refresh token per installation**, and share it between tabs. Two holders renewing with
   the same token look like a thief and the user; past the reuse interval the session is ended.
 - **A refresh that got no answer may be sent again.** Use the token of the answer that arrives last.
+- **Sign out by revoking the refresh token** (`POST /session/revoke`, a form with `token`, as any OAuth
+  library sends it), then forget both tokens. The answer is 200 whatever the token was; a 500 means
+  it may still be good: try again later, as RFC 7009 section 2.2.1 says of a 503.
 - **After removing a way in that was compromised**, offer to sign the other sessions out
   (`DELETE /session` with the scope `others`): removing a way in ends no session it made.
 - **A refusal is switched on by its `code`**, never by its `title` or `detail`.

@@ -192,7 +192,7 @@ impl Sessions for PgStore {
         Ok(Rotation::Issued)
     }
 
-    async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<(), StoreError> {
+    async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError> {
         // The user's row first, as every step that ends a session takes it (`lock_user`); a session's
         // refresh tokens go with it (ON DELETE CASCADE).
         let statement = match scope {
@@ -202,14 +202,15 @@ impl Sessions for PgStore {
         };
         let mut tx = self.pool.begin().await.map_err(failed)?;
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
-            return Ok(());
+            return Ok(0);
         }
-        sqlx::query(statement)
+        let ended = sqlx::query(statement)
             .bind(user_id)
             .bind(session_id)
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        tx.commit().await.map_err(failed)
+        tx.commit().await.map_err(failed)?;
+        Ok(ended.rows_affected())
     }
 }

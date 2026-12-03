@@ -115,7 +115,7 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         .await
         .refused(401, "session_ended");
     let other = by_admin["access_token"].as_str().unwrap();
-    h.as_user(other, "DELETE", "/session?scope=this", Value::Null).await;
+    h.revoke(&format!("token={other}")).await;
     h.as_user(other, "PATCH", "/me", json!({}))
         .await
         .refused(401, "session_ended");

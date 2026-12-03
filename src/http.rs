@@ -32,6 +32,7 @@ pub fn routes(service: Arc<AuthService>) -> Vec<(&'static str, MethodRouter)> {
         ("/settings", get(settings)),
         ("/.well-known/jwks.json", get(jwks)),
         ("/session/refresh", post(refresh)),
+        ("/session/revoke", post(revoke)),
         ("/session", delete(sign_out)),
         ("/me", axum::routing::patch(update_me)),
         ("/me/identities", get(my_identities)),
@@ -223,6 +224,25 @@ async fn refresh(State(service): Service, headers: HeaderMap, body: Bytes) -> Re
         Err(error) => Err(error),
     };
     no_store(respond(session.map(|session| session.to_json())))
+}
+
+/// RFC 7009 section 2.1's request: a form (`application/x-www-form-urlencoded`), with `token` once;
+/// `token_type_hint` is not needed. Section 2.2: a 200 with no body, for any token, known or not.
+async fn revoke(State(service): Service, headers: HeaderMap, body: Bytes) -> Response {
+    let mut tokens = url::form_urlencoded::parse(&body).filter(|(name, _)| name == "token");
+    let revoked = match (tokens.next(), tokens.next()) {
+        (Some((_, token)), None) if !token.is_empty() => {
+            let from = origin(service.config(), &headers);
+            service.revoke(from, &Secret::new(token.into_owned())).await
+        }
+        // RFC 7009 section 2.2.1 refuses as RFC 6749 section 5.2 does: `invalid_request` for a request
+        // "missing a required parameter" or that "repeats a parameter".
+        _ => Err(AuthError::validation("A form with one token is required")),
+    };
+    no_store(match revoked {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(error) => refuse(error),
+    })
 }
 
 async fn update_me(State(service): Service, headers: HeaderMap, body: Bytes) -> Response {

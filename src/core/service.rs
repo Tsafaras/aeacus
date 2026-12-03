@@ -804,6 +804,17 @@ impl Core {
         }
         allowed
     }
+
+    /// The user and session of an access token of ours, checked as the bearer check checks one: its
+    /// signature, type, issuer, audience and an `exp` not passed; never an admin key. None for any other.
+    fn access_token_session(&self, token: &Secret<String>) -> Option<(Uuid, Uuid)> {
+        let verified = self
+            .bearer_claims(Some(token))
+            .ok()
+            .filter(|verified| !verified.symmetric)?;
+        let claim = |name: &str| verified.claims.get(name)?.as_str()?.parse().ok();
+        Some((claim("sub")?, claim("sid")?))
+    }
 }
 
 fn token_invalid(why: &str) -> AuthError {
@@ -1006,18 +1017,46 @@ impl AuthService {
         self.core.authorize_admin(origin, bearer).await
     }
 
-    /// `DELETE /session`: ends the caller's session (`this`), all its others (`others`), or all the
-    /// user's (`all`, the default).
+    /// `POST /session/revoke`: RFC 7009's revocation, the way to sign out. A refresh token or an access
+    /// token ends its session, and with it the session's refresh tokens and, for the bearer check, its
+    /// access tokens (section 2.1). Whoever holds a token may revoke it: the clients are public, with
+    /// no credentials to check. Anything else ends nothing and is answered the same (section 2.2).
+    #[tracing::instrument(skip_all)]
+    pub async fn revoke(&self, origin: Origin, token: &Secret<String>) -> Result<(), AuthError> {
+        let core = &self.core;
+        // The type is told by the token itself, so a hint is not needed (section 2.1 lets it be ignored).
+        let (kind, owner) = match core.access_token_session(token) {
+            Some(owner) => ("access_token", Some(owner)),
+            None => {
+                // Any other text is looked for by its hash: one not of our making is a token nobody has.
+                let found = core.store.refresh_token_owner(&sha256_hex(token)).await;
+                let found = found.map_err(store_failed("Database error finding refresh token"))?;
+                ("refresh_token", found.map(|owner| (owner.user.id, owner.session_id)))
+            }
+        };
+        let Some((user_id, session_id)) = owner else {
+            return Ok(());
+        };
+        let ended = core.store.sign_out(user_id, session_id, SignOutScope::Local).await;
+        if ended.map_err(store_failed("Error signing out user"))? > 0 {
+            let trail = Trail::of(user_id)
+                .with("session_id", session_id.to_string())
+                .with("revoked", kind);
+            core.record(origin, "signed_out", trail).await;
+        }
+        Ok(())
+    }
+
+    /// `DELETE /session`: ends all the caller's other sessions (`others`), or all the user's (`all`, the
+    /// default). The caller's own session ends by revoking its token ([`AuthService::revoke`]). OWASP
+    /// ASVS 5.0 requirement 7.4.3 asks for "the option to terminate all other active sessions".
     #[tracing::instrument(skip_all, fields(user_id = %caller.user.id))]
     pub async fn sign_out(&self, origin: Origin, caller: &Authenticated, scope: Option<&str>) -> Result<(), AuthError> {
         let (scope, named) = match scope.unwrap_or_default() {
             "" | "all" => (SignOutScope::Global, "all"),
-            "this" => (SignOutScope::Local, "this"),
             "others" => (SignOutScope::Others, "others"),
             other => {
-                return Err(AuthError::validation(format!(
-                    "scope {other:?} is none of this, others, all"
-                )));
+                return Err(AuthError::validation(format!("scope {other:?} is none of others, all")));
             }
         };
         let signed_out = self.core.store.sign_out(caller.user.id, caller.session_id, scope).await;

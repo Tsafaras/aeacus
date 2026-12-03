@@ -363,6 +363,25 @@
           }
         }
       },
+      "RevokeRequest": {
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "A refresh token or an access token, once."
+          },
+          "token_type_hint": {
+            "enum": [
+              "refresh_token",
+              "access_token"
+            ],
+            "description": "Ignored: the server tells the type from the token (RFC 7009 section 2.1)."
+          }
+        }
+      },
       "UpdateMeRequest": {
         "type": "object",
         "properties": {
@@ -577,9 +596,48 @@
         }
       }
     },
+    "/session/revoke": {
+      "post": {
+        "summary": "RFC 7009 token revocation: the way to sign out. A refresh token or an access token of a session ends that session, its refresh tokens and, for the server's own bearer check, its access tokens. No client authentication: the clients are public, and holding the token is what allows revoking it.",
+        "requestBody": {
+          "required": true,
+          "description": "Form-encoded, unlike the rest of the API, because RFC 7009 section 2.1 defines the request so: an OAuth client library sends it this way.",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "No body, the same whether the token was live, already revoked, expired, malformed or unknown (RFC 7009 section 2.2).",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-store"
+                }
+              },
+              "Pragma": {
+                "schema": {
+                  "const": "no-cache"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/session": {
       "delete": {
-        "summary": "Signs out.",
+        "summary": "Ends the caller's other sessions (`others`) or all the user's (`all`). To end only the caller's own session, revoke its refresh token at `/session/revoke`.",
         "security": [
           {
             "bearer": []
@@ -591,7 +649,6 @@
             "in": "query",
             "schema": {
               "enum": [
-                "this",
                 "others",
                 "all"
               ],

@@ -88,6 +88,8 @@ pub struct Probe {
     /// What is requested (`/admin/users/0000…`).
     pub uri: String,
     pub body: Option<Value>,
+    /// A form sent instead of `body`, as `application/x-www-form-urlencoded`.
+    pub form: Option<String>,
 }
 
 impl Probe {
@@ -98,6 +100,14 @@ impl Probe {
             method,
             uri: route.to_owned(),
             body,
+            form: None,
+        }
+    }
+
+    pub fn form(rule: Rule, method: &'static str, route: &'static str, form: String) -> Self {
+        Self {
+            form: Some(form),
+            ..Self::new(rule, method, route, None)
         }
     }
 
@@ -196,7 +206,7 @@ recorded! {
             reuse_interval: Duration,
             now: DateTime<Utc>
         ) -> Result<Rotation, StoreError>;
-        fn sign_out(user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<(), StoreError>;
+        fn sign_out(user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError>;
     }
     AuditLog {
         fn record_audit(entry: AuditEntry) -> Result<(), StoreError>;
@@ -277,6 +287,19 @@ fn core_probes() -> Vec<Probe> {
         Probe::new(Rule::Shape, "GET", "/settings", None),
         Probe::new(Rule::Shape, "GET", "/.well-known/jwks.json", None),
         Probe::new(Rule::Proof, "POST", "/session/refresh", Some(refresh)),
+        // A token nobody has, of a refresh token's shape and of an access token's.
+        Probe::form(
+            Rule::Proof,
+            "POST",
+            "/session/revoke",
+            format!("token={}", "ab".repeat(32)),
+        ),
+        Probe::form(
+            Rule::Proof,
+            "POST",
+            "/session/revoke",
+            "token=eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln&token_type_hint=access_token".to_owned(),
+        ),
         Probe::new(Rule::Bearer, "DELETE", "/session", None),
         Probe::new(Rule::Bearer, "PATCH", "/me", Some(json!({"user_metadata": {}}))),
         Probe::new(Rule::Admin, "GET", "/admin/users", None),
@@ -433,11 +456,15 @@ async fn send(pool: &sqlx::PgPool, parts: &[&dyn Part], probe: &Probe, situation
         while service.core().email_limiter.allow(now) {}
     }
 
-    let request = Request::builder().method(probe.method).uri(&probe.uri);
-    let body = probe
+    let mut request = Request::builder().method(probe.method).uri(&probe.uri);
+    let mut body = probe
         .body
         .as_ref()
         .map_or_else(Body::empty, |body| Body::from(body.to_string()));
+    if let Some(form) = &probe.form {
+        request = request.header("content-type", "application/x-www-form-urlencoded");
+        body = Body::from(form.clone());
+    }
     let response = aeacus::http::router(service)
         .oneshot(request.body(body).unwrap())
         .await

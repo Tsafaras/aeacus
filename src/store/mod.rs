@@ -75,6 +75,7 @@ pub struct UserChange {
     pub banned_until: Option<Option<DateTime<Utc>>>,
 }
 
+/// Which of a user's sessions a sign-out ends: all, the one named, or all but it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignOutScope {
     Global,
@@ -153,7 +154,8 @@ pub trait Sessions: Send + Sync {
         reuse_interval: chrono::Duration,
         now: DateTime<Utc>,
     ) -> Result<Rotation, StoreError>;
-    async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<(), StoreError>;
+    /// Ends sessions of the user, with their refresh tokens: how many.
+    async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError>;
 }
 
 /// What became of a way in asked to be removed.

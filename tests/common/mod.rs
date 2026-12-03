@@ -531,6 +531,12 @@ impl Harness {
             .await
     }
 
+    /// `POST /session/revoke` with this form (RFC 7009 section 2.1).
+    pub async fn revoke(&self, form: &str) -> Answer {
+        let form_type = ("content-type", "application/x-www-form-urlencoded");
+        self.send("POST", "/session/revoke", &[form_type], Some(form)).await
+    }
+
     /// Asks for a link as an app does: with PKCE, to land at its page.
     pub async fn ask_link(&self, email: &str, challenge: &str) -> Answer {
         let body = json!({"email": email, "code_challenge": challenge, "code_challenge_method": "S256", "redirect_to": LANDING});
