@@ -3,7 +3,7 @@
 use chrono::Duration;
 use url::Url;
 
-use crate::redirect::Pattern;
+use crate::core::redirect::Pattern;
 
 /// Which of the two ways to sign in by e-mail is on. One is, never both: a client asks for "an
 /// e-mail", and the server sends the kind this says.

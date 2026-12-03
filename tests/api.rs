@@ -14,8 +14,8 @@ mod common;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-use aeacus::ports::{Clock, Keys};
-use aeacus::postgres::{self, PgFunctionHook};
+use aeacus::core::ports::{Clock, Keys};
+use aeacus::store::postgres::{self, PgFunctionHook};
 use aeacus::{JwkKeys, Secret};
 use axum::http::StatusCode;
 use base64::Engine;
@@ -506,7 +506,7 @@ async fn asking_for_an_e_mail_is_answered_before_anything_is_done_about_it() {
     let h = harness!(|config| config.email_sign_in = aeacus::EmailSignIn::Code, None);
     let login = h.login(json!({})).await;
     h.later.held.store(true, Ordering::SeqCst);
-    let origin = aeacus::audit::Origin::default();
+    let origin = aeacus::core::audit::Origin::default();
     let request = |email: &str| serde_json::from_value(json!({"email": email})).unwrap();
     let known: Result<Value, _> = h.service.request_link(origin, request(&login.email), None, None);
     let unknown: Result<Value, _> = h

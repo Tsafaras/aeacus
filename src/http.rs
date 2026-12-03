@@ -12,10 +12,10 @@ use axum::routing::{get, post, put};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::audit::Origin;
-use crate::error::AuthError;
-use crate::secret::Secret;
-use crate::service::AuthService;
+use crate::core::audit::Origin;
+use crate::core::error::AuthError;
+use crate::core::secret::Secret;
+use crate::core::service::AuthService;
 
 type Service = State<Arc<AuthService>>;
 

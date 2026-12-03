@@ -9,9 +9,9 @@ use sqlx::types::Json as SqlJson;
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
-use crate::error::AuthError;
-use crate::model::{Json, format_time};
-use crate::ports::{ClaimsHook, HookInput};
+use crate::core::error::AuthError;
+use crate::core::model::{Json, format_time};
+use crate::core::ports::{ClaimsHook, HookInput};
 
 #[derive(Debug, Clone)]
 pub struct PgFunctionHook {

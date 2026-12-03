@@ -1,17 +1,55 @@
 //! PostgreSQL: the store on the `auth` schema's tables, the schema itself, and the claims hook as a
-//! function of the host application's.
+//! function of the host application's. [`PgStore`] implements the core's store traits and each sign-in
+//! method's, a file to each; every statement takes its parameters bound, and none is built from a
+//! request's text.
 
 use std::str::FromStr;
 use std::time::Duration;
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgDatabaseError, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
+use uuid::Uuid;
 
+use crate::core::error::{DatabaseError, StoreError};
+
+mod audit;
+mod email_code;
+mod expiry;
 mod hook;
-mod store;
+mod logins;
+mod magic_link;
+mod one_time_tokens;
+mod sessions;
 
 pub use hook::PgFunctionHook;
-pub use store::PgStore;
+
+/// The one instance: the `instance_id` of every row it writes.
+const INSTANCE: Uuid = Uuid::nil();
+
+/// The store on the `auth` schema's tables.
+#[derive(Debug, Clone)]
+pub struct PgStore {
+    pool: PgPool,
+}
+
+impl PgStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+fn failed(error: sqlx::Error) -> StoreError {
+    let Some(database) = error.as_database_error() else {
+        return StoreError::Other(error.to_string());
+    };
+    let postgres = database.try_downcast_ref::<PgDatabaseError>();
+    StoreError::Database(DatabaseError {
+        code: database.code().unwrap_or_default().into_owned(),
+        message: database.message().to_owned(),
+        detail: postgres.and_then(PgDatabaseError::detail).map(str::to_owned),
+        hint: postgres.and_then(PgDatabaseError::hint).map(str::to_owned),
+    })
+}
 
 /// The schema the tables are in, which every connection looks in first.
 pub const SCHEMA: &str = "auth";
@@ -61,7 +99,7 @@ async fn apply(connection: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error>
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::raw_sql(include_str!("../../schema/schema.sql"))
+    sqlx::raw_sql(include_str!("../../../schema/schema.sql"))
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

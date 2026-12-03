@@ -5,7 +5,7 @@ use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::secret::Secret;
+use crate::core::secret::Secret;
 
 pub type Json = Map<String, Value>;
 

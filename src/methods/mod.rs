@@ -1,18 +1,31 @@
-//! The ways to sign in, each a module behind [`SignInMethod`]: by an e-mailed link, or by an e-mailed
-//! code. The settings say which of the two a login is e-mailed.
+//! The ways to sign in, each a module behind [`SignInMethod`] with a store trait of its own for what
+//! only it keeps: by an e-mailed link, or by an e-mailed code. The settings say which of the two a
+//! login is e-mailed. A method checks its proof and uses it up; the session is the core's to make
+//! (`Core::sign_in`).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 
-use crate::audit::{Trail, Who};
-use crate::error::AuthError;
-use crate::model::User;
-use crate::ports::{EmailKind, LinkKind};
-use crate::secret::Secret;
-use crate::service::Core;
+use crate::core::audit::{Trail, Who};
+use crate::core::config::AuthConfig;
+use crate::core::error::{AuthError, StoreError};
+use crate::core::model::User;
+use crate::core::ports::EmailKind;
+use crate::core::secret::Secret;
+use crate::core::service::Core;
+use crate::store::NewSession;
 
 pub mod email_code;
 pub mod magic_link;
+
+/// Which of a login's one-time tokens: a sign-in link's, or an address confirmation's. A code is kept
+/// as one too, so both e-mail methods use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    Recovery,
+    Confirmation,
+}
 
 /// What a client asks a method to start with: an address, and for PKCE the challenge.
 #[derive(Debug, Clone)]
@@ -56,13 +69,24 @@ pub struct Checked {
 pub trait SignInMethod: Send + Sync {
     /// Whether a sign-in asked for by e-mail is this method's to start.
     fn sends_email(&self) -> bool;
+    /// What the settings say of the e-mail it sends: the answer to whoever asks for one, the same for
+    /// every address.
+    fn email_terms(&self, config: &AuthConfig) -> Value;
     /// Whether a proof is this method's to check.
     fn handles(&self, proof: &Proof) -> bool;
     /// Starts a sign-in: sends whatever the method sends, or nothing. The trail is told who asked and
     /// why nothing was sent; an error is a failure of the store's.
     async fn start(&self, core: &Core, request: StartRequest, trail: &mut Trail) -> Result<(), AuthError>;
-    /// Checks a proof without using it up; the service does that as it makes the session, atomically.
+    /// Checks a proof without using it up; [`SignInMethod::redeem`] does that as the session is made.
     async fn check(&self, core: &Core, proof: &Proof, trail: &mut Trail) -> Result<Checked, AuthError>;
+    /// Uses a checked proof up and makes the session, in one step of the store: None when another
+    /// request used it up first.
+    async fn redeem(
+        &self,
+        checked: &Checked,
+        session: NewSession,
+        now: DateTime<Utc>,
+    ) -> Result<Option<User>, StoreError>;
 }
 
 /// Who an e-mail asked for goes to, which of the login's one-time tokens it is about, and the name its

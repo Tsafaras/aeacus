@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::model::Json;
+use crate::core::model::Json;
 
 /// Where a request came from: the client's address, if the host trusts a header to say it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

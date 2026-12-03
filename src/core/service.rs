@@ -1,33 +1,30 @@
-//! The service: every use case of the API, framework-free, over the ports it is given.
+//! The service: every use case of the API, framework-free, over the ports it is given; and the core
+//! its sign-in methods work with, which has the one way to a session.
 
 use std::sync::Arc;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use rand::RngExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::audit::{AuditEntry, Origin, Trail, Who};
-use crate::config::{AuthConfig, EmailSignIn};
-use crate::error::{AuthError, StoreError};
-use crate::expiry::{self, Deleted};
-use crate::methods::email_code::{CODE_PREFIX, EmailCode};
-use crate::methods::magic_link::{GeneratedLink, MagicLink, PKCE_PREFIX};
-use crate::methods::{Proof, SignInMethod, StartRequest};
-use crate::model::{AmrEntry, Json, Session, User};
-use crate::ports::{
-    AfterLink, Background, ClaimsHook, Clock, Expired, HookInput, Keys, Mailer, NewSession, NewUser, Redeemed,
-    Rotation, SignOutScope, Store, UserChange,
-};
-use crate::rate::EmailLimiter;
-use crate::redirect::{is_allowed, landing};
-use crate::secret::Secret;
+use crate::core::audit::{AuditEntry, Origin, Trail, Who};
+use crate::core::config::{AuthConfig, EmailSignIn};
+use crate::core::error::{AuthError, StoreError};
+use crate::core::expiry::{self, Deleted};
+use crate::core::model::{AmrEntry, Json, Session, User};
+use crate::core::ports::{Background, ClaimsHook, Clock, HookInput, Keys, Mailer, VerifiedToken};
+use crate::core::rate::EmailLimiter;
+use crate::core::redirect::{is_allowed, landing};
+use crate::core::secret::Secret;
+use crate::methods::email_code::EmailCode;
+use crate::methods::email_code::store::EmailCodeStore;
+use crate::methods::magic_link::store::MagicLinkStore;
+use crate::methods::magic_link::{GeneratedLink, MagicLink, Opened, PKCE_PREFIX};
+use crate::methods::{Checked, Proof, SignInMethod, StartRequest};
+use crate::store::{Expired, NewSession, NewUser, Rotation, SignOutScope, Store, UserChange};
 
 /// What the service and its sign-in methods work with.
 pub struct Core {
@@ -78,11 +75,160 @@ impl Core {
         };
         self.record(origin, action, trail).await;
     }
+
+    /// The one way to a session from a proof its method has checked: the session's token signed first
+    /// (so a hook's refusal uses nothing up), then the proof used up as the session is made, in one step
+    /// of the method's store.
+    pub(crate) async fn sign_in(
+        &self,
+        method: &dyn SignInMethod,
+        mut checked: Checked,
+        account_role: Option<String>,
+        trail: &mut Trail,
+    ) -> Result<Session, AuthError> {
+        let now = self.clock.now();
+        if checked.confirms {
+            // As the token will find it once the proof is used up.
+            checked.user.email_confirmed_at = Some(now);
+            checked
+                .user
+                .user_metadata
+                .insert("email_verified".to_owned(), true.into());
+        }
+        if let Some(role) = &account_role {
+            trail.set("account_role", role.as_str());
+        }
+        let (access_token, expires_at, session) = self.prepare_session(&checked.user, "otp", account_role, now).await?;
+        trail.set("session_id", session.id.to_string());
+        trail.set("method", "otp");
+        let refresh_token = session.refresh_token.clone();
+        let redeemed = method.redeem(&checked, session, now).await;
+        match redeemed.map_err(store_failed("Database error granting user"))? {
+            Some(user) => {
+                tracing::info!(user_id = %user.id, method = "otp", "signed in");
+                Ok(self.session(access_token, expires_at, refresh_token, user, now))
+            }
+            // Another request used it up between the check and here.
+            None => Err(trail.refuse("unknown_or_used", AuthError::forbidden("otp_expired", EXPIRED_LINK))),
+        }
+    }
+
+    /// A session to be: its ids and refresh token chosen, its access token signed.
+    pub(crate) async fn prepare_session(
+        &self,
+        user: &User,
+        method: &str,
+        account_role: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<(Secret<String>, i64, NewSession), AuthError> {
+        let session = NewSession {
+            id: Uuid::new_v4(),
+            user_id: user.id,
+            refresh_token: new_refresh_token(),
+            method: method.to_owned(),
+            account_role,
+        };
+        let amr = [AmrEntry {
+            method: method.to_owned(),
+            timestamp: now.timestamp(),
+        }];
+        let minted = self.mint(user, session.id, &amr, method, session.account_role.as_deref(), now);
+        let (access_token, expires_at) = minted.await?;
+        Ok((access_token, expires_at, session))
+    }
+
+    pub(crate) fn session(
+        &self,
+        access_token: Secret<String>,
+        expires_at: i64,
+        refresh_token: Secret<String>,
+        user: User,
+        now: DateTime<Utc>,
+    ) -> Session {
+        Session {
+            access_token,
+            expires_in: expires_at - now.timestamp(),
+            expires_at,
+            refresh_token,
+            user,
+        }
+    }
+
+    /// The claims of an access token, after the hook has had its say. The hook may add claims and change
+    /// the login's own; it may not change whose token it is, who issued it, for which session or for how long.
+    async fn customized_claims(
+        &self,
+        user: &User,
+        session_id: Uuid,
+        amr: &[AmrEntry],
+        method: &str,
+        account_role: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(Json, i64), AuthError> {
+        let expires_at = (now + self.config.access_token_lifetime).timestamp();
+        let claims = json!({
+            "aal": "aal1",
+            "amr": amr,
+            "app_metadata": user.app_metadata,
+            "aud": user.aud,
+            "email": user.email,
+            "exp": expires_at,
+            "iat": now.timestamp(),
+            "is_anonymous": user.is_anonymous,
+            "iss": self.config.issuer,
+            "phone": user.phone,
+            "role": user.role,
+            "session_id": session_id,
+            "sub": user.id,
+            "user_metadata": user.user_metadata,
+        });
+        let Value::Object(claims) = claims else {
+            return Err(AuthError::internal("error generating jwt token"));
+        };
+        let input = HookInput {
+            user_id: user.id,
+            claims: claims.clone(),
+            authentication_method: method.to_owned(),
+            account_role: account_role.map(str::to_owned),
+            at: now,
+        };
+        let customized = self.hook.customize(input).await?;
+        let kept = |name: &str| customized.get(name) == claims.get(name);
+        let present = |name: &str| customized.contains_key(name);
+        if !["sub", "iss", "exp", "iat", "session_id"].into_iter().all(kept)
+            || !["aud", "email", "phone", "role", "aal", "is_anonymous"]
+                .into_iter()
+                .all(present)
+        {
+            tracing::error!(user_id = %user.id, "the claims hook removed or changed a claim it must keep");
+            return Err(AuthError::internal(
+                "output claims do not conform to the expected schema",
+            ));
+        }
+        Ok((customized, expires_at))
+    }
+
+    pub(crate) async fn mint(
+        &self,
+        user: &User,
+        session_id: Uuid,
+        amr: &[AmrEntry],
+        method: &str,
+        account_role: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(Secret<String>, i64), AuthError> {
+        let customized = self.customized_claims(user, session_id, amr, method, account_role, now);
+        let (claims, expires_at) = customized.await?;
+        Ok((self.keys.sign(&claims)?, expires_at))
+    }
 }
 
 pub struct AuthService {
     core: Arc<Core>,
     methods: Vec<Arc<dyn SignInMethod>>,
+    /// Links, among the methods: theirs are the routes a link is opened and its code traded at, and an
+    /// admin's link.
+    links: Arc<MagicLink>,
     background: Arc<dyn Background>,
 }
 
@@ -218,7 +364,6 @@ impl GeneratedLinkResponse {
 const NO_BEARER: &str = "This endpoint requires a valid Bearer token";
 const BAD_JWT: &str = "invalid JWT: unable to parse or verify signature";
 const BANNED: &str = "User is banned";
-const NO_FLOW: &str = "invalid flow state, no valid flow state found";
 const EXPIRED_LINK: &str = "Email link is invalid or has expired";
 const INVALID_LOGIN: &str = "Invalid login credentials";
 const EMAIL_TAKEN: &str = "A user with this email address has already been registered";
@@ -347,15 +492,6 @@ fn new_refresh_token() -> Secret<String> {
     Secret::new(token.collect())
 }
 
-/// The name for how a session opened by a PKCE link of this type was authenticated.
-fn flow_method(verification_type: &str) -> String {
-    if verification_type.ends_with("signup") {
-        "email/signup".to_owned()
-    } else {
-        verification_type.to_owned()
-    }
-}
-
 /// The trail of what an admin did to a login.
 fn by_admin(login: Uuid) -> Trail {
     Trail::of(login).with("by", "admin")
@@ -365,18 +501,13 @@ fn store_failed(doing: &'static str) -> impl FnOnce(StoreError) -> AuthError {
     move |error| AuthError::from_store(error, doing)
 }
 
-enum Opened {
-    Session(Box<Session>),
-    Code(Secret<String>),
-}
-
 impl AuthService {
     /// The service over its ports, with the way to sign in by e-mail that the configuration names: a
     /// link, or a code. An admin's link is verified by its token either way. Refuses a configuration that
     /// isn't safe. `background` runs what a request for an e-mail leaves to do once it is answered.
-    pub fn new(
+    pub fn new<S: Store + EmailCodeStore + MagicLinkStore + 'static>(
         config: AuthConfig,
-        store: Arc<dyn Store>,
+        store: Arc<S>,
         mailer: Arc<dyn Mailer>,
         clock: Arc<dyn Clock>,
         keys: Arc<dyn Keys>,
@@ -385,6 +516,18 @@ impl AuthService {
     ) -> Result<Self, String> {
         config.validate()?;
         let email_limiter = EmailLimiter::new(config.emails_per_hour);
+        let codes = config.email_sign_in == EmailSignIn::Code;
+        let links = Arc::new(MagicLink {
+            emails: !codes,
+            store: store.clone(),
+        });
+        let methods: Vec<Arc<dyn SignInMethod>> = vec![
+            Arc::new(EmailCode {
+                enabled: codes,
+                store: store.clone(),
+            }),
+            links.clone(),
+        ];
         let core = Core {
             config,
             store,
@@ -394,13 +537,10 @@ impl AuthService {
             hook,
             email_limiter,
         };
-        let methods: Vec<Arc<dyn SignInMethod>> = match core.config.email_sign_in {
-            EmailSignIn::Link => vec![Arc::new(MagicLink { emails: true })],
-            EmailSignIn::Code => vec![Arc::new(EmailCode), Arc::new(MagicLink { emails: false })],
-        };
         Ok(Self {
             core: Arc::new(core),
             methods,
+            links,
             background,
         })
     }
@@ -419,6 +559,7 @@ impl AuthService {
         let method = method
             .ok_or_else(|| AuthError::unprocessable("email_provider_disabled", "Email sign-in is not enabled"))?
             .clone();
+        let terms = method.email_terms(&self.core.config);
         let core = self.core.clone();
         let work = async move {
             let asked = method.start(&core, start, &mut trail).await;
@@ -426,16 +567,7 @@ impl AuthService {
             core.outcome(origin, done, refused, trail, &asked).await;
         };
         self.background.run(Box::pin(work.in_current_span()));
-        let config = &self.core.config;
-        let interval = config.email_interval.num_seconds();
-        Ok(match config.email_sign_in {
-            EmailSignIn::Code => json!({
-                "lifetime": config.email_code_lifetime.num_seconds(),
-                "max_attempts": config.email_code_attempts,
-                "interval": interval,
-            }),
-            EmailSignIn::Link => json!({"lifetime": config.link_lifetime.num_seconds(), "interval": interval}),
-        })
+        Ok(terms)
     }
 
     /// Where a link lands: the page asked for if it is allowed, else the page the request came from if
@@ -549,12 +681,6 @@ impl AuthService {
                     ));
                 }
                 let email = validate_email(&text(request.email))?;
-                if self.core.config.email_sign_in != EmailSignIn::Code {
-                    return Err(trail.refuse(
-                        "codes_off",
-                        AuthError::unprocessable("otp_disabled", "Sign-in by e-mailed code is not enabled"),
-                    ));
-                }
                 Proof::Code {
                     verification_type,
                     email,
@@ -566,31 +692,25 @@ impl AuthService {
                 if set(&request.email) || set(&request.phone) || set(&request.redirect_to) {
                     return Err(AuthError::validation("Only the token_hash and type should be provided"));
                 }
-                // The token of a PKCE link gives a code to the browser that opens it, and a session only to
-                // the app that holds the verifier: never a session to whoever posts it here. Nor is a
-                // code's hash a link's token: a code is tried a few times, a hash could be tried for ever.
-                let token = token_hash.expose();
-                if token.starts_with(PKCE_PREFIX) || token.starts_with(CODE_PREFIX) {
-                    return Err(trail.refuse("link_token_posted", AuthError::forbidden("otp_expired", EXPIRED_LINK)));
-                }
                 Proof::LinkToken {
                     verification_type,
                     token_hash,
                 }
             }
         };
-        match self.open(proof, false, account_role, trail).await? {
-            Opened::Session(session) => Ok(*session),
-            Opened::Code(_) => Err(AuthError::internal(
-                "Unexpected failure, please check server logs for more information",
-            )),
-        }
+        // Whichever method's proof it is checks it; the session is made the one way.
+        let method = self.methods.iter().find(|method| method.handles(&proof));
+        let method = method.ok_or_else(|| AuthError::validation("Invalid email verification type"))?;
+        let checked = method.check(&self.core, &proof, trail).await?;
+        self.core.sign_in(method.as_ref(), checked, account_role, trail).await
     }
 
     /// `GET /verify`: a link opened in a browser. Answers where to send the browser: the landing page
     /// with a code (PKCE), with the session in the fragment (no PKCE), or with why not. The location is
     /// a secret either way. Where sign-in is by e-mailed code, no link is opened: every one lands refused.
     /// A link names no role: the app names it as it trades the code, or as it first renews the session.
+    /// Opening it is the link method's; the answer's shape, a code in the query or a session in the
+    /// fragment, is the route's.
     #[tracing::instrument(skip_all)]
     pub async fn open_link(
         &self,
@@ -608,18 +728,7 @@ impl AuthService {
         let page = self.landing_page(redirect_to, referer);
         let pkce = token.expose().starts_with(PKCE_PREFIX);
         let mut trail = Trail::default();
-        let proof = Proof::LinkToken {
-            verification_type: verification_type.to_owned(),
-            token_hash: token,
-        };
-        let opened = if self.core.config.email_sign_in == EmailSignIn::Link {
-            self.open(proof, pkce, None, &mut trail).await
-        } else {
-            Err(trail.refuse(
-                "links_off",
-                AuthError::forbidden("otp_disabled", "Sign-in by e-mailed link is not enabled"),
-            ))
-        };
+        let opened = self.links.open(&self.core, verification_type, token, &mut trail).await;
         let done = if pkce { "link_opened" } else { "signed_in" };
         self.core.outcome(origin, done, "sign_in_refused", trail, &opened).await;
         let location = match opened {
@@ -658,75 +767,6 @@ impl AuthService {
         Ok(Secret::new(location))
     }
 
-    /// Checks a proof (a link's token, an e-mail's code), then uses its one-time token up as it makes
-    /// what it is for: a code for the app to trade (`as_code`, a PKCE link), or the session itself.
-    async fn open(
-        &self,
-        proof: Proof,
-        as_code: bool,
-        account_role: Option<String>,
-        trail: &mut Trail,
-    ) -> Result<Opened, AuthError> {
-        let method = self.methods.iter().find(|method| method.handles(&proof));
-        let method = method.ok_or_else(|| AuthError::validation("Invalid email verification type"))?;
-        let checked = method.check(&self.core, &proof, trail).await?;
-        let now = self.core.clock.now();
-        // Another request used it up between the check and here.
-        let expired =
-            |trail: &mut Trail| trail.refuse("unknown_or_used", AuthError::forbidden("otp_expired", EXPIRED_LINK));
-        let store = &self.core.store;
-        if as_code {
-            let (Proof::LinkToken { verification_type, .. } | Proof::Code { verification_type, .. }) = &proof;
-            let then = AfterLink::AuthCode {
-                authentication_method: flow_method(verification_type),
-            };
-            let redeemed = store
-                .redeem_link_token(checked.kind, &checked.token, checked.confirms, then, now)
-                .await;
-            return match redeemed.map_err(store_failed("Database error updating user"))? {
-                Some(Redeemed::AuthCode(code)) => Ok(Opened::Code(code)),
-                Some(Redeemed::NoFlow) => Err(trail.refuse(
-                    "no_flow",
-                    AuthError::bad_request(
-                        "flow_state_not_found",
-                        "No associated flow state found. 422: No valid flow state found for user.",
-                    ),
-                )),
-                _ => Err(expired(trail)),
-            };
-        }
-        let mut user = checked.user;
-        if checked.confirms {
-            // As the token will find it once the link is used up.
-            user.email_confirmed_at = Some(now);
-            user.user_metadata.insert("email_verified".to_owned(), true.into());
-        }
-        if let Some(role) = &account_role {
-            trail.set("account_role", role.as_str());
-        }
-        let (access_token, expires_at, session) = self.prepare_session(&user, "otp", account_role, now).await?;
-        trail.set("session_id", session.id.to_string());
-        trail.set("method", "otp");
-        let refresh_token = session.refresh_token.clone();
-        let then = AfterLink::Session(session);
-        let redeemed = store
-            .redeem_link_token(checked.kind, &checked.token, checked.confirms, then, now)
-            .await;
-        match redeemed.map_err(store_failed("Database error granting user"))? {
-            Some(Redeemed::Session(user)) => {
-                tracing::info!(user_id = %user.id, method = "otp", "signed in");
-                Ok(Opened::Session(Box::new(self.session(
-                    access_token,
-                    expires_at,
-                    refresh_token,
-                    *user,
-                    now,
-                ))))
-            }
-            _ => Err(expired(trail)),
-        }
-    }
-
     /// `POST /token?grant_type=pkce`: a link's code and the verifier of its challenge, for a session.
     #[tracing::instrument(skip_all)]
     pub async fn exchange_code(&self, origin: Origin, request: CodeRequest) -> Result<Session, AuthError> {
@@ -746,61 +786,9 @@ impl AuthService {
             ));
         }
         let account_role = named_role(request.account_role)?;
-        let now = self.core.clock.now();
-        let store = &self.core.store;
-        let no_flow = || AuthError::not_found("flow_state_not_found", NO_FLOW);
-        let flow = store
-            .flow_by_auth_code(&code)
+        self.links
+            .trade_code(&self.core, code, verifier, account_role, trail)
             .await
-            .map_err(store_failed("Database error finding flow state"))?;
-        let flow = flow.ok_or_else(|| trail.refuse("no_flow", no_flow()))?;
-        if let Some(user_id) = flow.user_id {
-            trail.who = Who::Login(user_id);
-        }
-        // A code is good from when its link was opened, and never before.
-        let (Some(user_id), Some(challenge), Some(issued_at)) =
-            (flow.user_id, &flow.code_challenge, flow.auth_code_issued_at)
-        else {
-            return Err(trail.refuse("link_not_opened", no_flow()));
-        };
-        if now > issued_at + self.core.config.code_lifetime {
-            return Err(trail.refuse(
-                "flow_expired",
-                AuthError::unprocessable("flow_state_expired", "invalid flow state, flow state has expired"),
-            ));
-        }
-        let user = store
-            .user_by_id(user_id)
-            .await
-            .map_err(store_failed("Database error finding user"))?;
-        let user = user.ok_or_else(no_flow)?;
-        let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
-        if !bool::from(digest.as_bytes().ct_eq(challenge.expose().as_bytes())) {
-            return Err(trail.refuse(
-                "wrong_verifier",
-                AuthError::bad_request(
-                    "bad_code_verifier",
-                    "code challenge does not match previously saved code verifier",
-                ),
-            ));
-        }
-        if user.is_banned(now) {
-            return Err(trail.refuse("banned", AuthError::forbidden("user_banned", BANNED)));
-        }
-        if let Some(role) = &account_role {
-            trail.set("account_role", role.as_str());
-        }
-        let prepared = self.prepare_session(&user, &flow.authentication_method, account_role, now);
-        let (access_token, expires_at, session) = prepared.await?;
-        trail.set("session_id", session.id.to_string());
-        trail.set("method", flow.authentication_method.as_str());
-        let refresh_token = session.refresh_token.clone();
-        let redeemed = store.redeem_auth_code(&code, session, now).await;
-        let user = redeemed
-            .map_err(store_failed("Database error granting user"))?
-            .ok_or_else(no_flow)?;
-        tracing::info!(user_id = %user.id, method = %flow.authentication_method, "signed in");
-        Ok(self.session(access_token, expires_at, refresh_token, user, now))
     }
 
     /// `POST /token?grant_type=refresh_token`: a session renewed, its refresh token replaced.
@@ -867,7 +855,9 @@ impl AuthService {
             trail.set("account_role", role.as_str());
         }
         // Signed before the swap: a hook's refusal leaves the refresh token, and the session's role, as they were.
-        let minted = self.mint(&owner.user, session_id, &amr, "token_refresh", account_role, now);
+        let minted = self
+            .core
+            .mint(&owner.user, session_id, &amr, "token_refresh", account_role, now);
         let (access_token, expires_at) = minted.await?;
         let rotation = store
             .rotate_refresh_token(
@@ -881,7 +871,9 @@ impl AuthService {
             .map_err(store_failed("Database error rotating refresh token"))?;
         match rotation {
             Rotation::Issued(refresh_token) => {
-                Ok(self.session(access_token, expires_at, refresh_token, owner.user, now))
+                Ok(self
+                    .core
+                    .session(access_token, expires_at, refresh_token, owner.user, now))
             }
             Rotation::AlreadyUsed => {
                 tracing::warn!(user_id = %owner.user.id, %session_id, "refresh token reused: the session's are revoked");
@@ -933,119 +925,8 @@ impl AuthService {
         Err(invalid())
     }
 
-    // --- tokens -----------------------------------------------------------------------------------
-
-    /// A session to be: its ids and refresh token chosen, its access token signed.
-    async fn prepare_session(
-        &self,
-        user: &User,
-        method: &str,
-        account_role: Option<String>,
-        now: DateTime<Utc>,
-    ) -> Result<(Secret<String>, i64, NewSession), AuthError> {
-        let session = NewSession {
-            id: Uuid::new_v4(),
-            user_id: user.id,
-            refresh_token: new_refresh_token(),
-            method: method.to_owned(),
-            account_role,
-        };
-        let amr = [AmrEntry {
-            method: method.to_owned(),
-            timestamp: now.timestamp(),
-        }];
-        let minted = self.mint(user, session.id, &amr, method, session.account_role.as_deref(), now);
-        let (access_token, expires_at) = minted.await?;
-        Ok((access_token, expires_at, session))
-    }
-
-    fn session(
-        &self,
-        access_token: Secret<String>,
-        expires_at: i64,
-        refresh_token: Secret<String>,
-        user: User,
-        now: DateTime<Utc>,
-    ) -> Session {
-        Session {
-            access_token,
-            expires_in: expires_at - now.timestamp(),
-            expires_at,
-            refresh_token,
-            user,
-        }
-    }
-
-    /// The claims of an access token, after the hook has had its say. The hook may add claims and change
-    /// the login's own; it may not change whose token it is, who issued it, for which session or for how long.
-    async fn customized_claims(
-        &self,
-        user: &User,
-        session_id: Uuid,
-        amr: &[AmrEntry],
-        method: &str,
-        account_role: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Result<(Json, i64), AuthError> {
-        let expires_at = (now + self.core.config.access_token_lifetime).timestamp();
-        let claims = json!({
-            "aal": "aal1",
-            "amr": amr,
-            "app_metadata": user.app_metadata,
-            "aud": user.aud,
-            "email": user.email,
-            "exp": expires_at,
-            "iat": now.timestamp(),
-            "is_anonymous": user.is_anonymous,
-            "iss": self.core.config.issuer,
-            "phone": user.phone,
-            "role": user.role,
-            "session_id": session_id,
-            "sub": user.id,
-            "user_metadata": user.user_metadata,
-        });
-        let Value::Object(claims) = claims else {
-            return Err(AuthError::internal("error generating jwt token"));
-        };
-        let input = HookInput {
-            user_id: user.id,
-            claims: claims.clone(),
-            authentication_method: method.to_owned(),
-            account_role: account_role.map(str::to_owned),
-            at: now,
-        };
-        let customized = self.core.hook.customize(input).await?;
-        let kept = |name: &str| customized.get(name) == claims.get(name);
-        let present = |name: &str| customized.contains_key(name);
-        if !["sub", "iss", "exp", "iat", "session_id"].into_iter().all(kept)
-            || !["aud", "email", "phone", "role", "aal", "is_anonymous"]
-                .into_iter()
-                .all(present)
-        {
-            tracing::error!(user_id = %user.id, "the claims hook removed or changed a claim it must keep");
-            return Err(AuthError::internal(
-                "output claims do not conform to the expected schema",
-            ));
-        }
-        Ok((customized, expires_at))
-    }
-
-    async fn mint(
-        &self,
-        user: &User,
-        session_id: Uuid,
-        amr: &[AmrEntry],
-        method: &str,
-        account_role: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Result<(Secret<String>, i64), AuthError> {
-        let customized = self.customized_claims(user, session_id, amr, method, account_role, now);
-        let (claims, expires_at) = customized.await?;
-        Ok((self.core.keys.sign(&claims)?, expires_at))
-    }
-
     /// A bearer's claims, if its signature holds and it hasn't expired.
-    fn bearer_claims(&self, bearer: Option<&Secret<String>>) -> Result<crate::ports::VerifiedToken, AuthError> {
+    fn bearer_claims(&self, bearer: Option<&Secret<String>>) -> Result<VerifiedToken, AuthError> {
         let bearer = bearer.ok_or_else(|| AuthError::new(401, "no_authorization", NO_BEARER))?;
         let bad = |why: &str| AuthError::forbidden("bad_jwt", format!("{BAD_JWT}, {why}"));
         let verified = self.core.keys.verify(bearer).map_err(|why| bad(&why))?;
@@ -1441,7 +1322,7 @@ impl AuthService {
             .map_err(store_failed(failed))?;
         let user = found.ok_or_else(no_user)?;
         let page = self.landing_page(request.redirect_to.as_deref(), None);
-        let link = MagicLink { emails: false }.generate(&self.core, &user, page).await?;
+        let link = self.links.generate(&self.core, &user, page).await?;
         let user = store
             .user_by_id(user.id)
             .await

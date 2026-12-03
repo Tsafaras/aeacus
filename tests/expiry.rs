@@ -6,7 +6,7 @@
 
 mod common;
 
-use aeacus::expiry::{BATCH, Deleted};
+use aeacus::core::expiry::{BATCH, Deleted};
 use common::*;
 use serde_json::{Value, json};
 
@@ -221,7 +221,7 @@ async fn a_link_s_token_never_used_goes_a_day_after_the_link_ran_out() {
 }
 
 async fn audit_entries_older_than(h: &Harness, age: chrono::Duration) -> i64 {
-    use aeacus::ports::Clock;
+    use aeacus::core::ports::Clock;
     sqlx::query_scalar("SELECT count(*) FROM audit_log_entries WHERE created_at < $1")
         .bind(h.clock.now() - age)
         .fetch_one(&h.pool)
@@ -231,7 +231,7 @@ async fn audit_entries_older_than(h: &Harness, age: chrono::Duration) -> i64 {
 
 /// An entry written `age` ago by the test's clock, marked so that it can be found again.
 async fn audit_entry_aged(h: &Harness, mark: &str, age: chrono::Duration) {
-    use aeacus::ports::Clock;
+    use aeacus::core::ports::Clock;
     sqlx::query("INSERT INTO audit_log_entries (id, payload, created_at) VALUES (gen_random_uuid(), $1::json, $2)")
         .bind(json!({"action": "test", "email": mark}))
         .bind(h.clock.now() - age)

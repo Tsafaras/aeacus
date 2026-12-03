@@ -3,38 +3,27 @@
 //! rotating refresh tokens, ES256 access tokens whose claims a hook of the host application completes.
 //! Its tables are in the `auth` schema.
 //!
-//! The core is [`AuthService`], framework-free, given everything outside it as a trait
-//! ([`ports`]): the store, the mailer, the clock, the signing keys, the claims hook. Sign-in
-//! methods are modules behind one interface ([`methods::SignInMethod`]). Optional features add
-//! what a server is made of: `postgres` (the store, the schema it works on, the hook as a function),
-//! `smtp` (the mailer) and `axum` (the HTTP API as a `Router`). E-mail templates ([`template`]) are
-//! the core's, for any mailer to render.
+//! Three parts. The core ([`core`]) is [`AuthService`] and everything every way to sign in shares,
+//! framework-free, given everything outside it as a trait: the store ([`store`]), and the mailer, the
+//! clock, the signing keys and the claims hook ([`core::ports`]). Sign-in methods ([`methods`]) are
+//! modules behind one interface ([`methods::SignInMethod`]), each with a store trait for what only it
+//! keeps. Optional features add what a server is made of: `postgres` (the store, the schema it works
+//! on, the hook as a function), `smtp` (the mailer) and `axum` (the HTTP API as a `Router`). E-mail
+//! templates ([`core::template`]) are the core's, for any mailer to render.
 //!
 //! Tokens, codes, links and keys are [`Secret`]s: they have no `Display`, and their `Debug` says
 //! nothing, so they reach no log line or span.
 
-pub mod audit;
-pub mod config;
-pub mod error;
-pub mod expiry;
+pub mod core;
 #[cfg(feature = "axum")]
 pub mod http;
-pub mod keys;
 pub mod methods;
-pub mod model;
-pub mod ports;
-#[cfg(feature = "postgres")]
-pub mod postgres;
-pub mod rate;
-pub mod redirect;
-pub mod secret;
-pub mod service;
 #[cfg(feature = "smtp")]
 pub mod smtp;
-pub mod template;
+pub mod store;
 
-pub use config::{AuthConfig, EmailSignIn};
-pub use error::AuthError;
-pub use keys::JwkKeys;
-pub use secret::Secret;
-pub use service::AuthService;
+pub use crate::core::config::{AuthConfig, EmailSignIn};
+pub use crate::core::error::AuthError;
+pub use crate::core::keys::JwkKeys;
+pub use crate::core::secret::Secret;
+pub use crate::core::service::AuthService;

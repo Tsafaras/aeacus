@@ -8,8 +8,8 @@ use lettre::message::Mailbox;
 use lettre::message::header::ContentType;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
-use crate::ports::{EmailKind, Mailer, SignInEmail};
-use crate::template::EmailTemplate;
+use crate::core::ports::{EmailKind, Mailer, SignInEmail};
+use crate::core::template::EmailTemplate;
 
 pub struct SmtpMailer {
     transport: AsyncSmtpTransport<Tokio1Executor>,
@@ -64,7 +64,7 @@ impl Mailer for SmtpMailer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secret::Secret;
+    use crate::core::secret::Secret;
 
     fn templates() -> HashMap<EmailKind, EmailTemplate> {
         let template = EmailTemplate::new("Sign in", "{{ .ConfirmationURL }}").unwrap();

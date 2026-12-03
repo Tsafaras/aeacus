@@ -10,29 +10,45 @@ configuration.
 ## Shape
 
 ```
-AuthService (service.rs)       every use case, framework-free
- ├─ methods::SignInMethod      how to sign in, each a module: email_code, magic_link
- ├─ expiry                     what has run out, and when it is deleted: the rules
- ├─ audit                      what an audit entry is, and what it may hold
- └─ ports                      everything outside, each a trait
-     ├─ Store                  logins, links, codes, sessions, the audit log    postgres::PgStore
-     ├─ Mailer                 an e-mail with a code, or with a link             smtp::SmtpMailer
-     ├─ Clock                  the time                                          ports::SystemClock
-     ├─ Keys                   signs tokens, verifies them, publishes the JWKS   keys::JwkKeys
-     ├─ Background             runs what a request leaves to do once answered    the host's runtime
-     └─ ClaimsHook             the host's say over a token's claims              postgres::PgFunctionHook, ports::NoHook
+core                              framework-free: what every way to sign in shares
+ ├─ AuthService (service.rs)      every use case of the API
+ │   └─ Core                      the one way to a session: banned check, claims hook, audit;
+ │                                a second factor (TOTP) is planned here
+ ├─ expiry                        what has run out, and when it is deleted: the rules
+ ├─ audit                         what an audit entry is, and what it may hold
+ └─ ports                         everything outside but the store, each a trait
+     ├─ Mailer                    an e-mail with a code, or with a link             smtp::SmtpMailer
+     ├─ Clock                     the time                                          core::ports::SystemClock
+     ├─ Keys                      signs tokens, verifies them, publishes the JWKS   core::keys::JwkKeys
+     ├─ Background                runs what a request leaves to do once answered    the host's runtime
+     └─ ClaimsHook                the host's say over a token's claims              store::postgres::PgFunctionHook, core::ports::NoHook
+methods::SignInMethod             how to sign in, each a module with a store trait for what only it keeps
+ ├─ email_code                    a code e-mailed and typed                         email_code::store::EmailCodeStore
+ ├─ magic_link                    a link e-mailed and opened, its code traded       magic_link::store::MagicLinkStore
+ └─ passkey, OAuth/OIDC, API key  planned
+store                             the core's store traits: Logins, Sessions, AuditLog, Expiry (together: Store)
+ ├─ postgres::PgStore             all of them, and each method's, a file to each
+ └─ SQLite                        planned
+http::router                      the API (routes shared by the methods)
+smtp::SmtpMailer                  the mailer
 ```
 
-The core has no feature; it has the e-mail templates (`template::EmailTemplate`: a subject and the
+The core has no feature; it has the e-mail templates (`core::template::EmailTemplate`: a subject and the
 template's text, checked when made, rendered by any `Mailer`). What a server is made of is optional:
 
 | Feature | Adds |
 |---|---|
-| `postgres` | `PgStore` on the `auth` schema's tables; `migrate`, which makes the schema (`schema/schema.sql`) where there is none; `PgFunctionHook` |
-| `smtp` | `SmtpMailer`: each e-mail its `template::EmailTemplate`, rendered, sent as HTML |
+| `postgres` | `store::postgres`: `PgStore` on the `auth` schema's tables; `migrate`, which makes the schema (`schema/schema.sql`) where there is none; `PgFunctionHook` |
+| `smtp` | `SmtpMailer`: each e-mail its `core::template::EmailTemplate`, rendered, sent as HTML |
 | `axum` | `http::router`: the API as an axum `Router`, to serve or to nest |
 
 ```rust
+use aeacus::core::ports::{EmailKind, SystemClock};
+use aeacus::core::template::EmailTemplate;
+use aeacus::smtp::SmtpMailer;
+use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
+use aeacus::{AuthConfig, AuthService, EmailSignIn, JwkKeys};
+
 let code = EmailTemplate::new("Your code", &std::fs::read_to_string("code.html")?)?;
 let mut config = AuthConfig::new("https://example.com/auth/v1", "https://example.com");
 config.email_sign_in = EmailSignIn::Code; // or Link, with templates for MagicLink and Confirmation
@@ -45,7 +61,7 @@ let service = AuthService::new(
     Arc::new(SystemClock),
     Arc::new(JwkKeys::from_json(&jwks, Some(&admin_secret))?),
     Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?),
-    Arc::new(tasks), // a `ports::Background`: `fn run(&self, work: Work) { tokio::spawn(work); }`
+    Arc::new(tasks), // a `core::ports::Background`: `fn run(&self, work: Work) { tokio::spawn(work); }`
 )?;
 let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service)));
 ```
@@ -70,7 +86,7 @@ MFA or SSO.
   it asked too soon, whether the hour's allowance is spent, whether the mail server answered. The body
   is the settings', the same for everyone (below). **Nor does the time it takes**: the answer is made
   before the address is looked at. The two calls are not `async`; they hand the rest (finding the
-  login, the limits, the code saved, the e-mail, the audit entry) to `ports::Background`, which the
+  login, the limits, the code saved, the e-mail, the audit entry) to `core::ports::Background`, which the
   host runs on its runtime, since the library starts no task. So no address answers slower than
   another by a query, a write or an SMTP exchange. The limits hold all the same, silently, and the
   audit log records what truly became of each request: that is where to look when someone says no
@@ -88,12 +104,12 @@ MFA or SSO.
 - **A login's account is the hook's to name.** The hook may add claims and change the login's own; it may
   not change `sub`, `iss`, `exp`, `iat` or `session_id`.
 - **What has run out is deleted, and nothing a session needs.** `AuthService::delete_expired` applies
-  the rules of `expiry.rs`, a batch at a time; a host calls it on a schedule (the library starts no task).
+  the rules of `core/expiry.rs`, a batch at a time; a host calls it on a schedule (the library starts no task).
   A revoked refresh token is kept a year by default, because detecting reuse needs its row: for that
   long, a revoked token sent again revokes the session's others, and the client of a stolen session may
   come back only after months away. Once deleted it is a token nobody knows, which gets no session either.
   A token that is not revoked is never deleted, and a session goes only when it has no refresh token left.
-- **An e-mailed code is six digits made safe by everything around it** (`methods/email_code.rs`): it
+- **An e-mailed code is six digits made safe by everything around it** (`methods/email_code/`): it
   comes from the operating system's generator, every code as likely as any; only its hash is stored; it
   is good once, for `email_code_lifetime` (ten minutes); a new code replaces the one before; it allows
   `email_code_attempts` tries (five), each counted by the database before the code is compared, so tries

@@ -4,8 +4,8 @@
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::config::AuthConfig;
-use crate::ports::Expired;
+use crate::core::config::AuthConfig;
+use crate::store::Expired;
 
 /// How many rows one step deletes: few enough that it is over in milliseconds.
 pub const BATCH: u32 = 1000;

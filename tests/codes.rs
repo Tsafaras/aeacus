@@ -8,7 +8,7 @@ mod common;
 use std::sync::Arc;
 
 use aeacus::EmailSignIn;
-use aeacus::ports::EmailKind;
+use aeacus::core::ports::EmailKind;
 use common::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha224};

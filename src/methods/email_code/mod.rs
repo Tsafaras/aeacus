@@ -11,27 +11,42 @@
 //! - every refusal reads the same, so that a guess learns nothing: not whether the address has a login,
 //!   nor whether a code is waiting, nor how close it was.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use rand::TryRng;
 use rand::rngs::SysRng;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha224};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{Checked, Proof, SignInMethod, StartRequest, recipient};
-use crate::audit::{Trail, Who};
-use crate::error::AuthError;
-use crate::ports::{EmailKind, LinkKind, SignInEmail};
-use crate::secret::Secret;
-use crate::service::Core;
+use super::{Checked, LinkKind, Proof, SignInMethod, StartRequest, recipient};
+use crate::core::audit::{Trail, Who};
+use crate::core::config::AuthConfig;
+use crate::core::error::{AuthError, StoreError};
+use crate::core::model::User;
+use crate::core::ports::{EmailKind, SignInEmail};
+use crate::core::secret::Secret;
+use crate::core::service::Core;
+use crate::store::NewSession;
+
+pub mod store;
+
+use store::EmailCodeStore;
 
 pub const CODE_DIGITS: u32 = 6;
 /// What marks a login's one-time token as a code's hash: one a link's token is never taken for.
 pub const CODE_PREFIX: &str = "code_";
 const REFUSED: &str = "Token has expired or is invalid";
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct EmailCode;
+/// Codes: e-mailed, and accepted, only when this is the way to sign in by e-mail (`enabled`).
+#[derive(Clone)]
+pub struct EmailCode {
+    pub enabled: bool,
+    pub store: Arc<dyn EmailCodeStore>,
+}
 
 /// A code from random 32-bit numbers: each code as likely as any other. A number at or over the largest
 /// multiple of the count of codes is thrown away, since keeping it would make the low codes likelier.
@@ -66,7 +81,16 @@ fn refused() -> AuthError {
 #[async_trait]
 impl SignInMethod for EmailCode {
     fn sends_email(&self) -> bool {
-        true
+        self.enabled
+    }
+
+    /// How long a code is good for, the tries it allows, and the wait before another to the same address.
+    fn email_terms(&self, config: &AuthConfig) -> Value {
+        json!({
+            "lifetime": config.email_code_lifetime.num_seconds(),
+            "max_attempts": config.email_code_attempts,
+            "interval": config.email_interval.num_seconds(),
+        })
     }
 
     fn handles(&self, proof: &Proof) -> bool {
@@ -83,8 +107,8 @@ impl SignInMethod for EmailCode {
         };
         let code = new_code()?;
         // The code before, if any, is replaced: one code to a login.
-        core.store
-            .save_link_token(&to.user, to.kind, &stored(&to.user.email, &code), None, to.now)
+        self.store
+            .save_code(&to.user, to.kind, &stored(&to.user.email, &code), to.now)
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending email code"))?;
         let email = SignInEmail {
@@ -106,6 +130,12 @@ impl SignInMethod for EmailCode {
     }
 
     async fn check(&self, core: &Core, proof: &Proof, trail: &mut Trail) -> Result<Checked, AuthError> {
+        if !self.enabled {
+            return Err(trail.refuse(
+                "codes_off",
+                AuthError::unprocessable("otp_disabled", "Sign-in by e-mailed code is not enabled"),
+            ));
+        }
         let Proof::Code {
             verification_type,
             email,
@@ -120,9 +150,9 @@ impl SignInMethod for EmailCode {
             _ => return Err(AuthError::validation("Invalid email verification type")),
         };
         let now = core.clock.now();
-        let store = &core.store;
         let failed = |error| AuthError::from_store(error, "Database error verifying code");
-        let found = store
+        let found = core
+            .store
             .user_by_email(email, &core.config.audience)
             .await
             .map_err(failed)?;
@@ -133,7 +163,7 @@ impl SignInMethod for EmailCode {
         // The try is counted first, whatever the code: no more than the allowed number are ever compared.
         // An address without a login runs the same statement, for an id no login has.
         let login = found.as_ref().map_or(Uuid::nil(), |user| user.id);
-        let attempt = store.code_attempt(login, kind, now).await.map_err(failed)?;
+        let attempt = self.store.code_attempt(login, kind, now).await.map_err(failed)?;
         let Some(user) = found else {
             return Err(trail.refuse("no_login", refused()));
         };
@@ -166,6 +196,18 @@ impl SignInMethod for EmailCode {
             token: attempt.token_hash,
             confirms,
         })
+    }
+
+    async fn redeem(
+        &self,
+        checked: &Checked,
+        session: NewSession,
+        now: DateTime<Utc>,
+    ) -> Result<Option<User>, StoreError> {
+        let Checked {
+            kind, token, confirms, ..
+        } = checked;
+        self.store.redeem_code(*kind, token, *confirms, session, now).await
     }
 }
 

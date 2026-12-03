@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use aeacus::ports::{Background, ClaimsHook, Clock, Mailer, NoHook, SignInEmail, Work};
-use aeacus::postgres::{self, PgFunctionHook, PgStore};
-use aeacus::redirect::Pattern;
+use aeacus::core::ports::{Background, ClaimsHook, Clock, Mailer, NoHook, SignInEmail, Work};
+use aeacus::core::redirect::Pattern;
+use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
 use aeacus::{AuthConfig, AuthService, JwkKeys, Secret};
 use async_trait::async_trait;
 use axum::Router;

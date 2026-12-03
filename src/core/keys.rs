@@ -11,10 +11,10 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use p256::pkcs8::EncodePrivateKey;
 use serde_json::Value;
 
-use crate::error::AuthError;
-use crate::model::Json;
-use crate::ports::{Keys, VerifiedToken};
-use crate::secret::Secret;
+use crate::core::error::AuthError;
+use crate::core::model::Json;
+use crate::core::ports::{Keys, VerifiedToken};
+use crate::core::secret::Secret;
 
 pub struct JwkKeys {
     signing_kid: String,

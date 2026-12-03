@@ -1,8 +1,8 @@
 //! An e-mail's subject and HTML body, the body a template in a small part of Go's template language
 //! (`{{ .ConfirmationURL }}` and its like): checked once, when it is made, and filled in for
-//! each e-mail. Any [`crate::ports::Mailer`] can render with it.
+//! each e-mail. Any [`crate::core::ports::Mailer`] can render with it.
 
-use crate::ports::SignInEmail;
+use crate::core::ports::SignInEmail;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Variable {
@@ -127,8 +127,8 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::EmailKind;
-    use crate::secret::Secret;
+    use crate::core::ports::EmailKind;
+    use crate::core::secret::Secret;
 
     fn email() -> SignInEmail {
         SignInEmail {
