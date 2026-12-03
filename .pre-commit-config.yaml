@@ -16,7 +16,8 @@ repos:
     hooks:
       - id: conventional-commits
 
-  # The checks of README.md's "Working on it"; the slow ones wait for a push.
+  # The checks of README.md's "Working on it"; the tests wait for a push, and deny runs on a commit
+  # that changes the dependencies.
   - repo: local
     hooks:
       - id: fmt
@@ -44,4 +45,3 @@ repos:
         language: system
         files: ^(Cargo\.(toml|lock)|deny\.toml)$
         pass_filenames: false
-        stages: [pre-push]
