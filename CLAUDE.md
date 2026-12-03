@@ -8,17 +8,23 @@ Never keep a name, a field, a route or a behaviour only because another sign-in 
 
 ## Standards come first
 
-Follow the RFC or standard for whatever is built or changed, existing code included. Where the code
-and a standard disagree, the standard wins; a deliberate deviation is stated in the README with its
+Follow the standard for whatever is built or changed, existing code included. Where the code and a
+standard disagree, the standard wins; a deliberate deviation is stated in the README with its
 reason. Name the section a rule comes from in the code comment or the issue. Read the text, don't
 recall it.
 
-- OAuth 2.0 and its security practice: RFC 6749, 6819, 9700; PKCE: RFC 7636 (`S256` only)
+**Standards, which the crate follows** (IETF, W3C, OpenID Foundation):
+
+- OAuth 2.0 and its security practice: RFC 6749, 6819, 9700; PKCE: RFC 7636 (`S256` only);
+  revocation: RFC 7009
 - Tokens: RFC 7519 (JWT), 8725 (JWT practice), 9068 (JWT access tokens), 8176 (`amr` values), 7517 (JWKS)
-- OpenID Connect Core, for ID tokens, `acr`, `auth_time`, `nonce`
+- OpenID Connect Core, for ID tokens, `acr`, `auth_time`, `nonce`; its logout specifications
 - WebAuthn Level 3; TOTP: RFC 6238 and 4226
 - HTTP refusals: RFC 9457
-- Assurance levels and what counts as a weak factor: NIST SP 800-63B
+
+**Guidance, consulted where the standards are silent** (managing a user's ways in, sessions, what
+counts as a weak factor): OWASP ASVS, which is international, and NIST SP 800-63B, which is one
+country's. Neither binds. Say which one a rule comes from, and never call it a standard.
 
 No weak methods: no passwords, SMS codes, security questions, implicit flow or shared-secret tokens.
 
