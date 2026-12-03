@@ -6,12 +6,14 @@ use chrono::{DateTime, Utc};
 use sqlx::Row;
 use uuid::Uuid;
 
+use super::identities::has_identity;
 use super::sessions::create_session;
 use super::users::{confirm, lock_user, stamp_email, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
-use crate::core::model::User;
+use crate::core::model::{EMAIL, User};
 use crate::core::secret::Secret;
+use crate::methods::NotUsed;
 use crate::methods::magic_link::store::{
     AfterLink, CodeOutcome, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed,
 };
@@ -115,6 +117,10 @@ impl MagicLinkStore for PgStore {
         let Some(id) = owner else { return Ok(None) };
         if !lock_user(&mut tx, id).await.map_err(failed)? {
             return Ok(None);
+        }
+        // A link proves the address: once it is no longer a way in, no link e-mailed to it works.
+        if !has_identity(&mut tx, id, EMAIL).await.map_err(failed)? {
+            return Ok(Some(Redeemed::WayInRemoved));
         }
         // The single use: of two requests with one token, the second finds no row to delete.
         let flow_id: Option<Option<Uuid>> = sqlx::query_scalar(
@@ -233,10 +239,14 @@ impl MagicLinkStore for PgStore {
         auth_code_hash: &Secret<String>,
         session: NewSession,
         now: DateTime<Utc>,
-    ) -> Result<Option<User>, StoreError> {
+    ) -> Result<Result<User, NotUsed>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         if !lock_user(&mut tx, session.user_id).await.map_err(failed)? {
-            return Ok(None);
+            return Ok(Err(NotUsed::Gone));
+        }
+        // The code stands for the link, which proves the address: see `redeem_link_token`.
+        if !has_identity(&mut tx, session.user_id, EMAIL).await.map_err(failed)? {
+            return Ok(Err(NotUsed::WayInRemoved));
         }
         let row = sqlx::query(
             "SELECT id, code_used_at, session_id FROM magic_link_flows WHERE auth_code_hash = $1 AND user_id = $2 \
@@ -247,7 +257,7 @@ impl MagicLinkStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
-        let Some(row) = row else { return Ok(None) };
+        let Some(row) = row else { return Ok(Err(NotUsed::Gone)) };
         let flow_id: Uuid = row.try_get("id").map_err(failed)?;
         let used_at: Option<DateTime<Utc>> = row.try_get("code_used_at").map_err(failed)?;
         // The single use: of two requests with one code, the second finds it used, and the session the
@@ -257,7 +267,7 @@ impl MagicLinkStore for PgStore {
                 .await
                 .map_err(failed)?;
             tx.commit().await.map_err(failed)?;
-            return Ok(None);
+            return Ok(Err(NotUsed::Gone));
         }
         // The row stays, marked with its session, until the code would have run out.
         sqlx::query("UPDATE magic_link_flows SET code_used_at = $2, session_id = $3 WHERE id = $1")
@@ -270,7 +280,7 @@ impl MagicLinkStore for PgStore {
         create_session(&mut tx, &session, now).await.map_err(failed)?;
         let signed_in = user(&mut tx, session.user_id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
-        Ok(signed_in)
+        Ok(signed_in.ok_or(NotUsed::Gone))
     }
 
     async fn delete_expired_links(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {

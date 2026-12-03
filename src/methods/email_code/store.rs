@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::core::secret::Secret;
+use crate::methods::NotUsed;
 use crate::store::NewSession;
 
 /// One try at a user's e-mailed code: the code's stored hash, how many tries this makes, and when the
@@ -33,8 +34,9 @@ pub trait EmailCodeStore: Send + Sync {
     /// Counts one try at the user's code of this kind, in the same step as it reads the code's hash, so
     /// that tries made at once are each counted: None when no code is waiting.
     async fn code_attempt(&self, user_id: Uuid, confirmation: bool) -> Result<Option<CodeAttempt>, StoreError>;
-    /// Uses the code up, once, with the user's other code, and makes the session in the same step: None
-    /// when it is no longer there. `confirm` confirms the address too.
+    /// Uses the code up, once, with the user's other code, and makes the session in the same step:
+    /// `Gone` when it is no longer there; `WayInRemoved`, using nothing up, when the user no longer has
+    /// its address as a way in, decided under the user's lock. `confirm` confirms the address too.
     async fn redeem_code(
         &self,
         confirmation: bool,
@@ -42,7 +44,7 @@ pub trait EmailCodeStore: Send + Sync {
         confirm: bool,
         session: NewSession,
         now: DateTime<Utc>,
-    ) -> Result<Option<User>, StoreError>;
+    ) -> Result<Result<User, NotUsed>, StoreError>;
     /// Deletes codes saved before `saved_before`, `limit` at most, in one short step that waits for no
     /// row another request holds: how many it deleted.
     async fn delete_expired_codes(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;

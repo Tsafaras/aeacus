@@ -85,6 +85,30 @@ pub trait Proof: Send + Sync {
     async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
     /// How the method refuses a proof that is used up: the same as any other refusal of it.
     fn used_up(&self) -> AuthError;
+    /// Why [`Proof::redeem`] answered None, for the audit log only.
+    fn not_used(&self) -> NotUsed {
+        NotUsed::Gone
+    }
+}
+
+/// Why a store's step that uses a proof up made nothing. The client is refused the same either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotUsed {
+    /// It is gone: used up by another request first, or its user deleted.
+    Gone,
+    /// The user no longer has the way in it proves: removed after the proof was e-mailed. OWASP ASVS 5.0
+    /// requirement 6.5.6: a factor "can be revoked", so a removed one stops working at once.
+    WayInRemoved,
+}
+
+impl NotUsed {
+    /// The `reason` of its audit entry.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Gone => "unknown_or_used",
+            Self::WayInRemoved => "way_in_removed",
+        }
+    }
 }
 
 /// Who an e-mail asked for goes to.

@@ -6,12 +6,14 @@ use chrono::{DateTime, Utc};
 use sqlx::Row;
 use uuid::Uuid;
 
+use super::identities::has_identity;
 use super::sessions::create_session;
 use super::users::{confirm, lock_user, stamp_email, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
-use crate::core::model::User;
+use crate::core::model::{EMAIL, User};
 use crate::core::secret::Secret;
+use crate::methods::NotUsed;
 use crate::methods::email_code::store::{CodeAttempt, EmailCodeStore};
 use crate::store::NewSession;
 
@@ -70,11 +72,15 @@ impl EmailCodeStore for PgStore {
         confirm_address: bool,
         session: NewSession,
         now: DateTime<Utc>,
-    ) -> Result<Option<User>, StoreError> {
+    ) -> Result<Result<User, NotUsed>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         // The user's row first (`lock_user`), so this and the user's deletion wait for each other.
         if !lock_user(&mut tx, session.user_id).await.map_err(failed)? {
-            return Ok(None);
+            return Ok(Err(NotUsed::Gone));
+        }
+        // A code proves the address: once it is no longer a way in, no code e-mailed to it works.
+        if !has_identity(&mut tx, session.user_id, EMAIL).await.map_err(failed)? {
+            return Ok(Err(NotUsed::WayInRemoved));
         }
         // The single use: of two requests with one code, the second finds no row to delete.
         let deleted =
@@ -86,7 +92,7 @@ impl EmailCodeStore for PgStore {
                 .await
                 .map_err(failed)?;
         if deleted.rows_affected() == 0 {
-            return Ok(None);
+            return Ok(Err(NotUsed::Gone));
         }
         // The user's other code, of the other kind, goes too: a code signed in with ends what was asked.
         sqlx::query("DELETE FROM email_codes WHERE user_id = $1")
@@ -100,7 +106,7 @@ impl EmailCodeStore for PgStore {
         create_session(&mut tx, &session, now).await.map_err(failed)?;
         let signed_in = user(&mut tx, session.user_id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
-        Ok(signed_in)
+        Ok(signed_in.ok_or(NotUsed::Gone))
     }
 
     async fn delete_expired_codes(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {

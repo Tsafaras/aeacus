@@ -331,7 +331,7 @@ impl Core {
                 Ok(self.session(access_token, expires_at, refresh_token, user, now))
             }
             // Another request used it up between the check and here.
-            None => Err(trail.refuse("unknown_or_used", proof.used_up())),
+            None => Err(trail.refuse(proof.not_used().reason(), proof.used_up())),
         }
     }
 

@@ -384,7 +384,7 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 | `sign_in_request_refused` | one was asked for and not sent (the answer was the same) | `no_user`, `not_confirmed`, `too_soon` (the address's interval), `hourly_limit`, `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
 | `signed_in` | a session was made | `session_id`, `method`; `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
@@ -466,7 +466,11 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
   variables (`core::service::NOTICE_VARIABLES`): `{{ email }}`, `{{ site_url }}`, `{{ kind }}` (the way
   in's: `email`, or the method's name), `{{ change }}` (`added` or `removed`).
 - A user who removed its address as a way in is not found by the e-mail methods any more (as an address
-  without a user); a link e-mailed before stays good for its lifetime.
+  without a user), and what was e-mailed to it before stops working at once (OWASP ASVS 5.0 requirement
+  6.5.6: a factor "can be revoked"): the store's step that uses up a code, a link's token or a link's
+  code checks, under the user's lock, that the user still has its address as a way in, and if not uses
+  nothing up and makes no session. The refusal is the method's one, to the byte; the audit log says
+  `way_in_removed` (a code is mostly refused before, as an address without a user: `no_user`).
 - A refresh token is 64 hex characters, of which `auth.refresh_tokens` keeps only the hash. One not
   sent is refused as malformed (400); anything else that is not a token of ours is one nobody has
   (`refresh_token_invalid`), whatever its shape.

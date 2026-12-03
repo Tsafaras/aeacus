@@ -10,11 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aeacus::core::audit::Trail;
+use aeacus::core::model::AmrEntry;
 use aeacus::core::ports::Mailer;
 use aeacus::core::service::{Core, Vouched};
 use aeacus::http::{bearer, no_store, origin, parse, refuse_stale, respond};
-use aeacus::store::Identities;
+use aeacus::methods::NotUsed;
+use aeacus::methods::email_code::store::EmailCodeStore;
 use aeacus::store::postgres::PgStore;
+use aeacus::store::{Identities, NewSession};
 use aeacus::{AuthConfig, AuthService, JwkKeys, Secret, SignInMethod};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -450,6 +453,107 @@ async fn an_admin_lists_and_removes_a_user_s_ways_in_without_a_fresh_proof() {
         .unwrap();
     assert_eq!((&removed["by"], &removed["kind"]), (&json!("admin"), &json!(PROVIDER)));
     assert_eq!(notices(&h, &user.email).last().unwrap(), &format!("{PROVIDER} removed"));
+}
+
+// --- a way in removed --------------------------------------------------------------------------------------
+
+/// A user with another way in, so its address is not the last, and the address's id among its ways in.
+async fn with_another_way_in(h: &Harness) -> (User, String) {
+    let user = h.user(json!({})).await;
+    vouch(h, &named(&user, "other"), &user.email, true).await.ok();
+    h.advance(61);
+    let ids = ways_in(h, &user).await.1;
+    (user, ids[0].clone())
+}
+
+async fn remove_address(h: &Harness, user: &User, id: &str) {
+    let path = format!("/admin/users/{}/identities/{id}", user.id);
+    assert_eq!(h.admin("DELETE", &path, json!(null)).await.status, 204);
+}
+
+/// OWASP ASVS 5.0 requirement 6.5.6: a way in removed stops working at once. A code, a link, a link's
+/// code and an admin's link, each made before the address was removed, are refused as one nobody has.
+#[tokio::test]
+async fn what_was_e_mailed_before_the_address_was_removed_is_refused() {
+    let h = harness!(|_| {}, None, WITH_PROVIDER);
+    let (user, address) = with_another_way_in(&h).await;
+    h.ask_code(&user.email).await.ok();
+    let code = h.code_to(&user.email);
+    h.advance(61);
+    let (traded, verifier) = h.opened_link(&user).await;
+    h.advance(61);
+    h.ask_link(&user.email, &pkce().1).await.ok();
+    let link = h.link_to(&user.email);
+    let (other, other_address) = with_another_way_in(&h).await;
+    let generated = h.generate(&other).await;
+    remove_address(&h, &user, &address).await;
+    remove_address(&h, &other, &other_address).await;
+
+    let nobody_s = h.verify_code("nobody@example.test", &code).await;
+    let refused = h.verify_code(&user.email, &code).await;
+    refused.refused(401, "code_invalid");
+    assert_eq!(refused.text, nobody_s.text);
+
+    let unknown = format!("/magic-link/open?token={}&redirect_to={LANDING}", "0".repeat(56));
+    let (_, query, _) = h.open(&link).await.landing();
+    assert_eq!(query, h.open(&unknown).await.landing().1);
+    assert_eq!(query["error_code"], "link_invalid");
+
+    let refused = h.exchange(&traded, &verifier).await;
+    refused.refused(400, "invalid_grant");
+    assert_eq!(refused.text, h.exchange(&"0".repeat(64), &verifier).await.text);
+
+    let refused = h.verify_link(&generated["token"]).await;
+    refused.refused(401, "link_invalid");
+    assert_eq!(refused.text, h.verify_link(&json!("0".repeat(56))).await.text);
+
+    // The address is no way in, so a code is refused as an address without a user is; a link is found
+    // by its token, and refused by the store, which says why.
+    let reason = "sign_in_refused:way_in_removed";
+    let said = h.audited(&user.id).await;
+    assert_eq!(said.iter().filter(|said| *said == reason).count(), 2, "{said:?}");
+    assert!(h.audited(&other.id).await.contains(&reason.to_owned()));
+    assert!(
+        h.audited(&user.email)
+            .await
+            .contains(&"sign_in_refused:no_user".to_owned())
+    );
+}
+
+/// The address removed between a code's check and its use: the store's step finds it gone, under the
+/// user's lock, and uses nothing up.
+#[tokio::test]
+async fn a_code_is_not_used_up_once_its_address_is_no_way_in() {
+    let h = harness!(|_| {}, None, WITH_PROVIDER);
+    let (user, address) = with_another_way_in(&h).await;
+    h.ask_code(&user.email).await.ok();
+    remove_address(&h, &user, &address).await;
+    let id: Uuid = user.id.parse().unwrap();
+    let hash: String = sqlx::query_scalar("SELECT code_hash FROM email_codes WHERE user_id = $1")
+        .bind(id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    let session = NewSession {
+        id: Uuid::new_v4(),
+        user_id: id,
+        refresh_token_hash: Secret::new("0".repeat(64)),
+        step: AmrEntry {
+            method: "email_code".to_owned(),
+            amr: "otp".to_owned(),
+            at: Utc::now().timestamp(),
+        },
+        account_role: None,
+    };
+    let (store, hash) = (PgStore::new(h.pool.clone()), Secret::new(hash));
+    let redeemed = store.redeem_code(false, &hash, false, session, Utc::now());
+    assert_eq!(redeemed.await.unwrap().err(), Some(NotUsed::WayInRemoved));
+    let codes: i64 = sqlx::query_scalar("SELECT count(*) FROM email_codes WHERE user_id = $1")
+        .bind(id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(codes, 1);
 }
 
 // --- at once -----------------------------------------------------------------------------------------------

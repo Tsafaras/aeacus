@@ -12,7 +12,7 @@
 //! - every refusal reads the same, so that a guess learns nothing: not whether the address has a user,
 //!   nor whether a code is waiting, nor how close it was.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -24,7 +24,7 @@ use sha2::{Digest, Sha224};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{Proof, SignInMethod, fits, recipient};
+use super::{NotUsed, Proof, SignInMethod, fits, recipient};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
@@ -306,6 +306,7 @@ impl EmailCode {
             confirmation,
             code_hash: attempt.code_hash,
             confirms,
+            not_used: OnceLock::new(),
         })
     }
 }
@@ -318,6 +319,8 @@ struct CodeProof {
     /// The code's hash as the store keeps it.
     code_hash: Secret<String>,
     confirms: bool,
+    /// Why the store made nothing, once it said.
+    not_used: OnceLock<NotUsed>,
 }
 
 #[async_trait]
@@ -331,13 +334,19 @@ impl Proof for CodeProof {
     }
 
     async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        self.store
+        let redeemed = self
+            .store
             .redeem_code(self.confirmation, &self.code_hash, self.confirms, session, now)
-            .await
+            .await?;
+        Ok(redeemed.map_err(|why| self.not_used.set(why)).ok())
     }
 
     fn used_up(&self) -> AuthError {
         refused()
+    }
+
+    fn not_used(&self) -> NotUsed {
+        self.not_used.get().copied().unwrap_or(NotUsed::Gone)
     }
 }
 

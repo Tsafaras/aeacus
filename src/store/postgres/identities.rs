@@ -28,6 +28,20 @@ fn identity_of(row: &sqlx::postgres::PgRow) -> Result<Identity, sqlx::Error> {
     })
 }
 
+/// Whether a user whose row the caller holds locked has a way in of this kind: a removal takes the same
+/// lock, so the answer holds until the caller's step ends.
+pub(super) async fn has_identity(
+    connection: &mut PgConnection,
+    user_id: Uuid,
+    kind: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identities WHERE user_id = $1 AND kind = $2)")
+        .bind(user_id)
+        .bind(kind)
+        .fetch_one(&mut *connection)
+        .await
+}
+
 /// Adds a way in to a user whose row the caller holds locked: None when it is a user's already, the
 /// unique index deciding.
 pub(super) async fn insert(

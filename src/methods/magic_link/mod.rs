@@ -8,7 +8,7 @@
 //! code traded), `POST /magic-link/verify` (an admin's link's token, for a session) and
 //! `POST /admin/magic-links` (a link made for an admin, e-mailed to nobody).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{Proof, SignInMethod, fits, recipient};
+use super::{NotUsed, Proof, SignInMethod, fits, recipient};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
@@ -362,6 +362,7 @@ impl MagicLink {
                 "no_flow",
                 AuthError::bad_request("link_without_flow", "No sign-in is waiting for this link"),
             )),
+            Some(Redeemed::WayInRemoved) => Err(trail.refuse(NotUsed::WayInRemoved.reason(), link_invalid())),
             // Another request used it up between the check and here.
             _ => Err(trail.refuse("unknown_or_used", link_invalid())),
         }
@@ -416,6 +417,7 @@ impl MagicLink {
                     store: self.store.clone(),
                     user: tried.user,
                     code_hash,
+                    not_used: OnceLock::new(),
                 });
             }
         };
@@ -482,6 +484,7 @@ impl MagicLink {
             confirmation,
             token_hash,
             confirms,
+            not_used: OnceLock::new(),
         })
     }
 
@@ -534,6 +537,8 @@ struct LinkProof {
     /// The token's hash as the store keeps it.
     token_hash: Secret<String>,
     confirms: bool,
+    /// Why the store made nothing, once it said.
+    not_used: OnceLock<NotUsed>,
 }
 
 #[async_trait]
@@ -554,12 +559,20 @@ impl Proof for LinkProof {
             .await?;
         Ok(match redeemed {
             Some(Redeemed::Session(user)) => Some(*user),
+            Some(Redeemed::WayInRemoved) => {
+                let _ = self.not_used.set(NotUsed::WayInRemoved);
+                None
+            }
             _ => None,
         })
     }
 
     fn used_up(&self) -> AuthError {
         link_invalid()
+    }
+
+    fn not_used(&self) -> NotUsed {
+        self.not_used.get().copied().unwrap_or(NotUsed::Gone)
     }
 }
 
@@ -568,6 +581,8 @@ struct TradeProof {
     store: Arc<dyn MagicLinkStore>,
     user: User,
     code_hash: Secret<String>,
+    /// Why the store made nothing, once it said.
+    not_used: OnceLock<NotUsed>,
 }
 
 #[async_trait]
@@ -577,11 +592,16 @@ impl Proof for TradeProof {
     }
 
     async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        self.store.redeem_auth_code(&self.code_hash, session, now).await
+        let redeemed = self.store.redeem_auth_code(&self.code_hash, session, now).await?;
+        Ok(redeemed.map_err(|why| self.not_used.set(why)).ok())
     }
 
     fn used_up(&self) -> AuthError {
         invalid_grant()
+    }
+
+    fn not_used(&self) -> NotUsed {
+        self.not_used.get().copied().unwrap_or(NotUsed::Gone)
     }
 }
 

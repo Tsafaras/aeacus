@@ -20,7 +20,7 @@ use aeacus::core::ports::Mailer;
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code::store::{CodeAttempt, EmailCodeStore};
 use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed};
-use aeacus::methods::{email_code, magic_link};
+use aeacus::methods::{NotUsed, email_code, magic_link};
 use aeacus::store::postgres::{self, PgStore};
 use aeacus::store::{
     AuditLog, EmailClaim, Expired, Expiry, Identities, Link, Linked, NewSession, NewUser, RefreshTokenOwner, Removal,
@@ -218,7 +218,7 @@ recorded! {
             confirm: bool,
             session: NewSession,
             now: DateTime<Utc>
-        ) -> Result<Option<Account>, StoreError>;
+        ) -> Result<Result<Account, NotUsed>, StoreError>;
         fn delete_expired_codes(saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
     }
     MagicLinkStore {
@@ -246,7 +246,7 @@ recorded! {
             auth_code_hash: &Secret<String>,
             session: NewSession,
             now: DateTime<Utc>
-        ) -> Result<Option<Account>, StoreError>;
+        ) -> Result<Result<Account, NotUsed>, StoreError>;
         fn delete_expired_links(saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
         fn delete_expired_flows(
             unopened_before: DateTime<Utc>,

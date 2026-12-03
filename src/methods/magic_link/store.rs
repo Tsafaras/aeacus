@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::core::secret::Secret;
+use crate::methods::NotUsed;
 use crate::store::NewSession;
 
 /// The PKCE half of a link: the challenge the code will be traded against.
@@ -58,6 +59,8 @@ pub enum Redeemed {
     AuthCode,
     /// The link was for a code, and no flow is waiting for one: nothing was used up.
     NoFlow,
+    /// The user no longer has its address as a way in: nothing was used up.
+    WayInRemoved,
 }
 
 #[async_trait]
@@ -78,7 +81,8 @@ pub trait MagicLinkStore: Send + Sync {
         token_hash: &Secret<String>,
     ) -> Result<Option<LinkToken>, StoreError>;
     /// Uses the token up, once, with the user's other link: None when it is no longer there. `confirm`
-    /// confirms the address too.
+    /// confirms the address too. Nothing is used up if the user no longer has its address as a way in
+    /// (`WayInRemoved`), decided under the user's lock.
     async fn redeem_link_token(
         &self,
         confirmation: bool,
@@ -97,14 +101,15 @@ pub trait MagicLinkStore: Send + Sync {
         verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
         now: DateTime<Utc>,
     ) -> Result<Option<CodeTry>, StoreError>;
-    /// Uses the code up, once, and makes the session: None when the code is no longer there or was used,
-    /// and then the session it made is ended (RFC 6749 section 4.1.2).
+    /// Uses the code up, once, and makes the session: `Gone` when the code is no longer there or was
+    /// used, and then the session it made is ended (RFC 6749 section 4.1.2); `WayInRemoved`, using
+    /// nothing up, when the user no longer has its address as a way in, decided under the user's lock.
     async fn redeem_auth_code(
         &self,
         auth_code_hash: &Secret<String>,
         session: NewSession,
         now: DateTime<Utc>,
-    ) -> Result<Option<User>, StoreError>;
+    ) -> Result<Result<User, NotUsed>, StoreError>;
     /// Deletes link tokens saved before `saved_before`, `limit` at most, in one short step that waits
     /// for no row another request holds: how many it deleted.
     async fn delete_expired_links(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
