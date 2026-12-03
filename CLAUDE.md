@@ -1,4 +1,4 @@
-# auth-rs
+# aeacus
 
 A sign-in library for Rust hosts: several strong ways to sign in, more than one database, and no
 answer that tells who has an account. The README is the specification of what the code does and

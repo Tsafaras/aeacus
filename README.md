@@ -4,7 +4,7 @@ A sign-in server as a library, with its HTTP API and its tables in the `auth` sc
 admin, who sign in by e-mail (a code sent to the user's confirmed address and typed into the app, or a
 link sent there, opened, and its code traded for a session with PKCE: the host names which, or both),
 sessions renewed with refresh tokens used once, ES256 access tokens whose claims a hook of the host
-application completes. Nothing in it is a host's own: names, URLs, templates and the hook are configuration.
+application completes.
 
 ## Shape
 
