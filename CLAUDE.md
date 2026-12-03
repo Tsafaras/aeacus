@@ -1,0 +1,61 @@
+# auth-rs
+
+A sign-in library for Rust hosts: several strong ways to sign in, more than one database, and no
+answer that tells who has an account. The README is the specification of what the code does and
+holds to; keep it true in the same change as the code.
+
+Never keep a name, a field, a route or a behaviour only because another sign-in server has it.
+
+## Standards come first
+
+Follow the RFC or standard for whatever is built or changed, existing code included. Where the code
+and a standard disagree, the standard wins; a deliberate deviation is stated in the README with its
+reason. Name the section a rule comes from in the code comment or the issue. Read the text, don't
+recall it.
+
+- OAuth 2.0 and its security practice: RFC 6749, 6819, 9700; PKCE: RFC 7636 (`S256` only)
+- Tokens: RFC 7519 (JWT), 8725 (JWT practice), 9068 (JWT access tokens), 8176 (`amr` values), 7517 (JWKS)
+- OpenID Connect Core, for ID tokens, `acr`, `auth_time`, `nonce`
+- WebAuthn Level 3; TOTP: RFC 6238 and 4226
+- HTTP refusals: RFC 9457
+- Assurance levels and what counts as a weak factor: NIST SP 800-63B
+
+No weak methods: no passwords, SMS codes, security questions, implicit flow or shared-secret tokens.
+
+## What every change holds to
+
+- Before someone has proved who they are, an answer depends only on the request's shape and the
+  settings, and is made before the store is asked; the rest runs in `ports::Background`.
+- A method has one refusal for a failed proof, the same to the byte whatever the cause. The audit
+  log says which.
+- What is good once is used up by the store in one atomic step, in the same step that makes the
+  session. Tries are counted by the store before anything is compared.
+- Only hashes of codes, tokens and keys are stored. Secrets are `Secret`s and reach no log.
+- A proof made for one method is never accepted by another.
+
+## Layout
+
+- `src/core/`: what every method shares. `Core::sign_in` is the only way to a session.
+- `src/methods/<name>/`: one way to sign in, a unit: its routes, proof, settings, store trait.
+- `src/store/`: the core's store traits; `postgres/` implements them and each method's.
+- `migrations/<backend>/<owner>/NNNN_*.sql`: numbered steps, the core's and each method's.
+- `openapi.json`: the HTTP API. A test holds the router to it.
+
+No stubs for what isn't built. No new dependency for a few lines. An account is a "user".
+
+## Working on it
+
+- The integration tests **skip silently** without `AUTH_TEST_DATABASE_URL`. Start a throwaway
+  PostgreSQL for them; never use another project's database.
+- A change passes: `cargo fmt --all --check`, `cargo clippy --all-features --all-targets -- -D warnings`,
+  a build of each feature alone, `cargo test --all-features`, `cargo deny check`.
+- `unsafe`, `unwrap`, `expect`, `panic`, `todo` and `dbg!` are denied.
+- Comments are short plain sentences that say why.
+
+## Git and GitLab
+
+- Do not push or open merge requests unless asked.
+- The commit hook allows a 50-character title and 72-character body lines.
+- `Closes #N` goes only on the commit that finishes an issue.
+- Issues are written as Problem, Where, Proposal, Must still hold, Done when.
+- Write to GitLab only as `Tsafaras`; check who a tool is signed in as first.
