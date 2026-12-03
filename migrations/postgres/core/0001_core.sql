@@ -41,12 +41,14 @@ CREATE TABLE auth.sessions (
 CREATE INDEX sessions_user_id_idx ON auth.sessions (user_id);
 
 -- A session's refresh tokens, the current one and those it replaced: reuse detection needs the revoked.
+-- Only hashes are kept: whoever reads the table holds no token.
 CREATE TABLE auth.refresh_tokens (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    token text NOT NULL UNIQUE,
+    -- The token's SHA-256, in hex.
+    token_hash text NOT NULL UNIQUE,
     session_id uuid NOT NULL REFERENCES auth.sessions ON DELETE CASCADE,
-    -- The token this one replaced.
-    parent text,
+    -- The hash of the token this one replaced.
+    parent_hash text,
     created_at timestamptz NOT NULL,
     revoked_at timestamptz
 );

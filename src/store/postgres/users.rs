@@ -1,7 +1,7 @@
 //! The users, in `users`.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::{Json, User};
-use crate::store::{NewUser, UserChange, Users};
+use crate::store::{EmailClaim, NewUser, UserChange, Users};
 
 macro_rules! user_columns {
     () => {
@@ -62,7 +62,9 @@ pub(super) async fn confirm(connection: &mut PgConnection, id: Uuid, now: DateTi
     Ok(())
 }
 
-/// Stamps when an e-mail was last sent to the user's address: the interval every method is held to.
+/// Stamps when an e-mail was last sent to the user's address, with what it sends saved. An e-mail asked
+/// for was claimed already (`claim_email`), at the same time; an admin's link, sent to nobody, holds the
+/// address to its interval too.
 pub(super) async fn stamp_email(
     connection: &mut PgConnection,
     id: Uuid,
@@ -222,5 +224,36 @@ impl Users for PgStore {
             .execute(&self.pool)
             .await;
         Ok(deleted.map_err(failed)?.rows_affected() > 0)
+    }
+
+    async fn claim_email(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+        interval: Duration,
+        allowed: &(dyn Fn() -> bool + Sync),
+    ) -> Result<EmailClaim, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // One statement: of two requests at once, the second waits for the first's row and then finds the
+        // stamp too recent.
+        let claimed: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE users SET email_sent_at = $2, updated_at = $2 \
+             WHERE id = $1 AND (email_sent_at IS NULL OR email_sent_at <= $3) RETURNING id",
+        )
+        .bind(id)
+        .bind(now)
+        .bind(now - interval)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if claimed.is_none() {
+            return Ok(EmailClaim::TooSoon);
+        }
+        // Dropping the transaction leaves the stamp as it was: the allowance refused, the interval is not used.
+        if !allowed() {
+            return Ok(EmailClaim::OverAllowance);
+        }
+        tx.commit().await.map_err(failed)?;
+        Ok(EmailClaim::Claimed)
     }
 }

@@ -30,7 +30,8 @@ pub struct Migrations {
 pub struct NewSession {
     pub id: Uuid,
     pub user_id: Uuid,
-    pub refresh_token: Secret<String>,
+    /// The hash of its first refresh token: the store never sees the token.
+    pub refresh_token_hash: Secret<String>,
     pub method: String,
     /// The role its client named: kept with the session, and told to the hook at every token of it.
     pub account_role: Option<String>,
@@ -46,8 +47,8 @@ pub struct RefreshTokenOwner {
 
 #[derive(Debug, Clone)]
 pub enum Rotation {
-    /// The refresh token to answer with: a new one, or the current one when its parent was sent again.
-    Issued(Secret<String>),
+    /// The replacement is the session's current token now.
+    Issued,
     /// Reuse outside the interval: the session's refresh tokens are all revoked.
     AlreadyUsed,
     NotFound,
@@ -107,6 +108,28 @@ pub trait Users: Send + Sync {
     async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
     /// Whether there was one to delete.
     async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError>;
+    /// Claims the address's interval for an e-mail in one statement: stamps `email_sent_at` with `now`
+    /// unless one was sent within `interval`, so of two requests at once one has it. The stamp is kept
+    /// only if `allowed` (the hour's allowance) then says so, asked under the row's lock: a request
+    /// refused by one limit uses up neither.
+    async fn claim_email(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+        interval: chrono::Duration,
+        allowed: &(dyn Fn() -> bool + Sync),
+    ) -> Result<EmailClaim, StoreError>;
+}
+
+/// What became of a claim on an address's e-mail interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmailClaim {
+    /// The address's interval is this e-mail's.
+    Claimed,
+    /// An e-mail went to the address within the interval.
+    TooSoon,
+    /// The hour's allowance is spent; the interval is left as it was.
+    OverAllowance,
 }
 
 /// Sessions and their refresh tokens. A session is made by the method whose proof it uses up, in the
@@ -115,13 +138,14 @@ pub trait Users: Send + Sync {
 pub trait Sessions: Send + Sync {
     /// How a session was authenticated, newest first: None when there is no such session.
     async fn session_amr(&self, session_id: Uuid) -> Result<Option<Vec<AmrEntry>>, StoreError>;
-    async fn refresh_token_owner(&self, token: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError>;
-    /// Swaps a refresh token for `replacement`, or detects its reuse (the rules: see the Postgres store).
-    /// With the swap, the session takes `account_role` when one is named.
+    /// Whose refresh token this is, found by the token's hash.
+    async fn refresh_token_owner(&self, token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError>;
+    /// Swaps a refresh token for `replacement`, or detects its reuse (the rules: see the Postgres store),
+    /// each named by its hash. With the swap, the session takes `account_role` when one is named.
     async fn rotate_refresh_token(
         &self,
-        token: &Secret<String>,
-        replacement: &Secret<String>,
+        token_hash: &Secret<String>,
+        replacement_hash: &Secret<String>,
         account_role: Option<&str>,
         reuse_interval: chrono::Duration,
         now: DateTime<Utc>,

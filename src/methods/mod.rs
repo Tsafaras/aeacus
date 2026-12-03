@@ -18,7 +18,7 @@ use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
 use crate::core::model::User;
 use crate::core::service::Core;
-use crate::store::NewSession;
+use crate::store::{EmailClaim, NewSession};
 
 pub mod email_code;
 pub mod magic_link;
@@ -95,18 +95,22 @@ pub(crate) async fn recipient(
         None => return trail.refuse("no_user", Ok(None)),
     };
     // One e-mail to an address in the interval, whichever method sent the last, then the hour's
-    // allowance for all addresses.
-    if user
-        .email_sent_at
-        .is_some_and(|sent| now < sent + core.config.email_interval)
-    {
-        return trail.refuse("too_soon", Ok(None));
+    // allowance for all addresses. Claimed before what is sent is saved: if sending fails, the address
+    // still waits out its interval.
+    let allowed = || core.email_limiter.allow(now);
+    let claim = core
+        .store
+        .claim_email(user.id, now, core.config.email_interval, &allowed)
+        .await
+        .map_err(|error| AuthError::from_store(error, "Database error stamping the e-mail"))?;
+    match claim {
+        EmailClaim::Claimed => Ok(Some(Recipient { user, now })),
+        EmailClaim::TooSoon => trail.refuse("too_soon", Ok(None)),
+        EmailClaim::OverAllowance => {
+            tracing::warn!("the hourly e-mail limit is reached");
+            trail.refuse("hourly_limit", Ok(None))
+        }
     }
-    if !core.email_limiter.allow(now) {
-        tracing::warn!("the hourly e-mail limit is reached");
-        return trail.refuse("hourly_limit", Ok(None));
-    }
-    Ok(Some(Recipient { user, now }))
 }
 
 /// Checks a template's variables against those its method's e-mail has: a template made for another

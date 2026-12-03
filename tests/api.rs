@@ -101,7 +101,7 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
     assert_eq!(session["expires_in"], 3600);
     assert_eq!(session["user"]["email"], user.email.as_str());
     assert!(session["user"]["last_sign_in_at"].is_string());
-    assert_eq!(session["refresh_token"].as_str().unwrap().len(), 12);
+    assert_eq!(session["refresh_token"].as_str().unwrap().len(), 64);
     let token = session["access_token"].as_str().unwrap();
     let claims = claims_of(token);
     assert_eq!(claims["exp"], session["expires_at"]);
@@ -501,6 +501,34 @@ async fn asking_for_an_e_mail_is_answered_before_anything_is_done_about_it() {
     );
 }
 
+/// Many requests for one address at the same instant, by both methods: the interval is claimed by one
+/// statement, so exactly one e-mail goes, and the rest are told apart only in the audit log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn requests_at_once_for_one_address_send_one_e_mail() {
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    h.later.held.store(true, Ordering::SeqCst);
+    let origin = aeacus::core::audit::Origin::default();
+    let (code, link, core) = (h.code.clone().unwrap(), h.link.clone().unwrap(), h.service.core());
+    for _ in 0..8 {
+        let by_code = serde_json::from_value(json!({"email": user.email})).unwrap();
+        assert_eq!(code.request(core, origin, by_code).unwrap(), code_terms());
+        let by_link = serde_json::from_value(json!({"email": user.email})).unwrap();
+        assert_eq!(link.request(core, origin, by_link, None).unwrap(), link_terms());
+    }
+    let work = std::mem::take(&mut *h.later.work.lock().unwrap());
+    let running: Vec<_> = work.into_iter().map(tokio::spawn).collect();
+    for task in running {
+        task.await.unwrap();
+    }
+    assert_eq!(h.emails_to(&user.email), 1);
+    let mut told = h.told(&user.id).await;
+    told.sort();
+    let mut expected = vec!["sign_in_request_refused:too_soon".to_owned(); 15];
+    expected.push("sign_in_requested".to_owned());
+    assert_eq!(told, expected);
+}
+
 #[tokio::test]
 async fn a_confirmation_is_resent_only_to_a_user_waiting_for_one() {
     let h = harness!();
@@ -680,22 +708,22 @@ async fn a_session_is_renewed_and_its_refresh_token_replaced() {
     assert_eq!(renewed["user"]["id"], user.id.as_str());
     h.refresh(&renewed["refresh_token"]).await.ok();
 
-    // What was never a refresh token.
-    let unknown = h.refresh(&json!("abcdefghijkl")).await;
-    assert_eq!(
-        unknown.refused(401, "refresh_token_invalid"),
-        "The refresh token is unknown"
-    );
-    for malformed in [
+    // What was never a refresh token, of any shape: a token nobody has.
+    for unknown in [
+        json!("abcdefghijkl"),
         json!("never-given"),
-        json!(""),
         json!("ABCDEFGHIJKL"),
-        json!("abcdefghijklm"),
-        Value::Null,
+        json!("0".repeat(64)),
     ] {
         assert_eq!(
-            h.refresh(&malformed).await.refused(400, "invalid_request"),
-            "The refresh token is not one"
+            h.refresh(&unknown).await.refused(401, "refresh_token_invalid"),
+            "The refresh token is unknown"
+        );
+    }
+    for missing in [json!(""), Value::Null] {
+        assert_eq!(
+            h.refresh(&missing).await.refused(400, "invalid_request"),
+            "A refresh token is required"
         );
     }
     h.send("POST", "/session/refresh", &[], Some("{not json"))
@@ -708,40 +736,45 @@ async fn a_refresh_token_sent_again_renews_only_as_an_answer_lost() {
     let h = harness!();
     let user = h.user(json!({})).await;
     let session = h.sign_in(&user).await;
+    let live = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id \
+             WHERE s.user_id = $1::uuid AND r.revoked_at IS NULL",
+        )
+        .bind(&user.id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap()
+    };
 
-    // Twice within the interval: the same new refresh token, and a token each.
+    // Twice within the interval: renewed both times. Only hashes are kept, so the current token can't
+    // be given again: the second gets a sibling, and the first answer's token stays live.
     let first = h.refresh(&session["refresh_token"]).await.ok().clone();
     let second = h.refresh(&session["refresh_token"]).await.ok().clone();
-    assert_eq!(second["refresh_token"], first["refresh_token"]);
+    assert_ne!(second["refresh_token"], first["refresh_token"]);
+    assert_eq!(live().await, 2);
     // The parent of the current token still renews after the interval: its answer may have been lost.
     h.advance(11);
     let again = h.refresh(&session["refresh_token"]).await.ok().clone();
-    assert_eq!(again["refresh_token"], first["refresh_token"]);
+    assert_ne!(again["refresh_token"], second["refresh_token"]);
+    assert_eq!(live().await, 3);
 
-    // A token two renewals old, after the interval: refused, and the session's renewals end.
-    let third = h.refresh(&first["refresh_token"]).await.ok().clone();
+    // Once one of them is renewed, the original is no longer the current one's parent: after the
+    // interval it is reuse, and the session's renewals end, every sibling's too.
+    let third = h.refresh(&again["refresh_token"]).await.ok().clone();
     h.advance(11);
     let reused = h.refresh(&session["refresh_token"]).await;
     assert_eq!(
         reused.refused(401, "refresh_token_reused"),
         "The refresh token was used already: the session's are revoked"
     );
-    let live: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id \
-         WHERE s.user_id = $1::uuid AND r.revoked_at IS NULL",
-    )
-    .bind(&user.id)
-    .fetch_one(&h.pool)
-    .await
-    .unwrap();
-    assert_eq!(live, 0);
+    assert_eq!(live().await, 0);
     h.advance(11);
-    h.refresh(&third["refresh_token"])
-        .await
-        .refused(401, "refresh_token_reused");
-    h.refresh(&first["refresh_token"])
-        .await
-        .refused(401, "refresh_token_reused");
+    for token in [&third, &first, &second] {
+        h.refresh(&token["refresh_token"])
+            .await
+            .refused(401, "refresh_token_reused");
+    }
     // The access token already issued lasts its hour.
     h.as_user(
         third["access_token"].as_str().unwrap(),
@@ -753,27 +786,67 @@ async fn a_refresh_token_sent_again_renews_only_as_an_answer_lost() {
     .ok();
 }
 
+/// Renewals racing each renew, one at a time under the session's lock, and every token they were given
+/// is live: whichever answer a client keeps renews later, long after the reuse interval.
 #[tokio::test(flavor = "multi_thread")]
-async fn renewals_racing_get_the_same_refresh_token() {
+async fn renewals_racing_each_get_a_live_refresh_token() {
     let h = harness!();
     let user = h.user(json!({})).await;
     let session = h.sign_in(&user).await;
     let token = &session["refresh_token"];
     let (a, b, c, d) = tokio::join!(h.refresh(token), h.refresh(token), h.refresh(token), h.refresh(token));
-    let issued: Vec<Value> = [a, b, c, d]
+    let issued: Vec<String> = [a, b, c, d]
         .iter()
-        .map(|answer| answer.ok()["refresh_token"].clone())
+        .map(|answer| answer.ok()["refresh_token"].as_str().unwrap().to_owned())
         .collect();
-    assert!(issued.iter().all(|token| token == &issued[0]), "{issued:?}");
     let live: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id \
-         WHERE s.user_id = $1::uuid AND r.revoked_at IS NULL",
+        "SELECT count(*) FROM refresh_tokens WHERE revoked_at IS NULL \
+         AND token_hash IN (SELECT encode(sha256(convert_to(t, 'UTF8')), 'hex') FROM unnest($1::text[]) t)",
     )
-    .bind(&user.id)
+    .bind(&issued)
     .fetch_one(&h.pool)
     .await
     .unwrap();
-    assert_eq!(live, 1);
+    assert_eq!(live, 4, "{issued:?}");
+    h.advance(3600);
+    for token in &issued {
+        h.refresh(&json!(token)).await.ok();
+    }
+}
+
+/// The table holds no refresh token as it was sent: only hashes, of the token and of its parent.
+#[tokio::test]
+async fn refresh_tokens_are_kept_only_as_hashes() {
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    let first = h.sign_in(&user).await["refresh_token"].as_str().unwrap().to_owned();
+    let second = h.refresh(&json!(first)).await.ok()["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT r.token_hash, r.parent_hash FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id \
+         WHERE s.user_id = $1::uuid ORDER BY r.id",
+    )
+    .bind(&user.id)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    let everything = format!("{rows:?}");
+    assert!(
+        !everything.contains(&first) && !everything.contains(&second),
+        "{everything}"
+    );
+    let hashed: Vec<String> = sqlx::query_scalar(
+        "SELECT encode(sha256(convert_to(t, 'UTF8')), 'hex') FROM unnest($1::text[]) WITH ORDINALITY u(t, n) ORDER BY n",
+    )
+    .bind(vec![first.clone(), second.clone()])
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows[0], (hashed[0].clone(), None));
+    assert_eq!(rows[1], (hashed[1].clone(), Some(hashed[0].clone())));
 }
 
 // --- who may not sign in -----------------------------------------------------------------------------

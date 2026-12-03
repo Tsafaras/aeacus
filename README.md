@@ -165,17 +165,19 @@ database's own refusal that is the caller's to read (a trigger's, a constraint's
   method keeps its proofs in tables of its own, which no other method's store reads. A
   token is signed before its proof is used up and thrown away if that fails, so a hook's refusal uses
   nothing up.
-- **Refresh token reuse is detected.** A used token still renews as an answer lost (it is
-  the parent of the current one) or within the reuse interval; otherwise every refresh token of the session
-  is revoked.
+- **Refresh token reuse is detected.** A used token still renews as an answer lost (it is the parent
+  of the session's newest live token) or within the reuse interval of its revocation (requests racing).
+  Only hashes are kept, so the token issued before can't be given again: it gets a new one, a sibling,
+  and nothing is revoked, so every racer holds a live token. Otherwise every refresh token of the
+  session, siblings too, is revoked.
 - **A user's account is the hook's to name.** The hook may add claims and change the user's own; it may
   not change `sub`, `iss`, `exp`, `iat` or `session_id`.
 - **What has run out is deleted, and nothing a session needs.** `AuthService::delete_expired` applies
   the rules of `core/expiry.rs`, then each method deletes from its own tables by its own
   (`SignInMethod::delete_expired`), a batch at a time; a host
-  calls it on a schedule (the library starts no task). A revoked refresh token is kept a year by default,
-  because detecting reuse needs its row: for that long, a revoked token sent again revokes the session's
-  others, and the client of a stolen session may come back only after months away. Once deleted it is a
+  calls it on a schedule (the library starts no task). A revoked refresh token's hash is kept a year by
+  default, because detecting reuse needs its row: for that long, a revoked token sent again revokes the
+  session's others, and the client of a stolen session may come back only after months away. Once deleted it is a
   token nobody knows, which gets no session either. A token that is not revoked is never deleted, and a
   session goes only when it has no refresh token left.
 - **An e-mailed code is six digits made safe by everything around it** (`methods/email_code/`): it
@@ -198,9 +200,15 @@ database's own refusal that is the caller's to read (a trigger's, a constraint's
   together are held to `emails_per_hour` e-mails, which at 30 is 150 tries an hour.
 - **A link's token is 224 random bits**, from the same generator: nothing of it follows from the address.
   Only its hash (SHA-256) is stored, in `auth.magic_link_tokens`: whoever reads the table holds no link.
-- **E-mail is limited**: one e-mail to an address in an interval, whichever method sends it (the user's
-  `email_sent_at`, stamped by every method as it saves what it sends), and so many an hour in all. Past
-  either, nothing is sent and nothing is said.
+- **A refresh token is 256 random bits**, from the same generator, and likewise only its hash is stored,
+  in `auth.refresh_tokens`, with its parent's hash: whoever reads the table holds no session. A token is
+  looked for by its hash.
+- **E-mail is limited**: one e-mail to an address in an interval, whichever method sends it, and so many
+  an hour in all. Past either, nothing is sent and nothing is said. The interval is claimed by one
+  statement on the user's `email_sent_at` (`Users::claim_email`), before what is sent is saved: of
+  requests for one address at once, one claims it and the others find it too soon. The hour's allowance
+  is asked under that row's lock, and only once the interval is claimed: a request refused by one limit
+  uses up neither. An admin's link, e-mailed to nobody, holds the address to its interval too.
 - **Links land only where allowed**: on the site, or a page of the allow list.
 - **Nothing secret is logged.** Tokens, codes, links, hashes, e-mails' bodies and keys are `Secret`s,
   which print as `[redacted]`; spans record ids and outcomes. `tests/logs.rs` listens to a whole run and
@@ -281,10 +289,11 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 - The hook's refusal keeps the hook's status and title, under `hook_refused`.
 - PKCE with `S256` only (`plain` is refused). A link's code trades for a session only once its link was opened.
 - The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only.
-- A refresh token is twelve characters (lower-case letters and digits) kept in `auth.refresh_tokens`;
-  anything else sent as one is refused as malformed.
-- A link's token or a code is saved before its e-mail is sent: if sending fails, the address waits out
-  its interval.
+- A refresh token is 64 hex characters, of which `auth.refresh_tokens` keeps only the hash. One not
+  sent is refused as malformed (400); anything else that is not a token of ours is one nobody has
+  (`refresh_token_invalid`), whatever its shape.
+- An address's interval is claimed, then a link's token or a code saved, then its e-mail sent: if
+  sending fails, the address waits out its interval.
 - A host that stops should let `Background`'s work end first, or an e-mail it answered for is lost.
 - No user agent or address is kept on a session.
 - Each method declares its template variables, and a template using any other is refused when it is
@@ -303,7 +312,7 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | core | `migrations` | `owner`, `step`, `applied_at`: each step applied |
 | core | `users` | `id`, `email` (one user to an address, in any case), `role`, `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `created_at`, `updated_at` |
 | core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, so a second factor adds one), `account_role`, `created_at`, `refreshed_at` |
-| core | `refresh_tokens` | `id`, `token`, `session_id`, `parent`, `created_at`, `revoked_at` |
+| core | `refresh_tokens` | `id`, `token_hash`, `session_id`, `parent_hash`, `created_at`, `revoked_at`: hashes only (SHA-256) |
 | core | `audit_log_entries` | `id`, `payload`, `ip_address`, `created_at` |
 | `email_code` | `email_codes` | `user_id`, `confirmation`, `code_hash`, `attempts`, `created_at`: a sign-in's code and a confirmation's, a user's one of each |
 | `magic_link` | `magic_link_tokens` | `user_id`, `confirmation`, `token_hash`, `flow_id`, `created_at`: likewise, for links |

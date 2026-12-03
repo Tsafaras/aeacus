@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use rand::RngExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::Instrument;
@@ -21,7 +20,7 @@ use crate::core::model::{AmrEntry, Json, Session, User};
 use crate::core::ports::{Background, ClaimsHook, Clock, HookInput, Keys, VerifiedToken};
 use crate::core::rate::EmailLimiter;
 use crate::core::redirect::is_allowed;
-use crate::core::secret::Secret;
+use crate::core::secret::{Secret, random_hex, sha256_hex};
 use crate::methods::{Proof, SignInMethod};
 use crate::store::{Expired, NewSession, NewUser, Rotation, SignOutScope, Store, UserChange};
 
@@ -44,13 +43,10 @@ pub struct Authenticated {
 }
 
 const BANNED: &str = "The user is banned";
-const REFRESH_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
-const REFRESH_LENGTH: usize = 12;
 
-fn new_refresh_token() -> Secret<String> {
-    let mut rng = rand::rng();
-    let token = (0..REFRESH_LENGTH).map(|_| char::from(REFRESH_ALPHABET[rng.random_range(0..REFRESH_ALPHABET.len())]));
-    Secret::new(token.collect())
+/// A refresh token: 256 bits from the operating system's generator, in hex. Only its hash is stored.
+fn new_refresh_token() -> Result<Secret<String>, AuthError> {
+    random_hex::<32>().ok_or_else(|| AuthError::internal("Error generating a refresh token"))
 }
 
 fn store_failed(doing: &'static str) -> impl FnOnce(StoreError) -> AuthError {
@@ -165,10 +161,11 @@ impl Core {
         if let Some(role) = &account_role {
             trail.set("account_role", role.as_str());
         }
+        let refresh_token = new_refresh_token()?;
         let session = NewSession {
             id: Uuid::new_v4(),
             user_id: user.id,
-            refresh_token: new_refresh_token(),
+            refresh_token_hash: sha256_hex(&refresh_token),
             method: method.to_owned(),
             account_role,
         };
@@ -179,7 +176,6 @@ impl Core {
         let minted = self.mint(&user, session.id, &amr, method, session.account_role.as_deref(), now);
         let (access_token, expires_at) = minted.await?;
         trail.set("session_id", session.id.to_string());
-        let refresh_token = session.refresh_token.clone();
         let redeemed = proof.redeem(session, now).await;
         match redeemed.map_err(store_failed("Database error granting user"))? {
             Some(user) => {
@@ -496,14 +492,11 @@ impl AuthService {
 
     async fn renew(&self, request: RefreshRequest, trail: &mut Trail) -> Result<Session, AuthError> {
         let token = input::secret_text(request.refresh_token);
-        let shaped = token.expose().len() == REFRESH_LENGTH
-            && token
-                .expose()
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-        if !shaped {
-            return Err(AuthError::validation("The refresh token is not one"));
+        if token.expose().is_empty() {
+            return Err(AuthError::validation("A refresh token is required"));
         }
+        // Any other text is looked for by its hash: one not of our making is a token nobody has.
+        let token_hash = sha256_hex(&token);
         let named = input::role(request.account_role)?;
         let core = &self.core;
         let now = core.clock.now();
@@ -512,7 +505,7 @@ impl AuthService {
         let no_session = || AuthError::new(401, "session_ended", "The refresh token's session has ended");
         let failed = "Database error finding refresh token";
         let owner = store
-            .refresh_token_owner(&token)
+            .refresh_token_owner(&token_hash)
             .await
             .map_err(store_failed(failed))?
             .ok_or_else(not_found)?;
@@ -538,10 +531,11 @@ impl AuthService {
         // Signed before the swap: a hook's refusal leaves the refresh token, and the session's role, as they were.
         let minted = core.mint(&owner.user, session_id, &amr, "token_refresh", account_role, now);
         let (access_token, expires_at) = minted.await?;
+        let replacement = new_refresh_token()?;
         let rotation = store
             .rotate_refresh_token(
-                &token,
-                &new_refresh_token(),
+                &token_hash,
+                &sha256_hex(&replacement),
                 named.as_deref(),
                 core.config.refresh_reuse_interval,
                 now,
@@ -549,9 +543,7 @@ impl AuthService {
             .await
             .map_err(store_failed("Database error rotating refresh token"))?;
         match rotation {
-            Rotation::Issued(refresh_token) => {
-                Ok(core.session(access_token, expires_at, refresh_token, owner.user, now))
-            }
+            Rotation::Issued => Ok(core.session(access_token, expires_at, replacement, owner.user, now)),
             Rotation::AlreadyUsed => {
                 tracing::warn!(user_id = %owner.user.id, %session_id, "refresh token reused: the session's are revoked");
                 Err(AuthError::new(
@@ -834,15 +826,16 @@ mod tests {
     }
 
     #[test]
-    fn refresh_tokens_have_their_shape() {
-        let token = new_refresh_token();
-        assert_eq!(token.expose().len(), 12);
-        assert!(
-            token
-                .expose()
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    fn a_refresh_token_is_256_random_bits_and_only_its_hash_is_kept() {
+        let token = new_refresh_token().unwrap();
+        assert_eq!(token.expose().len(), 64);
+        assert!(token.expose().chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(token, new_refresh_token().unwrap());
+        // SHA-256 of "abc", as `sha256sum` gives it.
+        let hashed = sha256_hex(&Secret::new("abc".to_owned()));
+        assert_eq!(
+            hashed.expose(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        assert_ne!(token, new_refresh_token());
     }
 }

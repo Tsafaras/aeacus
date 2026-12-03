@@ -29,7 +29,7 @@ async fn count(h: &Harness, query: &str, value: &str) -> i64 {
 }
 
 async fn refresh_tokens(h: &Harness, token: &Value) -> i64 {
-    let query = "SELECT count(*) FROM refresh_tokens WHERE token = $1";
+    let query = "SELECT count(*) FROM refresh_tokens WHERE token_hash = encode(sha256(convert_to($1, 'UTF8')), 'hex')";
     count(h, query, token.as_str().unwrap()).await
 }
 

@@ -31,8 +31,8 @@ pub(super) async fn create_session(
         .bind(now)
         .execute(&mut *connection)
         .await?;
-    sqlx::query("INSERT INTO refresh_tokens (token, session_id, created_at) VALUES ($1, $2, $3)")
-        .bind(new.refresh_token.expose())
+    sqlx::query("INSERT INTO refresh_tokens (token_hash, session_id, created_at) VALUES ($1, $2, $3)")
+        .bind(new.refresh_token_hash.expose())
         .bind(new.id)
         .bind(now)
         .execute(&mut *connection)
@@ -56,13 +56,13 @@ impl Sessions for PgStore {
         Ok(amr.map(|amr| amr.0))
     }
 
-    async fn refresh_token_owner(&self, token: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError> {
+    async fn refresh_token_owner(&self, token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError> {
         let mut connection = self.pool.acquire().await.map_err(failed)?;
         let row = sqlx::query(
             "SELECT s.user_id, s.id AS session_id, s.account_role FROM refresh_tokens r \
-             JOIN sessions s ON s.id = r.session_id WHERE r.token = $1",
+             JOIN sessions s ON s.id = r.session_id WHERE r.token_hash = $1",
         )
-        .bind(token.expose())
+        .bind(token_hash.expose())
         .fetch_optional(&mut *connection)
         .await
         .map_err(failed)?;
@@ -78,23 +78,25 @@ impl Sessions for PgStore {
         }))
     }
 
-    /// The rotation of the refresh tokens kept in `auth.refresh_tokens`. A token is revoked as it is swapped for its
-    /// successor. A revoked one sent again still renews when it is the parent of the session's current
-    /// token (the client never got the answer: it is given the current token again), or within the reuse
-    /// interval of its revocation (requests racing). Otherwise it is reuse: every token of the session is
-    /// revoked, and that revocation commits though the request is refused.
+    /// The rotation of the refresh tokens kept in `auth.refresh_tokens`, each by its hash. A token is
+    /// revoked as it is swapped for its successor. A revoked one sent again still renews when it is the
+    /// parent of the session's current token (the client never got the answer), or within the reuse
+    /// interval of its revocation (requests racing): only hashes are kept, so the current token can't be
+    /// given again, and a sibling of it is issued instead, nothing revoked, so every racer holds a live
+    /// token. Otherwise it is reuse: every token of the session is revoked, siblings too, and that
+    /// revocation commits though the request is refused.
     async fn rotate_refresh_token(
         &self,
-        token: &Secret<String>,
-        replacement: &Secret<String>,
+        token_hash: &Secret<String>,
+        replacement_hash: &Secret<String>,
         account_role: Option<&str>,
         reuse_interval: Duration,
         now: DateTime<Utc>,
     ) -> Result<Rotation, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         // The token's row locked, then its session's: a session's renewals happen one at a time.
-        let row = sqlx::query("SELECT id, session_id, revoked_at FROM refresh_tokens WHERE token = $1 FOR UPDATE")
-            .bind(token.expose())
+        let row = sqlx::query("SELECT id, session_id, revoked_at FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE")
+            .bind(token_hash.expose())
             .fetch_optional(&mut *tx)
             .await
             .map_err(failed)?;
@@ -111,63 +113,45 @@ impl Sessions for PgStore {
             return Ok(Rotation::NotFound);
         }
 
-        let mut issued = None;
         if let Some(revoked_at) = revoked_at {
-            let current = sqlx::query(
-                "SELECT token, parent FROM refresh_tokens WHERE session_id = $1 AND revoked_at IS NULL \
-                 ORDER BY id DESC LIMIT 1",
+            // The session's current token, and whether the one sent is its parent, compared by hash.
+            let parent_of_current: Option<bool> = sqlx::query_scalar(
+                "SELECT COALESCE(parent_hash = $2, false) FROM refresh_tokens \
+                 WHERE session_id = $1 AND revoked_at IS NULL ORDER BY id DESC LIMIT 1",
             )
             .bind(session_id)
+            .bind(token_hash.expose())
             .fetch_optional(&mut *tx)
             .await
             .map_err(failed)?;
-            let current = match current {
-                Some(row) => Some((
-                    row.try_get::<String, _>("token").map_err(failed)?,
-                    row.try_get::<Option<String>, _>("parent").map_err(failed)?,
-                )),
-                None => None,
-            };
-            match current {
-                Some((current, Some(parent))) if &parent == token.expose() => issued = Some(Secret::new(current)),
-                _ if now > revoked_at + reuse_interval => {
-                    sqlx::query(
-                        "UPDATE refresh_tokens SET revoked_at = $2 WHERE session_id = $1 AND revoked_at IS NULL",
-                    )
+            if parent_of_current != Some(true) && now > revoked_at + reuse_interval {
+                sqlx::query("UPDATE refresh_tokens SET revoked_at = $2 WHERE session_id = $1 AND revoked_at IS NULL")
                     .bind(session_id)
                     .bind(now)
                     .execute(&mut *tx)
                     .await
                     .map_err(failed)?;
-                    tx.commit().await.map_err(failed)?;
-                    return Ok(Rotation::AlreadyUsed);
-                }
-                _ => {}
+                tx.commit().await.map_err(failed)?;
+                return Ok(Rotation::AlreadyUsed);
             }
-        }
-        let issued = match issued {
-            Some(issued) => issued,
-            None => {
-                // Revoked now, though it may have been before (a request within the reuse interval).
-                sqlx::query("UPDATE refresh_tokens SET revoked_at = $2 WHERE id = $1")
-                    .bind(id)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(failed)?;
-                sqlx::query(
-                    "INSERT INTO refresh_tokens (token, session_id, parent, created_at) VALUES ($1, $2, $3, $4)",
-                )
-                .bind(replacement.expose())
-                .bind(session_id)
-                .bind(token.expose())
+        } else {
+            sqlx::query("UPDATE refresh_tokens SET revoked_at = $2 WHERE id = $1")
+                .bind(id)
                 .bind(now)
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
-                replacement.clone()
-            }
-        };
+        }
+        sqlx::query(
+            "INSERT INTO refresh_tokens (token_hash, session_id, parent_hash, created_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(replacement_hash.expose())
+        .bind(session_id)
+        .bind(token_hash.expose())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
         sqlx::query("UPDATE sessions SET refreshed_at = $2, account_role = COALESCE($3, account_role) WHERE id = $1")
             .bind(session_id)
             .bind(now)
@@ -176,7 +160,7 @@ impl Sessions for PgStore {
             .await
             .map_err(failed)?;
         tx.commit().await.map_err(failed)?;
-        Ok(Rotation::Issued(issued))
+        Ok(Rotation::Issued)
     }
 
     async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<(), StoreError> {

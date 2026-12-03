@@ -13,8 +13,6 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
-use rand::TryRng;
-use rand::rngs::SysRng;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,7 +28,7 @@ use crate::core::input::{self, secret_text, text};
 use crate::core::model::{Session, User};
 use crate::core::ports::{Email, Mailer};
 use crate::core::redirect::{action_link, landing};
-use crate::core::secret::Secret;
+use crate::core::secret::{Secret, random_hex, sha256_hex};
 use crate::core::service::Core;
 use crate::core::template::EmailTemplate;
 use crate::store::NewSession;
@@ -155,17 +153,7 @@ enum Opened {
 /// A link's token: 224 bits from the operating system's generator, in hex. Whoever posts it is given
 /// a session, so it is nothing a client could work out from the address.
 fn new_token() -> Result<Secret<String>, AuthError> {
-    let mut bytes = [0u8; 28];
-    SysRng
-        .try_fill_bytes(&mut bytes)
-        .map_err(|_| AuthError::internal("Error generating a link"))?;
-    Ok(Secret::new(bytes.iter().map(|byte| format!("{byte:02x}")).collect()))
-}
-
-/// What is stored of a link's token: its SHA-256, in hex. Whoever reads the table holds no link.
-fn stored(token: &Secret<String>) -> Secret<String> {
-    let digest = Sha256::digest(token.expose().as_bytes());
-    Secret::new(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    random_hex::<28>().ok_or_else(|| AuthError::internal("Error generating a link"))
 }
 
 /// Every refusal of a link's token, whatever the cause: the audit log says which.
@@ -280,7 +268,7 @@ impl MagicLink {
             token
         };
         self.store
-            .save_link_token(&to.user, confirmation, &stored(&token), flow, to.now)
+            .save_link_token(&to.user, confirmation, &sha256_hex(&token), flow, to.now)
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending magic link email"))?;
         let link = action_link(&core.config.issuer, token.expose(), confirmation, &page);
@@ -503,7 +491,7 @@ impl MagicLink {
         trail: &mut Trail,
     ) -> Result<LinkProof, AuthError> {
         let now = core.clock.now();
-        let token_hash = stored(token);
+        let token_hash = sha256_hex(token);
         let found = self
             .store
             .link_token(confirmation, &token_hash)
@@ -545,7 +533,7 @@ impl MagicLink {
         let redirect_to = core.landing_page(request.redirect_to.as_deref(), None);
         let token = new_token()?;
         self.store
-            .save_link_token(&user, false, &stored(&token), None, core.clock.now())
+            .save_link_token(&user, false, &sha256_hex(&token), None, core.clock.now())
             .await
             .map_err(|error| AuthError::from_store(error, "Database error updating user for recovery"))?;
         let link = action_link(&core.config.issuer, token.expose(), false, &redirect_to);
