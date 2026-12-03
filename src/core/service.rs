@@ -158,9 +158,9 @@ impl AuthServiceBuilder {
     }
 }
 
-/// The e-mail that tells a user a way in was added to it or removed: NIST SP 800-63B-4 section 4.1.2
-/// ("When an authenticator is added, the CSP SHALL notify the subscriber"), section 4.5 (one invalidated
-/// "SHOULD"), and section 4.6. Not optional: a host can't turn the notice off.
+/// The e-mail that tells a user a way in was added to it or removed: OWASP ASVS 5.0 requirement 6.3.7
+/// ("users are notified after updates to authentication details"). Not optional: a host can't turn
+/// the notice off.
 pub struct Notice {
     pub mailer: Arc<dyn Mailer>,
     /// Made with [`NOTICE_VARIABLES`].
@@ -488,9 +488,9 @@ impl Core {
 
     /// Whether the caller's session proved itself recently enough to add or remove a way in: its
     /// newest step within [`AuthConfig::fresh_proof`]. A renewal adds no step, so a session kept alive
-    /// is not a fresh proof. NIST SP 800-63B-4 section 4.1.2: binding an authenticator "requires
-    /// authentication". Refused as RFC 9470 section 3 says (`insufficient_user_authentication`; the
-    /// HTTP API adds its `max_age`).
+    /// is not a fresh proof. OWASP ASVS 5.0 requirement 7.5.1: "full re-authentication before allowing
+    /// modifications to sensitive account attributes which may affect authentication". Refused as
+    /// RFC 9470 section 3 says (`insufficient_user_authentication`; the HTTP API adds its `max_age`).
     pub fn require_fresh_proof(&self, caller: &Authenticated) -> Result<(), AuthError> {
         let newest = caller.steps.iter().map(|step| step.at).max();
         let since = newest.map(|at| self.clock.now().timestamp() - at);

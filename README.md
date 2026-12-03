@@ -223,9 +223,9 @@ one would never expire.
   "SHOULD be from those registered").
 - **No `acr`.** OpenID Connect Core section 2 asks for a value with an agreed meaning, an absolute URI or
   an RFC 6711 name; `0` there means "no confidence that the same person is actually there", which is
-  not true either. NIST SP 800-63B-4 section 3.1.3.1 says "Email SHALL NOT be used for out-of-band
-  authentication", so no NIST assurance level (`aal1`, as before) is honest for an e-mailed code or link.
-  It comes when a second factor gives it meaning.
+  not true either. OWASP ASVS 5.0 requirement 6.3.6 asks "that email is not used as either a
+  single-factor or multi-factor authentication mechanism", so no assurance level (`aal1`, as before) is
+  honest for an e-mailed code or link. It comes when a second factor gives it meaning.
 - **`aud` is a setting, not a `resource` parameter** (RFC 9068 section 3): there is no authorization
   request to carry one. The host names its services in `AuthConfig::audience`, which has no default.
 
@@ -256,11 +256,14 @@ one would never expire.
   address as its first. The address stays on the user too (`users.email`, its contact and the token's
   `email`), so that one address is one user by one unique index, and a match by address locks the one
   row that says whether it is confirmed: the row every step that touches the user locks first. A user's
-  ways in are listed and removed by the user (`/me/identities`) and by an admin.
+  ways in are listed and removed by the user (`/me/identities`) and by an admin (OWASP ASVS 5.0
+  requirement 6.5.6: "any authentication factor (including physical devices) can be revoked in case
+  of theft or other loss").
 - **Adding or removing a way in needs a fresh proof** (`Core::require_fresh_proof`, for any method to
   ask): the session's newest step at most `AuthConfig::fresh_proof` old (five minutes; one to fifteen).
-  A renewal adds no step, so a session kept alive is no proof. NIST SP 800-63B-4 section 4.1.2: binding
-  an authenticator "requires authentication". Refused as RFC 9470 section 3 says: a 401
+  A renewal adds no step, so a session kept alive is no proof. OWASP ASVS 5.0 requirement 7.5.1: "full
+  re-authentication before allowing modifications to sensitive account attributes which may affect
+  authentication such as email address". Refused as RFC 9470 section 3 says: a 401
   `insufficient_user_authentication` with `WWW-Authenticate: Bearer
   error="insufficient_user_authentication", error_description="...", max_age="300"`, for the client to
   sign in again. An admin needs none: the admin key is the proof, and the audit log says who.
@@ -284,9 +287,9 @@ one would never expire.
   (`Identities::link_identity`), under the user's lock, decided by what holds under it: of two sign-ins
   at once, the second finds the account linked and only signs in.
 - **Every way in added or removed is told**: an audit entry, and an e-mail to the user's address
-  (`Notice`, its template the host's and not optional; NIST SP 800-63B-4 section 4.1.2: "When an
-  authenticator is added, the CSP SHALL notify the subscriber", section 4.5 for one removed, section
-  4.6). The address is told even while unconfirmed: it is where its owner learns of a user made for it.
+  (`Notice`, its template the host's and not optional; OWASP ASVS 5.0 requirement 6.3.7: "users are
+  notified after updates to authentication details"). The address is told even while unconfirmed: it
+  is where its owner learns of a user made for it.
 - **Asymmetric tokens only.** Access tokens are signed with ES256. A shared secret only verifies an admin
   key, and a token signed with it is nobody's; the algorithm is the key's, never the token's to choose.
   Only an admin key is an admin's: a user's token is not, whatever role its hook gives it.

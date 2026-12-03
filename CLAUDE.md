@@ -23,8 +23,8 @@ recall it.
 - HTTP refusals: RFC 9457
 
 **Guidance, consulted where the standards are silent** (managing a user's ways in, sessions, what
-counts as a weak factor): OWASP ASVS, which is international, and NIST SP 800-63B, which is one
-country's. Neither binds. Say which one a rule comes from, and never call it a standard.
+counts as a weak factor): OWASP ASVS, which is international. It does not bind. Cite its requirement
+number, and never call it a standard.
 
 No weak methods: no passwords, SMS codes, security questions, implicit flow or shared-secret tokens.
 
