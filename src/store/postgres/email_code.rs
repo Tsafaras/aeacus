@@ -7,7 +7,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::sessions::create_session;
-use super::users::{confirm, stamp_email, user};
+use super::users::{confirm, lock_user, stamp_email, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::User;
@@ -25,6 +25,8 @@ impl EmailCodeStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
+        // The user's row first (`lock_user`); a user deleted meanwhile fails the insert's foreign key.
+        lock_user(&mut tx, user.id).await.map_err(failed)?;
         // One code of a kind to a user: the one before is gone, and its tries with it.
         sqlx::query(
             "INSERT INTO email_codes (user_id, confirmation, code_hash, created_at) VALUES ($1, $2, $3, $4) \
@@ -70,6 +72,10 @@ impl EmailCodeStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<Option<User>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
+        // The user's row first (`lock_user`), so this and the user's deletion wait for each other.
+        if !lock_user(&mut tx, session.user_id).await.map_err(failed)? {
+            return Ok(None);
+        }
         // The single use: of two requests with one code, the second finds no row to delete.
         let deleted =
             sqlx::query("DELETE FROM email_codes WHERE user_id = $1 AND confirmation = $2 AND code_hash = $3")

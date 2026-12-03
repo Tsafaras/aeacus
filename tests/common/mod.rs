@@ -61,7 +61,7 @@ CREATE TABLE public.keepers (auth_user_id uuid NOT NULL REFERENCES auth.users ON
 CREATE FUNCTION public.names_fit() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF length(NEW.user_metadata ->> 'first_name') > 200 THEN
-        RAISE EXCEPTION 'a name is 200 characters at most' USING ERRCODE = 'check_violation';
+        RAISE EXCEPTION 'a name is 200 characters at most';
     END IF;
     RETURN NEW;
 END $$;
@@ -211,14 +211,28 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// A refusal: an RFC 9457 problem with this status and code. Its title.
+    /// A refusal: an RFC 9457 problem with this status and code, its title the status phrase. Its detail.
     pub fn refused(&self, status: u16, code: &str) -> &str {
         assert_eq!(self.status.as_u16(), status, "{}", self.text);
         assert_eq!(self.body["code"], code, "{}", self.text);
         assert_eq!(self.body["status"], status);
         assert_eq!(self.body["type"], "about:blank");
+        assert_eq!(
+            self.body["title"],
+            self.status.canonical_reason().unwrap(),
+            "{}",
+            self.text
+        );
         assert_eq!(self.headers["content-type"], "application/problem+json");
-        self.body["title"].as_str().unwrap()
+        self.body["detail"].as_str().unwrap()
+    }
+
+    /// Whether the answer says it is never to be cached (RFC 6749 section 5.1).
+    pub fn not_stored(&self) -> bool {
+        self.headers
+            .get("cache-control")
+            .is_some_and(|value| value == "no-store")
+            && self.headers.get("pragma").is_some_and(|value| value == "no-cache")
     }
 
     pub fn ok(&self) -> &Value {
@@ -499,7 +513,7 @@ impl Harness {
 
     /// Asks for a link as an app does: with PKCE, to land at its page.
     pub async fn ask_link(&self, email: &str, challenge: &str) -> Answer {
-        let body = json!({"email": email, "code_challenge": challenge, "code_challenge_method": "s256", "redirect_to": LANDING});
+        let body = json!({"email": email, "code_challenge": challenge, "code_challenge_method": "S256", "redirect_to": LANDING});
         self.call("POST", "/magic-link", body).await
     }
 

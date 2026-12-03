@@ -48,6 +48,18 @@ pub(super) async fn user(connection: &mut PgConnection, id: Uuid) -> Result<Opti
     row.as_ref().map(user_of).transpose()
 }
 
+/// Locks a user's row, as the first lock of a step that uses up a proof, makes or ends a session. One
+/// order everywhere (the user, then what is the user's, then a session, then its refresh tokens), so
+/// such a step and the user's deletion, which locks the row first too, wait for each other and never
+/// deadlock. False when the user is gone.
+pub(super) async fn lock_user(connection: &mut PgConnection, id: Uuid) -> Result<bool, sqlx::Error> {
+    let locked: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *connection)
+        .await?;
+    Ok(locked.is_some())
+}
+
 /// A user confirmed: the address confirmed, and the metadata saying so.
 pub(super) async fn confirm(connection: &mut PgConnection, id: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -97,7 +109,8 @@ impl Users for PgStore {
         let row = sqlx::query(concat!(
             "SELECT ",
             user_columns!(),
-            " FROM users WHERE lower(email) = $1"
+            // Stored as `input::email` normalised it, and asked for so: equality, not PostgreSQL's lower().
+            " FROM users WHERE email = $1"
         ))
         .bind(email)
         .fetch_optional(&self.pool)

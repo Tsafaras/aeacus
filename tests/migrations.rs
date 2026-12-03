@@ -161,3 +161,27 @@ async fn two_migrations_at_once_apply_each_step_once() {
         steps(&[("core", 1), ("email_code", 1), ("magic_link", 1)])
     );
 }
+
+/// A migrate dropped while it holds the advisory lock (a host's start timed out) leaves no connection
+/// holding it: the next migrate, on another connection, is not kept waiting for ever.
+#[tokio::test]
+async fn a_migrate_dropped_midway_leaves_the_lock_to_the_next() {
+    let pool = empty!();
+    migrate(&pool, &[]).await.unwrap();
+    // Another session holds the record of migrations, so the first migrate waits there, its lock held.
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE auth.migrations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let wait = std::time::Duration::from_millis(500);
+    assert!(tokio::time::timeout(wait, migrate(&pool, &BOTH)).await.is_err());
+    blocker.rollback().await.unwrap();
+    let other = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let applied = tokio::time::timeout(std::time::Duration::from_secs(20), migrate(&other, &BOTH)).await;
+    assert_eq!(applied.expect("the lock is still held").unwrap(), 2);
+}

@@ -1,6 +1,7 @@
 //! Signing in by a link e-mailed to the user's address (a magic link): the link carries a one-time
-//! token; opened, it lands on the app with a code (PKCE) the app trades for a session, or, for a link
-//! asked for without PKCE (an admin's), with the session itself.
+//! token; opened, it lands on the app with a code the app trades for a session with its PKCE verifier.
+//! No link lands with tokens in its URL (RFC 9700 section 2.1.2). An admin's link has no PKCE: its
+//! token is posted for a session, never opened.
 //!
 //! Its routes: `POST /magic-link` (a link to sign in with), `POST /magic-link/resend` (the
 //! confirmation's link again), `GET /magic-link/open` (the link opened), `POST /magic-link/session` (its
@@ -37,7 +38,7 @@ use crate::store::NewSession;
 mod http;
 pub mod store;
 
-use store::{AfterLink, MagicLinkStore, NewFlow, Redeemed};
+use store::{AfterLink, CodeOutcome, MagicLinkStore, NewFlow, Redeemed};
 
 /// The method's name: in a session's steps, the audit log and `GET /settings`.
 pub const NAME: &str = "magic_link";
@@ -124,31 +125,24 @@ pub struct GenerateRequest {
     pub redirect_to: Option<String>,
 }
 
-/// A link made for an admin, and sent to nobody, with the user it is for.
+/// A link's token made for an admin, and sent to nobody, with the user it is for. It is posted to
+/// `POST /magic-link/verify`: opened, it has no PKCE flow and gives nothing.
 #[derive(Debug, Clone)]
 pub struct GeneratedLink {
     pub user: User,
-    pub link: Secret<String>,
     pub token: Secret<String>,
     pub redirect_to: String,
 }
 
 impl GeneratedLink {
-    /// The answer. Writes the link's secrets out.
+    /// The answer. Writes the token out.
     pub fn to_json(&self) -> Value {
         json!({
             "user": self.user,
-            "link": self.link.expose(),
             "token": self.token.expose(),
             "redirect_to": self.redirect_to,
         })
     }
-}
-
-/// What an opened link gives: a code for the app to trade (a PKCE link), or the session itself.
-enum Opened {
-    Session(Box<Session>),
-    Code(Secret<String>),
 }
 
 /// A link's token: 224 bits from the operating system's generator, in hex. Whoever posts it is given
@@ -162,9 +156,11 @@ fn link_invalid() -> AuthError {
     AuthError::new(401, "link_invalid", "The link is wrong, used or has run out")
 }
 
-/// Every refusal of a link's code but its time and its verifier.
-fn link_code_invalid() -> AuthError {
-    AuthError::new(401, "link_code_invalid", "The link's code is not one, or is used")
+/// Every refusal of a link's code and its verifier, whatever the cause: the audit log says which. RFC
+/// 6749 section 5.2's `invalid_grant`, with its status, 400, which RFC 7636 section 4.6 names for a
+/// verifier that does not match.
+fn invalid_grant() -> AuthError {
+    AuthError::bad_request("invalid_grant", "The code is wrong, used or has run out")
 }
 
 impl MagicLink {
@@ -226,8 +222,8 @@ impl MagicLink {
         referer: Option<&str>,
         confirmation: bool,
     ) -> Result<Value, AuthError> {
-        let challenge = input::pkce(request.code_challenge, request.code_challenge_method)?;
         let email = input::email(&text(request.email))?;
+        let challenge = input::pkce(request.code_challenge, request.code_challenge_method)?;
         let page = core.landing_page(request.redirect_to.as_deref(), referer);
         let mut trail = Trail::default().with("method", NAME);
         if confirmation {
@@ -249,7 +245,7 @@ impl MagicLink {
         &self,
         core: &Core,
         email: &str,
-        challenge: Option<Secret<String>>,
+        challenge: Secret<String>,
         page: String,
         confirmation: bool,
         trail: &mut Trail,
@@ -257,16 +253,11 @@ impl MagicLink {
         let Some(to) = recipient(core, email, confirmation, trail).await? else {
             return Ok(());
         };
-        let flow = challenge.map(|code_challenge| NewFlow {
+        let flow = Some(NewFlow {
             id: Uuid::new_v4(),
-            code_challenge,
+            code_challenge: challenge,
         });
-        let token = new_token()?;
-        let token = if flow.is_some() {
-            Secret::new(format!("{PKCE_PREFIX}{}", token.expose()))
-        } else {
-            token
-        };
+        let token = Secret::new(format!("{PKCE_PREFIX}{}", new_token()?.expose()));
         self.store
             .save_link_token(&to.user, confirmation, &sha256_hex(&token), flow, to.now)
             .await
@@ -299,9 +290,9 @@ impl MagicLink {
     }
 
     /// `GET /magic-link/open`: a link opened in a browser. Answers where to send the browser: the landing
-    /// page with a code (PKCE), with the session in the fragment (no PKCE), or with why not. The location
-    /// is a secret either way. A link names no role: the app names it as it trades the code, or as it
-    /// first renews the session.
+    /// page with a code, or with why not. The location is a secret either way. A link names no role: the
+    /// app names it as it trades the code, or as it first renews the session. A link without a PKCE flow
+    /// (an admin's) is refused here, and not used up: its token is for `POST /magic-link/verify`.
     #[tracing::instrument(skip_all)]
     pub async fn open(
         &self,
@@ -315,41 +306,29 @@ impl MagicLink {
         let token = token.filter(|token| !token.expose().is_empty());
         let token = token.ok_or_else(|| AuthError::validation("A token is required"))?;
         let page = core.landing_page(redirect_to, referer);
-        let pkce = token.expose().starts_with(PKCE_PREFIX);
         let mut trail = Trail::default();
-        let opened = if pkce {
-            let issued = self.issue_code(core, confirmation, &token, &mut trail).await;
-            trail.set("method", NAME);
-            core.outcome(origin, "link_opened", "sign_in_refused", trail, &issued)
-                .await;
-            issued.map(Opened::Code)
-        } else {
-            let proof = self.check_token(core, confirmation, &token, &mut trail).await;
-            let session = core.sign_in(origin, self, proof, None, trail).await;
-            session.map(|session| Opened::Session(Box::new(session)))
-        };
-        let location = match opened {
-            Ok(Opened::Code(code)) => landing(&page, &[("code", code.expose())], &[]),
-            Ok(Opened::Session(session)) => landing(
-                &page,
-                &[],
-                &[
-                    ("access_token", session.access_token.expose()),
-                    ("expires_at", &session.expires_at.to_string()),
-                    ("expires_in", &session.expires_in.to_string()),
-                    ("refresh_token", session.refresh_token.expose()),
-                    ("token_type", "bearer"),
-                ],
-            ),
+        let issued = self.issue_code(core, confirmation, &token, &mut trail).await;
+        trail.set("method", NAME);
+        core.outcome(origin, "link_opened", "sign_in_refused", trail, &issued)
+            .await;
+        let location = match issued {
+            Ok(code) => landing(&page, &[("code", code.expose())]),
             Err(refusal) => {
                 tracing::info!(status = refusal.status, code = refusal.code, "link refused");
+                // RFC 6749 section 4.1.2.1: `error` is one of its values, in the query; the crate's own
+                // code goes beside it.
+                let error = match refusal.code {
+                    _ if refusal.status >= 500 => "server_error",
+                    Some("invalid_request") => "invalid_request",
+                    _ => "access_denied",
+                };
+                let code = refusal.code.unwrap_or_default();
                 let said = [
-                    ("error", refusal.code.unwrap_or_default()),
+                    ("error", error),
                     ("error_description", refusal.message.as_str()),
+                    ("error_code", code),
                 ];
-                // The app that asked with PKCE reads its query; a page given a session reads the fragment.
-                let query: &[(&str, &str)] = if pkce { &said } else { &[] };
-                landing(&page, query, &said)
+                landing(&page, &said)
             }
         };
         Ok(Secret::new(location))
@@ -401,7 +380,9 @@ impl MagicLink {
         core.sign_in(origin, self, proof, account_role, trail).await
     }
 
-    /// Checks a link's code against its flow and the verifier, without using it up.
+    /// Checks a link's code against its flow and the verifier. The store decides the try first, under
+    /// the flow's lock: a wrong verifier uses the code up, and a code used before ends the session it
+    /// made. A good code is used up only as the session is made. Every refusal is the same.
     async fn check_code(
         &self,
         core: &Core,
@@ -410,47 +391,32 @@ impl MagicLink {
         trail: &mut Trail,
     ) -> Result<TradeProof, AuthError> {
         let now = core.clock.now();
-        let failed = |doing| move |error| AuthError::from_store(error, doing);
         let code_hash = sha256_hex(&code);
-        let flow = self
-            .store
-            .flow_by_auth_code_hash(&code_hash)
-            .await
-            .map_err(failed("Database error finding flow state"))?;
-        let flow = flow.ok_or_else(|| trail.refuse("no_flow", link_code_invalid()))?;
-        trail.who = Who::User(flow.user_id);
-        // A code is good from when its link was opened, and never before.
-        let Some(issued_at) = flow.code_issued_at else {
-            return Err(trail.refuse("link_not_opened", link_code_invalid()));
-        };
-        if now > issued_at + self.settings.code_lifetime {
-            return Err(trail.refuse(
-                "flow_expired",
-                AuthError::new(401, "link_code_expired", "The link's code has run out"),
-            ));
-        }
-        let user = core
-            .store
-            .user_by_id(flow.user_id)
-            .await
-            .map_err(failed("Database error finding user"))?;
-        let user = user.ok_or_else(link_code_invalid)?;
+        // RFC 7636 section 4.6: BASE64URL-ENCODE(SHA256(ASCII(code_verifier))) == code_challenge.
         let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
-        if !bool::from(digest.as_bytes().ct_eq(flow.code_challenge.expose().as_bytes())) {
-            return Err(trail.refuse(
-                "wrong_verifier",
-                AuthError::new(
-                    401,
-                    "verifier_mismatch",
-                    "The code verifier does not match the challenge",
-                ),
-            ));
-        }
-        Ok(TradeProof {
-            store: self.store.clone(),
-            user,
-            code_hash,
-        })
+        let verifies = |challenge: Secret<String>| bool::from(digest.as_bytes().ct_eq(challenge.expose().as_bytes()));
+        let tried = self
+            .store
+            .try_auth_code(&code_hash, &verifies, now)
+            .await
+            .map_err(|error| AuthError::from_store(error, "Database error finding flow state"))?;
+        let tried = tried.ok_or_else(|| trail.refuse("no_flow", invalid_grant()))?;
+        trail.who = Who::User(tried.user.id);
+        let refused = match (tried.outcome, tried.code_issued_at) {
+            (CodeOutcome::UsedBefore, _) => "code_reused",
+            (CodeOutcome::WrongVerifier, _) => "wrong_verifier",
+            // A code is good from when its link was opened, and never before.
+            (CodeOutcome::Verified, None) => "link_not_opened",
+            (CodeOutcome::Verified, Some(issued_at)) if now > issued_at + self.settings.code_lifetime => "flow_expired",
+            (CodeOutcome::Verified, Some(_)) => {
+                return Ok(TradeProof {
+                    store: self.store.clone(),
+                    user: tried.user,
+                    code_hash,
+                });
+            }
+        };
+        Err(trail.refuse(refused, invalid_grant()))
     }
 
     /// `POST /magic-link/verify`: a session for a link's token: an admin's link's, never a PKCE link's.
@@ -540,7 +506,6 @@ impl MagicLink {
             .save_link_token(&user, false, &sha256_hex(&token), None, core.clock.now())
             .await
             .map_err(|error| AuthError::from_store(error, "Database error updating user for recovery"))?;
-        let link = action_link(&core.config.issuer, token.expose(), false, &redirect_to);
         let user = core
             .store
             .user_by_id(user.id)
@@ -552,7 +517,6 @@ impl MagicLink {
             .await;
         Ok(GeneratedLink {
             user,
-            link: Secret::new(link),
             token,
             redirect_to,
         })
@@ -614,7 +578,7 @@ impl Proof for TradeProof {
     }
 
     fn used_up(&self) -> AuthError {
-        link_code_invalid()
+        invalid_grant()
     }
 }
 
@@ -636,7 +600,9 @@ impl SignInMethod for MagicLink {
     }
 
     /// A link's token and the flow of a link never opened go `kept` after the link ran out; a flow
-    /// whose code was never traded, `kept` after the code ran out. A used one went as it was used.
+    /// whose code was issued, traded or not, `kept` after the code ran out: a used code is remembered
+    /// until then, so its second use is told apart (RFC 6749 section 4.1.2). A used token went as it
+    /// was used.
     async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
         let link_ran_out = now - self.settings.lifetime - kept;
         let code_ran_out = now - self.settings.code_lifetime - kept;

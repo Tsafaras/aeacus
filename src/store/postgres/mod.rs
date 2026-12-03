@@ -93,17 +93,17 @@ pub const MAGIC_LINK: Migrations = Migrations {
 /// schema of 0.1.0, which has no upgrade to this one).
 pub async fn migrate(pool: &PgPool, methods: &[Migrations]) -> Result<usize, StoreError> {
     let mut connection = pool.acquire().await.map_err(failed)?;
+    // A session's advisory lock lasts as long as its connection, and sqlx returns a connection to the
+    // pool as it is: were this future dropped while the lock is held, the pooled connection would keep
+    // it, and the next migrate wait for ever. Closed when dropped instead, the connection takes the lock
+    // with it, whenever this ends.
+    connection.close_on_drop();
     // One migrator at a time, should two servers start together.
     sqlx::query("SELECT pg_advisory_lock(hashtext('aeacus migrations'))")
         .execute(&mut *connection)
         .await
         .map_err(failed)?;
-    let applied = apply(&mut connection, methods).await;
-    sqlx::query("SELECT pg_advisory_unlock(hashtext('aeacus migrations'))")
-        .execute(&mut *connection)
-        .await
-        .map_err(failed)?;
-    applied
+    apply(&mut connection, methods).await
 }
 
 async fn apply(connection: &mut sqlx::PgConnection, methods: &[Migrations]) -> Result<usize, StoreError> {

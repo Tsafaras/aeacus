@@ -3,7 +3,7 @@
   "info": {
     "title": "aeacus",
     "version": "0.1.0",
-    "description": "Sign-in by an e-mailed code or a magic link, sessions renewed with rotating refresh tokens, ES256 access tokens. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`) exist only when the host names that method; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) whose `code` a client switches on."
+    "description": "Sign-in by an e-mailed code or a magic link, sessions renewed with rotating refresh tokens, ES256 access tokens. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`) exist only when the host names that method; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) of type `about:blank`, its `title` the HTTP status phrase, its `detail` the occurrence's words, and its `code` what a client switches on. Every answer of a route that can carry a token or a code, refusals included, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1)."
   },
   "components": {
     "securitySchemes": {
@@ -11,7 +11,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "A user's access token (RFC 9068: ES256, typed `at+jwt`, its `iss` this server and its `aud` the configured audience), or for `/admin/*` an admin key: a token signed with the shared secret (HS256) whose `role` is an admin role."
+        "description": "A user's access token (RFC 9068: ES256, typed `at+jwt`, its `iss` this server and its `aud` the configured audience), or for `/admin/*` an admin key: a token signed with the shared secret (HS256) whose `role` is an admin role. Either must have a numeric `exp` that has not passed (RFC 7519 section 4.1.4)."
       }
     },
     "responses": {
@@ -32,8 +32,9 @@
         "required": [
           "type",
           "status",
+          "title",
           "code",
-          "title"
+          "detail"
         ],
         "properties": {
           "type": {
@@ -41,6 +42,10 @@
           },
           "status": {
             "type": "integer"
+          },
+          "title": {
+            "type": "string",
+            "description": "The HTTP status phrase (RFC 9457 section 4.2.1), the same at every occurrence."
           },
           "code": {
             "type": "string",
@@ -57,9 +62,7 @@
               "code_invalid",
               "link_invalid",
               "link_without_flow",
-              "link_code_invalid",
-              "link_code_expired",
-              "verifier_mismatch",
+              "invalid_grant",
               "refresh_token_invalid",
               "refresh_token_reused",
               "email_taken",
@@ -67,12 +70,13 @@
               "server_error"
             ]
           },
-          "title": {
-            "type": "string"
+          "detail": {
+            "type": "string",
+            "description": "What is said of this occurrence (RFC 9457 section 3.1.4): for a refusal that must not tell its causes apart, the same words for every cause."
           },
           "database": {
             "type": "object",
-            "description": "A database's own refusal (a trigger's, a constraint's), when it is the caller's to read.",
+            "description": "A database's own refusal that a function of the host application (a trigger's) raised on purpose (SQLSTATE `P0001` or `PTxxx`); no other database error is told.",
             "properties": {
               "code": {
                 "type": "string"
@@ -283,7 +287,9 @@
       "LinkRequest": {
         "type": "object",
         "required": [
-          "email"
+          "email",
+          "code_challenge",
+          "code_challenge_method"
         ],
         "properties": {
           "email": {
@@ -291,10 +297,11 @@
           },
           "code_challenge": {
             "type": "string",
-            "description": "PKCE: with it, the opened link lands with a code to trade; without it, with the session."
+            "description": "PKCE (RFC 7636): the opened link lands with a code, traded with the verifier at `/magic-link/session`. Required: no link lands with tokens (RFC 9700 section 2.1.2)."
           },
           "code_challenge_method": {
-            "const": "S256"
+            "const": "S256",
+            "description": "Exactly `S256` (RFC 7636 section 4.3)."
           },
           "redirect_to": {
             "type": "string",
@@ -400,7 +407,6 @@
         "type": "object",
         "required": [
           "user",
-          "link",
           "token",
           "redirect_to"
         ],
@@ -408,11 +414,9 @@
           "user": {
             "$ref": "#/components/schemas/User"
           },
-          "link": {
-            "type": "string"
-          },
           "token": {
-            "type": "string"
+            "type": "string",
+            "description": "Posted to `/magic-link/verify` for a session. Opened at `/magic-link/open` it is refused: it has no PKCE flow."
           },
           "redirect_to": {
             "type": "string"
@@ -489,7 +493,7 @@
     },
     "/session/refresh": {
       "post": {
-        "summary": "A session renewed; its refresh token replaced.",
+        "summary": "A session renewed; its refresh token replaced. A used refresh token sent again outside the rules of reuse (README) ends the session: `refresh_token_reused`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -999,7 +1003,7 @@
     },
     "/magic-link/open": {
       "get": {
-        "summary": "The link opened in a browser: a redirect to the landing page with `code` in the query (PKCE), the session in the fragment (no PKCE), or `error` and `error_description` (in the query too for PKCE).",
+        "summary": "The link opened in a browser: a redirect to the landing page with `code` in the query, or with RFC 6749 section 4.1.2.1's `error` (`access_denied`, `invalid_request` or `server_error`), `error_description`, and the crate's own `error_code`, in the query. Never a token in the URL; an admin's link, which has no PKCE flow, is refused here and not used up.",
         "tags": [
           "magic_link"
         ],
@@ -1035,6 +1039,16 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-store"
+                }
+              },
+              "Pragma": {
+                "schema": {
+                  "const": "no-cache"
+                }
               }
             }
           },
@@ -1049,7 +1063,7 @@
     },
     "/magic-link/session": {
       "post": {
-        "summary": "An opened link's code and the PKCE verifier, for a session.",
+        "summary": "An opened link's code and the PKCE verifier, for a session. Every refusal of the code is `invalid_grant` (400; RFC 6749 section 5.2, RFC 7636 section 4.6): unknown, expired, used, or a wrong verifier, which uses the code up. A code used a second time also ends the session it made (RFC 6749 section 4.1.2).",
         "tags": [
           "magic_link"
         ],
@@ -1075,9 +1089,6 @@
             }
           },
           "400": {
-            "$ref": "#/components/responses/Problem"
-          },
-          "401": {
             "$ref": "#/components/responses/Problem"
           },
           "403": {
@@ -1133,7 +1144,7 @@
     },
     "/admin/magic-links": {
       "post": {
-        "summary": "A sign-in link for a user, answered instead of e-mailed.",
+        "summary": "A sign-in link's token for a user, answered instead of e-mailed, to be posted to `/magic-link/verify`.",
         "tags": [
           "magic_link"
         ],

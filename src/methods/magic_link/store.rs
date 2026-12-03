@@ -18,12 +18,23 @@ pub struct NewFlow {
     pub code_challenge: Secret<String>,
 }
 
+/// A try at a link's code: whose flow it is, when the code was issued, and what the try found.
 #[derive(Debug, Clone)]
-pub struct FlowState {
-    pub user_id: Uuid,
-    pub code_challenge: Secret<String>,
+pub struct CodeTry {
+    pub user: User,
     /// When its link was opened: None while it is not.
     pub code_issued_at: Option<DateTime<Utc>>,
+    pub outcome: CodeOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeOutcome {
+    /// The verifier fits the challenge; the code is not used up yet.
+    Verified,
+    /// It does not: the code is used up by this try.
+    WrongVerifier,
+    /// The code was used before (traded, or tried with a wrong verifier): the session it made is ended.
+    UsedBefore,
 }
 
 /// A link's token found: whose it is, and when it was saved.
@@ -76,8 +87,18 @@ pub trait MagicLinkStore: Send + Sync {
         then: AfterLink,
         now: DateTime<Utc>,
     ) -> Result<Option<Redeemed>, StoreError>;
-    async fn flow_by_auth_code_hash(&self, auth_code_hash: &Secret<String>) -> Result<Option<FlowState>, StoreError>;
-    /// Uses the code up, once, and makes the session: None when the code is no longer there.
+    /// A try at a link's code, decided under the flow's lock before anything else: `verifies` says whether
+    /// the challenge kept is the verifier's, and a code tried with a wrong one is used up, so a code allows
+    /// one guess. A code used before is refused, and the session it made, if any, ended (RFC 6749 section
+    /// 4.1.2). None when no flow has this code.
+    async fn try_auth_code(
+        &self,
+        auth_code_hash: &Secret<String>,
+        verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
+        now: DateTime<Utc>,
+    ) -> Result<Option<CodeTry>, StoreError>;
+    /// Uses the code up, once, and makes the session: None when the code is no longer there or was used,
+    /// and then the session it made is ended (RFC 6749 section 4.1.2).
     async fn redeem_auth_code(
         &self,
         auth_code_hash: &Secret<String>,
@@ -88,7 +109,7 @@ pub trait MagicLinkStore: Send + Sync {
     /// for no row another request holds: how many it deleted.
     async fn delete_expired_links(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
     /// The same, for flows whose link was never opened, made before `unopened_before`, and flows whose
-    /// code was issued before `code_issued_before` and never traded.
+    /// code was issued before `code_issued_before`, traded or not.
     async fn delete_expired_flows(
         &self,
         unopened_before: DateTime<Utc>,

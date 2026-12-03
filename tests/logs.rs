@@ -51,9 +51,17 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
     let link = h.link_to(&user.email);
     let (_, query, _) = h.open(&link).await.landing();
     let code = query["code"].clone();
-    h.exchange(&code, &pkce().0).await.refused(401, "verifier_mismatch");
     let session = h.exchange(&code, &verifier).await.ok().clone();
+    // A second link, whose code is tried with another browser's verifier.
+    h.advance(61);
+    h.ask_link(&user.email, &challenge).await.ok();
+    let second = h.link_to(&user.email);
+    let (_, query, _) = h.open(&second).await.landing();
+    h.exchange(&query["code"], &pkce().0)
+        .await
+        .refused(400, "invalid_grant");
     secrets.extend([verifier, challenge, code, link, message.html.expose().clone()]);
+    secrets.extend([second, query["code"].clone()]);
     let token = message
         .html
         .expose()
@@ -64,24 +72,22 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         .next()
         .unwrap();
     secrets.push(token.trim_start_matches("pkce_").to_owned());
-    // By an admin's link, in a browser and by its hash.
+    // By an admin's link: opened in a browser (refused: it has no PKCE flow), then posted, twice.
+    let mut by_admin = Value::Null;
     for _ in 0..2 {
         let generated = h.generate(&user).await;
-        let path = generated["link"].as_str().unwrap().strip_prefix(ISSUER).unwrap();
-        let (_, _, fragment) = h.open(path).await.landing();
-        assert_eq!(h.open(path).await.landing().2["error"], "link_invalid");
-        secrets.extend([fragment["access_token"].clone(), fragment["refresh_token"].clone()]);
-        secrets.extend(["link", "token"].map(|name| generated[name].as_str().unwrap().to_owned()));
+        let token = generated["token"].as_str().unwrap().to_owned();
+        let opened = h.open(&format!("/magic-link/open?token={token}")).await.landing();
+        assert_eq!(opened.1["error_code"], "link_without_flow");
+        by_admin = h.verify_link(&generated["token"]).await.ok().clone();
         h.verify_link(&generated["token"]).await.refused(401, "link_invalid");
+        secrets.push(token);
+        secrets.extend(["access_token", "refresh_token"].map(|name| by_admin[name].as_str().unwrap().to_owned()));
     }
     // Renewed, reused, used, signed out; and refused in every way.
     let token = session["access_token"].as_str().unwrap().to_owned();
     let renewed = h.refresh(&session["refresh_token"]).await.ok().clone();
     let again = h.refresh(&renewed["refresh_token"]).await.ok().clone();
-    h.advance(11);
-    h.refresh(&session["refresh_token"])
-        .await
-        .refused(401, "refresh_token_reused");
     h.as_user(
         &token,
         "PATCH",
@@ -101,8 +107,16 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
     h.as_user(&forged, "PATCH", "/me", json!({}))
         .await
         .refused(401, "token_invalid");
-    h.as_user(&token, "DELETE", "/session?scope=this", Value::Null).await;
+    h.advance(11);
+    h.refresh(&session["refresh_token"])
+        .await
+        .refused(401, "refresh_token_reused");
     h.as_user(&token, "PATCH", "/me", json!({}))
+        .await
+        .refused(401, "session_ended");
+    let other = by_admin["access_token"].as_str().unwrap();
+    h.as_user(other, "DELETE", "/session?scope=this", Value::Null).await;
+    h.as_user(other, "PATCH", "/me", json!({}))
         .await
         .refused(401, "session_ended");
     h.outbox.broken.store(true, Ordering::SeqCst);

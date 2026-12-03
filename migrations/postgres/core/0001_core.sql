@@ -10,6 +10,8 @@ CREATE TABLE auth.migrations (
 
 CREATE TABLE auth.users (
     id uuid PRIMARY KEY,
+    -- As the crate normalises it (lower-cased in Rust), and looked up by equality: PostgreSQL's lower()
+    -- follows the collation, and for some addresses would disagree with the crate's.
     email text NOT NULL,
     -- When the address was confirmed.
     confirmed_at timestamptz,
@@ -23,8 +25,8 @@ CREATE TABLE auth.users (
     updated_at timestamptz NOT NULL
 );
 
--- One user to an address, in any case.
-CREATE UNIQUE INDEX users_email_key ON auth.users (lower(email));
+-- One user to an address.
+CREATE UNIQUE INDEX users_email_key ON auth.users (email);
 
 CREATE TABLE auth.sessions (
     id uuid PRIMARY KEY,

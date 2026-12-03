@@ -19,7 +19,7 @@ use aeacus::core::model::{AmrEntry, Json, User as Account};
 use aeacus::core::ports::{Mailer, NoHook, SystemClock};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code::store::{CodeAttempt, EmailCodeStore};
-use aeacus::methods::magic_link::store::{AfterLink, FlowState, LinkToken, MagicLinkStore, NewFlow, Redeemed};
+use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed};
 use aeacus::methods::{email_code, magic_link};
 use aeacus::store::postgres::{self, PgStore};
 use aeacus::store::{
@@ -225,7 +225,11 @@ recorded! {
             then: AfterLink,
             now: DateTime<Utc>
         ) -> Result<Option<Redeemed>, StoreError>;
-        fn flow_by_auth_code_hash(auth_code_hash: &Secret<String>) -> Result<Option<FlowState>, StoreError>;
+        fn try_auth_code(
+            auth_code_hash: &Secret<String>,
+            verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
+            now: DateTime<Utc>
+        ) -> Result<Option<CodeTry>, StoreError>;
         fn redeem_auth_code(
             auth_code_hash: &Secret<String>,
             session: NewSession,
@@ -494,7 +498,7 @@ impl Part for MagicLinkPart {
 
     fn probes(&self, email: &str) -> Vec<Probe> {
         let asked =
-            json!({"email": email, "code_challenge": CHALLENGE, "code_challenge_method": "s256", "redirect_to": SITE});
+            json!({"email": email, "code_challenge": CHALLENGE, "code_challenge_method": "S256", "redirect_to": SITE});
         let open = "/magic-link/open";
         let session = json!({"code": "0".repeat(64), "code_verifier": "v".repeat(43)});
         vec![

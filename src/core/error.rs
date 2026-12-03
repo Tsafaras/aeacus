@@ -1,5 +1,5 @@
-//! What a caller is refused with: a status, a code and a title, which the HTTP API answers as an
-//! RFC 9457 problem.
+//! What a caller is refused with: a status, a code and the text of this occurrence, which the HTTP API
+//! answers as an RFC 9457 problem.
 
 use std::fmt;
 
@@ -13,14 +13,13 @@ pub struct DatabaseError {
 }
 
 impl DatabaseError {
-    /// Whether the error is the caller's to read: one a trigger, a constraint or a function of the host
-    /// application raised on purpose. Any other is a server failure with no details.
+    /// Whether the error is the caller's to read: one a function of the host application (a trigger's)
+    /// raised on purpose. Any other is a server failure with no details: a constraint's own error names
+    /// the row it met, a user's id among them.
     pub fn is_public(&self) -> bool {
-        // raise_exception, the integrity constraint violations, and PTxxx (a status chosen by a function).
-        matches!(
-            self.code.as_str(),
-            "P0001" | "23000" | "23001" | "23502" | "23503" | "23505" | "23514" | "23P01"
-        ) || (self.code.len() == 5 && self.code.starts_with("PT") && self.code[2..].parse::<u16>().is_ok())
+        // raise_exception (RAISE EXCEPTION's default), and PTxxx (a status chosen by the function).
+        self.code == "P0001"
+            || (self.code.len() == 5 && self.code.starts_with("PT") && self.code[2..].parse::<u16>().is_ok())
     }
 }
 
@@ -115,15 +114,18 @@ mod tests {
 
     #[test]
     fn only_errors_raised_on_purpose_are_shown() {
-        for code in ["23514", "23503", "P0001", "PT403"] {
+        for code in ["P0001", "PT403"] {
             assert!(database(code).is_public(), "{code}");
         }
-        for code in ["42P01", "57014", "08006", "PTabc", "PT4031"] {
+        // A constraint's error says whose row it met: a foreign key's detail names the user's id.
+        for code in [
+            "23514", "23503", "23001", "23505", "42P01", "57014", "08006", "PTabc", "PT4031",
+        ] {
             assert!(!database(code).is_public(), "{code}");
         }
-        let hidden = AuthError::from_store(StoreError::Database(database("42P01")), "Error updating user");
+        let hidden = AuthError::from_store(StoreError::Database(database("23503")), "Error updating user");
         assert_eq!((hidden.status, hidden.database), (500, None));
-        let shown = AuthError::from_store(StoreError::Database(database("23514")), "Error updating user");
-        assert_eq!(shown.database, Some(Box::new(database("23514"))));
+        let shown = AuthError::from_store(StoreError::Database(database("P0001")), "Error updating user");
+        assert_eq!(shown.database, Some(Box::new(database("P0001"))));
     }
 }

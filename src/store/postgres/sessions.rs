@@ -6,7 +6,7 @@ use sqlx::types::Json as SqlJson;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::users::user;
+use super::users::{lock_user, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::AmrEntry;
@@ -75,12 +75,19 @@ impl Sessions for PgStore {
     }
 
     /// The rotation of the refresh tokens kept in `auth.refresh_tokens`, each by its hash. A token is
-    /// revoked as it is swapped for its successor. A revoked one sent again still renews when it is the
-    /// parent of the session's current token (the client never got the answer), or within the reuse
-    /// interval of its revocation (requests racing): only hashes are kept, so the current token can't be
-    /// given again, and a sibling of it is issued instead, nothing revoked, so every racer holds a live
-    /// token. Otherwise it is reuse: every token of the session is revoked, siblings too, and that
-    /// revocation commits though the request is refused.
+    /// revoked as it is first used, and a token has been used when another was issued from it (its
+    /// parent). A used token sent again:
+    ///
+    /// - within the reuse interval of its first use (clients racing), gets a sibling of the token
+    ///   issued before, and nothing is revoked: only hashes are kept, so that token can't be given
+    ///   again, and every racer holds a live one;
+    /// - after it, while none of the tokens issued from it has been used (the answer was lost), gets a
+    ///   new token, and the unused ones issued from it before are revoked: a token has one live child
+    ///   at most outside the interval;
+    /// - otherwise, and for a token revoked without being used, it is reuse: the session is ended, its
+    ///   tokens with it, and that commits though the request is refused (RFC 9700 section 4.14.2: the
+    ///   server "cannot determine which party submitted the invalid refresh token, but it will revoke
+    ///   the active refresh token").
     async fn rotate_refresh_token(
         &self,
         token_hash: &Secret<String>,
@@ -90,16 +97,17 @@ impl Sessions for PgStore {
         now: DateTime<Utc>,
     ) -> Result<Rotation, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
-        // The token's row locked, then its session's: a session's renewals happen one at a time.
-        let row = sqlx::query("SELECT id, session_id, revoked_at FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE")
-            .bind(token_hash.expose())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(failed)?;
-        let Some(row) = row else { return Ok(Rotation::NotFound) };
-        let id: i64 = row.try_get("id").map_err(failed)?;
-        let session_id: Uuid = row.try_get("session_id").map_err(failed)?;
-        let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at").map_err(failed)?;
+        // One lock order everywhere: the session, then its tokens. The session is found unlocked, then
+        // locked, then the token read again under that lock: a session's renewals happen one at a time.
+        let session_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT session_id FROM refresh_tokens WHERE token_hash = $1")
+                .bind(token_hash.expose())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(failed)?;
+        let Some(session_id) = session_id else {
+            return Ok(Rotation::NotFound);
+        };
         let locked: Option<Uuid> = sqlx::query_scalar("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
             .bind(session_id)
             .fetch_optional(&mut *tx)
@@ -108,35 +116,60 @@ impl Sessions for PgStore {
         if locked.is_none() {
             return Ok(Rotation::NotFound);
         }
+        // Whether a token was issued from it (it was used), and whether one of those was used in turn.
+        let row = sqlx::query(
+            "SELECT t.id, t.revoked_at, \
+             EXISTS (SELECT 1 FROM refresh_tokens c WHERE c.session_id = $2 AND c.parent_hash = $1) AS used, \
+             EXISTS (SELECT 1 FROM refresh_tokens c JOIN refresh_tokens g \
+               ON g.session_id = $2 AND g.parent_hash = c.token_hash \
+               WHERE c.session_id = $2 AND c.parent_hash = $1) AS child_used \
+             FROM refresh_tokens t WHERE t.token_hash = $1 AND t.session_id = $2 FOR UPDATE OF t",
+        )
+        .bind(token_hash.expose())
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let Some(row) = row else { return Ok(Rotation::NotFound) };
+        let id: i64 = row.try_get("id").map_err(failed)?;
+        let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at").map_err(failed)?;
+        let used: bool = row.try_get("used").map_err(failed)?;
+        let child_used: bool = row.try_get("child_used").map_err(failed)?;
 
-        if let Some(revoked_at) = revoked_at {
-            // The session's current token, and whether the one sent is its parent, compared by hash.
-            let parent_of_current: Option<bool> = sqlx::query_scalar(
-                "SELECT COALESCE(parent_hash = $2, false) FROM refresh_tokens \
-                 WHERE session_id = $1 AND revoked_at IS NULL ORDER BY id DESC LIMIT 1",
-            )
-            .bind(session_id)
-            .bind(token_hash.expose())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(failed)?;
-            if parent_of_current != Some(true) && now > revoked_at + reuse_interval {
-                sqlx::query("UPDATE refresh_tokens SET revoked_at = $2 WHERE session_id = $1 AND revoked_at IS NULL")
-                    .bind(session_id)
+        match revoked_at {
+            // Its first use.
+            None => {
+                sqlx::query("UPDATE refresh_tokens SET revoked_at = $2 WHERE id = $1")
+                    .bind(id)
                     .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+            }
+            // Racing: a sibling, nothing revoked. A used token's `revoked_at` is its first use.
+            Some(first_use) if used && now <= first_use + reuse_interval => {}
+            // The answer lost: the unused tokens issued from it before give way to the new one.
+            Some(_) if used && !child_used => {
+                sqlx::query(
+                    "UPDATE refresh_tokens SET revoked_at = $3 WHERE session_id = $1 AND parent_hash = $2 \
+                     AND revoked_at IS NULL",
+                )
+                .bind(session_id)
+                .bind(token_hash.expose())
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            }
+            Some(_) => {
+                sqlx::query("DELETE FROM sessions WHERE id = $1")
+                    .bind(session_id)
                     .execute(&mut *tx)
                     .await
                     .map_err(failed)?;
                 tx.commit().await.map_err(failed)?;
                 return Ok(Rotation::AlreadyUsed);
             }
-        } else {
-            sqlx::query("UPDATE refresh_tokens SET revoked_at = $2 WHERE id = $1")
-                .bind(id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await
-                .map_err(failed)?;
         }
         sqlx::query(
             "INSERT INTO refresh_tokens (token_hash, session_id, parent_hash, created_at) VALUES ($1, $2, $3, $4)",
@@ -160,18 +193,23 @@ impl Sessions for PgStore {
     }
 
     async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<(), StoreError> {
-        // A session's refresh tokens go with it (ON DELETE CASCADE).
+        // The user's row first, as every step that ends a session takes it (`lock_user`); a session's
+        // refresh tokens go with it (ON DELETE CASCADE).
         let statement = match scope {
             SignOutScope::Global => "DELETE FROM sessions WHERE user_id = $1 AND $2::uuid IS NOT NULL",
             SignOutScope::Local => "DELETE FROM sessions WHERE user_id = $1 AND id = $2",
             SignOutScope::Others => "DELETE FROM sessions WHERE user_id = $1 AND id <> $2",
         };
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        if !lock_user(&mut tx, user_id).await.map_err(failed)? {
+            return Ok(());
+        }
         sqlx::query(statement)
             .bind(user_id)
             .bind(session_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        Ok(())
+        tx.commit().await.map_err(failed)
     }
 }

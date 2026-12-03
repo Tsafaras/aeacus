@@ -10,7 +10,7 @@ use axum::routing::{MethodRouter, post};
 
 use super::EmailCode;
 use crate::core::service::Core;
-use crate::http::{origin, parse, respond};
+use crate::http::{no_store, origin, parse, respond};
 
 type Of = State<(Arc<EmailCode>, Arc<Core>)>;
 
@@ -37,5 +37,5 @@ async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> R
         Ok(request) => method.verify(&core, origin(&core.config, &headers), request).await,
         Err(error) => Err(error),
     };
-    respond(session.map(|session| session.to_json()))
+    no_store(respond(session.map(|session| session.to_json())))
 }

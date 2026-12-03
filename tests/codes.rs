@@ -44,7 +44,7 @@ async fn a_code_is_e_mailed_typed_and_gives_a_session_once() {
     let account = h.add_account(&user, "student").await;
 
     // Asked for with fields the route doesn't take (a PKCE challenge, a page): they are left unused.
-    let asked = json!({"email": user.email, "code_challenge": pkce().1, "code_challenge_method": "s256",
+    let asked = json!({"email": user.email, "code_challenge": pkce().1, "code_challenge_method": "S256",
         "redirect_to": LANDING});
     assert_eq!(h.call("POST", "/email-code", asked).await.ok(), &code_terms());
     let message = h.outbox.sent.lock().unwrap().last().unwrap().clone();
@@ -363,7 +363,8 @@ async fn every_refusal_of_a_code_reads_the_same() {
     assert!(refusals.iter().all(|refusal| refusal == &refusals[0]), "{refusals:#?}");
     assert_eq!(
         refusals[0].1,
-        json!({"type": "about:blank", "status": 401, "code": "code_invalid", "title": REFUSED}).to_string()
+        json!({"type": "about:blank", "status": 401, "title": "Unauthorized", "code": "code_invalid", "detail": REFUSED})
+            .to_string()
     );
     // The audit log is where the difference is kept.
     assert_eq!(h.audited(&idle.id).await, ["sign_in_refused:no_code", "user_created"]);
@@ -461,11 +462,12 @@ async fn a_code_s_hash_is_not_a_link_and_a_link_is_not_a_code() {
                 posted.refused(401, "link_invalid"),
                 "The link is wrong, used or has run out"
             );
-            let (_, _, fragment) = h
+            let (_, query, fragment) = h
                 .open(&format!("/magic-link/open?token={token}&confirmation={confirmation}"))
                 .await
                 .landing();
-            assert!(fragment.contains_key("error") && !fragment.contains_key("access_token"));
+            assert_eq!(query["error_code"], "link_invalid");
+            assert!(fragment.is_empty() && !query.contains_key("code"));
         }
     }
     // None of that was a try at the code, which is still good.

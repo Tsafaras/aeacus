@@ -117,9 +117,9 @@ pub fn action_link(issuer: &str, token: &str, confirmation: bool, redirect_to: &
     )
 }
 
-/// `redirect` with these parameters as its fragment and, if `in_query`, added to its query too: where a
-/// link lands. Keys are sorted, as Go's `url.Values` encodes them.
-pub fn landing(redirect: &str, query: &[(&str, &str)], fragment: &[(&str, &str)]) -> String {
+/// `redirect` with these parameters added to its query (RFC 6749 sections 4.1.2 and 4.1.2.1), its own
+/// fragment dropped: where a link lands. Keys are sorted, as Go's `url.Values` encodes them.
+pub fn landing(redirect: &str, query: &[(&str, &str)]) -> String {
     let (before_fragment, _) = redirect.split_once('#').unwrap_or((redirect, ""));
     let (base, held) = before_fragment.split_once('?').unwrap_or((before_fragment, ""));
     let mut landing = base.to_owned();
@@ -133,10 +133,6 @@ pub fn landing(redirect: &str, query: &[(&str, &str)], fragment: &[(&str, &str)]
         pairs.extend_from_slice(query);
         landing.push('?');
         landing.push_str(&encode(&pairs));
-    }
-    if !fragment.is_empty() {
-        landing.push('#');
-        landing.push_str(&encode(fragment));
     }
     landing
 }
@@ -220,13 +216,13 @@ mod tests {
             ("error_description", "Email link is invalid or has expired"),
         ];
         assert_eq!(
-            landing("http://localhost:8080", &[], &[error[0], error[1]]),
-            "http://localhost:8080#error=access_denied&error_description=Email+link+is+invalid+or+has+expired"
+            landing("http://localhost:8080", &error),
+            "http://localhost:8080?error=access_denied&error_description=Email+link+is+invalid+or+has+expired"
         );
         assert_eq!(
-            landing("http://x/cb?state=1&code=old#gone", &[("code", "new")], &[]),
+            landing("http://x/cb?state=1&code=old#gone", &[("code", "new")]),
             "http://x/cb?code=new&state=1"
         );
-        assert_eq!(landing("http://x/cb", &[("code", "c")], &[]), "http://x/cb?code=c");
+        assert_eq!(landing("http://x/cb", &[("code", "c")]), "http://x/cb?code=c");
     }
 }

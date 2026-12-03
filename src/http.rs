@@ -1,7 +1,7 @@
 //! The HTTP API as an axum `Router` a host can serve or nest: the core's routes, and each sign-in
 //! method's ([`crate::methods::SignInMethod::routes`]). A route that isn't there is a 404 with no body.
-//! A refusal is an RFC 9457 problem (`application/problem+json`): `type`, `status`, `code` (what a client
-//! switches on) and `title`.
+//! A refusal is an RFC 9457 problem (`application/problem+json`): `type` (`about:blank`), `status`,
+//! `title` (the status phrase), `code` (what a client switches on) and `detail`.
 //!
 //! The helpers here are public so that a method's routes answer as the core's do.
 
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, REFERER};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, PRAGMA, REFERER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, post};
@@ -66,14 +66,18 @@ pub fn answer(status: StatusCode, body: &Value) -> Response {
         .into_response()
 }
 
-/// A refusal, as a problem. A database's own error that is the caller's to read (a trigger's, a
-/// constraint's) is told under `database`.
+/// A refusal, as a problem. With `about:blank`, `title` is the status phrase (RFC 9457 section 4.2.1:
+/// "the title SHOULD be the same as the recommended HTTP status phrase"), the same at every occurrence
+/// (section 3.1.3); what is said of this one is `detail` (section 3.1.4). A database's own error that
+/// is the caller's to read (a trigger's) is told under `database`.
 pub fn refuse(error: AuthError) -> Response {
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let code = error
         .code
         .unwrap_or(if error.status == 500 { "server_error" } else { "unknown" });
-    let mut body = json!({"type": "about:blank", "status": status.as_u16(), "code": code, "title": error.message});
+    let title = status.canonical_reason().unwrap_or_default();
+    let mut body = json!({"type": "about:blank", "status": status.as_u16(), "title": title, "code": code,
+        "detail": error.message});
     if let Some(database) = &error.database {
         let mut told = json!({"code": database.code, "message": database.message});
         for (name, value) in [("hint", &database.hint), ("detail", &database.detail)] {
@@ -89,6 +93,16 @@ pub fn refuse(error: AuthError) -> Response {
         body.to_string(),
     )
         .into_response()
+}
+
+/// The answer with `Cache-Control: no-store` and `Pragma: no-cache`, as RFC 6749 section 5.1 asks of
+/// "any response containing tokens, credentials, or other sensitive information". A route that can
+/// answer a token or a code marks its refusals too, so its headers say nothing of which it was.
+pub fn no_store(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    response
 }
 
 /// A 200 with the body, or the refusal.
@@ -107,8 +121,23 @@ pub fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, AuthError> {
     } else {
         body
     };
-    serde_json::from_slice(body)
-        .map_err(|error| AuthError::bad_request("invalid_json", format!("The body is not the JSON asked for: {error}")))
+    // Where it went wrong, and of what kind, but not serde's own words: they quote what was sent, which
+    // may be a token or a code.
+    serde_json::from_slice(body).map_err(|error| {
+        let kind = match error.classify() {
+            serde_json::error::Category::Data => "a field of the wrong type or value",
+            serde_json::error::Category::Eof => "cut short",
+            _ => "not JSON",
+        };
+        AuthError::bad_request(
+            "invalid_json",
+            format!(
+                "The body is not the JSON asked for: {kind}, at line {} column {}",
+                error.line(),
+                error.column()
+            ),
+        )
+    })
 }
 
 /// The bearer token of the `Authorization` header.
@@ -164,7 +193,7 @@ async fn refresh(State(service): Service, headers: HeaderMap, body: Bytes) -> Re
         Ok(request) => service.refresh(origin(service.config(), &headers), request).await,
         Err(error) => Err(error),
     };
-    respond(session.map(|session| session.to_json()))
+    no_store(respond(session.map(|session| session.to_json())))
 }
 
 async fn update_me(State(service): Service, headers: HeaderMap, body: Bytes) -> Response {

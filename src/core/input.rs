@@ -52,14 +52,17 @@ pub fn role(role: Option<String>) -> Result<Option<String>, AuthError> {
     }
 }
 
-/// The PKCE parameters of a request: a challenge, with S256 as its method, or neither.
-pub fn pkce(challenge: Option<Secret<String>>, method: Option<String>) -> Result<Option<Secret<String>>, AuthError> {
+/// The PKCE parameters of a request: a challenge, with `S256` as its method. Both are required: a link
+/// lands with a code for the app to trade with its verifier, never with tokens (RFC 9700 section 2.1.2).
+pub fn pkce(challenge: Option<Secret<String>>, method: Option<String>) -> Result<Secret<String>, AuthError> {
     let (challenge, method) = (
         challenge.filter(|c| !c.expose().is_empty()),
         method.filter(|m| !m.is_empty()),
     );
     match (challenge, method) {
-        (None, None) => Ok(None),
+        (None, None) => Err(AuthError::validation(
+            "code_challenge and code_challenge_method (S256) are required",
+        )),
         (Some(challenge), Some(method)) => {
             let value = challenge.expose();
             if !(43..=128).contains(&value.len()) {
@@ -75,13 +78,14 @@ pub fn pkce(challenge: Option<Secret<String>>, method: Option<String>) -> Result
                     "code_challenge may hold letters, digits, hyphens, periods, underscores and tildes only",
                 ));
             }
-            // S256 alone: with `plain` the challenge in the request is the verifier.
-            if !method.eq_ignore_ascii_case("s256") {
+            // S256 alone, as RFC 7636 section 4.3 spells it (RFC 6749 section 3.1: values are case
+            // sensitive): with `plain` the challenge in the request is the verifier.
+            if method != "S256" {
                 return Err(AuthError::validation(format!(
                     "code_challenge_method {method:?} is not S256"
                 )));
             }
-            Ok(Some(challenge))
+            Ok(challenge)
         }
         _ => Err(AuthError::validation(
             "code_challenge and code_challenge_method go together",
@@ -111,15 +115,19 @@ mod tests {
     }
 
     #[test]
-    fn pkce_is_a_challenge_with_s256_or_nothing() {
+    fn pkce_is_a_challenge_with_s256_always() {
         let challenge = || Some(Secret::new("c".repeat(43)));
-        assert!(pkce(None, None).unwrap().is_none());
-        assert!(pkce(challenge(), Some("S256".to_owned())).unwrap().is_some());
+        assert!(pkce(challenge(), Some("S256".to_owned())).is_ok());
+        assert!(pkce(None, None).is_err());
         assert!(pkce(challenge(), None).is_err());
-        assert!(pkce(None, Some("s256".to_owned())).is_err());
+        assert!(pkce(None, Some("S256".to_owned())).is_err());
         assert!(pkce(challenge(), Some("plain".to_owned())).is_err());
-        assert!(pkce(Some(Secret::new("short".to_owned())), Some("s256".to_owned())).is_err());
-        assert!(pkce(Some(Secret::new("!".repeat(43))), Some("s256".to_owned())).is_err());
+        // RFC 7636 section 4.3's value exactly: no other case.
+        for other in ["s256", "S256 ", "sha256"] {
+            assert!(pkce(challenge(), Some(other.to_owned())).is_err(), "{other}");
+        }
+        assert!(pkce(Some(Secret::new("short".to_owned())), Some("S256".to_owned())).is_err());
+        assert!(pkce(Some(Secret::new("!".repeat(43))), Some("S256".to_owned())).is_err());
     }
 
     #[test]

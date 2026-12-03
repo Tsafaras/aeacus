@@ -7,13 +7,28 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::sessions::create_session;
-use super::users::{confirm, stamp_email, user};
+use super::users::{confirm, lock_user, stamp_email, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::core::secret::Secret;
-use crate::methods::magic_link::store::{AfterLink, FlowState, LinkToken, MagicLinkStore, NewFlow, Redeemed};
+use crate::methods::magic_link::store::{
+    AfterLink, CodeOutcome, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed,
+};
 use crate::store::NewSession;
+
+/// Ends the session a code made, used again: RFC 6749 section 4.1.2, "SHOULD revoke (when possible) all
+/// tokens previously issued based on that authorization code". Its refresh tokens go with it, and its
+/// access tokens are refused by the bearer check, which finds no session.
+async fn end_session(connection: &mut sqlx::PgConnection, session_id: Option<Uuid>) -> Result<(), sqlx::Error> {
+    if let Some(session_id) = session_id {
+        sqlx::query("DELETE FROM sessions WHERE id = $1")
+            .bind(session_id)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
+}
 
 #[async_trait]
 impl MagicLinkStore for PgStore {
@@ -26,6 +41,8 @@ impl MagicLinkStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
+        // The user's row first (`lock_user`); a user deleted meanwhile fails the insert's foreign key.
+        lock_user(&mut tx, user.id).await.map_err(failed)?;
         let flow_id = flow.as_ref().map(|flow| flow.id);
         if let Some(flow) = flow {
             sqlx::query(
@@ -87,18 +104,30 @@ impl MagicLinkStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<Option<Redeemed>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
+        // Whose it is, unlocked, then the user's row locked first (`lock_user`).
+        let owner: Option<Uuid> =
+            sqlx::query_scalar("SELECT user_id FROM magic_link_tokens WHERE token_hash = $1 AND confirmation = $2")
+                .bind(token_hash.expose())
+                .bind(confirmation)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(failed)?;
+        let Some(id) = owner else { return Ok(None) };
+        if !lock_user(&mut tx, id).await.map_err(failed)? {
+            return Ok(None);
+        }
         // The single use: of two requests with one token, the second finds no row to delete.
-        let row = sqlx::query(
-            "DELETE FROM magic_link_tokens WHERE token_hash = $1 AND confirmation = $2 RETURNING user_id, flow_id",
+        let flow_id: Option<Option<Uuid>> = sqlx::query_scalar(
+            "DELETE FROM magic_link_tokens WHERE token_hash = $1 AND confirmation = $2 AND user_id = $3 \
+             RETURNING flow_id",
         )
         .bind(token_hash.expose())
         .bind(confirmation)
+        .bind(id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
-        let Some(row) = row else { return Ok(None) };
-        let id: Uuid = row.try_get("user_id").map_err(failed)?;
-        let flow_id: Option<Uuid> = row.try_get("flow_id").map_err(failed)?;
+        let Some(flow_id) = flow_id else { return Ok(None) };
         let code_issued = match &then {
             AfterLink::Session(_) => false,
             AfterLink::AuthCode(code_hash) => {
@@ -141,22 +170,62 @@ impl MagicLinkStore for PgStore {
         Ok(redeemed)
     }
 
-    async fn flow_by_auth_code_hash(&self, auth_code_hash: &Secret<String>) -> Result<Option<FlowState>, StoreError> {
+    async fn try_auth_code(
+        &self,
+        auth_code_hash: &Secret<String>,
+        verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
+        now: DateTime<Utc>,
+    ) -> Result<Option<CodeTry>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // Whose it is, unlocked; the user's row locked first (`lock_user`), then the flow's.
+        let owner: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM magic_link_flows WHERE auth_code_hash = $1")
+            .bind(auth_code_hash.expose())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(failed)?;
+        let Some(user_id) = owner else { return Ok(None) };
+        if !lock_user(&mut tx, user_id).await.map_err(failed)? {
+            return Ok(None);
+        }
         let row = sqlx::query(
-            "SELECT user_id, code_challenge, code_issued_at FROM magic_link_flows WHERE auth_code_hash = $1",
+            "SELECT id, code_challenge, code_issued_at, code_used_at, session_id FROM magic_link_flows \
+             WHERE auth_code_hash = $1 AND user_id = $2 FOR UPDATE",
         )
         .bind(auth_code_hash.expose())
-        .fetch_optional(&self.pool)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
-        let flow = |row: sqlx::postgres::PgRow| -> Result<FlowState, sqlx::Error> {
-            Ok(FlowState {
-                user_id: row.try_get("user_id")?,
-                code_challenge: Secret::new(row.try_get("code_challenge")?),
-                code_issued_at: row.try_get("code_issued_at")?,
-            })
+        let Some(row) = row else { return Ok(None) };
+        let flow_id: Uuid = row.try_get("id").map_err(failed)?;
+        let code_issued_at: Option<DateTime<Utc>> = row.try_get("code_issued_at").map_err(failed)?;
+        let used_at: Option<DateTime<Utc>> = row.try_get("code_used_at").map_err(failed)?;
+        let session_id: Option<Uuid> = row.try_get("session_id").map_err(failed)?;
+        let challenge = Secret::new(row.try_get("code_challenge").map_err(failed)?);
+        let outcome = if used_at.is_some() {
+            end_session(&mut tx, session_id).await.map_err(failed)?;
+            CodeOutcome::UsedBefore
+        } else if verifies(challenge) {
+            CodeOutcome::Verified
+        } else {
+            // One guess at the verifier: whoever intercepted the code gets no second.
+            sqlx::query("UPDATE magic_link_flows SET code_used_at = $2 WHERE id = $1")
+                .bind(flow_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            CodeOutcome::WrongVerifier
         };
-        row.map(flow).transpose().map_err(failed)
+        let Some(user) = user(&mut tx, user_id).await.map_err(failed)? else {
+            return Ok(None);
+        };
+        tx.commit().await.map_err(failed)?;
+        Ok(Some(CodeTry {
+            user,
+            code_issued_at,
+            outcome,
+        }))
     }
 
     async fn redeem_auth_code(
@@ -166,16 +235,38 @@ impl MagicLinkStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<Option<User>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
-        // The single use, as for a link's token.
-        let deleted: Option<Uuid> =
-            sqlx::query_scalar("DELETE FROM magic_link_flows WHERE auth_code_hash = $1 RETURNING user_id")
-                .bind(auth_code_hash.expose())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(failed)?;
-        if deleted != Some(session.user_id) {
+        if !lock_user(&mut tx, session.user_id).await.map_err(failed)? {
             return Ok(None);
         }
+        let row = sqlx::query(
+            "SELECT id, code_used_at, session_id FROM magic_link_flows WHERE auth_code_hash = $1 AND user_id = $2 \
+             FOR UPDATE",
+        )
+        .bind(auth_code_hash.expose())
+        .bind(session.user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let Some(row) = row else { return Ok(None) };
+        let flow_id: Uuid = row.try_get("id").map_err(failed)?;
+        let used_at: Option<DateTime<Utc>> = row.try_get("code_used_at").map_err(failed)?;
+        // The single use: of two requests with one code, the second finds it used, and the session the
+        // first made is ended, as for any second use.
+        if used_at.is_some() {
+            end_session(&mut tx, row.try_get("session_id").map_err(failed)?)
+                .await
+                .map_err(failed)?;
+            tx.commit().await.map_err(failed)?;
+            return Ok(None);
+        }
+        // The row stays, marked with its session, until the code would have run out.
+        sqlx::query("UPDATE magic_link_flows SET code_used_at = $2, session_id = $3 WHERE id = $1")
+            .bind(flow_id)
+            .bind(now)
+            .bind(session.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
         create_session(&mut tx, &session, now).await.map_err(failed)?;
         let signed_in = user(&mut tx, session.user_id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;

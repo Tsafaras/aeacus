@@ -42,14 +42,15 @@ where
 /// The rules, in the order they are applied.
 ///
 /// - **A revoked refresh token** goes `revoked_refresh_token_retention` after it was revoked. Until
-///   then, sent again, it is answered as a reuse (and the session's tokens are revoked); after, it is a
+///   then, sent again, it is answered as a reuse (and its session is ended); after, it is a
 ///   token nobody knows, which gets no session either. A token that is not revoked is never deleted.
 /// - **A session** goes once it has no refresh token left: only a refresh token renews a session, so
 ///   nothing can renew this one. A session that can still be renewed has its current token, which the
 ///   rule above keeps, and so stays.
 /// - **What a method keeps** goes by the method's own rules, in its own tables
 ///   ([`crate::methods::SignInMethod::delete_expired`]), `expired_retention` after it ran out: a
-///   link's flow and token, a code. A used one is deleted as it is used.
+///   link's flow and token, a code. A used token or code is deleted as it is used; a link's code used
+///   is kept as long as it would have been good, so that its second use is told apart.
 /// - **An audit entry** is never older than `audit_retention`, so it goes before it gets there: at
 ///   this run if it would pass that age before the next one (`next_run_in` from now). The earliest an
 ///   entry goes is therefore at the age of `audit_retention` less `next_run_in`.

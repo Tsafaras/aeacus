@@ -107,14 +107,14 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /email-code` | `{"email"}`: a code e-mailed; answers the code's terms |
 | `POST /email-code/resend` | `{"email"}`: the confirmation's code again |
 | `POST /email-code/verify` | `{"email", "code", "confirmation"?, "account_role"?}`: a session |
-| `POST /magic-link` | `{"email", "code_challenge"?, "code_challenge_method"?, "redirect_to"?}`: a link e-mailed; answers the link's terms |
+| `POST /magic-link` | `{"email", "code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: a link e-mailed; answers the link's terms |
 | `POST /magic-link/resend` | the same: the confirmation's link again |
-| `GET /magic-link/open?token&confirmation?&redirect_to` | the link opened: a 303 to the landing page |
+| `GET /magic-link/open?token&confirmation?&redirect_to` | the link opened: a 303 to the landing page, with a code or why not |
 | `POST /magic-link/session` | `{"code", "code_verifier", "account_role"?}`: an opened link's code, for a session |
 | `POST /magic-link/verify` | `{"token", "confirmation"?, "account_role"?}`: an admin's link's token, for a session |
 | `GET`, `POST /admin/users` | a page of users (`?page&per_page`); a user made |
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed; deleted (204) |
-| `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link for a user, answered and e-mailed to nobody |
+| `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link's token for a user, answered and e-mailed to nobody, for `/magic-link/verify` |
 
 A method's routes exist only when the host names the method: `/email-code*` with `EmailCode`,
 `/magic-link*` and `/admin/magic-links` with `MagicLink`. Any route that does not exist is a 404 with no
@@ -126,18 +126,31 @@ A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at
 has no role: a host that wants one in its tokens adds it in its hook (RFC 9068 section 2.2.3.1 names
 the claim `roles`).
 
-A refusal is an RFC 9457 problem, `Content-Type: application/problem+json`:
+A refusal is an RFC 9457 problem, `Content-Type: application/problem+json`, of type `about:blank`:
+its `title` is the HTTP status phrase, the same at every occurrence (RFC 9457 sections 3.1.3 and
+4.2.1: "the title SHOULD be the same as the recommended HTTP status phrase"), and what is said of this
+one is its `detail`:
 
 ```json
-{"type": "about:blank", "status": 401, "code": "code_invalid", "title": "The code is wrong or has run out"}
+{"type": "about:blank", "status": 401, "title": "Unauthorized", "code": "code_invalid", "detail": "The code is wrong or has run out"}
 ```
 
 `code` is what a client switches on: `invalid_request`, `invalid_json`, `token_missing`,
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`,
-`link_invalid`, `link_without_flow`, `link_code_invalid`, `link_code_expired`, `verifier_mismatch`,
-`refresh_token_invalid`, `refresh_token_reused`, `email_taken`, `hook_refused`, `server_error`. A
-database's own refusal that is the caller's to read (a trigger's, a constraint's) is told under
-`database` (`{"code", "message", "detail"?, "hint"?}`) of a `server_error`.
+`link_invalid`, `link_without_flow`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
+`email_taken`, `hook_refused`, `server_error`. A refusal that must not tell its causes apart is the
+same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
+that is not the JSON asked for is told where and of what kind, not with the parser's words, which
+would quote it. A database's own refusal is told under `database` (`{"code", "message", "detail"?,
+"hint"?}`) of a `server_error` only when a function of the host application (a trigger's) raised it on
+purpose (SQLSTATE `P0001`, `RAISE EXCEPTION`'s, or `PTxxx`): a constraint's own error names the row it
+met, a user's id among them, and is not told.
+
+Every answer of a route that can carry a token or a code (`/session/refresh`, `/email-code/verify`,
+`/magic-link/open`, `/magic-link/session`, `/magic-link/verify`, `/admin/magic-links`), its refusals
+too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1: "in any response
+containing tokens, credentials, or other sensitive information"), so its headers say nothing of which
+it was.
 
 ## The access token
 
@@ -173,6 +186,8 @@ case; `iss` is exactly the issuer; `aud` holds the audience; `exp`, `sub` and `s
 not passed. The crate's own check further finds the user and the session still there and the user not
 banned. An admin key (HS256, the shared secret) is a kind of its own, told apart by its key (RFC 8725
 section 3.12): it is never a user's token, and a user's token is never an admin key, whatever its claims.
+It too must have an `exp`, a number (RFC 7519 section 4.1.4: a NumericDate), not passed: a key without
+one would never expire.
 
 **Departures from the standards**, each for a reason:
 
@@ -225,11 +240,25 @@ section 3.12): it is never a user's token, and a user's token is never an admin 
   method keeps its proofs in tables of its own, which no other method's store reads. A
   token is signed before its proof is used up and thrown away if that fails, so a hook's refusal uses
   nothing up.
-- **Refresh token reuse is detected.** A used token still renews as an answer lost (it is the parent
-  of the session's newest live token) or within the reuse interval of its revocation (requests racing).
-  Only hashes are kept, so the token issued before can't be given again: it gets a new one, a sibling,
-  and nothing is revoked, so every racer holds a live token. Otherwise every refresh token of the
-  session, siblings too, is revoked.
+- **One lock order.** A step that locks rows takes them in one order: the user's row, then what is the
+  user's (a code, a link, a flow), then a session, then its refresh tokens. A sign-in's use of its proof,
+  a sign-out and a code used twice lock the user's row first, as a user's deletion does; a renewal finds
+  its session unlocked, locks it, then locks and reads its token again. So no two of them deadlock, and
+  none answers a 500 for it.
+- **Refresh token reuse is detected.** A token is revoked as it is first used, and has been used when
+  a token was issued from it. A used token sent again:
+  - within the reuse interval of its first use (requests racing), gets a new token, a sibling of the
+    one issued before, and nothing is revoked: only hashes are kept, so that token can't be given again,
+    and every racer holds a live one;
+  - after the interval, while none of the tokens issued from it has been used (the answer was lost),
+    gets a new token, and the unused tokens issued from it before are revoked: a token has one live
+    child at most outside the interval, however often it is sent;
+  - otherwise it is reuse, and so is a token that was revoked without being used (one that gave way to
+    a newer one): the session is ended, deleted with its refresh tokens, so nothing of it renews, and
+    the bearer check refuses its access tokens (`session_ended`). RFC 9700 section 4.14.2: the server
+    "cannot determine which party submitted the invalid refresh token, but it will revoke the active
+    refresh token", which forces the client to sign in again. A thief who renews at once after reuse
+    is detected finds no session.
 - **A user's account is the hook's to name.** The hook is told the token's claims (above). It may add
   claims and change the user's own; it may not change `sub`, `iss`, `exp`, `iat`, `jti`, `sid`, `amr`
   or `auth_time`, nor add a `typ` (the header's); it may name more audiences in `aud` but not drop
@@ -238,10 +267,11 @@ section 3.12): it is never a user's token, and a user's token is never an admin 
   the rules of `core/expiry.rs`, then each method deletes from its own tables by its own
   (`SignInMethod::delete_expired`), a batch at a time; a host
   calls it on a schedule (the library starts no task). A revoked refresh token's hash is kept a year by
-  default, because detecting reuse needs its row: for that long, a revoked token sent again revokes the
-  session's others, and the client of a stolen session may come back only after months away. Once deleted it is a
+  default, because detecting reuse needs its row: for that long, a revoked token sent again ends its
+  session, and the client of a stolen session may come back only after months away. Once deleted it is a
   token nobody knows, which gets no session either. A token that is not revoked is never deleted, and a
-  session goes only when it has no refresh token left.
+  session goes only when it has no refresh token left (or at once, when reuse ends it). A link's code
+  used is kept until it would have run out, so that its second use is told apart.
 - **An e-mailed code is six digits made safe by everything around it** (`methods/email_code/`): it
   comes from the operating system's generator, every code as likely as any; only its hash is stored, in
   `auth.email_codes`; it
@@ -292,10 +322,10 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 | `sign_in_request_refused` | one was asked for and not sent (the answer was the same) | `no_user`, `not_confirmed`, `too_soon` (the address's interval), `hourly_limit`, `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
 | `signed_in` | a session was made | `session_id`, `method`; `account_role` if one was named |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow`, `link_not_opened`, `flow_expired`, `wrong_verifier`; or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
-| `refresh_token_reuse_detected` | a used refresh token was sent again, and the session's were revoked | `session_id` |
+| `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
 | `user_metadata_changed` | a user saved metadata | `keys`: the names of the keys, not their values |
 | `signed_out` | | `session_id`, `scope` (`this`, `others`, `all`) |
 | `admin_refused` | the admin API was called without an admin key | the error code; the user, if the bearer was a user's token |
@@ -331,13 +361,17 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
     answers a session. `POST /email-code/resend` e-mails the confirmation's code, which confirms the
     address when verified with `"confirmation": true`.
   - **By link**: the e-mail has a link to `/magic-link/open` (with `confirmation=true` for a
-    confirmation's). Asked for with a PKCE challenge, the opened link lands with `?code=`, which the app
-    trades with its verifier at `POST /magic-link/session`; without one, it lands with the session in the
-    fragment. A refusal lands with `error` (the code) and `error_description` (the title), in the
-    fragment, and for PKCE in the query too.
+    confirmation's). A link is asked for with a PKCE challenge, always (`code_challenge` and
+    `code_challenge_method: "S256"` are required): the opened link lands with `?code=`, which the app
+    trades with its verifier at `POST /magic-link/session`. No link lands with tokens in its URL, the
+    implicit grant's pattern RFC 9700 section 2.1.2 says not to use. A refusal lands with, in the query,
+    `error`, a value of RFC 6749 section 4.1.2.1 (`access_denied`; `invalid_request` for a malformed
+    one; `server_error`), `error_description` (the refusal's words) and `error_code` (the crate's
+    `code`, such as `link_invalid`, `user_banned`, `link_without_flow`).
   - `POST /magic-link/verify` with `{"token"}` takes the token of an admin's link
     (`POST /admin/magic-links`), never the token of a PKCE link (which would give a session without the
-    verifier) and never a code's hash.
+    verifier) and never a code's hash. An admin's link has no PKCE flow: opened at `/magic-link/open`
+    it lands refused (`link_without_flow`), and is not used up by that.
   - With both on, each keeps its own: a code asked for leaves a link not yet used as it was, and a link
     a code (the interval still allows one e-mail at a time). A new code replaces the code before, a new
     link the link before; using one ends the user's others of its method, not the other method's.
@@ -349,8 +383,18 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
   session's from then on). It is a short plain word (lower-case letters, digits, `_`), kept with the
   session and told to the hook at every token of it; what roles there are is the hook's to say. A link
   opened in a browser names none.
-- The hook's refusal keeps the hook's status and title, under `hook_refused`.
-- PKCE with `S256` only (`plain` is refused). A link's code is made when its link is opened, 256 random bits (RFC 6749 section 10.10), and the store keeps only its SHA-256; it is good for `MagicLinkSettings::code_lifetime` (300 seconds, 600 at most: RFC 6749 section 4.1.2) and trades for a session once.
+- The hook's refusal keeps the hook's status and its message, as `detail`, under `hook_refused`.
+- PKCE with `S256` only, spelled exactly so (RFC 7636 section 4.3; `plain`, and `s256`, are refused). A
+  link's code is made when its link is opened, 256 random bits (RFC 6749 section 10.10), and the store
+  keeps only its SHA-256; it is good for `MagicLinkSettings::code_lifetime` (300 seconds, 600 at most:
+  RFC 6749 section 4.1.2) and trades for a session once. Every refusal of `POST /magic-link/session`'s
+  code is one, `invalid_grant` (400), whatever the cause: a code unknown, expired, used, or a verifier
+  that does not match (RFC 6749 section 5.2; RFC 7636 section 4.6 names `invalid_grant` for the last).
+  A code allows one try at the verifier: the store decides it under the flow's lock, and a wrong one
+  uses the code up. A used code is remembered until it would have run out, and used again it is
+  refused and ends the session it made (RFC 6749 section 4.1.2: the server "MUST deny the request and
+  SHOULD revoke (when possible) all tokens previously issued based on that authorization code"). Of two
+  trades of one code at once, one makes a session and the other is that second use.
 - The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only.
 - A refresh token is 64 hex characters, of which `auth.refresh_tokens` keeps only the hash. One not
   sent is refused as malformed (400); anything else that is not a token of ours is one nobody has
@@ -373,13 +417,13 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | Owner | Table | Columns |
 |---|---|---|
 | core | `migrations` | `owner`, `step`, `applied_at`: each step applied |
-| core | `users` | `id`, `email` (one user to an address, in any case), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `created_at`, `updated_at` |
+| core | `users` | `id`, `email` (one user to an address, kept as the crate normalises it, lower-cased, and looked up by equality, never by PostgreSQL's collation-bound `lower()`), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `created_at`, `updated_at` |
 | core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, `{"method", "amr", "at"}`, so a second factor adds one), `account_role`, `created_at`, `refreshed_at` |
 | core | `refresh_tokens` | `id`, `token_hash`, `session_id`, `parent_hash`, `created_at`, `revoked_at`: hashes only (SHA-256) |
 | core | `audit_log_entries` | `id`, `payload`, `ip_address`, `created_at` |
 | `email_code` | `email_codes` | `user_id`, `confirmation`, `code_hash`, `attempts`, `created_at`: a sign-in's code and a confirmation's, a user's one of each |
 | `magic_link` | `magic_link_tokens` | `user_id`, `confirmation`, `token_hash`, `flow_id`, `created_at`: likewise, for links |
-| `magic_link` | `magic_link_flows` | `id`, `user_id`, `code_challenge`, `created_at`, `auth_code_hash`, `code_issued_at`: the PKCE flows |
+| `magic_link` | `magic_link_flows` | `id`, `user_id`, `code_challenge`, `created_at`, `auth_code_hash`, `code_issued_at`, `code_used_at`, `session_id` (the session its code made): the PKCE flows |
 
 A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
 are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`),
@@ -389,7 +433,9 @@ built into the crate, and each is a `store::Migrations`: `postgres::CORE`, `post
 `store::postgres::migrate(&pool, methods)` applies the core's steps, always, and those of each set it is
 given: the methods the host names, and a method of its own with its own steps. It applies what is not
 recorded in `auth.migrations` yet, in order, each step in a transaction of its own together with its
-record, under an advisory lock, so two servers starting at once apply each step once. It answers how
+record, under an advisory lock, so two servers starting at once apply each step once. The lock is held
+by a connection that is closed when `migrate` ends, however it ends, never returned to the pool: a
+`migrate` dropped midway (a start timed out) leaves no pooled connection holding it. It answers how
 many it applied; run at every start, it applies none when there is nothing new. A method named later has
 its tables made then. A host's own method:
 

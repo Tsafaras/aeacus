@@ -106,30 +106,45 @@ async fn a_session_goes_only_when_nothing_can_renew_it() {
     let [first, _, current] = renewed_twice(&h, &user).await;
     let kept = h.sign_in(&live).await;
 
-    // Reuse outside the interval revokes every refresh token of the session: nothing renews it now.
+    // Reuse ends the session at once, its tokens with it: nothing is left for a run to delete.
     h.advance(11);
     h.refresh(&first).await.refused(401, "refresh_token_reused");
-    h.advance(11);
-    h.refresh(&current).await.refused(401, "refresh_token_reused");
-
-    // It stays while its tokens do, so that each of them is still answered as used.
-    h.service.delete_expired(HOUR).await.unwrap();
-    assert_eq!(sessions(&h, &user).await, 1);
-    h.advance(REVOKED_KEPT - 12);
-    h.service.delete_expired(HOUR).await.unwrap();
-    assert_eq!((sessions(&h, &user).await, refresh_tokens(&h, &current).await), (1, 1));
-    h.refresh(&current).await.refused(401, "refresh_token_reused");
-
-    // A second after its last token's time, that token goes (the earlier ones went at theirs) and the
-    // session with it.
-    h.advance(2);
-    let deleted = h.service.delete_expired(HOUR).await.unwrap();
-    assert!(deleted.sessions >= 1 && deleted.refresh_tokens >= 1, "{deleted:?}");
     assert_eq!((sessions(&h, &user).await, refresh_tokens(&h, &current).await), (0, 0));
+    h.refresh(&current).await.refused(401, "refresh_token_invalid");
+
+    // A session with no refresh token left, which nothing can renew, goes at the next run.
+    let orphan = h.sign_in(&user).await;
+    sqlx::query("DELETE FROM refresh_tokens WHERE token_hash = encode(sha256(convert_to($1, 'UTF8')), 'hex')")
+        .bind(orphan["refresh_token"].as_str().unwrap())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let deleted = h.service.delete_expired(HOUR).await.unwrap();
+    assert!(deleted.sessions >= 1, "{deleted:?}");
+    assert_eq!(sessions(&h, &user).await, 0);
 
     // The session that was only left alone all this time is there, and renews.
+    h.advance(REVOKED_KEPT);
+    h.service.delete_expired(HOUR).await.unwrap();
     assert_eq!(sessions(&h, &live).await, 1);
     h.refresh(&kept["refresh_token"]).await.ok();
+}
+
+/// RFC 6749 section 4.1.2: a used code is remembered, so its second use is told apart and ends the
+/// session it made, until it would have run out; then it goes with its flow.
+#[tokio::test]
+async fn a_traded_code_is_remembered_until_it_would_have_run_out() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    let (code, verifier) = h.opened_link(&user).await;
+    h.exchange(&code, &verifier).await.ok();
+    h.advance(300 + EXPIRED_KEPT - 1);
+    h.service.delete_expired(HOUR).await.unwrap();
+    assert_eq!(flows(&h, &user).await, 1);
+    h.advance(2);
+    h.service.delete_expired(HOUR).await.unwrap();
+    assert_eq!(flows(&h, &user).await, 0);
 }
 
 #[tokio::test]
@@ -144,11 +159,11 @@ async fn a_flow_whose_code_was_never_traded_goes_a_day_after_it_ran_out() {
     h.advance(300 + EXPIRED_KEPT - 1);
     h.service.delete_expired(HOUR).await.unwrap();
     assert_eq!((flows(&h, &opened).await, flows(&h, &unopened).await), (1, 1));
-    h.exchange(&code, &verifier).await.refused(401, "link_code_expired");
+    h.exchange(&code, &verifier).await.refused(400, "invalid_grant");
     h.advance(2);
     h.service.delete_expired(HOUR).await.unwrap();
     assert_eq!((flows(&h, &opened).await, flows(&h, &unopened).await), (0, 1));
-    h.exchange(&code, &verifier).await.refused(401, "link_code_invalid");
+    h.exchange(&code, &verifier).await.refused(400, "invalid_grant");
 
     // A link lasts fifteen minutes; the flow of one never opened, a day more.
     h.advance(600 - 2);
@@ -193,7 +208,7 @@ async fn a_link_s_token_never_used_goes_a_day_after_the_link_ran_out() {
     assert!(deleted.methods["magic_link"] >= 1, "{deleted:?}");
     assert_eq!(link_tokens(&h, &user).await, 0);
     // The link is answered as it was the moment it ran out.
-    assert_eq!(h.open(&link).await.landing().1["error"], "link_invalid");
+    assert_eq!(h.open(&link).await.landing().1["error_code"], "link_invalid");
     assert_eq!(link_tokens(&h, &fresh).await, 1);
     h.verify_link(&generated["token"]).await.ok();
 }

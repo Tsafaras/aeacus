@@ -50,7 +50,7 @@ pub struct RefreshTokenOwner {
 pub enum Rotation {
     /// The replacement is the session's current token now.
     Issued,
-    /// Reuse outside the interval: the session's refresh tokens are all revoked.
+    /// Reuse: the session is ended, its refresh tokens with it.
     AlreadyUsed,
     NotFound,
 }

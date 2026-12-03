@@ -13,7 +13,7 @@ use super::MagicLink;
 use crate::core::error::AuthError;
 use crate::core::secret::Secret;
 use crate::core::service::Core;
-use crate::http::{bearer, origin, parameter, parse, referer, refuse, respond};
+use crate::http::{bearer, no_store, origin, parameter, parse, referer, refuse, respond};
 
 type Of = State<(Arc<MagicLink>, Arc<Core>)>;
 
@@ -49,7 +49,12 @@ fn html_escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// The 303 carries a code in its location: never cached, nor its refusals (`no_store`).
 async fn open(State((method, core)): Of, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
+    no_store(opened(method, core, headers, query).await)
+}
+
+async fn opened(method: Arc<MagicLink>, core: Arc<Core>, headers: HeaderMap, query: Option<String>) -> Response {
     let confirmation = match parameter(&query, "confirmation").as_deref() {
         None | Some("false") => false,
         Some("true") => true,
@@ -87,7 +92,7 @@ async fn session(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> 
         Ok(request) => method.trade(&core, origin(&core.config, &headers), request).await,
         Err(error) => Err(error),
     };
-    respond(session.map(|session| session.to_json()))
+    no_store(respond(session.map(|session| session.to_json())))
 }
 
 async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
@@ -95,7 +100,7 @@ async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> R
         Ok(request) => method.verify(&core, origin(&core.config, &headers), request).await,
         Err(error) => Err(error),
     };
-    respond(session.map(|session| session.to_json()))
+    no_store(respond(session.map(|session| session.to_json())))
 }
 
 async fn generate(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
@@ -104,5 +109,5 @@ async fn generate(State((method, core)): Of, headers: HeaderMap, body: Bytes) ->
         core.authorize_admin(from, bearer(&headers).as_ref()).await?;
         Ok(method.generate(&core, from, parse(&body)?).await?.to_json())
     };
-    respond(generated.await)
+    no_store(respond(generated.await))
 }

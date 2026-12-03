@@ -290,7 +290,7 @@ impl Core {
     }
 
     /// A bearer's claims, if its signature holds, it is an access token of ours (or an admin key), and
-    /// it hasn't expired.
+    /// it has an `exp` that hasn't passed.
     fn bearer_claims(&self, bearer: Option<&Secret<String>>) -> Result<VerifiedToken, AuthError> {
         let bearer = bearer.ok_or_else(|| AuthError::new(401, "token_missing", "A bearer token is required"))?;
         let config = &self.config;
@@ -298,12 +298,15 @@ impl Core {
             .keys
             .verify(bearer, &config.issuer, &config.audience)
             .map_err(|why| token_invalid(&why))?;
-        let expired = verified
-            .claims
-            .get("exp")
-            .and_then(Value::as_f64)
-            .is_some_and(|exp| self.clock.now().timestamp() as f64 > exp);
-        if expired {
+        // RFC 7519 section 4.1.4: `exp` is a NumericDate. A bearer without one, or with another kind of
+        // value, would never expire, so it is refused, an admin key's too.
+        let exp = match verified.claims.get("exp") {
+            None => return Err(token_invalid("missing exp claim")),
+            Some(exp) => exp
+                .as_f64()
+                .ok_or_else(|| token_invalid("exp claim must be a number"))?,
+        };
+        if self.clock.now().timestamp() as f64 > exp {
             return Err(token_invalid("token has invalid claims: token is expired"));
         }
         Ok(verified)
@@ -318,9 +321,6 @@ impl Core {
             return Err(token_invalid("signing method HS256 is invalid"));
         }
         let claim = |name: &str| verified.claims.get(name).and_then(Value::as_str).unwrap_or_default();
-        if !verified.claims.contains_key("exp") {
-            return Err(token_invalid("missing exp claim"));
-        }
         if claim("sub").is_empty() {
             return Err(token_invalid("missing sub claim"));
         }
@@ -572,11 +572,11 @@ impl AuthService {
         match rotation {
             Rotation::Issued => Ok(core.session(access_token, expires_at, replacement, owner.user, now)),
             Rotation::AlreadyUsed => {
-                tracing::warn!(user_id = %owner.user.id, %session_id, "refresh token reused: the session's are revoked");
+                tracing::warn!(user_id = %owner.user.id, %session_id, "refresh token reused: the session is ended");
                 Err(AuthError::new(
                     401,
                     "refresh_token_reused",
-                    "The refresh token was used already: the session's are revoked",
+                    "The refresh token was used already: the session has ended",
                 ))
             }
             Rotation::NotFound => Err(not_found()),
@@ -712,7 +712,11 @@ impl AuthService {
             Some("none") => Ok(Some(None)),
             Some(duration) => match parse_duration(duration) {
                 Some(length) if length.is_zero() => Ok(Some(None)),
-                Some(length) => Ok(Some(Some(self.core.clock.now() + length))),
+                // Checked: a length past the calendar's end is refused, not a panic.
+                Some(length) => match self.core.clock.now().checked_add_signed(length) {
+                    Some(until) => Ok(Some(Some(until))),
+                    None => Err(AuthError::validation(format!("ban_duration {duration:?} is too long"))),
+                },
                 None => Err(AuthError::validation(format!(
                     "ban_duration {duration:?} is not a duration such as 1h30m"
                 ))),
@@ -843,6 +847,8 @@ mod tests {
         for bad in ["", "1", "h", "1d", "forever", "1h-"] {
             assert_eq!(parse_duration(bad), None, "{bad:?}");
         }
+        // Parsed, but past the calendar's end from now: the ban refuses it.
+        assert!(parse_duration("100000000000h").is_some());
     }
 
     #[test]
