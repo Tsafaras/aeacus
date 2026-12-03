@@ -83,20 +83,22 @@ let link = MagicLink::new(
     EmailTemplate::new("Confirm your address", &std::fs::read_to_string("confirm.html")?, magic_link::VARIABLES)?,
     MagicLinkSettings::default(), // fifteen minutes; its code five
 )?;
-let service = AuthService::new(
-    AuthConfig::new("https://example.com/auth/v1", "https://example.com", "https://api.example.com"),
-    store,
-    vec![Arc::new(code), Arc::new(link)],
-    Arc::new(SystemClock),
-    Arc::new(JwkKeys::from_json(&jwks, Some(&admin_secret))?),
-    Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?),
-    Arc::new(tasks), // a `core::ports::Background`: `fn run(&self, work: Work) { tokio::spawn(work); }`
+let config = AuthConfig::new("https://example.com/auth/v1", "https://example.com", "https://api.example.com");
+let service = AuthService::builder(config)
+    .store(store)
+    .method(Arc::new(code))
+    .method(Arc::new(link))
+    .keys(Arc::new(JwkKeys::from_json(&jwks, Some(&admin_secret))?))
+    // A `core::ports::Background`: `fn run(&self, work: Work) { tokio::spawn(work); }`
+    .background(Arc::new(tasks))
     // The e-mail that tells a user a way in was added or removed: not optional.
-    Notice {
+    .notice(Notice {
         mailer,
         template: EmailTemplate::new("Your ways in", &std::fs::read_to_string("notice.html")?, NOTICE_VARIABLES)?,
-    },
-)?;
+    })
+    // Optional: without a hook, tokens carry the crate's claims only. The clock is the system's.
+    .hook(Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?))
+    .build()?;
 let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service)));
 ```
 
@@ -408,7 +410,7 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 
 ## Behaviour to know
 
-- The host names the ways to sign in (`AuthService::new`), one or both e-mail methods; with none the
+- The host names the ways to sign in (`AuthService::builder`), one or both e-mail methods; with none the
   service is refused. Asking for an e-mail answers the method's terms, in seconds, as `GET /settings`
   does: `{"lifetime", "max_attempts", "interval"}` for a code (how long it is good for, the tries it
   allows, the wait before another to the same address), `{"lifetime", "interval"}` for a link. A client

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use aeacus::core::audit::{Trail, Who};
 use aeacus::core::error::StoreError;
 use aeacus::core::model::User as Account;
-use aeacus::core::ports::{Mailer, NoHook, SystemClock};
+use aeacus::core::ports::Mailer;
 use aeacus::core::service::Core;
 use aeacus::http::{origin, parse, refuse, respond};
 use aeacus::methods::magic_link::store::{AfterLink, MagicLinkStore, Redeemed};
@@ -341,17 +341,14 @@ async fn a_host_that_names_no_method_is_refused() {
     let store = Arc::new(PgStore::new(sqlx::PgPool::connect_lazy(url).unwrap()));
     let make = |methods: Vec<Arc<dyn SignInMethod>>| {
         let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
-        AuthService::new(
-            AuthConfig::new(ISSUER, SITE, AUDIENCE),
-            store.clone(),
-            methods,
-            Arc::new(SystemClock),
-            Arc::new(keys),
-            Arc::new(NoHook),
-            Arc::new(Later::default()),
-            notice(Arc::new(Outbox::default())),
-        )
-        .map(|_| ())
+        AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE))
+            .store(store.clone())
+            .methods(methods)
+            .keys(Arc::new(keys))
+            .background(Arc::new(Later::default()))
+            .notice(notice(Arc::new(Outbox::default())))
+            .build()
+            .map(|_| ())
     };
     assert!(make(Vec::new()).unwrap_err().contains("at least one"));
     let fake = || -> Arc<dyn SignInMethod> { Arc::new(Fake { store: store.clone() }) };

@@ -392,7 +392,16 @@ impl Harness {
         named.extend((methods.others)(&store));
         let time = clock.clone();
         let notice = notice(mailer.clone());
-        let service = AuthService::new(config, store, named, time, keys.clone(), hook, later.clone(), notice).unwrap();
+        let service = AuthService::builder(config)
+            .store(store)
+            .methods(named)
+            .clock(time)
+            .keys(keys.clone())
+            .hook(hook)
+            .background(later.clone())
+            .notice(notice)
+            .build()
+            .unwrap();
         let service = Arc::new(service);
         Some(Self {
             app: aeacus::http::router(service.clone()),

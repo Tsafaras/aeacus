@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use aeacus::core::audit::AuditEntry;
 use aeacus::core::error::StoreError;
 use aeacus::core::model::{AmrEntry, Identity, Json, User as Account};
-use aeacus::core::ports::{Mailer, NoHook, SystemClock};
+use aeacus::core::ports::Mailer;
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code::store::{CodeAttempt, EmailCodeStore};
 use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed};
@@ -388,17 +388,14 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation) -> 
         Some(&Secret::new(ADMIN_SECRET.to_owned())),
     )
     .unwrap();
-    let service = AuthService::new(
-        AuthConfig::new(ISSUER, SITE, AUDIENCE),
-        store.clone(),
-        parts.iter().map(|part| part.method(store, mailer.clone())).collect(),
-        Arc::new(SystemClock),
-        Arc::new(keys),
-        Arc::new(NoHook),
+    let service = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE))
+        .store(store.clone())
+        .methods(parts.iter().map(|part| part.method(store, mailer.clone())))
+        .keys(Arc::new(keys))
         // What the request leaves to do is never run: it comes after the answer, which is all that is judged.
-        Arc::new(Later::default()),
-        notice(mailer.clone()),
-    );
+        .background(Arc::new(Later::default()))
+        .notice(notice(mailer.clone()))
+        .build();
     Arc::new(service.unwrap())
 }
 

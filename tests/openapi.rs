@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aeacus::core::ports::{Mailer, NoHook, SystemClock};
+use aeacus::core::ports::Mailer;
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::{email_code, magic_link};
 use aeacus::store::postgres::PgStore;
@@ -66,17 +66,14 @@ async fn the_description_and_the_router_have_the_same_routes() {
     .unwrap();
     let methods: Vec<Arc<dyn SignInMethod>> = vec![Arc::new(code), Arc::new(link)];
     let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
-    let service = AuthService::new(
-        AuthConfig::new(ISSUER, SITE, AUDIENCE),
-        store,
-        methods,
-        Arc::new(SystemClock),
-        Arc::new(keys),
-        Arc::new(NoHook),
-        Arc::new(Later::default()),
-        notice(mailer),
-    )
-    .unwrap();
+    let service = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE))
+        .store(store)
+        .methods(methods)
+        .keys(Arc::new(keys))
+        .background(Arc::new(Later::default()))
+        .notice(notice(mailer))
+        .build()
+        .unwrap();
     let service = Arc::new(service);
     let router = aeacus::http::router(service.clone());
 

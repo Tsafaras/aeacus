@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aeacus::core::audit::Trail;
-use aeacus::core::ports::{Mailer, NoHook, SystemClock};
+use aeacus::core::ports::Mailer;
 use aeacus::core::service::{Core, Vouched};
 use aeacus::http::{bearer, no_store, origin, parse, refuse_stale, respond};
 use aeacus::store::Identities;
@@ -541,15 +541,12 @@ async fn a_method_named_as_the_address_s_kind_is_refused() {
     let options = sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_millis(200));
     let pool = options.connect_lazy("postgresql://nobody@127.0.0.1:1/none").unwrap();
     let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
-    let refused = AuthService::new(
-        AuthConfig::new(ISSUER, SITE, AUDIENCE),
-        Arc::new(PgStore::new(pool)),
-        vec![Arc::new(Provider { name: "email" })],
-        Arc::new(SystemClock),
-        Arc::new(keys),
-        Arc::new(NoHook),
-        Arc::new(Later::default()),
-        notice(Arc::new(Outbox::default())),
-    );
+    let refused = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE))
+        .store(Arc::new(PgStore::new(pool)))
+        .method(Arc::new(Provider { name: "email" }))
+        .keys(Arc::new(keys))
+        .background(Arc::new(Later::default()))
+        .notice(notice(Arc::new(Outbox::default())))
+        .build();
     assert!(refused.err().unwrap().contains("can't be named email"));
 }

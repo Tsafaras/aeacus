@@ -1,5 +1,5 @@
 //! The ways to sign in. Each is one unit a host builds and hands to the service
-//! ([`crate::AuthService::new`]): its name, its settings, its store trait, its e-mail, its routes, and
+//! ([`crate::AuthService::builder`]): its name, its settings, its store trait, its e-mail, its routes, and
 //! its proof, which it checks and gives the core to make the session with ([`Core::sign_in`]), the
 //! one way a session is made. A host names only the methods it wants; the others have no route.
 //!

@@ -17,7 +17,9 @@ use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::{self, Deleted};
 use crate::core::input::{self, text};
 use crate::core::model::{AmrEntry, EMAIL, Identity, Json, Session, User};
-use crate::core::ports::{Background, ClaimsHook, Clock, Email, HookInput, Keys, Mailer, VerifiedToken};
+use crate::core::ports::{
+    Background, ClaimsHook, Clock, Email, HookInput, Keys, Mailer, NoHook, SystemClock, VerifiedToken,
+};
 use crate::core::rate::EmailLimiter;
 use crate::core::redirect::is_allowed;
 use crate::core::secret::{Secret, random_hex, sha256_hex};
@@ -44,6 +46,116 @@ pub struct Authenticated {
     pub user: User,
     pub session_id: Uuid,
     pub steps: Vec<AmrEntry>,
+}
+
+/// What a service is made of, named piece by piece: see [`AuthService::builder`].
+pub struct AuthServiceBuilder {
+    config: AuthConfig,
+    store: Option<Arc<dyn Store>>,
+    methods: Vec<Arc<dyn SignInMethod>>,
+    clock: Arc<dyn Clock>,
+    keys: Option<Arc<dyn Keys>>,
+    hook: Arc<dyn ClaimsHook>,
+    background: Option<Arc<dyn Background>>,
+    notice: Option<Notice>,
+}
+
+impl AuthServiceBuilder {
+    /// Where users, sessions and the audit log are kept. Required.
+    pub fn store(mut self, store: Arc<dyn Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// A way to sign in, made with its own store, mailer and settings. At least one is required.
+    pub fn method(mut self, method: Arc<dyn SignInMethod>) -> Self {
+        self.methods.push(method);
+        self
+    }
+
+    /// Several ways to sign in at once.
+    pub fn methods(mut self, methods: impl IntoIterator<Item = Arc<dyn SignInMethod>>) -> Self {
+        self.methods.extend(methods);
+        self
+    }
+
+    /// What signs and verifies tokens. Required.
+    pub fn keys(mut self, keys: Arc<dyn Keys>) -> Self {
+        self.keys = Some(keys);
+        self
+    }
+
+    /// What runs the work a request leaves to do once it is answered: the library starts no task.
+    /// Required.
+    pub fn background(mut self, background: Arc<dyn Background>) -> Self {
+        self.background = Some(background);
+        self
+    }
+
+    /// The e-mail that tells a user a way in was added or removed. Required.
+    pub fn notice(mut self, notice: Notice) -> Self {
+        self.notice = Some(notice);
+        self
+    }
+
+    /// The host's say over a token's claims. Without one, tokens carry the crate's claims only.
+    pub fn hook(mut self, hook: Arc<dyn ClaimsHook>) -> Self {
+        self.hook = hook;
+        self
+    }
+
+    /// The time. The system's clock unless named: a test names its own.
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The service. Refuses a required piece left out, a configuration that isn't safe, no method at
+    /// all, two methods of one name, a method named as the address's kind of way in (`email`), and a
+    /// notice whose template uses a variable it does not have.
+    pub fn build(self) -> Result<AuthService, String> {
+        let Self {
+            config,
+            store,
+            methods,
+            clock,
+            keys,
+            hook,
+            background,
+            notice,
+        } = self;
+        let store = store.ok_or("name the store")?;
+        let keys = keys.ok_or("name the keys")?;
+        let background = background.ok_or("name what runs the work left after an answer")?;
+        let notice = notice.ok_or("name the notice of a way in added or removed")?;
+        config.validate()?;
+        fits(&notice.template, NOTICE_VARIABLES)?;
+        if methods.is_empty() {
+            return Err("name at least one way to sign in".to_owned());
+        }
+        let mut names = HashSet::new();
+        if let Some(twice) = methods.iter().find(|method| !names.insert(method.name())) {
+            return Err(format!("two sign-in methods are named {}", twice.name()));
+        }
+        // A method's kind of way in is its name: `email` is the core's, the user's own address.
+        if names.contains(EMAIL) {
+            return Err(format!("a sign-in method can't be named {EMAIL}"));
+        }
+        let core = Core {
+            email_limiter: EmailLimiter::new(config.emails_per_hour),
+            config,
+            store,
+            clock,
+            keys,
+            hook,
+            background,
+            notice,
+        };
+        Ok(AuthService {
+            core: Arc::new(core),
+            methods,
+        })
+    }
 }
 
 /// The e-mail that tells a user a way in was added to it or removed: NIST SP 800-63B-4 section 4.1.2
@@ -769,49 +881,20 @@ fn by_admin(user: Uuid) -> Trail {
 }
 
 impl AuthService {
-    /// The service over its ports, with the sign-in methods the host names, each made with its own store,
-    /// mailer and settings. Refuses a configuration that isn't safe, no method at all, two methods of one
-    /// name, a method named as the address's kind of way in (`email`), and a notice whose template uses a
-    /// variable it does not have. `background` runs what a request leaves to do once it is answered;
-    /// `notice` tells a user a way in was added or removed.
-    #[allow(clippy::too_many_arguments)] // each a port of its own, as the host builds them
-    pub fn new(
-        config: AuthConfig,
-        store: Arc<dyn Store>,
-        methods: Vec<Arc<dyn SignInMethod>>,
-        clock: Arc<dyn Clock>,
-        keys: Arc<dyn Keys>,
-        hook: Arc<dyn ClaimsHook>,
-        background: Arc<dyn Background>,
-        notice: Notice,
-    ) -> Result<Self, String> {
-        config.validate()?;
-        fits(&notice.template, NOTICE_VARIABLES)?;
-        if methods.is_empty() {
-            return Err("name at least one way to sign in".to_owned());
-        }
-        let mut names = HashSet::new();
-        if let Some(twice) = methods.iter().find(|method| !names.insert(method.name())) {
-            return Err(format!("two sign-in methods are named {}", twice.name()));
-        }
-        // A method's kind of way in is its name: `email` is the core's, the user's own address.
-        if names.contains(EMAIL) {
-            return Err(format!("a sign-in method can't be named {EMAIL}"));
-        }
-        let core = Core {
-            email_limiter: EmailLimiter::new(config.emails_per_hour),
+    /// Starts a service for a configuration. The store, the keys, what runs work after an answer, the
+    /// notice and at least one way to sign in must be named before [`AuthServiceBuilder::build`]; the
+    /// clock and the claims hook have defaults.
+    pub fn builder(config: AuthConfig) -> AuthServiceBuilder {
+        AuthServiceBuilder {
             config,
-            store,
-            clock,
-            keys,
-            hook,
-            background,
-            notice,
-        };
-        Ok(Self {
-            core: Arc::new(core),
-            methods,
-        })
+            store: None,
+            methods: Vec::new(),
+            clock: Arc::new(SystemClock),
+            keys: None,
+            hook: Arc::new(NoHook),
+            background: None,
+            notice: None,
+        }
     }
 
     pub fn config(&self) -> &AuthConfig {
