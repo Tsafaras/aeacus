@@ -21,11 +21,11 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::email_code::CODE_PREFIX;
-use super::{LinkKind, Proof, SignInMethod, fits, recipient};
+use super::{Proof, SignInMethod, fits, recipient};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, DAY, within};
 use crate::core::error::{AuthError, StoreError};
+use crate::core::expiry::in_batches;
 use crate::core::input::{self, secret_text, text};
 use crate::core::model::{Session, User};
 use crate::core::ports::{Email, Mailer};
@@ -33,7 +33,7 @@ use crate::core::redirect::{action_link, landing};
 use crate::core::secret::Secret;
 use crate::core::service::Core;
 use crate::core::template::EmailTemplate;
-use crate::store::{Expired, NewSession};
+use crate::store::NewSession;
 
 #[cfg(feature = "axum")]
 mod http;
@@ -162,20 +162,10 @@ fn new_token() -> Result<Secret<String>, AuthError> {
     Ok(Secret::new(bytes.iter().map(|byte| format!("{byte:02x}")).collect()))
 }
 
-/// The store's name for the flows of links of this kind, by which an opened link finds its flow.
-fn flow_method(kind: LinkKind) -> &'static str {
-    match kind {
-        LinkKind::Recovery => "magiclink",
-        LinkKind::Confirmation => "email/signup",
-    }
-}
-
-fn kind(confirmation: bool) -> LinkKind {
-    if confirmation {
-        LinkKind::Confirmation
-    } else {
-        LinkKind::Recovery
-    }
+/// What is stored of a link's token: its SHA-256, in hex. Whoever reads the table holds no link.
+fn stored(token: &Secret<String>) -> Secret<String> {
+    let digest = Sha256::digest(token.expose().as_bytes());
+    Secret::new(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Every refusal of a link's token, whatever the cause: the audit log says which.
@@ -282,7 +272,6 @@ impl MagicLink {
             id: Uuid::new_v4(),
             auth_code: Secret::new(Uuid::new_v4().to_string()),
             code_challenge,
-            authentication_method: flow_method(to.kind).to_owned(),
         });
         let token = new_token()?;
         let token = if flow.is_some() {
@@ -291,7 +280,7 @@ impl MagicLink {
             token
         };
         self.store
-            .save_link_token(&to.user, to.kind, &token, flow, to.now)
+            .save_link_token(&to.user, confirmation, &stored(&token), flow, to.now)
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending magic link email"))?;
         let link = action_link(&core.config.issuer, token.expose(), confirmation, &page);
@@ -340,15 +329,14 @@ impl MagicLink {
         let page = core.landing_page(redirect_to, referer);
         let pkce = token.expose().starts_with(PKCE_PREFIX);
         let mut trail = Trail::default();
-        let kind = kind(confirmation);
         let opened = if pkce {
-            let issued = self.issue_code(core, kind, &token, &mut trail).await;
+            let issued = self.issue_code(core, confirmation, &token, &mut trail).await;
             trail.set("method", NAME);
             core.outcome(origin, "link_opened", "sign_in_refused", trail, &issued)
                 .await;
             issued.map(Opened::Code)
         } else {
-            let proof = self.check_token(core, kind, &token, &mut trail).await;
+            let proof = self.check_token(core, confirmation, &token, &mut trail).await;
             let session = core.sign_in(origin, self, proof, None, trail).await;
             session.map(|session| Opened::Session(Box::new(session)))
         };
@@ -383,18 +371,16 @@ impl MagicLink {
     async fn issue_code(
         &self,
         core: &Core,
-        kind: LinkKind,
+        confirmation: bool,
         token: &Secret<String>,
         trail: &mut Trail,
     ) -> Result<Secret<String>, AuthError> {
-        let checked = self.check_token(core, kind, token, trail).await?;
+        let checked = self.check_token(core, confirmation, token, trail).await?;
         core.refuse_banned(&checked.user, trail)?;
-        let then = AfterLink::AuthCode {
-            authentication_method: flow_method(kind).to_owned(),
-        };
+        let (then, now) = (AfterLink::AuthCode, core.clock.now());
         let redeemed = self
             .store
-            .redeem_link_token(kind, token, checked.confirms, then, core.clock.now())
+            .redeem_link_token(confirmation, &checked.token_hash, checked.confirms, then, now)
             .await;
         let redeemed = redeemed.map_err(|error| AuthError::from_store(error, "Database error updating user"))?;
         match redeemed {
@@ -440,13 +426,9 @@ impl MagicLink {
             .await
             .map_err(failed("Database error finding flow state"))?;
         let flow = flow.ok_or_else(|| trail.refuse("no_flow", link_code_invalid()))?;
-        if let Some(user_id) = flow.user_id {
-            trail.who = Who::User(user_id);
-        }
+        trail.who = Who::User(flow.user_id);
         // A code is good from when its link was opened, and never before.
-        let (Some(user_id), Some(challenge), Some(issued_at)) =
-            (flow.user_id, &flow.code_challenge, flow.auth_code_issued_at)
-        else {
+        let Some(issued_at) = flow.code_issued_at else {
             return Err(trail.refuse("link_not_opened", link_code_invalid()));
         };
         if now > issued_at + self.settings.code_lifetime {
@@ -457,12 +439,12 @@ impl MagicLink {
         }
         let user = core
             .store
-            .user_by_id(user_id)
+            .user_by_id(flow.user_id)
             .await
             .map_err(failed("Database error finding user"))?;
         let user = user.ok_or_else(link_code_invalid)?;
         let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
-        if !bool::from(digest.as_bytes().ct_eq(challenge.expose().as_bytes())) {
+        if !bool::from(digest.as_bytes().ct_eq(flow.code_challenge.expose().as_bytes())) {
             return Err(trail.refuse(
                 "wrong_verifier",
                 AuthError::new(
@@ -489,8 +471,8 @@ impl MagicLink {
             (None, _) => (Err(AuthError::validation("A token is required")), None),
             (_, Err(refused)) => (Err(refused), None),
             (Some(token), Ok(role)) => {
-                let kind = kind(request.confirmation.unwrap_or(false));
-                (self.check_posted(core, kind, &token, &mut trail).await, role)
+                let confirmation = request.confirmation.unwrap_or(false);
+                (self.check_posted(core, confirmation, &token, &mut trail).await, role)
             }
         };
         core.sign_in(origin, self, proof, account_role, trail).await
@@ -499,7 +481,7 @@ impl MagicLink {
     async fn check_posted(
         &self,
         core: &Core,
-        kind: LinkKind,
+        confirmation: bool,
         token: &Secret<String>,
         trail: &mut Trail,
     ) -> Result<LinkProof, AuthError> {
@@ -508,42 +490,36 @@ impl MagicLink {
         if token.expose().starts_with(PKCE_PREFIX) {
             return Err(trail.refuse("link_token_posted", link_invalid()));
         }
-        self.check_token(core, kind, token, trail).await
+        self.check_token(core, confirmation, token, trail).await
     }
 
-    /// Checks a link's token without using it up. A code's hash is no link's token: a code is tried a few
-    /// times, a hash could be tried for ever.
+    /// Checks a link's token without using it up. Only links' tokens are looked in: a code's hash is
+    /// none, and is not found.
     async fn check_token(
         &self,
         core: &Core,
-        kind: LinkKind,
+        confirmation: bool,
         token: &Secret<String>,
         trail: &mut Trail,
     ) -> Result<LinkProof, AuthError> {
-        if token.expose().starts_with(CODE_PREFIX) {
-            return Err(trail.refuse("not_a_link", link_invalid()));
-        }
         let now = core.clock.now();
-        let user = self
+        let token_hash = stored(token);
+        let found = self
             .store
-            .user_by_link_token(kind, token)
+            .link_token(confirmation, &token_hash)
             .await
             .map_err(|error| AuthError::from_store(error, "Database error finding user from email link"))?
             .ok_or_else(|| trail.refuse("unknown_or_used", link_invalid()))?;
-        trail.who = Who::User(user.id);
-        let sent_at = match kind {
-            LinkKind::Recovery => user.recovery_sent_at,
-            LinkKind::Confirmation => user.confirmation_sent_at,
-        };
-        if sent_at.is_none_or(|sent| now > sent + self.settings.lifetime) {
+        trail.who = Who::User(found.user.id);
+        if now > found.saved_at + self.settings.lifetime {
             return Err(trail.refuse("expired", link_invalid()));
         }
-        let confirms = kind == LinkKind::Confirmation || !user.is_confirmed();
+        let confirms = confirmation || !found.user.is_confirmed();
         Ok(LinkProof {
             store: self.store.clone(),
-            user,
-            kind,
-            token: token.clone(),
+            user: found.user,
+            confirmation,
+            token_hash,
             confirms,
         })
     }
@@ -562,14 +538,14 @@ impl MagicLink {
         let no_user = || AuthError::not_found("user_not_found", "No user has this address");
         let found = core
             .store
-            .user_by_email(&email, &core.config.audience)
+            .user_by_email(&email)
             .await
             .map_err(|error| AuthError::from_store(error, failed))?;
         let user = found.ok_or_else(no_user)?;
         let redirect_to = core.landing_page(request.redirect_to.as_deref(), None);
         let token = new_token()?;
         self.store
-            .save_link_token(&user, LinkKind::Recovery, &token, None, core.clock.now())
+            .save_link_token(&user, false, &stored(&token), None, core.clock.now())
             .await
             .map_err(|error| AuthError::from_store(error, "Database error updating user for recovery"))?;
         let link = action_link(&core.config.issuer, token.expose(), false, &redirect_to);
@@ -595,8 +571,9 @@ impl MagicLink {
 struct LinkProof {
     store: Arc<dyn MagicLinkStore>,
     user: User,
-    kind: LinkKind,
-    token: Secret<String>,
+    confirmation: bool,
+    /// The token's hash as the store keeps it.
+    token_hash: Secret<String>,
     confirms: bool,
 }
 
@@ -614,7 +591,7 @@ impl Proof for LinkProof {
         let then = AfterLink::Session(session);
         let redeemed = self
             .store
-            .redeem_link_token(self.kind, &self.token, self.confirms, then, now)
+            .redeem_link_token(self.confirmation, &self.token_hash, self.confirms, then, now)
             .await?;
         Ok(match redeemed {
             Some(Redeemed::Session(user)) => Some(*user),
@@ -649,6 +626,7 @@ impl Proof for TradeProof {
     }
 }
 
+#[async_trait]
 impl SignInMethod for MagicLink {
     fn name(&self) -> &'static str {
         NAME
@@ -659,16 +637,15 @@ impl SignInMethod for MagicLink {
         json!({"lifetime": self.settings.lifetime.num_seconds(), "interval": config.email_interval.num_seconds()})
     }
 
-    fn expired(&self, now: DateTime<Utc>, kept: Duration) -> Vec<Expired> {
-        vec![
-            Expired::Flows {
-                unopened_before: now - self.settings.lifetime - kept,
-                code_issued_before: now - self.settings.code_lifetime - kept,
-            },
-            Expired::LinkTokens {
-                saved_before: now - self.settings.lifetime - kept,
-            },
-        ]
+    /// A link's token and the flow of a link never opened go `kept` after the link ran out; a flow
+    /// whose code was never traded, `kept` after the code ran out. A used one went as it was used.
+    async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
+        let link_ran_out = now - self.settings.lifetime - kept;
+        let code_ran_out = now - self.settings.code_lifetime - kept;
+        let store = &self.store;
+        // The tokens first, so that no flow deleted has a token left to let go of it.
+        let links = in_batches(|limit| store.delete_expired_links(link_ran_out, limit)).await?;
+        Ok(links + in_batches(|limit| store.delete_expired_flows(link_ran_out, code_ran_out, limit)).await?)
     }
 
     #[cfg(feature = "axum")]

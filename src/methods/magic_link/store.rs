@@ -1,5 +1,6 @@
-//! What only links keep: a user's link token, as its one-time token, and the PKCE flows a link's code
-//! is traded in.
+//! What only links keep, in tables of their own: a user's link token, as its hash, and the PKCE flows a
+//! link's code is traded in. A link is either a sign-in's or a confirmation's (`confirmation`); a user
+//! has one of each at most.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -8,7 +9,6 @@ use uuid::Uuid;
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::core::secret::Secret;
-use crate::methods::LinkKind;
 use crate::store::NewSession;
 
 /// The PKCE half of a link: the challenge the code will be traded against.
@@ -17,27 +17,29 @@ pub struct NewFlow {
     pub id: Uuid,
     pub auth_code: Secret<String>,
     pub code_challenge: Secret<String>,
-    /// The name for how the session will have been authenticated: `magiclink`, `email/signup`.
-    pub authentication_method: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct FlowState {
-    pub user_id: Option<Uuid>,
-    pub code_challenge: Option<Secret<String>>,
-    pub authentication_method: String,
-    pub auth_code_issued_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    pub user_id: Uuid,
+    pub code_challenge: Secret<String>,
+    /// When its link was opened: None while it is not.
+    pub code_issued_at: Option<DateTime<Utc>>,
+}
+
+/// A link's token found: whose it is, and when it was saved.
+#[derive(Debug, Clone)]
+pub struct LinkToken {
+    pub user: User,
+    pub saved_at: DateTime<Utc>,
 }
 
 /// What follows a link's token being used up, in the same transaction.
 #[derive(Debug, Clone)]
 pub enum AfterLink {
     Session(NewSession),
-    /// The auth code of the user's latest flow of this method is issued.
-    AuthCode {
-        authentication_method: String,
-    },
+    /// The auth code of the link's flow is issued.
+    AuthCode,
 }
 
 #[derive(Debug, Clone)]
@@ -48,25 +50,28 @@ pub enum Redeemed {
     NoFlow,
 }
 
-/// A link's token is kept where a code is (a user's one-time token of a kind), so a new link replaces
-/// a code, and a code a link.
 #[async_trait]
 pub trait MagicLinkStore: Send + Sync {
-    /// Replaces the user's token of this kind, stamps when it was sent, and keeps the flow if any.
+    /// Replaces the user's link of this kind with the new token's hash and its flow if any, and stamps
+    /// the user's last e-mail.
     async fn save_link_token(
         &self,
         user: &User,
-        kind: LinkKind,
+        confirmation: bool,
         token_hash: &Secret<String>,
         flow: Option<NewFlow>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
-    async fn user_by_link_token(&self, kind: LinkKind, token_hash: &Secret<String>)
-    -> Result<Option<User>, StoreError>;
-    /// Uses the token up, once: None when it is no longer there. `confirm` confirms the address too.
+    async fn link_token(
+        &self,
+        confirmation: bool,
+        token_hash: &Secret<String>,
+    ) -> Result<Option<LinkToken>, StoreError>;
+    /// Uses the token up, once, with the user's other link: None when it is no longer there. `confirm`
+    /// confirms the address too.
     async fn redeem_link_token(
         &self,
-        kind: LinkKind,
+        confirmation: bool,
         token_hash: &Secret<String>,
         confirm: bool,
         then: AfterLink,
@@ -80,4 +85,15 @@ pub trait MagicLinkStore: Send + Sync {
         session: NewSession,
         now: DateTime<Utc>,
     ) -> Result<Option<User>, StoreError>;
+    /// Deletes link tokens saved before `saved_before`, `limit` at most, in one short step that waits
+    /// for no row another request holds: how many it deleted.
+    async fn delete_expired_links(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+    /// The same, for flows whose link was never opened, made before `unopened_before`, and flows whose
+    /// code was issued before `code_issued_before` and never traded.
+    async fn delete_expired_flows(
+        &self,
+        unopened_before: DateTime<Utc>,
+        code_issued_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, StoreError>;
 }

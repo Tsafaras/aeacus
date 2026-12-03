@@ -58,12 +58,12 @@ CREATE TABLE public.accounts (
 CREATE TABLE public.keepers (auth_user_id uuid NOT NULL REFERENCES auth.users ON DELETE RESTRICT);
 CREATE FUNCTION public.names_fit() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF length(NEW.raw_user_meta_data ->> 'first_name') > 200 THEN
+    IF length(NEW.user_metadata ->> 'first_name') > 200 THEN
         RAISE EXCEPTION 'a name is 200 characters at most' USING ERRCODE = 'check_violation';
     END IF;
     RETURN NEW;
 END $$;
-CREATE TRIGGER names_fit BEFORE INSERT OR UPDATE OF raw_user_meta_data ON auth.users
+CREATE TRIGGER names_fit BEFORE INSERT OR UPDATE OF user_metadata ON auth.users
 FOR EACH ROW EXECUTE FUNCTION public.names_fit();
 CREATE FUNCTION public.token_hook(event jsonb) RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
 DECLARE
@@ -125,8 +125,9 @@ pub fn database_url() -> Option<&'static str> {
                 let (base, _) = server.rsplit_once('/').unwrap();
                 let url = format!("{base}/{name}");
                 let pool = postgres::connect(&url, 2).await.unwrap();
-                // An empty database: migrate makes the schema and everything in it.
-                assert!(postgres::migrate(&pool).await.unwrap());
+                // An empty database: migrate makes the schema, the core's tables and both methods'.
+                let methods = [postgres::EMAIL_CODE, postgres::MAGIC_LINK];
+                assert!(postgres::migrate(&pool, &methods).await.unwrap() >= 3);
                 sqlx::raw_sql(HOST_APPLICATION).execute(&pool).await.unwrap();
                 url
             })
@@ -135,6 +136,19 @@ pub fn database_url() -> Option<&'static str> {
         .ok()
     })
     .as_deref()
+}
+
+/// A database of the caller's own, empty, on the run's server: dropped at the next run with the rest.
+pub async fn empty_database() -> Option<PgPool> {
+    let url = database_url()?;
+    let admin = PgPool::connect(url).await.unwrap();
+    let name = format!("aeacus_test_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    Some(postgres::connect(&format!("{base}/{name}"), 4).await.unwrap())
 }
 
 pub struct TestClock(pub Mutex<DateTime<Utc>>);

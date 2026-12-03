@@ -30,8 +30,10 @@ methods                           the ways to sign in, each one unit (SignInMeth
  ├─ email_code::EmailCode         a code e-mailed and typed                         email_code::store::EmailCodeStore
  ├─ magic_link::MagicLink         a link e-mailed and opened, its code traded       magic_link::store::MagicLinkStore
  └─ passkey, OAuth/OIDC, API key  planned: a module each, beside these
-store                             the core's store traits: Users, Sessions, AuditLog, Expiry (together: Store)
- ├─ postgres::PgStore             all of them, and each method's, a file to each
+store                             the core's store traits: Users, Sessions, AuditLog, Expiry (together: Store);
+ │                                Migrations, a set of numbered steps of one owner's tables
+ ├─ postgres::PgStore             all of them, and each method's, a file to each; migrate, and each owner's
+ │                                steps (migrations/postgres/)
  └─ SQLite                        planned
 http                              the core's routes and each named method's, as an axum Router
 smtp::SmtpMailer                  the mailer
@@ -47,7 +49,7 @@ The core has no feature. What a server is made of is optional:
 
 | Feature | Adds |
 |---|---|
-| `postgres` | `store::postgres`: `PgStore` on the `auth` schema's tables; `migrate`, which makes the schema (`schema/schema.sql`) where there is none; `PgFunctionHook` |
+| `postgres` | `store::postgres`: `PgStore` on the `auth` schema's tables; `migrate`, which brings them up to date (below); `PgFunctionHook` |
 | `smtp` | `SmtpMailer`: sends each e-mail as HTML |
 | `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`) |
 
@@ -60,7 +62,8 @@ use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
 use aeacus::{AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings};
 
 let pool = postgres::connect(&database_url, 10).await?;
-postgres::migrate(&pool).await?;
+// The core's tables, and those of the methods the host names.
+postgres::migrate(&pool, &[postgres::EMAIL_CODE, postgres::MAGIC_LINK]).await?;
 let store = Arc::new(PgStore::new(pool.clone()));
 let mailer: Arc<dyn Mailer> = Arc::new(SmtpMailer::new("smtp://mail:25", "App <app@example.com>")?);
 // Each method with what it needs; a host names one, or both.
@@ -158,7 +161,8 @@ database's own refusal that is the caller's to read (a trigger's, a constraint's
 - **Asymmetric tokens only.** Access tokens are signed with ES256. A shared secret only verifies an admin
   key, and a token signed with it is nobody's; the algorithm is the key's, never the token's to choose.
 - **Single use, decided by the database.** A link's token, a code, a link's code and a refresh token are
-  each used up by the statement that deletes or locks their row: of two requests at once, one wins. A
+  each used up by the statement that deletes or locks their row: of two requests at once, one wins. Each
+  method keeps its proofs in tables of its own, which no other method's store reads. A
   token is signed before its proof is used up and thrown away if that fails, so a hook's refusal uses
   nothing up.
 - **Refresh token reuse is detected.** A used token still renews as an answer lost (it is
@@ -167,14 +171,16 @@ database's own refusal that is the caller's to read (a trigger's, a constraint's
 - **A user's account is the hook's to name.** The hook may add claims and change the user's own; it may
   not change `sub`, `iss`, `exp`, `iat` or `session_id`.
 - **What has run out is deleted, and nothing a session needs.** `AuthService::delete_expired` applies
-  the rules of `core/expiry.rs` and each method's (`SignInMethod::expired`), a batch at a time; a host
+  the rules of `core/expiry.rs`, then each method deletes from its own tables by its own
+  (`SignInMethod::delete_expired`), a batch at a time; a host
   calls it on a schedule (the library starts no task). A revoked refresh token is kept a year by default,
   because detecting reuse needs its row: for that long, a revoked token sent again revokes the session's
   others, and the client of a stolen session may come back only after months away. Once deleted it is a
   token nobody knows, which gets no session either. A token that is not revoked is never deleted, and a
   session goes only when it has no refresh token left.
 - **An e-mailed code is six digits made safe by everything around it** (`methods/email_code/`): it
-  comes from the operating system's generator, every code as likely as any; only its hash is stored; it
+  comes from the operating system's generator, every code as likely as any; only its hash is stored, in
+  `auth.email_codes`; it
   is good once, for `EmailCodeSettings::lifetime` (ten minutes); a new code replaces the one before; it
   allows `EmailCodeSettings::attempts` tries (five), each counted by the database before the code is
   compared, so tries made at once are each counted, and after them the right code is refused too; the
@@ -185,14 +191,16 @@ database's own refusal that is the caller's to read (a trigger's, a constraint's
   address without one would have to die of the same tries, which means keeping tries for every address
   anyone types. A client is told the tries a code allows when it asks for one, and counts. The hash of a
   code is no link's token: posted to `/magic-link/verify` or opened at `/magic-link/open`, where tries
-  are not counted, it is refused (`link_invalid`).
+  are not counted, it is refused (`link_invalid`), since links are looked for among links alone.
   **The odds**: a code is guessed in its five tries one time in 200 000. A new code can be asked for an
   address once in `email_interval` (a minute), so whoever keeps asking and guessing gets five tries a
   minute: 0.03 % an hour, 0.7 % in a day of it, each minute an e-mail in the user's inbox; all addresses
   together are held to `emails_per_hour` e-mails, which at 30 is 150 tries an hour.
 - **A link's token is 224 random bits**, from the same generator: nothing of it follows from the address.
-- **E-mail is limited**: one e-mail to an address in an interval, whichever method sends it, and so many
-  an hour in all. Past either, nothing is sent and nothing is said.
+  Only its hash (SHA-256) is stored, in `auth.magic_link_tokens`: whoever reads the table holds no link.
+- **E-mail is limited**: one e-mail to an address in an interval, whichever method sends it (the user's
+  `email_sent_at`, stamped by every method as it saves what it sends), and so many an hour in all. Past
+  either, nothing is sent and nothing is said.
 - **Links land only where allowed**: on the site, or a page of the allow list.
 - **Nothing secret is logged.** Tokens, codes, links, hashes, e-mails' bodies and keys are `Secret`s,
   which print as `[redacted]`; spans record ids and outcomes. `tests/logs.rs` listens to a whole run and
@@ -214,7 +222,7 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 | `sign_in_request_refused` | one was asked for and not sent (the answer was the same) | `no_user`, `not_confirmed`, `too_soon` (the address's interval), `hourly_limit`, `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
 | `signed_in` | a session was made | `session_id`, `method`; `account_role` if one was named |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `not_a_link` (a code's hash given as a link's token), `no_flow`, `link_not_opened`, `flow_expired`, `wrong_verifier`; or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow`, `link_not_opened`, `flow_expired`, `wrong_verifier`; or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session's were revoked | `session_id` |
@@ -260,8 +268,9 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
   - `POST /magic-link/verify` with `{"token"}` takes the token of an admin's link
     (`POST /admin/magic-links`), never the token of a PKCE link (which would give a session without the
     verifier) and never a code's hash.
-  - With both on, a user has one sign-in token at a time: a code asked for replaces a link not yet
-    used, and a link a code.
+  - With both on, each keeps its own: a code asked for leaves a link not yet used as it was, and a link
+    a code (the interval still allows one e-mail at a time). A new code replaces the code before, a new
+    link the link before; using one ends the user's others of its method, not the other method's.
 - A session's `amr` and the hook's `authentication_method` are its method's name (`email_code`,
   `magic_link`); a renewal tells the hook `token_refresh`.
 - A session may be for a role, which its client names as `account_role` where the session is made
@@ -272,7 +281,8 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 - The hook's refusal keeps the hook's status and title, under `hook_refused`.
 - PKCE with `S256` only (`plain` is refused). A link's code trades for a session only once its link was opened.
 - The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only.
-- Refresh tokens are the twelve-character ones kept in `auth.refresh_tokens`; any other kind is refused.
+- A refresh token is twelve characters (lower-case letters and digits) kept in `auth.refresh_tokens`;
+  anything else sent as one is refused as malformed.
 - A link's token or a code is saved before its e-mail is sent: if sending fails, the address waits out
   its interval.
 - A host that stops should let `Background`'s work end first, or an e-mail it answered for is lost.
@@ -283,6 +293,48 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
   `{{ link }}`, `{{ email }}`, `{{ site_url }}`, `{{ redirect_to }}`, `{{ lifetime_minutes }}`.
   `lifetime_minutes` is how long the code or the link is good for, in whole minutes, rounded down. The
   host gives a template's text, not a URL.
+
+## The schema
+
+Every table is in the `auth` schema, and each has one owner, whose numbered steps make it:
+
+| Owner | Table | Columns |
+|---|---|---|
+| core | `migrations` | `owner`, `step`, `applied_at`: each step applied |
+| core | `users` | `id`, `email` (one user to an address, in any case), `role`, `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `created_at`, `updated_at` |
+| core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, so a second factor adds one), `account_role`, `created_at`, `refreshed_at` |
+| core | `refresh_tokens` | `id`, `token`, `session_id`, `parent`, `created_at`, `revoked_at` |
+| core | `audit_log_entries` | `id`, `payload`, `ip_address`, `created_at` |
+| `email_code` | `email_codes` | `user_id`, `confirmation`, `code_hash`, `attempts`, `created_at`: a sign-in's code and a confirmation's, a user's one of each |
+| `magic_link` | `magic_link_tokens` | `user_id`, `confirmation`, `token_hash`, `flow_id`, `created_at`: likewise, for links |
+| `magic_link` | `magic_link_flows` | `id`, `user_id`, `auth_code`, `code_challenge`, `created_at`, `code_issued_at`: the PKCE flows |
+
+A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
+are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`),
+built into the crate, and each is a `store::Migrations`: `postgres::CORE`, `postgres::EMAIL_CODE`,
+`postgres::MAGIC_LINK`. A step once released never changes; a change is a step added.
+
+`store::postgres::migrate(&pool, methods)` applies the core's steps, always, and those of each set it is
+given: the methods the host names, and a method of its own with its own steps. It applies what is not
+recorded in `auth.migrations` yet, in order, each step in a transaction of its own together with its
+record, under an advisory lock, so two servers starting at once apply each step once. It answers how
+many it applied; run at every start, it applies none when there is nothing new. A method named later has
+its tables made then. A host's own method:
+
+```rust
+const FAKE: Migrations = Migrations {
+    owner: "fake", // its name
+    steps: &[include_str!("migrations/postgres/0001_fake_tokens.sql")],
+};
+postgres::migrate(&pool, &[postgres::EMAIL_CODE, FAKE]).await?;
+```
+
+It refuses, and changes nothing, when the schema has a step recorded that this build does not know (a
+newer build migrated it), and when the `auth` schema has tables but no record of migrations.
+
+**There is no upgrade from 0.1.0.** Its schema was another server's (`schema/schema.sql`, 26 tables), made once
+and never changed; `migrate` refuses it. A host on 0.1.0 starts from an empty `auth` schema, and its
+users are made again.
 
 ## Writing a method
 
@@ -298,7 +350,10 @@ can be. A method gives:
   store call that uses it up and makes the session. Only the method's own routes can make one, so no
   other method's proof is taken for it.
 - **its records**: a store trait of its own, beside the method (`email_code::store::EmailCodeStore`),
-  which a backend implements. What runs out is named by `expired`, for `delete_expired` to delete.
+  which a backend implements, on tables of its own; what runs out it deletes itself
+  (`SignInMethod::delete_expired`, a batch at a time with `core::expiry::in_batches`).
+- **its tables**: a `store::Migrations` of its own per backend, the numbered steps that make them,
+  which the host passes to `migrate` (below).
 - **its settings** (`settings`): what a client may read of it, the same for everyone.
 
 A handler checks what was sent and hands the proof, or the refusal, to `Core::sign_in`. That is the
@@ -325,7 +380,8 @@ cargo cov                   # the tests under cargo-llvm-cov, failing under 85 %
 `Cargo.toml` and `clippy.toml`).
 
 The API's tests (`tests/`) are its contract, with `openapi.json`: they run against a real PostgreSQL: they make a database of their own on the server
-`AUTH_TEST_DATABASE_URL` names, as a superuser, make the `auth` schema in it and drop it at the next run.
+`AUTH_TEST_DATABASE_URL` names, as a superuser, `migrate` the `auth` schema in it (`tests/migrations.rs`
+makes more databases, one to a test) and drop them at the next run.
 Without the variable they pass without running, and the coverage is far under its floor:
 
 ```sh

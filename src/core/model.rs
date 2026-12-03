@@ -1,7 +1,7 @@
 //! A user and its session, as the store keeps them and as the API shows them.
 
 use chrono::{DateTime, Utc};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -9,29 +9,23 @@ use crate::core::secret::Secret;
 
 pub type Json = Map<String, Value>;
 
-/// A user: a row of `users`, with its identities. The API shows a few of its fields (its `Serialize`);
-/// the rest are the store's.
+/// A user: a row of `users`. The API shows all but one of its fields (its `Serialize`); when an e-mail
+/// was last sent is the store's.
 #[derive(Debug, Clone)]
 pub struct User {
     pub id: Uuid,
-    pub aud: String,
     pub role: String,
     pub email: String,
-    pub email_confirmed_at: Option<DateTime<Utc>>,
-    pub invited_at: Option<DateTime<Utc>>,
-    pub phone: String,
-    pub confirmation_sent_at: Option<DateTime<Utc>>,
+    /// When the address was confirmed.
     pub confirmed_at: Option<DateTime<Utc>>,
-    pub recovery_sent_at: Option<DateTime<Utc>>,
+    /// When an e-mail was last sent to the address, by any method.
+    pub email_sent_at: Option<DateTime<Utc>>,
     pub last_sign_in_at: Option<DateTime<Utc>>,
     pub app_metadata: Json,
     pub user_metadata: Json,
-    /// None where they were not read (a list of users).
-    pub identities: Option<Vec<Identity>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub banned_until: Option<DateTime<Utc>>,
-    pub is_anonymous: bool,
 }
 
 impl Serialize for User {
@@ -41,7 +35,7 @@ impl Serialize for User {
         serde_json::json!({
             "id": self.id,
             "email": self.email,
-            "confirmed_at": time(&self.email_confirmed_at),
+            "confirmed_at": time(&self.confirmed_at),
             "role": self.role,
             "user_metadata": self.user_metadata,
             "app_metadata": self.app_metadata,
@@ -60,31 +54,12 @@ impl User {
     }
 
     pub fn is_confirmed(&self) -> bool {
-        self.email_confirmed_at.is_some()
+        self.confirmed_at.is_some()
     }
 }
 
-/// How a user signs in: a row of `identities`. Only e-mail here.
-#[derive(Debug, Clone, Serialize)]
-pub struct Identity {
-    pub identity_id: Uuid,
-    /// The provider's id of the user, which for e-mail is the user's own.
-    pub id: String,
-    pub user_id: Uuid,
-    pub identity_data: Json,
-    pub provider: String,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "optional_time")]
-    pub last_sign_in_at: Option<DateTime<Utc>>,
-    #[serde(serialize_with = "time")]
-    pub created_at: DateTime<Utc>,
-    #[serde(serialize_with = "time")]
-    pub updated_at: DateTime<Utc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub email: Option<String>,
-}
-
-/// One way a session was authenticated, as a token's `amr` lists it.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+/// One way a session was authenticated, as a token's `amr` lists it and the store keeps it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AmrEntry {
     pub method: String,
     pub timestamp: i64,
@@ -123,17 +98,6 @@ pub fn format_time(at: &DateTime<Utc>) -> String {
         format!("{whole}Z")
     } else {
         format!("{whole}.{fraction}Z")
-    }
-}
-
-fn time<S: Serializer>(at: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&format_time(at))
-}
-
-fn optional_time<S: Serializer>(at: &Option<DateTime<Utc>>, serializer: S) -> Result<S::Ok, S::Error> {
-    match at {
-        Some(at) => time(at, serializer),
-        None => serializer.serialize_none(),
     }
 }
 

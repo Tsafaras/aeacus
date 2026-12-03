@@ -18,20 +18,23 @@ use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
 use crate::core::model::User;
 use crate::core::service::Core;
-use crate::store::{Expired, NewSession};
+use crate::store::NewSession;
 
 pub mod email_code;
 pub mod magic_link;
 
 /// A way to sign in, as the service holds it.
+#[async_trait]
 pub trait SignInMethod: Send + Sync {
     /// Its name: a session's `amr`, the `method` of its audit entries, its key in `GET /settings`.
     fn name(&self) -> &'static str;
     /// What `GET /settings` says of it: its terms, the same for everyone.
     fn settings(&self, config: &AuthConfig) -> Value;
-    /// What it keeps that has run out, by the time given, once kept `kept` more ([`crate::core::expiry`]).
-    fn expired(&self, _now: DateTime<Utc>, _kept: Duration) -> Vec<Expired> {
-        Vec::new()
+    /// Deletes what it keeps that has run out by `now`, once kept `kept` more, in its own tables and a
+    /// batch at a time ([`crate::core::expiry::in_batches`]): how many rows. A method that keeps nothing
+    /// deletes nothing.
+    async fn delete_expired(&self, _now: DateTime<Utc>, _kept: Duration) -> Result<u64, StoreError> {
+        Ok(0)
     }
     /// Its routes, each a path and what answers there, relative to wherever the host puts the API.
     #[cfg(feature = "axum")]
@@ -57,18 +60,9 @@ pub trait Proof: Send + Sync {
     fn used_up(&self) -> AuthError;
 }
 
-/// Which of a user's one-time tokens: a sign-in's, or an address confirmation's. A code is kept as one
-/// too, so both e-mail methods use it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkKind {
-    Recovery,
-    Confirmation,
-}
-
-/// Who an e-mail asked for goes to, and which of the user's one-time tokens it is about.
+/// Who an e-mail asked for goes to.
 pub(crate) struct Recipient {
     pub user: User,
-    pub kind: LinkKind,
     pub now: DateTime<Utc>,
 }
 
@@ -84,7 +78,7 @@ pub(crate) async fn recipient(
     let now = core.clock.now();
     let found = core
         .store
-        .user_by_email(email, &core.config.audience)
+        .user_by_email(email)
         .await
         .map_err(|error| AuthError::from_store(error, "Database error finding user"))?;
     trail.who = match &found {
@@ -100,20 +94,19 @@ pub(crate) async fn recipient(
         Some(_) => return trail.refuse("not_confirmed", Ok(None)),
         None => return trail.refuse("no_user", Ok(None)),
     };
-    let (kind, sent_at) = if confirmation {
-        (LinkKind::Confirmation, user.confirmation_sent_at)
-    } else {
-        (LinkKind::Recovery, user.recovery_sent_at)
-    };
-    // One e-mail to an address in the interval, then the hour's allowance for all addresses.
-    if sent_at.is_some_and(|sent| now < sent + core.config.email_interval) {
+    // One e-mail to an address in the interval, whichever method sent the last, then the hour's
+    // allowance for all addresses.
+    if user
+        .email_sent_at
+        .is_some_and(|sent| now < sent + core.config.email_interval)
+    {
         return trail.refuse("too_soon", Ok(None));
     }
     if !core.email_limiter.allow(now) {
         tracing::warn!("the hourly e-mail limit is reached");
         return trail.refuse("hourly_limit", Ok(None));
     }
-    Ok(Some(Recipient { user, kind, now }))
+    Ok(Some(Recipient { user, now }))
 }
 
 /// Checks a template's variables against those its method's e-mail has: a template made for another

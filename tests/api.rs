@@ -46,13 +46,14 @@ const USER_FIELDS: [&str; 10] = [
 #[tokio::test]
 async fn migrate_makes_the_schema_once() {
     let h = harness!();
-    assert!(!postgres::migrate(&h.pool).await.unwrap());
-    // Every table of the schema, those used and those kept for later sign-in methods.
+    let methods = [postgres::EMAIL_CODE, postgres::MAGIC_LINK];
+    assert_eq!(postgres::migrate(&h.pool, &methods).await.unwrap(), 0);
+    // The core's tables and the two methods', nothing kept for later.
     let all: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname = 'auth'")
         .fetch_one(&h.pool)
         .await
         .unwrap();
-    assert_eq!(all, 26);
+    assert_eq!(all, 8);
 }
 
 // --- signing in --------------------------------------------------------------------------------------
@@ -110,15 +111,11 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
         (Some(ISSUER), Some("authenticated"), Some(user.id.as_str()))
     );
     assert_eq!(
-        (
-            claims["role"].as_str(),
-            claims["aal"].as_str(),
-            claims["phone"].as_str()
-        ),
-        (Some("authenticated"), Some("aal1"), Some(""))
+        (claims["role"].as_str(), claims["aal"].as_str()),
+        (Some("authenticated"), Some("aal1"))
     );
     assert_eq!(claims["amr"][0]["method"], "magic_link");
-    assert_eq!(claims["is_anonymous"], false);
+    assert!(claims.get("phone").is_none() && claims.get("is_anonymous").is_none());
     assert_eq!(
         claims["app_metadata"],
         json!({"provider": "email", "providers": ["email"]})
@@ -154,7 +151,7 @@ async fn a_code_is_good_only_once_its_link_was_opened_and_for_five_minutes() {
     h.ask_link(&user.email, &challenge).await.ok();
 
     // The code exists from when the link was asked for; before the link is opened it trades for nothing.
-    let unopened: String = sqlx::query_scalar("SELECT auth_code FROM flow_state WHERE user_id = $1::uuid")
+    let unopened: String = sqlx::query_scalar("SELECT auth_code FROM magic_link_flows WHERE user_id = $1::uuid")
         .bind(&user.id)
         .fetch_one(&h.pool)
         .await
@@ -480,7 +477,7 @@ async fn asking_for_an_e_mail_is_answered_before_anything_is_done_about_it() {
     assert_eq!(h.ask_code(&user.email).await.ok(), &code_terms());
     assert_eq!(h.later.work.lock().unwrap().len(), 6);
     let stamped = || async {
-        sqlx::query_scalar::<_, bool>("SELECT recovery_sent_at IS NOT NULL FROM users WHERE id = $1::uuid")
+        sqlx::query_scalar::<_, bool>("SELECT email_sent_at IS NOT NULL FROM users WHERE id = $1::uuid")
             .bind(&user.id)
             .fetch_one(&h.pool)
             .await
@@ -534,12 +531,6 @@ async fn a_confirmation_is_resent_only_to_a_user_waiting_for_one() {
         .clone();
     assert!(confirmed["confirmed_at"].is_string());
     assert_eq!(confirmed["user_metadata"]["email_verified"], true);
-    let identity: Value = sqlx::query_scalar("SELECT identity_data FROM identities WHERE user_id = $1::uuid")
-        .bind(&user.id)
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    assert_eq!(identity["email_verified"], true);
     let session = h.exchange(&query["code"], &verifier).await.ok().clone();
     assert_eq!(
         claims_of(session["access_token"].as_str().unwrap())["amr"][0]["method"],
@@ -651,7 +642,7 @@ async fn a_link_that_can_t_be_verified_is_refused_in_words() {
     // A link whose flow is gone lands refused, and is not used up by that.
     let user = h.user(json!({})).await;
     h.ask_link(&user.email, &pkce().1).await.ok();
-    sqlx::query("DELETE FROM flow_state WHERE user_id = $1::uuid")
+    sqlx::query("DELETE FROM magic_link_flows WHERE user_id = $1::uuid")
         .bind(&user.id)
         .execute(&h.pool)
         .await
@@ -661,7 +652,7 @@ async fn a_link_that_can_t_be_verified_is_refused_in_words() {
         (query["error"].as_str(), query["error_description"].as_str()),
         ("link_without_flow", "No sign-in is waiting for this link")
     );
-    let tokens: i64 = sqlx::query_scalar("SELECT count(*) FROM one_time_tokens WHERE user_id = $1::uuid")
+    let tokens: i64 = sqlx::query_scalar("SELECT count(*) FROM magic_link_tokens WHERE user_id = $1::uuid")
         .bind(&user.id)
         .fetch_one(&h.pool)
         .await
@@ -735,11 +726,14 @@ async fn a_refresh_token_sent_again_renews_only_as_an_answer_lost() {
         reused.refused(401, "refresh_token_reused"),
         "The refresh token was used already: the session's are revoked"
     );
-    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM refresh_tokens WHERE user_id = $1 AND NOT revoked")
-        .bind(&user.id)
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id \
+         WHERE s.user_id = $1::uuid AND r.revoked_at IS NULL",
+    )
+    .bind(&user.id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
     assert_eq!(live, 0);
     h.advance(11);
     h.refresh(&third["refresh_token"])
@@ -771,11 +765,14 @@ async fn renewals_racing_get_the_same_refresh_token() {
         .map(|answer| answer.ok()["refresh_token"].clone())
         .collect();
     assert!(issued.iter().all(|token| token == &issued[0]), "{issued:?}");
-    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM refresh_tokens WHERE user_id = $1 AND NOT revoked")
-        .bind(&user.id)
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id \
+         WHERE s.user_id = $1::uuid AND r.revoked_at IS NULL",
+    )
+    .bind(&user.id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
     assert_eq!(live, 1);
 }
 
@@ -869,12 +866,21 @@ async fn a_banned_user_keeps_no_session_and_gets_no_new_one() {
 async fn a_password_is_never_kept_nor_tried() {
     let h = harness!();
     let user = h.user(json!({"password": "a-password-nobody-keeps"})).await;
-    let stored: Option<String> = sqlx::query_scalar("SELECT encrypted_password FROM users WHERE id = $1::uuid")
+    // There is nowhere to keep one.
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns WHERE table_schema = 'auth' \
+         AND column_name LIKE '%password%'",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert!(columns.is_empty(), "{columns:?}");
+    let row: Value = sqlx::query_scalar("SELECT to_jsonb(u) FROM users u WHERE id = $1::uuid")
         .bind(&user.id)
         .fetch_one(&h.pool)
         .await
         .unwrap();
-    assert_eq!(stored.as_deref(), Some(""));
+    assert!(!row.to_string().contains("a-password-nobody-keeps"));
     for path in ["/token?grant_type=password", "/token", "/session"] {
         let tried = h
             .call(
@@ -1035,13 +1041,12 @@ async fn metadata_is_saved_over_the_keys_held_and_nothing_else_is_the_client_s()
     )
     .await
     .refused(400, "invalid_json");
-    let row: (String, Option<String>) =
-        sqlx::query_as("SELECT email, encrypted_password FROM users WHERE id = $1::uuid")
-            .bind(&user.id)
-            .fetch_one(&h.pool)
-            .await
-            .unwrap();
-    assert_eq!(row, (user.email.clone(), Some(String::new())));
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1::uuid")
+        .bind(&user.id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(email, user.email);
 }
 
 #[tokio::test]
@@ -1145,7 +1150,7 @@ async fn a_hook_cannot_take_a_token_over_or_leave_it_empty() {
         assert!(!verify.text.contains("access_token"));
         // Nothing was used up or made by the attempt.
         let left: (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM sessions WHERE user_id = $1::uuid), (SELECT count(*) FROM one_time_tokens WHERE user_id = $1::uuid)",
+            "SELECT (SELECT count(*) FROM sessions WHERE user_id = $1::uuid), (SELECT count(*) FROM magic_link_tokens WHERE user_id = $1::uuid)",
         )
         .bind(&user.id)
         .fetch_one(&h.pool)
@@ -1214,11 +1219,13 @@ async fn signing_out_ends_this_session_the_others_or_all() {
     h.as_user(&token(&elsewhere), "PATCH", "/me", json!({}))
         .await
         .refused(401, "session_ended");
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM refresh_tokens WHERE user_id = $1")
-        .bind(&user.id)
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id WHERE s.user_id = $1::uuid",
+    )
+    .bind(&user.id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
     assert_eq!(left, 0);
 }
 
@@ -1319,34 +1326,6 @@ async fn an_admin_makes_changes_and_deletes_users() {
     assert_eq!(
         created["app_metadata"],
         json!({"provider": "email", "providers": ["email"]})
-    );
-    // Its e-mail identity, as the store keeps it.
-    let identity: (String, String, String, Value) =
-        sqlx::query_as("SELECT provider_id, provider, email, identity_data FROM identities WHERE user_id = $1::uuid")
-            .bind(&id)
-            .fetch_one(&h.pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        identity,
-        (
-            id.clone(),
-            "email".to_owned(),
-            email.to_lowercase(),
-            json!({"email": email.to_lowercase(), "email_verified": false, "phone_verified": false, "sub": id})
-        )
-    );
-    // The row's token columns are empty, not NULL.
-    let row: (String, String, String, String, Uuid) = sqlx::query_as(
-        "SELECT confirmation_token, recovery_token, email_change_token_new, email_change, instance_id FROM users WHERE id = $1::uuid",
-    )
-    .bind(&id)
-    .fetch_one(&h.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        row,
-        (String::new(), String::new(), String::new(), String::new(), Uuid::nil())
     );
 
     // The address is taken, in any case.
@@ -1466,7 +1445,7 @@ async fn an_admin_makes_changes_and_deletes_users() {
     let deleted = h.send("DELETE", &path, &as_admin, None).await;
     assert_eq!((deleted.status, deleted.text.as_str()), (StatusCode::NO_CONTENT, ""));
     let left: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM users WHERE id = $1::uuid), (SELECT count(*) FROM identities WHERE user_id = $1::uuid), \
+        "SELECT (SELECT count(*) FROM users WHERE id = $1::uuid), (SELECT count(*) FROM magic_link_tokens WHERE user_id = $1::uuid), \
          (SELECT count(*) FROM sessions WHERE user_id = $1::uuid), (SELECT count(*) FROM public.accounts WHERE auth_user_id = $1::uuid)",
     )
     .bind(&id)

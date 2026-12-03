@@ -159,7 +159,7 @@ impl Core {
         let now = self.clock.now();
         if proof.confirms() {
             // As the token will find it once the proof is used up.
-            user.email_confirmed_at = Some(now);
+            user.confirmed_at = Some(now);
             user.user_metadata.insert("email_verified".to_owned(), true.into());
         }
         if let Some(role) = &account_role {
@@ -224,13 +224,11 @@ impl Core {
             "aal": "aal1",
             "amr": amr,
             "app_metadata": user.app_metadata,
-            "aud": user.aud,
+            "aud": self.config.audience,
             "email": user.email,
             "exp": expires_at,
             "iat": now.timestamp(),
-            "is_anonymous": user.is_anonymous,
             "iss": self.config.issuer,
-            "phone": user.phone,
             "role": user.role,
             "session_id": session_id,
             "sub": user.id,
@@ -250,9 +248,7 @@ impl Core {
         let kept = |name: &str| customized.get(name) == claims.get(name);
         let present = |name: &str| customized.contains_key(name);
         if !["sub", "iss", "exp", "iat", "session_id"].into_iter().all(kept)
-            || !["aud", "email", "phone", "role", "aal", "is_anonymous"]
-                .into_iter()
-                .all(present)
+            || !["aud", "email", "role", "aal"].into_iter().all(present)
         {
             tracing::error!(user_id = %user.id, "the claims hook removed or changed a claim it must keep");
             return Err(AuthError::internal(
@@ -527,7 +523,7 @@ impl AuthService {
                 AuthError::forbidden("user_banned", "The refresh token's user is banned"),
             ));
         }
-        let session_id = owner.session_id.ok_or_else(no_session)?;
+        let session_id = owner.session_id;
         trail.set("session_id", session_id.to_string());
         let amr = store
             .session_amr(session_id)
@@ -639,32 +635,27 @@ impl AuthService {
 
     // --- what a host calls on a schedule ---------------------------------------------------------------
 
-    /// Deletes what has run out by the clock's time ([`expiry::rules`], with each method's), a batch at a
-    /// time, each its own short step. The library starts no task: a host calls this on a schedule, saying
+    /// Deletes what has run out by the clock's time ([`expiry::rules`], then each method's
+    /// [`SignInMethod::delete_expired`]), a batch at a time, each its own short step. The library starts no task: a host calls this on a schedule, saying
     /// how long it will be until its next call (`next_run_in`), which the audit log's retention is held to.
     #[tracing::instrument(skip_all)]
     pub async fn delete_expired(&self, next_run_in: Duration) -> Result<Deleted, StoreError> {
         let mut deleted = Deleted::default();
         let (config, now) = (&self.core.config, self.core.clock.now());
-        let kept: Vec<Expired> = self
-            .methods
-            .iter()
-            .flat_map(|method| method.expired(now, config.expired_retention))
-            .collect();
-        for rule in expiry::rules(config, &kept, now, next_run_in) {
+        for rule in expiry::rules(config, now, next_run_in) {
             let count = match rule {
                 Expired::RevokedRefreshTokens { .. } => &mut deleted.refresh_tokens,
                 Expired::SessionsWithoutRefreshToken => &mut deleted.sessions,
-                Expired::Flows { .. } => &mut deleted.flows,
-                Expired::LinkTokens { .. } => &mut deleted.link_tokens,
                 Expired::AuditEntries { .. } => &mut deleted.audit_entries,
             };
-            loop {
-                let batch = self.core.store.delete_expired(rule, expiry::BATCH).await?;
-                *count += batch;
-                if batch < u64::from(expiry::BATCH) {
-                    break;
-                }
+            let store = &self.core.store;
+            *count += expiry::in_batches(|limit| store.delete_expired(rule, limit)).await?;
+        }
+        // Each method by its own rules, in its own tables.
+        for method in &self.methods {
+            let gone = method.delete_expired(now, config.expired_retention).await?;
+            if gone > 0 {
+                deleted.methods.insert(method.name(), gone);
             }
         }
         Ok(deleted)
@@ -719,7 +710,6 @@ impl AuthService {
         app_metadata.insert("providers".to_owned(), json!(["email"]));
         let new = NewUser {
             id: Uuid::new_v4(),
-            aud: config.audience.clone(),
             role: request
                 .role
                 .filter(|role| !role.trim().is_empty())
@@ -823,8 +813,7 @@ impl AuthService {
                 .map_err(|_| AuthError::validation(format!("{value:?} is not a page number"))),
         };
         let (page, per_page) = (number(page, 1)?.max(1), number(per_page, 50)?.min(1000));
-        let aud = &self.core.config.audience;
-        let users = self.core.store.list_users(aud, page, per_page).await;
+        let users = self.core.store.list_users(page, per_page).await;
         Ok(json!({ "users": users.map_err(store_failed("Database error finding users"))? }))
     }
 }

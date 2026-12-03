@@ -1,30 +1,27 @@
-//! PostgreSQL: the store on the `auth` schema's tables, the schema itself, and the claims hook as a
-//! function of the host application's. [`PgStore`] implements the core's store traits and each sign-in
+//! PostgreSQL: the store on the `auth` schema's tables, the migrations that make them, and the claims
+//! hook as a function of the host application's. [`PgStore`] implements the core's store traits and each sign-in
 //! method's, a file to each; every statement takes its parameters bound, and none is built from a
 //! request's text.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgDatabaseError, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
-use uuid::Uuid;
 
 use crate::core::error::{DatabaseError, StoreError};
+use crate::store::Migrations;
 
 mod audit;
 mod email_code;
 mod expiry;
 mod hook;
 mod magic_link;
-mod one_time_tokens;
 mod sessions;
 mod users;
 
 pub use hook::PgFunctionHook;
-
-/// The one instance: the `instance_id` of every row it writes.
-const INSTANCE: Uuid = Uuid::nil();
 
 /// The store on the `auth` schema's tables.
 #[derive(Debug, Clone)]
@@ -64,45 +61,127 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<PgPool, sqlx::Er
         .await
 }
 
-/// Makes the schema (`schema/schema.sql`) in one transaction when the database doesn't have it yet,
-/// and does nothing when it does: safe at every start. Returns whether it made it.
-pub async fn migrate(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    let mut connection = pool.acquire().await?;
+/// The core's tables: always applied.
+pub const CORE: Migrations = Migrations {
+    owner: "core",
+    steps: &[include_str!("../../../migrations/postgres/core/0001_core.sql")],
+};
+
+/// The tables of e-mailed codes ([`crate::methods::email_code`]).
+pub const EMAIL_CODE: Migrations = Migrations {
+    owner: crate::methods::email_code::NAME,
+    steps: &[include_str!(
+        "../../../migrations/postgres/email_code/0001_email_codes.sql"
+    )],
+};
+
+/// The tables of magic links ([`crate::methods::magic_link`]).
+pub const MAGIC_LINK: Migrations = Migrations {
+    owner: crate::methods::magic_link::NAME,
+    steps: &[include_str!(
+        "../../../migrations/postgres/magic_link/0001_magic_links.sql"
+    )],
+};
+
+/// Brings the schema up to date: the core's steps ([`CORE`]) and those of each set given (the methods
+/// the host uses, the crate's or its own), each in order, each step that is not recorded yet applied in
+/// a transaction of its own together with its record in `migrations`. Safe at every start, and at two
+/// starts at once: one migrator runs at a time. Returns how many steps it applied.
+///
+/// Refuses, changing nothing: a schema that has a step of a set given recorded that this build does not
+/// know (it was migrated by a newer one), and a schema that has tables but no record of migrations (the
+/// schema of 0.1.0, which has no upgrade to this one).
+pub async fn migrate(pool: &PgPool, methods: &[Migrations]) -> Result<usize, StoreError> {
+    let mut connection = pool.acquire().await.map_err(failed)?;
     // One migrator at a time, should two servers start together.
     sqlx::query("SELECT pg_advisory_lock(hashtext('aeacus migrations'))")
         .execute(&mut *connection)
-        .await?;
-    let made = apply(&mut connection).await;
+        .await
+        .map_err(failed)?;
+    let applied = apply(&mut connection, methods).await;
     sqlx::query("SELECT pg_advisory_unlock(hashtext('aeacus migrations'))")
         .execute(&mut *connection)
-        .await?;
-    made
+        .await
+        .map_err(failed)?;
+    applied
 }
 
-async fn apply(connection: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
-    let users: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
-        .bind(format!("{SCHEMA}.users"))
-        .fetch_one(&mut *connection)
-        .await?;
-    if users.is_some() {
-        return Ok(false);
+async fn apply(connection: &mut sqlx::PgConnection, methods: &[Migrations]) -> Result<usize, StoreError> {
+    let sets: Vec<&Migrations> = std::iter::once(&CORE).chain(methods).collect();
+    let recorded = recorded(connection).await?;
+    // Every refusal before the first change.
+    for set in &sets {
+        let done = recorded.get(set.owner).copied().unwrap_or(0);
+        if done > set.steps.len() {
+            return Err(StoreError::Other(format!(
+                "the {SCHEMA} schema has step {done} of {} recorded, and this build knows {}: it was migrated by a \
+                 newer one",
+                set.owner,
+                set.steps.len()
+            )));
+        }
     }
-    let mut tx = sqlx::Connection::begin(&mut *connection).await?;
     // Made only when missing: IF NOT EXISTS still needs CREATE on the database, which the schema's owner
     // may not have.
     let schema: Option<i32> = sqlx::query_scalar("SELECT 1 FROM pg_namespace WHERE nspname = $1")
         .bind(SCHEMA)
-        .fetch_optional(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(failed)?;
     if schema.is_none() {
         sqlx::raw_sql(AssertSqlSafe(format!("CREATE SCHEMA {SCHEMA}")))
-            .execute(&mut *tx)
-            .await?;
+            .execute(&mut *connection)
+            .await
+            .map_err(failed)?;
     }
-    sqlx::raw_sql(include_str!("../../../schema/schema.sql"))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    tracing::info!("schema made");
-    Ok(true)
+    let mut applied = 0;
+    for set in sets {
+        let done = recorded.get(set.owner).copied().unwrap_or(0);
+        for (number, step) in set.steps.iter().enumerate().skip(done) {
+            // The step and its record commit together, or neither does.
+            let mut tx = sqlx::Connection::begin(&mut *connection).await.map_err(failed)?;
+            sqlx::raw_sql(*step).execute(&mut *tx).await.map_err(failed)?;
+            sqlx::query("INSERT INTO auth.migrations (owner, step) VALUES ($1, $2)")
+                .bind(set.owner)
+                .bind(i32::try_from(number + 1).unwrap_or(i32::MAX))
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            tx.commit().await.map_err(failed)?;
+            tracing::info!(owner = set.owner, step = number + 1, "migration applied");
+            applied += 1;
+        }
+    }
+    Ok(applied)
+}
+
+/// The last step recorded of each owner; none when the schema has no tables yet.
+async fn recorded(connection: &mut sqlx::PgConnection) -> Result<HashMap<String, usize>, StoreError> {
+    let record: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+        .bind("auth.migrations")
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(failed)?;
+    if record.is_none() {
+        let tables: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname = $1")
+            .bind(SCHEMA)
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(failed)?;
+        if tables > 0 {
+            return Err(StoreError::Other(format!(
+                "the {SCHEMA} schema has tables but no record of migrations: it is 0.1.0's, or not this \
+                 crate's, and there is no upgrade from it"
+            )));
+        }
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, i32)> = sqlx::query_as("SELECT owner, max(step) FROM auth.migrations GROUP BY owner")
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(failed)?;
+    Ok(rows
+        .into_iter()
+        .map(|(owner, step)| (owner, usize::try_from(step).unwrap_or(0)))
+        .collect())
 }

@@ -128,12 +128,12 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         .await
         .refused(401, "code_invalid");
     let by_code = coded.verify_code(&typist.email, &code).await.ok().clone();
-    let kept: String = sqlx::query_scalar("SELECT recovery_token FROM users WHERE id = $1::uuid")
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM email_codes WHERE user_id = $1::uuid")
         .bind(&typist.id)
         .fetch_one(&coded.pool)
         .await
         .unwrap();
-    assert_eq!(kept, "");
+    assert_eq!(kept, 0);
     secrets.extend(["access_token", "refresh_token"].map(|name| by_code[name].as_str().unwrap().to_owned()));
     // The code, and the one mistyped: as a log line or a span would have them, after a quote, an equals
     // sign, a colon or a space (six digits alone are in any timestamp).

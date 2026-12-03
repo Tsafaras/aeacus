@@ -16,6 +16,15 @@ use crate::core::secret::Secret;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
+/// The numbered steps that make and change one owner's tables (the core's, or a method's), for one
+/// backend: step 1 is the first. A step once released is never changed; a change is a step added.
+#[derive(Debug, Clone, Copy)]
+pub struct Migrations {
+    /// Whose tables they are: `core`, or a method's name.
+    pub owner: &'static str,
+    pub steps: &'static [&'static str],
+}
+
 /// A session to make: its ids are chosen before it is stored, because its token is signed first.
 #[derive(Debug, Clone)]
 pub struct NewSession {
@@ -30,7 +39,7 @@ pub struct NewSession {
 #[derive(Debug, Clone)]
 pub struct RefreshTokenOwner {
     pub user: User,
-    pub session_id: Option<Uuid>,
+    pub session_id: Uuid,
     /// The role the session holds.
     pub account_role: Option<String>,
 }
@@ -47,7 +56,6 @@ pub enum Rotation {
 #[derive(Debug, Clone)]
 pub struct NewUser {
     pub id: Uuid,
-    pub aud: String,
     pub role: String,
     pub email: String,
     pub confirmed: bool,
@@ -74,22 +82,15 @@ pub enum SignOutScope {
     Others,
 }
 
-/// What has run out and may be deleted: each a kind of row and the time it ran out before. The times
-/// are [`crate::core::expiry::rules`]'s to work out; a store only compares.
+/// What of the core's has run out and may be deleted: each a kind of row and the time it ran out
+/// before. The times are [`crate::core::expiry::rules`]'s to work out; a store only compares. What a
+/// method keeps, its own store trait deletes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expired {
     /// Refresh tokens revoked before this time.
     RevokedRefreshTokens { revoked_before: DateTime<Utc> },
     /// Sessions that have no refresh token left.
     SessionsWithoutRefreshToken,
-    /// Flows whose link was never opened, made before the one time; and flows whose code was issued
-    /// before the other and never traded.
-    Flows {
-        unopened_before: DateTime<Utc>,
-        code_issued_before: DateTime<Utc>,
-    },
-    /// Links' and codes' one-time tokens saved before this time and never used.
-    LinkTokens { saved_before: DateTime<Utc> },
     /// Audit entries written before this time.
     AuditEntries { written_before: DateTime<Utc> },
 }
@@ -98,10 +99,10 @@ pub enum Expired {
 #[async_trait]
 pub trait Users: Send + Sync {
     async fn user_by_id(&self, id: Uuid) -> Result<Option<User>, StoreError>;
-    async fn user_by_email(&self, email: &str, aud: &str) -> Result<Option<User>, StoreError>;
-    /// A page of users, newest first, without their identities.
-    async fn list_users(&self, aud: &str, page: u64, per_page: u64) -> Result<Vec<User>, StoreError>;
-    /// A user with its e-mail identity, or None when the address is taken.
+    async fn user_by_email(&self, email: &str) -> Result<Option<User>, StoreError>;
+    /// A page of users, newest first.
+    async fn list_users(&self, page: u64, per_page: u64) -> Result<Vec<User>, StoreError>;
+    /// The user made, or None when the address is taken.
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
     async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
     /// Whether there was one to delete.
@@ -135,8 +136,7 @@ pub trait AuditLog: Send + Sync {
     async fn record_audit(&self, entry: AuditEntry) -> Result<(), StoreError>;
 }
 
-/// What has run out. One trait for every kind of row: the one-time tokens of links and codes are kept
-/// together, and deleted by one rule.
+/// What of the core's has run out.
 #[async_trait]
 pub trait Expiry: Send + Sync {
     /// Deletes rows that have run out, `limit` at most, in one short step that waits for no row another

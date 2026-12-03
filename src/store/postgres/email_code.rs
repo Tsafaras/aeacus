@@ -1,19 +1,18 @@
-//! What only e-mailed codes keep: their hashes (with links' tokens, see [`super::one_time_tokens`]) and
-//! the tries at them.
+//! What only e-mailed codes keep: their hashes and the tries at them, in `email_codes`, which no other
+//! method's store reads.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::Row;
 use uuid::Uuid;
 
-use super::one_time_tokens::token_type;
+use super::sessions::create_session;
+use super::users::{confirm, stamp_email, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::core::secret::Secret;
-use crate::methods::LinkKind;
 use crate::methods::email_code::store::{CodeAttempt, EmailCodeStore};
-use crate::methods::magic_link::store::{AfterLink, Redeemed};
 use crate::store::NewSession;
 
 #[async_trait]
@@ -21,53 +20,92 @@ impl EmailCodeStore for PgStore {
     async fn save_code(
         &self,
         user: &User,
-        kind: LinkKind,
+        confirmation: bool,
         code_hash: &Secret<String>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        self.save_one_time_token(user, kind, code_hash, None, now).await
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // One code of a kind to a user: the one before is gone, and its tries with it.
+        sqlx::query(
+            "INSERT INTO email_codes (user_id, confirmation, code_hash, created_at) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (user_id, confirmation) DO UPDATE SET code_hash = $3, attempts = 0, created_at = $4",
+        )
+        .bind(user.id)
+        .bind(confirmation)
+        .bind(code_hash.expose())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)
     }
 
-    async fn code_attempt(
-        &self,
-        user_id: Uuid,
-        kind: LinkKind,
-        now: DateTime<Utc>,
-    ) -> Result<Option<CodeAttempt>, StoreError> {
+    async fn code_attempt(&self, user_id: Uuid, confirmation: bool) -> Result<Option<CodeAttempt>, StoreError> {
         // One statement: the try is counted as the hash is read, and two at once are counted as two.
         let row = sqlx::query(
-            "UPDATE one_time_tokens SET attempts = LEAST(attempts + 1, 32767), updated_at = $3 \
-             WHERE user_id = $1 AND token_type = $2::one_time_token_type AND token_hash LIKE 'code\\_%' \
-             RETURNING token_hash, attempts",
+            "UPDATE email_codes SET attempts = LEAST(attempts + 1, 32767) WHERE user_id = $1 AND confirmation = $2 \
+             RETURNING code_hash, attempts, created_at",
         )
         .bind(user_id)
-        .bind(token_type(kind))
-        .bind(now.naive_utc())
+        .bind(confirmation)
         .fetch_optional(&self.pool)
         .await
         .map_err(failed)?;
         let Some(row) = row else { return Ok(None) };
         let attempts: i16 = row.try_get("attempts").map_err(failed)?;
         Ok(Some(CodeAttempt {
-            token_hash: Secret::new(row.try_get("token_hash").map_err(failed)?),
+            code_hash: Secret::new(row.try_get("code_hash").map_err(failed)?),
             attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+            saved_at: row.try_get("created_at").map_err(failed)?,
         }))
     }
-    /// The step a link's token is used up by, with a session after it.
+
     async fn redeem_code(
         &self,
-        kind: LinkKind,
+        confirmation: bool,
         code_hash: &Secret<String>,
-        confirm: bool,
+        confirm_address: bool,
         session: NewSession,
         now: DateTime<Utc>,
     ) -> Result<Option<User>, StoreError> {
-        let then = AfterLink::Session(session);
-        let redeemed = self.redeem_one_time_token(kind, code_hash, confirm, then, now).await?;
-        Ok(match redeemed {
-            Some(Redeemed::Session(user)) => Some(*user),
-            // A session follows, never a code: nothing else is answered.
-            _ => None,
-        })
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // The single use: of two requests with one code, the second finds no row to delete.
+        let deleted =
+            sqlx::query("DELETE FROM email_codes WHERE user_id = $1 AND confirmation = $2 AND code_hash = $3")
+                .bind(session.user_id)
+                .bind(confirmation)
+                .bind(code_hash.expose())
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+        if deleted.rows_affected() == 0 {
+            return Ok(None);
+        }
+        // The user's other code, of the other kind, goes too: a code signed in with ends what was asked.
+        sqlx::query("DELETE FROM email_codes WHERE user_id = $1")
+            .bind(session.user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        if confirm_address {
+            confirm(&mut tx, session.user_id, now).await.map_err(failed)?;
+        }
+        create_session(&mut tx, &session, now).await.map_err(failed)?;
+        let signed_in = user(&mut tx, session.user_id).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(signed_in)
+    }
+
+    async fn delete_expired_codes(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+        let deleted = sqlx::query(
+            "DELETE FROM email_codes WHERE (user_id, confirmation) IN (SELECT user_id, confirmation FROM email_codes \
+             WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(saved_before)
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await;
+        Ok(deleted.map_err(failed)?.rows_affected())
     }
 }

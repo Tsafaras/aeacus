@@ -26,7 +26,7 @@ fn wrong(right: &str) -> String {
 }
 
 async fn stored(h: &Harness, user: &User) -> Vec<(String, i16)> {
-    sqlx::query_as("SELECT token_hash, attempts FROM one_time_tokens WHERE user_id = $1::uuid")
+    sqlx::query_as("SELECT code_hash, attempts FROM email_codes WHERE user_id = $1::uuid")
         .bind(&user.id)
         .fetch_all(&h.pool)
         .await
@@ -55,18 +55,18 @@ async fn a_code_is_e_mailed_typed_and_gives_a_session_once() {
     // The e-mail has the code, six digits (the test's template is the code alone): no link.
     let code = message.html.expose().clone();
     assert!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()), "{code}");
-    // Only its hash is kept, marked as a code's; no flow waits for a browser.
+    // Only its hash is kept; no link, and no flow waits for a browser.
     let kept = stored(&h, &user).await;
-    assert_eq!(
-        kept,
-        [(format!("code_{}", sha224(&format!("{}{code}", user.email))), 0)]
-    );
-    let flows: i64 = sqlx::query_scalar("SELECT count(*) FROM flow_state WHERE user_id = $1::uuid")
-        .bind(&user.id)
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    assert_eq!(flows, 0);
+    assert_eq!(kept, [(sha224(&format!("{}{code}", user.email)), 0)]);
+    let links: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM magic_link_flows WHERE user_id = $1::uuid) + \
+         (SELECT count(*) FROM magic_link_tokens WHERE user_id = $1::uuid)",
+    )
+    .bind(&user.id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(links, 0);
 
     // Typed, with the role the session is for, and a field the server doesn't know, which it ignores: a
     // session like any other, with the hook's say.
@@ -435,8 +435,9 @@ async fn the_hook_has_its_say_over_a_code_s_session() {
     assert_eq!(stored(&h, &user).await[0].1, 1);
 }
 
-/// The other doors stay shut, with both methods on: a code's hash is no link's token, posted or opened,
-/// and a link's token is no code. An admin's link verified by its token works as ever.
+/// The other doors stay shut, with both methods on: a code's hash is no link's token, posted or opened
+/// (the links' store never looks among codes), and a link's token is no code. An admin's link verified
+/// by its token works as ever.
 #[tokio::test]
 async fn a_code_s_hash_is_not_a_link_and_a_link_is_not_a_code() {
     let h = by_code!();
@@ -472,12 +473,12 @@ async fn a_code_s_hash_is_not_a_link_and_a_link_is_not_a_code() {
     // The audit log says why each was refused (naming nobody: no user's token was found).
     let reasons: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT payload ->> 'reason' FROM audit_log_entries WHERE payload ->> 'action' = 'sign_in_refused' \
-         AND payload ->> 'reason' IN ('link_token_posted', 'not_a_link') ORDER BY 1",
+         AND payload ->> 'method' = 'magic_link' AND NOT payload ? 'user_id' ORDER BY 1",
     )
     .fetch_all(&h.pool)
     .await
     .unwrap();
-    assert_eq!(reasons, ["link_token_posted", "not_a_link"]);
+    assert_eq!(reasons, ["link_token_posted", "unknown_or_used"]);
 
     // An admin's link: its token is no code to type, and verified it is a session.
     let link = h.generate(&user).await;
@@ -489,9 +490,8 @@ async fn a_code_s_hash_is_not_a_link_and_a_link_is_not_a_code() {
     );
     let verified = h.verify_link(&link["token"]).await;
     assert_eq!(verified.ok()["user"]["id"], user.id.as_str());
-    // A link's token is not the hash of any code for the address.
+    // A link's token changed is no link's token.
     let link = h.generate(&user).await;
-    assert!(!link["token"].as_str().unwrap().starts_with("code_"));
     h.verify_link(&json!(format!("code_{}", link["token"].as_str().unwrap())))
         .await
         .refused(401, "link_invalid");

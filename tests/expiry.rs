@@ -38,11 +38,16 @@ async fn sessions(h: &Harness, user: &User) -> i64 {
 }
 
 async fn flows(h: &Harness, user: &User) -> i64 {
-    count(h, "SELECT count(*) FROM flow_state WHERE user_id = $1::uuid", &user.id).await
+    count(
+        h,
+        "SELECT count(*) FROM magic_link_flows WHERE user_id = $1::uuid",
+        &user.id,
+    )
+    .await
 }
 
 async fn link_tokens(h: &Harness, user: &User) -> i64 {
-    let query = "SELECT count(*) FROM one_time_tokens WHERE user_id = $1::uuid";
+    let query = "SELECT count(*) FROM magic_link_tokens WHERE user_id = $1::uuid";
     count(h, query, &user.id).await
 }
 
@@ -121,13 +126,6 @@ async fn a_session_goes_only_when_nothing_can_renew_it() {
     let deleted = h.service.delete_expired(HOUR).await.unwrap();
     assert!(deleted.sessions >= 1 && deleted.refresh_tokens >= 1, "{deleted:?}");
     assert_eq!((sessions(&h, &user).await, refresh_tokens(&h, &current).await), (0, 0));
-    let claims: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM mfa_amr_claims c WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = c.session_id)",
-    )
-    .fetch_one(&h.pool)
-    .await
-    .unwrap();
-    assert_eq!(claims, 0);
 
     // The session that was only left alone all this time is there, and renews.
     assert_eq!(sessions(&h, &live).await, 1);
@@ -161,7 +159,7 @@ async fn a_flow_whose_code_was_never_traded_goes_a_day_after_it_ran_out() {
     h.ask_link(&fresh.email, &pkce().1).await.ok();
     h.advance(2);
     let deleted = h.service.delete_expired(HOUR).await.unwrap();
-    assert!(deleted.flows >= 1, "{deleted:?}");
+    assert!(deleted.methods["magic_link"] >= 1, "{deleted:?}");
     assert_eq!((flows(&h, &unopened).await, flows(&h, &fresh).await), (0, 1));
     // And still works.
     let (_, query, _) = h.open(&h.link_to(&fresh.email)).await.landing();
@@ -175,31 +173,25 @@ async fn a_link_s_token_never_used_goes_a_day_after_the_link_ran_out() {
     let user = h.user(json!({})).await;
     h.ask_link(&user.email, &pkce().1).await.ok();
     let link = h.link_to(&user.email);
-    let copy = |h: &Harness| {
-        let (pool, id) = (h.pool.clone(), user.id.clone());
-        async move {
-            sqlx::query_scalar::<_, String>("SELECT recovery_token FROM users WHERE id = $1::uuid")
-                .bind(id)
-                .fetch_one(&pool)
-                .await
-                .unwrap()
-        }
-    };
+    // Only the token's hash is kept: nothing in the table is the link's.
+    let kept: String = sqlx::query_scalar("SELECT token_hash FROM magic_link_tokens WHERE user_id = $1::uuid")
+        .bind(&user.id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert!(kept.len() == 64 && !link.contains(&kept), "{kept}");
 
     h.advance(900 + EXPIRED_KEPT - 1);
     h.service.delete_expired(HOUR).await.unwrap();
     assert_eq!(link_tokens(&h, &user).await, 1);
-    assert!(copy(&h).await.starts_with("pkce_"));
     // One just made is not touched: an admin's link, good for a session.
     let fresh = h.user(json!({})).await;
     let generated = h.generate(&fresh).await;
 
     h.advance(2);
     let deleted = h.service.delete_expired(HOUR).await.unwrap();
-    assert!(deleted.link_tokens >= 1, "{deleted:?}");
+    assert!(deleted.methods["magic_link"] >= 1, "{deleted:?}");
     assert_eq!(link_tokens(&h, &user).await, 0);
-    // The user's own row keeps no copy of it either.
-    assert_eq!(copy(&h).await, "");
     // The link is answered as it was the moment it ran out.
     assert_eq!(h.open(&link).await.landing().1["error"], "link_invalid");
     assert_eq!(link_tokens(&h, &fresh).await, 1);
@@ -218,7 +210,7 @@ async fn audit_entries_older_than(h: &Harness, age: chrono::Duration) -> i64 {
 /// An entry written `age` ago by the test's clock, marked so that it can be found again.
 async fn audit_entry_aged(h: &Harness, mark: &str, age: chrono::Duration) {
     use aeacus::core::ports::Clock;
-    sqlx::query("INSERT INTO audit_log_entries (id, payload, created_at) VALUES (gen_random_uuid(), $1::json, $2)")
+    sqlx::query("INSERT INTO audit_log_entries (id, payload, created_at) VALUES (gen_random_uuid(), $1::jsonb, $2)")
         .bind(json!({"action": "test", "email": mark}))
         .bind(h.clock.now() - age)
         .execute(&h.pool)
@@ -284,11 +276,13 @@ async fn more_than_a_batch_is_deleted_a_batch_at_a_time_and_nothing_twice() {
     let _one = ONE_AT_A_TIME.lock().await;
     let h = harness!();
     h.service.delete_expired(HOUR).await.unwrap();
+    let user = h.user(json!({})).await;
     let many = i64::from(BATCH) * 2 + 500;
     sqlx::query(
-        "INSERT INTO flow_state (id, provider_type, authentication_method, created_at) \
-         SELECT gen_random_uuid(), 'email', 'magiclink', $1 FROM generate_series(1, $2)",
+        "INSERT INTO magic_link_flows (id, user_id, auth_code, code_challenge, created_at) \
+         SELECT gen_random_uuid(), $1::uuid, gen_random_uuid()::text, 'challenge', $2 FROM generate_series(1, $3)",
     )
+    .bind(&user.id)
     .bind(chrono::Utc::now() - chrono::Duration::days(30))
     .bind(many)
     .execute(&h.pool)
@@ -298,7 +292,7 @@ async fn more_than_a_batch_is_deleted_a_batch_at_a_time_and_nothing_twice() {
     assert_eq!(
         deleted,
         Deleted {
-            flows: many as u64,
+            methods: [("magic_link", many as u64)].into(),
             ..Deleted::default()
         }
     );

@@ -1,0 +1,163 @@
+//! The schema made and kept up to date by numbered steps, each on a database of its own test: from
+//! nothing, again, a method's later, a host's own, two servers at once; and what is refused untouched.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use aeacus::store::Migrations;
+use aeacus::store::postgres::{EMAIL_CODE, MAGIC_LINK, migrate};
+use common::*;
+use sqlx::PgPool;
+
+const BOTH: [Migrations; 2] = [EMAIL_CODE, MAGIC_LINK];
+
+macro_rules! empty {
+    () => {
+        match empty_database().await {
+            Some(pool) => pool,
+            None => return,
+        }
+    };
+}
+
+async fn tables(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT tablename::text FROM pg_tables WHERE schemaname = 'auth' ORDER BY 1")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn recorded(pool: &PgPool) -> Vec<(String, i32)> {
+    sqlx::query_as("SELECT owner, step FROM auth.migrations ORDER BY owner, step")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+fn steps(owners: &[(&str, i32)]) -> Vec<(String, i32)> {
+    owners
+        .iter()
+        .map(|(owner, step)| ((*owner).to_owned(), *step))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_does_nothing() {
+    let pool = empty!();
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 3);
+    assert_eq!(
+        tables(&pool).await,
+        [
+            "audit_log_entries",
+            "email_codes",
+            "magic_link_flows",
+            "magic_link_tokens",
+            "migrations",
+            "refresh_tokens",
+            "sessions",
+            "users"
+        ]
+    );
+    let all = steps(&[("core", 1), ("email_code", 1), ("magic_link", 1)]);
+    assert_eq!(recorded(&pool).await, all);
+    // Again: nothing to do, nothing done.
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 0);
+    assert_eq!(recorded(&pool).await, all);
+}
+
+#[tokio::test]
+async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_own_too() {
+    let pool = empty!();
+    // The core's alone: no method's table.
+    assert_eq!(migrate(&pool, &[]).await.unwrap(), 1);
+    assert!(!tables(&pool).await.contains(&"email_codes".to_owned()));
+    // Codes later, then links beside them.
+    assert_eq!(migrate(&pool, &[EMAIL_CODE]).await.unwrap(), 1);
+    assert!(tables(&pool).await.contains(&"email_codes".to_owned()));
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 1);
+    // A method of the host's own brings its steps, and a step added later is applied alone.
+    const MADE: &str = "CREATE TABLE auth.fake_tokens (user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE)";
+    const ADDED: &str = "ALTER TABLE auth.fake_tokens ADD COLUMN created_at timestamptz NOT NULL DEFAULT now()";
+    let first = Migrations {
+        owner: "fake",
+        steps: &[MADE],
+    };
+    let second = Migrations {
+        owner: "fake",
+        steps: &[MADE, ADDED],
+    };
+    assert_eq!(migrate(&pool, &[EMAIL_CODE, MAGIC_LINK, first]).await.unwrap(), 1);
+    assert_eq!(migrate(&pool, &[EMAIL_CODE, MAGIC_LINK, second]).await.unwrap(), 1);
+    let columns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'auth' AND table_name = 'fake_tokens'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(columns, 2);
+    assert_eq!(
+        recorded(&pool).await,
+        steps(&[
+            ("core", 1),
+            ("email_code", 1),
+            ("fake", 1),
+            ("fake", 2),
+            ("magic_link", 1)
+        ])
+    );
+}
+
+/// A schema a newer build migrated is not this build's to touch: refused, and nothing applied, not even
+/// the steps of another set that are missing.
+#[tokio::test]
+async fn a_step_newer_than_the_build_knows_is_refused_and_nothing_changes() {
+    let pool = empty!();
+    migrate(&pool, &[EMAIL_CODE]).await.unwrap();
+    sqlx::query("INSERT INTO auth.migrations (owner, step) VALUES ('email_code', 2)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = migrate(&pool, &BOTH).await.unwrap_err().to_string();
+    assert!(refused.contains("newer") && refused.contains("email_code"), "{refused}");
+    assert!(!tables(&pool).await.contains(&"magic_link_tokens".to_owned()));
+    // The core's own too.
+    sqlx::query("INSERT INTO auth.migrations (owner, step) VALUES ('core', 2)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = migrate(&pool, &[]).await.unwrap_err().to_string();
+    assert!(refused.contains("newer") && refused.contains("core"), "{refused}");
+}
+
+/// 0.1.0 made another server's schema and recorded nothing: there is no way from it, and it is left as it is.
+#[tokio::test]
+async fn the_schema_of_0_1_0_is_refused_and_left_as_it_is() {
+    let pool = empty!();
+    sqlx::raw_sql(
+        "CREATE SCHEMA auth; CREATE TABLE auth.users (instance_id uuid, id uuid NOT NULL, aud varchar(255)); \
+         CREATE TABLE auth.one_time_tokens (id uuid NOT NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = migrate(&pool, &BOTH).await.unwrap_err().to_string();
+    assert!(
+        refused.contains("no record of migrations") && refused.contains("0.1.0"),
+        "{refused}"
+    );
+    assert_eq!(tables(&pool).await, ["one_time_tokens", "users"]);
+}
+
+/// Two servers starting at once: each step is applied once, by one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_migrations_at_once_apply_each_step_once() {
+    let pool = empty!();
+    let (one, other) = tokio::join!(migrate(&pool, &BOTH), migrate(&pool, &BOTH));
+    let (one, other) = (one.unwrap(), other.unwrap());
+    assert_eq!((one + other, one.min(other)), (3, 0));
+    assert_eq!(
+        recorded(&pool).await,
+        steps(&[("core", 1), ("email_code", 1), ("magic_link", 1)])
+    );
+}

@@ -1,0 +1,65 @@
+-- The core's tables: the record of migrations, users, their sessions and refresh tokens, the audit log.
+
+-- Each step applied, by its owner (the core, a method) and number.
+CREATE TABLE auth.migrations (
+    owner text NOT NULL,
+    step integer NOT NULL,
+    applied_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (owner, step)
+);
+
+CREATE TABLE auth.users (
+    id uuid PRIMARY KEY,
+    email text NOT NULL,
+    role text NOT NULL,
+    -- When the address was confirmed.
+    confirmed_at timestamptz,
+    -- When an e-mail was last sent to the address, by any method: one in an interval.
+    email_sent_at timestamptz,
+    last_sign_in_at timestamptz,
+    user_metadata jsonb NOT NULL DEFAULT '{}',
+    app_metadata jsonb NOT NULL DEFAULT '{}',
+    banned_until timestamptz,
+    created_at timestamptz NOT NULL,
+    updated_at timestamptz NOT NULL
+);
+
+-- One user to an address, in any case.
+CREATE UNIQUE INDEX users_email_key ON auth.users (lower(email));
+
+CREATE TABLE auth.sessions (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
+    -- How it was authenticated, newest first: [{"method", "timestamp"}]. A second factor adds a step.
+    amr jsonb NOT NULL,
+    -- The role its client named, told to the hook at every token of it.
+    account_role text CHECK (char_length(account_role) <= 64),
+    created_at timestamptz NOT NULL,
+    refreshed_at timestamptz
+);
+
+CREATE INDEX sessions_user_id_idx ON auth.sessions (user_id);
+
+-- A session's refresh tokens, the current one and those it replaced: reuse detection needs the revoked.
+CREATE TABLE auth.refresh_tokens (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    token text NOT NULL UNIQUE,
+    session_id uuid NOT NULL REFERENCES auth.sessions ON DELETE CASCADE,
+    -- The token this one replaced.
+    parent text,
+    created_at timestamptz NOT NULL,
+    revoked_at timestamptz
+);
+
+CREATE INDEX refresh_tokens_session_id_idx ON auth.refresh_tokens (session_id);
+CREATE INDEX refresh_tokens_revoked_at_idx ON auth.refresh_tokens (revoked_at) WHERE revoked_at IS NOT NULL;
+
+CREATE TABLE auth.audit_log_entries (
+    id uuid PRIMARY KEY,
+    payload jsonb NOT NULL,
+    -- The client's address, or empty.
+    ip_address text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL
+);
+
+CREATE INDEX audit_log_entries_created_at_idx ON auth.audit_log_entries (created_at);

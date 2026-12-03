@@ -13,7 +13,6 @@ use aeacus::core::model::User as Account;
 use aeacus::core::ports::{NoHook, SystemClock};
 use aeacus::core::service::Core;
 use aeacus::http::{origin, parse, refuse, respond};
-use aeacus::methods::LinkKind;
 use aeacus::methods::magic_link::store::{AfterLink, MagicLinkStore, Redeemed};
 use aeacus::store::NewSession;
 use aeacus::store::postgres::PgStore;
@@ -51,7 +50,7 @@ fn fake_refused() -> AuthError {
 
 impl Fake {
     async fn check(&self, core: &Core, email: &str, trail: &mut Trail) -> Result<FakeProof, AuthError> {
-        let found = core.store.user_by_email(email, &core.config.audience).await;
+        let found = core.store.user_by_email(email).await;
         let found = found.map_err(|error| AuthError::from_store(error, "Database error finding user"))?;
         let Some(user) = found else {
             trail.who = Who::Address(email.to_owned());
@@ -60,7 +59,7 @@ impl Fake {
         let token = Secret::new(format!("fake_{}", Uuid::new_v4().simple()));
         let saved = self
             .store
-            .save_link_token(&user, LinkKind::Recovery, &token, None, core.clock.now())
+            .save_link_token(&user, false, &token, None, core.clock.now())
             .await;
         saved.map_err(|error| AuthError::from_store(error, "Database error saving token"))?;
         Ok(FakeProof {
@@ -87,7 +86,7 @@ impl Proof for FakeProof {
         let then = AfterLink::Session(session);
         let redeemed = self
             .store
-            .redeem_link_token(LinkKind::Recovery, &self.token, false, then, now)
+            .redeem_link_token(false, &self.token, false, then, now)
             .await?;
         Ok(match redeemed {
             Some(Redeemed::Session(user)) => Some(*user),
@@ -220,20 +219,17 @@ async fn both_e_mail_methods_sign_in_on_one_server() {
         "magic_link"
     );
 
-    // A user has one sign-in token at a time: a link asked for after a code replaces the code, and a
-    // code after a link the link.
+    // Each method keeps its own: a link asked for after a code leaves the code good, and the link too.
     h.advance(61);
     h.ask_code(&user.email).await.ok();
     let code = h.code_to(&user.email);
     h.advance(61);
-    h.ask_link(&user.email, &pkce().1).await.ok();
+    let (verifier, challenge) = pkce();
+    h.ask_link(&user.email, &challenge).await.ok();
     let link = h.link_to(&user.email);
-    h.verify_code(&user.email, &code).await.refused(401, "code_invalid");
-    h.advance(61);
-    h.ask_code(&user.email).await.ok();
+    h.verify_code(&user.email, &code).await.ok();
     let (_, query, _) = h.open(&link).await.landing();
-    assert_eq!(query["error"], "link_invalid");
-    h.verify_code(&user.email, &h.code_to(&user.email)).await.ok();
+    h.exchange(&query["code"], &verifier).await.ok();
 }
 
 /// A method's routes exist only if the host named it: the other's are a 404 that says nothing else.

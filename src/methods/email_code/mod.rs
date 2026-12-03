@@ -4,7 +4,7 @@
 //!
 //! What keeps six digits safe:
 //! - the code comes from the operating system's generator, each of the million codes as likely as any;
-//! - only its hash is stored, as the user's one-time token (so a new code replaces the one before);
+//! - only its hash is stored, in a table of its own (and a new code replaces the one before);
 //! - it is good once, and for a set time;
 //! - it allows a set number of tries, counted by the store before the code is even compared, so that
 //!   tries made at once are each counted; after them it is dead, and the right code is refused too;
@@ -24,17 +24,18 @@ use sha2::{Digest, Sha224};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{LinkKind, Proof, SignInMethod, fits, recipient};
+use super::{Proof, SignInMethod, fits, recipient};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
+use crate::core::expiry::in_batches;
 use crate::core::input::{self, text};
 use crate::core::model::{Session, User};
 use crate::core::ports::{Email, Mailer};
 use crate::core::secret::Secret;
 use crate::core::service::Core;
 use crate::core::template::EmailTemplate;
-use crate::store::{Expired, NewSession};
+use crate::store::NewSession;
 
 #[cfg(feature = "axum")]
 mod http;
@@ -47,8 +48,6 @@ pub const NAME: &str = "email_code";
 /// The variables its e-mail's template may use.
 pub const VARIABLES: &[&str] = &["code", "email", "site_url", "lifetime_minutes"];
 pub const CODE_DIGITS: u32 = 6;
-/// What marks a user's one-time token as a code's hash: one a link's token is never taken for.
-pub const CODE_PREFIX: &str = "code_";
 
 /// How long a code is good for, and the tries it allows.
 #[derive(Debug, Clone, Copy)]
@@ -126,11 +125,10 @@ pub fn new_code() -> Result<Secret<String>, AuthError> {
     code_from(|| SysRng.try_next_u32()).map_err(|_| AuthError::internal("Error generating a code"))
 }
 
-/// What is stored of a code: SHA-224 of the address and the code, in hex, marked as a code's.
+/// What is stored of a code: SHA-224 of the address and the code, in hex.
 fn stored(email: &str, code: &Secret<String>) -> Secret<String> {
     let digest = Sha224::digest(format!("{email}{}", code.expose()));
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    Secret::new(format!("{CODE_PREFIX}{hex}"))
+    Secret::new(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn refused() -> AuthError {
@@ -212,7 +210,7 @@ impl EmailCode {
         let code = new_code()?;
         // The code before, if any, is replaced: one code to a user.
         self.store
-            .save_code(&to.user, to.kind, &stored(&to.user.email, &code), to.now)
+            .save_code(&to.user, confirmation, &stored(&to.user.email, &code), to.now)
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending email code"))?;
         let minutes = self.settings.lifetime.num_minutes().to_string();
@@ -241,17 +239,13 @@ impl EmailCode {
         let mut trail = Trail::default();
         let (proof, account_role) = match input::role(request.account_role) {
             Ok(role) => {
-                let kind = if request.confirmation.unwrap_or(false) {
-                    LinkKind::Confirmation
-                } else {
-                    LinkKind::Recovery
-                };
+                let confirmation = request.confirmation.unwrap_or(false);
                 let code = request.code.filter(|code| !code.expose().is_empty());
                 let proof = match code {
                     // Nothing typed is not a try.
                     None => Err(AuthError::validation("A code is required")),
                     Some(code) => match input::email(&text(request.email)) {
-                        Ok(email) => self.check(core, &email, &code, kind, &mut trail).await,
+                        Ok(email) => self.check(core, &email, &code, confirmation, &mut trail).await,
                         Err(refused) => Err(refused),
                     },
                 };
@@ -268,16 +262,12 @@ impl EmailCode {
         core: &Core,
         email: &str,
         code: &Secret<String>,
-        kind: LinkKind,
+        confirmation: bool,
         trail: &mut Trail,
     ) -> Result<CodeProof, AuthError> {
         let now = core.clock.now();
         let failed = |error| AuthError::from_store(error, "Database error verifying code");
-        let found = core
-            .store
-            .user_by_email(email, &core.config.audience)
-            .await
-            .map_err(failed)?;
+        let found = core.store.user_by_email(email).await.map_err(failed)?;
         trail.who = match &found {
             Some(user) => Who::User(user.id),
             None => Who::Address(email.to_owned()),
@@ -285,7 +275,7 @@ impl EmailCode {
         // The try is counted first, whatever the code: no more than the allowed number are ever compared.
         // An address without a user runs the same statement, for an id no user has.
         let user_id = found.as_ref().map_or(Uuid::nil(), |user| user.id);
-        let attempt = self.store.code_attempt(user_id, kind, now).await.map_err(failed)?;
+        let attempt = self.store.code_attempt(user_id, confirmation).await.map_err(failed)?;
         let Some(user) = found else {
             return Err(trail.refuse("no_user", refused()));
         };
@@ -295,25 +285,21 @@ impl EmailCode {
         if attempt.attempts > self.settings.attempts {
             return Err(trail.refuse("too_many_attempts", refused()));
         }
-        let sent_at = match kind {
-            LinkKind::Recovery => user.recovery_sent_at,
-            LinkKind::Confirmation => user.confirmation_sent_at,
-        };
-        if sent_at.is_none_or(|sent| now > sent + self.settings.lifetime) {
+        if now > attempt.saved_at + self.settings.lifetime {
             return Err(trail.refuse("expired", refused()));
         }
         let given = stored(&user.email, code);
-        let right = given.expose().as_bytes().ct_eq(attempt.token_hash.expose().as_bytes());
+        let right = given.expose().as_bytes().ct_eq(attempt.code_hash.expose().as_bytes());
         if !bool::from(right) {
             return Err(trail.refuse("wrong_code", refused()));
         }
         // Only to whoever holds the right code is a ban told: the core checks it next.
-        let confirms = kind == LinkKind::Confirmation || !user.is_confirmed();
+        let confirms = confirmation || !user.is_confirmed();
         Ok(CodeProof {
             store: self.store.clone(),
             user,
-            kind,
-            token: attempt.token_hash,
+            confirmation,
+            code_hash: attempt.code_hash,
             confirms,
         })
     }
@@ -323,9 +309,9 @@ impl EmailCode {
 struct CodeProof {
     store: Arc<dyn EmailCodeStore>,
     user: User,
-    kind: LinkKind,
-    /// The user's one-time token as the store keeps it.
-    token: Secret<String>,
+    confirmation: bool,
+    /// The code's hash as the store keeps it.
+    code_hash: Secret<String>,
     confirms: bool,
 }
 
@@ -341,7 +327,7 @@ impl Proof for CodeProof {
 
     async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
         self.store
-            .redeem_code(self.kind, &self.token, self.confirms, session, now)
+            .redeem_code(self.confirmation, &self.code_hash, self.confirms, session, now)
             .await
     }
 
@@ -350,6 +336,7 @@ impl Proof for CodeProof {
     }
 }
 
+#[async_trait]
 impl SignInMethod for EmailCode {
     fn name(&self) -> &'static str {
         NAME
@@ -365,10 +352,10 @@ impl SignInMethod for EmailCode {
         })
     }
 
-    fn expired(&self, now: DateTime<Utc>, kept: Duration) -> Vec<Expired> {
-        vec![Expired::LinkTokens {
-            saved_before: now - self.settings.lifetime - kept,
-        }]
+    /// A code goes `kept` after it ran out; a used one went as it was used.
+    async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
+        let saved_before = now - self.settings.lifetime - kept;
+        in_batches(|limit| self.store.delete_expired_codes(saved_before, limit)).await
     }
 
     #[cfg(feature = "axum")]
@@ -384,7 +371,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_code_is_six_digits_and_its_hash_is_marked_as_a_code_s() {
+    fn a_code_is_six_digits_and_only_its_hash_is_kept() {
         let code = new_code().unwrap();
         assert_eq!(code.expose().len(), 6);
         assert!(code.expose().chars().all(|c| c.is_ascii_digit()));
@@ -392,7 +379,7 @@ mod tests {
         let hashed = stored("a@b.c", &Secret::new("123456".to_owned()));
         assert_eq!(
             hashed.expose(),
-            "code_19fc8045654795b943ae7db4b637d9ee44d1dc98644c90a3fb01fa3f"
+            "19fc8045654795b943ae7db4b637d9ee44d1dc98644c90a3fb01fa3f"
         );
     }
 
