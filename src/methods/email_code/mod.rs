@@ -30,7 +30,7 @@ use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, text};
-use crate::core::model::{Session, User};
+use crate::core::model::{EMAIL, Session, User};
 use crate::core::ports::{Email, Mailer};
 use crate::core::secret::Secret;
 use crate::core::service::Core;
@@ -267,7 +267,7 @@ impl EmailCode {
     ) -> Result<CodeProof, AuthError> {
         let now = core.clock.now();
         let failed = |error| AuthError::from_store(error, "Database error verifying code");
-        let found = core.store.user_by_email(email).await.map_err(failed)?;
+        let found = core.store.user_by_identity(EMAIL, email).await.map_err(failed)?;
         trail.who = match &found {
             Some(user) => Who::User(user.id),
             None => Who::Address(email.to_owned()),

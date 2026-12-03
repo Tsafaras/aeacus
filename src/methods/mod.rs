@@ -7,7 +7,10 @@
 //! - [`magic_link`]: a link e-mailed and opened, its code traded for a session with PKCE.
 //!
 //! A new way (a passkey, OAuth, an API key) is a module beside these, implementing [`SignInMethod`]
-//! and [`Proof`]; a second factor would be a step of [`Core::sign_in`].
+//! and [`Proof`]; a second factor would be a step of [`Core::sign_in`]. Its ways in are identities of
+//! the kind of its name ([`crate::store::Identities`]), added through [`Core::add_identity`]; one that
+//! vouches for an address (a provider) signs in through [`Core::sign_in_vouched`], which holds the rules
+//! of linking.
 //!
 //! # What no method tells
 //!
@@ -37,7 +40,7 @@ use serde_json::Value;
 use crate::core::audit::{Trail, Who};
 use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
-use crate::core::model::User;
+use crate::core::model::{EMAIL, User};
 use crate::core::service::Core;
 use crate::store::{EmailClaim, NewSession};
 
@@ -100,9 +103,10 @@ pub(crate) async fn recipient(
     trail: &mut Trail,
 ) -> Result<Option<Recipient>, AuthError> {
     let now = core.clock.now();
+    // By the address as a way in: a user who removed it is signed in by it no more.
     let found = core
         .store
-        .user_by_email(email)
+        .user_by_identity(EMAIL, email)
         .await
         .map_err(|error| AuthError::from_store(error, "Database error finding user"))?;
     trail.who = match &found {

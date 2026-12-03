@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use aeacus::core::ports::{Background, ClaimsHook, Clock, Email, Mailer, NoHook, Work};
 use aeacus::core::redirect::Pattern;
+use aeacus::core::service::{NOTICE_VARIABLES, Notice};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::{email_code, magic_link};
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
@@ -321,6 +322,13 @@ impl Methods {
 pub const CODE_SUBJECT: &str = "Your code";
 pub const LINK_SUBJECT: &str = "Sign in";
 pub const CONFIRMATION_SUBJECT: &str = "Confirm your address";
+/// The notice of a way in added or removed: its kind and the change, as `passkey added`.
+pub const NOTICE_SUBJECT: &str = "Your ways in";
+
+pub fn notice(mailer: Arc<dyn Mailer>) -> Notice {
+    let template = EmailTemplate::new(NOTICE_SUBJECT, "{{ kind }} {{ change }}", NOTICE_VARIABLES).unwrap();
+    Notice { mailer, template }
+}
 
 impl Harness {
     /// A server with both ways to sign in by e-mail.
@@ -383,7 +391,8 @@ impl Harness {
         }
         named.extend((methods.others)(&store));
         let time = clock.clone();
-        let service = AuthService::new(config, store, named, time, keys.clone(), hook, later.clone()).unwrap();
+        let notice = notice(mailer.clone());
+        let service = AuthService::new(config, store, named, time, keys.clone(), hook, later.clone(), notice).unwrap();
         let service = Arc::new(service);
         Some(Self {
             app: aeacus::http::router(service.clone()),

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use aeacus::core::audit::AuditEntry;
 use aeacus::core::error::StoreError;
-use aeacus::core::model::{AmrEntry, Json, User as Account};
+use aeacus::core::model::{AmrEntry, Identity, Json, User as Account};
 use aeacus::core::ports::{Mailer, NoHook, SystemClock};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code::store::{CodeAttempt, EmailCodeStore};
@@ -23,8 +23,8 @@ use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLin
 use aeacus::methods::{email_code, magic_link};
 use aeacus::store::postgres::{self, PgStore};
 use aeacus::store::{
-    AuditLog, EmailClaim, Expired, Expiry, NewSession, NewUser, RefreshTokenOwner, Rotation, Sessions, SignOutScope,
-    UserChange, Users,
+    AuditLog, EmailClaim, Expired, Expiry, Identities, Link, Linked, NewSession, NewUser, RefreshTokenOwner, Removal,
+    Rotation, Sessions, SignOutScope, UserChange, Users,
 };
 use aeacus::{
     AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Secret, SignInMethod,
@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{ADMIN_SECRET, AUDIENCE, ISSUER, JWKS, Later, Outbox, SITE, database_url};
+use super::{ADMIN_SECRET, AUDIENCE, ISSUER, JWKS, Later, Outbox, SITE, database_url, notice};
 
 /// What the address a probe names is, or what is true of the server, when the probe is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +174,18 @@ recorded! {
             allowed: &(dyn Fn() -> bool + Sync)
         ) -> Result<EmailClaim, StoreError>;
     }
+    Identities {
+        fn user_by_identity(kind: &str, subject: &str) -> Result<Option<Account>, StoreError>;
+        fn identities(user_id: Uuid) -> Result<Vec<Identity>, StoreError>;
+        fn add_identity(
+            user_id: Uuid,
+            kind: &str,
+            subject: &str,
+            now: DateTime<Utc>
+        ) -> Result<Option<Identity>, StoreError>;
+        fn remove_identity(user_id: Uuid, id: Uuid) -> Result<Removal, StoreError>;
+        fn link_identity(link: Link, session: NewSession, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
+    }
     Sessions {
         fn session_amr(session_id: Uuid) -> Result<Option<Vec<AmrEntry>>, StoreError>;
         fn refresh_token_owner(token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError>;
@@ -258,6 +270,7 @@ struct Seen {
 /// The core's routes, which the harness walks with the methods'.
 fn core_probes() -> Vec<Probe> {
     let user = "/admin/users/00000000-0000-4000-8000-000000000000";
+    let identity = "00000000-0000-4000-8000-000000000001";
     let refresh = json!({"refresh_token": "ab".repeat(32)});
     vec![
         Probe::new(Rule::Shape, "GET", "/health", None),
@@ -276,6 +289,11 @@ fn core_probes() -> Vec<Probe> {
         Probe::new(Rule::Admin, "GET", "/admin/users/{id}", None).at(user),
         Probe::new(Rule::Admin, "PATCH", "/admin/users/{id}", Some(json!({}))).at(user),
         Probe::new(Rule::Admin, "DELETE", "/admin/users/{id}", None).at(user),
+        Probe::new(Rule::Bearer, "GET", "/me/identities", None),
+        Probe::new(Rule::Bearer, "DELETE", "/me/identities/{id}", None).at(format!("/me/identities/{identity}")),
+        Probe::new(Rule::Admin, "GET", "/admin/users/{id}/identities", None).at(format!("{user}/identities")),
+        Probe::new(Rule::Admin, "DELETE", "/admin/users/{id}/identities/{identity}", None)
+            .at(format!("{user}/identities/{identity}")),
     ]
 }
 
@@ -379,6 +397,7 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation) -> 
         Arc::new(NoHook),
         // What the request leaves to do is never run: it comes after the answer, which is all that is judged.
         Arc::new(Later::default()),
+        notice(mailer.clone()),
     );
     Arc::new(service.unwrap())
 }

@@ -1,4 +1,4 @@
-//! Where users, sessions and the audit log are kept: the core's traits. What only one way to sign in
+//! Where users, their ways in, sessions and the audit log are kept: the core's traits. What only one way to sign in
 //! keeps is that method's own trait (`methods::*::store`); a backend implements both kinds.
 //!
 //! Each method of a store is one atomic step: where single use matters (a link, a code, a refresh
@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
-use crate::core::model::{AmrEntry, Json, User};
+use crate::core::model::{AmrEntry, Identity, Json, User};
 use crate::core::secret::Secret;
 
 #[cfg(feature = "postgres")]
@@ -99,10 +99,14 @@ pub enum Expired {
 #[async_trait]
 pub trait Users: Send + Sync {
     async fn user_by_id(&self, id: Uuid) -> Result<Option<User>, StoreError>;
+    /// The user whose address this is, whether or not the address is still a way in: what a method that
+    /// vouches for an address matches by. A method that signs in by the address finds its user by its
+    /// identity ([`Identities::user_by_identity`]).
     async fn user_by_email(&self, email: &str) -> Result<Option<User>, StoreError>;
     /// A page of users, newest first.
     async fn list_users(&self, page: u64, per_page: u64) -> Result<Vec<User>, StoreError>;
-    /// The user made, or None when the address is taken.
+    /// The user made, with its address as its first way in (an identity of kind
+    /// [`crate::core::model::EMAIL`]), or None when the address is taken.
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
     async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
     /// Whether there was one to delete.
@@ -152,6 +156,72 @@ pub trait Sessions: Send + Sync {
     async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<(), StoreError>;
 }
 
+/// What became of a way in asked to be removed.
+#[derive(Debug, Clone)]
+pub enum Removal {
+    /// Removed, from this user.
+    Removed(Identity, Box<User>),
+    /// The user has no such way in.
+    NotFound,
+    /// It is the user's last: kept.
+    Last,
+}
+
+/// A sign-in by a method that vouches for an address, to link: the account at the method, and the
+/// address it was matched by, if it was not matched by the account.
+#[derive(Debug, Clone)]
+pub struct Link {
+    /// The method's name.
+    pub kind: String,
+    pub subject: String,
+    /// The address, verified by the method, that matched the user.
+    pub email: Option<String>,
+}
+
+/// What the linking step did.
+#[derive(Debug, Clone)]
+pub struct Linked {
+    pub user: User,
+    /// The account at the method, when it was not a way in of the user's before.
+    pub added: Option<Identity>,
+    /// The ways in the user had before, when the method's proof confirmed its address.
+    pub removed: Vec<Identity>,
+    /// How many sessions that ended.
+    pub sessions_ended: u64,
+}
+
+/// A user's ways in. Each kind is one owner's: [`crate::core::model::EMAIL`] the core's, every other the
+/// method of that name's, which adds and finds its own only.
+#[async_trait]
+pub trait Identities: Send + Sync {
+    /// The user that has this way in.
+    async fn user_by_identity(&self, kind: &str, subject: &str) -> Result<Option<User>, StoreError>;
+    /// A user's ways in, oldest first.
+    async fn identities(&self, user_id: Uuid) -> Result<Vec<Identity>, StoreError>;
+    /// Adds a way in to a user, under the user's lock: None when it is a user's already, or the user is
+    /// gone.
+    async fn add_identity(
+        &self,
+        user_id: Uuid,
+        kind: &str,
+        subject: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Identity>, StoreError>;
+    /// Removes a way in of a user's, under the user's lock, never its last.
+    async fn remove_identity(&self, user_id: Uuid, id: Uuid) -> Result<Removal, StoreError>;
+    /// The linking step of a method that vouches for an address, one atomic step under the user's lock,
+    /// decided by what holds under it: the account is the user's way in already, and only the session is
+    /// made; or the user's address is `link.email`, and the account is added, after, if the address was
+    /// never confirmed, confirming it and removing every session and every other way in the user had.
+    /// None when neither holds any longer, or the account is another user's.
+    async fn link_identity(
+        &self,
+        link: Link,
+        session: NewSession,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Linked>, StoreError>;
+}
+
 /// The audit log.
 #[async_trait]
 pub trait AuditLog: Send + Sync {
@@ -168,6 +238,6 @@ pub trait Expiry: Send + Sync {
 }
 
 /// The core's store: all of the above, which is what the service holds.
-pub trait Store: Users + Sessions + AuditLog + Expiry {}
+pub trait Store: Users + Identities + Sessions + AuditLog + Expiry {}
 
-impl<T: Users + Sessions + AuditLog + Expiry + ?Sized> Store for T {}
+impl<T: Users + Identities + Sessions + AuditLog + Expiry + ?Sized> Store for T {}

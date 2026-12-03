@@ -28,6 +28,22 @@ CREATE TABLE auth.users (
 -- One user to an address.
 CREATE UNIQUE INDEX users_email_key ON auth.users (email);
 
+-- A user's ways in, a row each. `kind` is whose: `email`, the core's, for the user's own address (its
+-- `subject`), which both e-mail methods sign in by; any other is the name of the method that owns it (a
+-- passkey's, a provider's). `subject` is what that method knows the way in by: a credential's id, an
+-- account at a provider by its issuer and `sub` (OpenID Connect Core section 5.7).
+CREATE TABLE auth.identities (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
+    kind text NOT NULL,
+    subject text NOT NULL,
+    created_at timestamptz NOT NULL,
+    -- A way in is one user's: an address, a passkey, an account at a provider.
+    UNIQUE (kind, subject)
+);
+
+CREATE INDEX identities_user_id_idx ON auth.identities (user_id);
+
 CREATE TABLE auth.sessions (
     id uuid PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,

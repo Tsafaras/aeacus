@@ -10,7 +10,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, PRAGMA, REFERER};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, PRAGMA, REFERER, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, post};
@@ -21,7 +21,7 @@ use crate::core::audit::Origin;
 use crate::core::config::AuthConfig;
 use crate::core::error::AuthError;
 use crate::core::secret::Secret;
-use crate::core::service::AuthService;
+use crate::core::service::{AuthService, STALE_PROOF};
 
 type Service = State<Arc<AuthService>>;
 
@@ -34,11 +34,15 @@ pub fn routes(service: Arc<AuthService>) -> Vec<(&'static str, MethodRouter)> {
         ("/session/refresh", post(refresh)),
         ("/session", delete(sign_out)),
         ("/me", axum::routing::patch(update_me)),
+        ("/me/identities", get(my_identities)),
+        ("/me/identities/{id}", delete(remove_my_identity)),
         ("/admin/users", get(admin_list_users).post(admin_create_user)),
         (
             "/admin/users/{id}",
             get(admin_get_user).patch(admin_update_user).delete(admin_delete_user),
         ),
+        ("/admin/users/{id}/identities", get(admin_identities)),
+        ("/admin/users/{id}/identities/{identity}", delete(admin_remove_identity)),
     ]
     .into_iter()
     .map(|(path, route)| (path, route.with_state(service.clone())))
@@ -103,6 +107,31 @@ pub fn no_store(mut response: Response) -> Response {
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
     response
+}
+
+/// A refusal, and for want of a fresh proof the challenge RFC 9470 section 3 gives it: `WWW-Authenticate`
+/// with `error="insufficient_user_authentication"` and `max_age`, the seconds a proof stays fresh, for a
+/// client to sign in again and retry. For a route that adds or removes a way in.
+pub fn refuse_stale(config: &AuthConfig, error: AuthError) -> Response {
+    let stale = error.code == Some(STALE_PROOF);
+    let mut response = refuse(error);
+    let challenge = format!(
+        "Bearer error=\"{STALE_PROOF}\", error_description=\"More recent authentication is required\", \
+         max_age=\"{}\"",
+        config.fresh_proof.num_seconds()
+    );
+    if let (true, Ok(value)) = (stale, HeaderValue::from_str(&challenge)) {
+        response.headers_mut().insert(WWW_AUTHENTICATE, value);
+    }
+    response
+}
+
+/// A 204, or the refusal.
+fn done(result: Result<(), AuthError>) -> Response {
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => refuse(error),
+    }
 }
 
 /// A 200 with the body, or the refusal.
@@ -214,10 +243,7 @@ async fn sign_out(State(service): Service, headers: HeaderMap, RawQuery(query): 
             .sign_out(from, &caller, parameter(&query, "scope").as_deref())
             .await
     };
-    match signed_out.await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => refuse(error),
-    }
+    done(signed_out.await)
 }
 
 async fn admin_list_users(State(service): Service, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
@@ -274,8 +300,47 @@ async fn admin_delete_user(State(service): Service, headers: HeaderMap, Path(id)
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         service.admin_delete_user(from, &id).await
     };
-    match deleted.await {
+    done(deleted.await)
+}
+
+async fn my_identities(State(service): Service, headers: HeaderMap) -> Response {
+    let listed = async {
+        let caller = service.authenticate(bearer(&headers).as_ref()).await?;
+        service.identities(caller.user.id).await
+    };
+    respond(listed.await)
+}
+
+async fn remove_my_identity(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let removed = async {
+        let caller = service.authenticate(bearer(&headers).as_ref()).await?;
+        let from = origin(service.config(), &headers);
+        service.remove_my_identity(from, &caller, &id).await
+    };
+    match removed.await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => refuse(error),
+        Err(error) => refuse_stale(service.config(), error),
     }
+}
+
+async fn admin_identities(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let listed = async {
+        let from = origin(service.config(), &headers);
+        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
+        service.admin_identities(&id).await
+    };
+    respond(listed.await)
+}
+
+async fn admin_remove_identity(
+    State(service): Service,
+    headers: HeaderMap,
+    Path((id, identity)): Path<(String, String)>,
+) -> Response {
+    let removed = async {
+        let from = origin(service.config(), &headers);
+        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
+        service.admin_remove_identity(from, &id, &identity).await
+    };
+    done(removed.await)
 }

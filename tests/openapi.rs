@@ -58,7 +58,7 @@ async fn the_description_and_the_router_have_the_same_routes() {
     .unwrap();
     let link = MagicLink::new(
         store.clone(),
-        mailer,
+        mailer.clone(),
         template(magic_link::VARIABLES),
         template(magic_link::VARIABLES),
         MagicLinkSettings::default(),
@@ -74,6 +74,7 @@ async fn the_description_and_the_router_have_the_same_routes() {
         Arc::new(keys),
         Arc::new(NoHook),
         Arc::new(Later::default()),
+        notice(mailer),
     )
     .unwrap();
     let service = Arc::new(service);
@@ -82,7 +83,9 @@ async fn the_description_and_the_router_have_the_same_routes() {
     // Each path the router has, with each method it answers there.
     let mut routed = BTreeSet::new();
     for (path, _) in aeacus::http::routes(service) {
-        let concrete = path.replace("{id}", "00000000-0000-4000-8000-000000000001");
+        let concrete = path
+            .replace("{id}", "00000000-0000-4000-8000-000000000001")
+            .replace("{identity}", "00000000-0000-4000-8000-000000000002");
         for method in METHODS {
             let request = Request::builder()
                 .method(method)

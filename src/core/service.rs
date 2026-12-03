@@ -16,13 +16,14 @@ use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::{self, Deleted};
 use crate::core::input::{self, text};
-use crate::core::model::{AmrEntry, Json, Session, User};
-use crate::core::ports::{Background, ClaimsHook, Clock, HookInput, Keys, VerifiedToken};
+use crate::core::model::{AmrEntry, EMAIL, Identity, Json, Session, User};
+use crate::core::ports::{Background, ClaimsHook, Clock, Email, HookInput, Keys, Mailer, VerifiedToken};
 use crate::core::rate::EmailLimiter;
 use crate::core::redirect::is_allowed;
 use crate::core::secret::{Secret, random_hex, sha256_hex};
-use crate::methods::{Proof, SignInMethod};
-use crate::store::{Expired, NewSession, NewUser, Rotation, SignOutScope, Store, UserChange};
+use crate::core::template::EmailTemplate;
+use crate::methods::{Proof, SignInMethod, fits};
+use crate::store::{Expired, Link, Linked, NewSession, NewUser, Removal, Rotation, SignOutScope, Store, UserChange};
 
 /// What the service and its sign-in methods work with.
 pub struct Core {
@@ -33,16 +34,70 @@ pub struct Core {
     pub hook: Arc<dyn ClaimsHook>,
     pub email_limiter: EmailLimiter,
     background: Arc<dyn Background>,
+    notice: Notice,
 }
 
-/// The caller of a route that needs a session: the user and the session its token names.
+/// The caller of a route that needs a session: the user and the session its token names, with the
+/// session's steps, newest first.
 #[derive(Debug, Clone)]
 pub struct Authenticated {
     pub user: User,
     pub session_id: Uuid,
+    pub steps: Vec<AmrEntry>,
+}
+
+/// The e-mail that tells a user a way in was added to it or removed: NIST SP 800-63B-4 section 4.1.2
+/// ("When an authenticator is added, the CSP SHALL notify the subscriber"), section 4.5 (one invalidated
+/// "SHOULD"), and section 4.6. Not optional: a host can't turn the notice off.
+pub struct Notice {
+    pub mailer: Arc<dyn Mailer>,
+    /// Made with [`NOTICE_VARIABLES`].
+    pub template: EmailTemplate,
+}
+
+/// The variables the notice's template may use: `change` is `added` or `removed`, `kind` the way in's
+/// ([`Identity::kind`]).
+pub const NOTICE_VARIABLES: &[&str] = &["email", "site_url", "kind", "change"];
+
+/// What a method that vouches for an address (an account at a provider) has checked and used up, for
+/// [`Core::sign_in_vouched`].
+#[derive(Debug, Clone)]
+pub struct Vouched {
+    /// The account at the method, as the method alone knows it, never reassigned: for OpenID Connect,
+    /// the issuer and `sub` together, "the only Claims that an RP can rely upon as a stable identifier"
+    /// (Core section 5.7), so that one issuer's account never matches another's (RFC 9700 section 4.4).
+    pub subject: String,
+    /// The address the method says the account has.
+    pub email: Option<String>,
+    /// Whether the method says it verified the address: OpenID Connect Core section 5.1's
+    /// `email_verified`, true when the provider "took affirmative steps to ensure that this e-mail
+    /// address was controlled by the End-User".
+    pub email_verified: bool,
+}
+
+/// A session's tokens made and signed, before the store makes it.
+struct Minted {
+    session: NewSession,
+    refresh_token: Secret<String>,
+    access_token: Secret<String>,
+    expires_at: i64,
+    now: DateTime<Utc>,
 }
 
 const BANNED: &str = "The user is banned";
+
+/// The refusal of a sign-in whose way in no user has: there is no sign-up.
+fn no_user() -> AuthError {
+    AuthError::forbidden("no_user", "No user has this way in, and there is no sign-up")
+}
+
+/// RFC 9470 section 3's error: "The authentication event associated with the access token presented
+/// with the request does not meet the authentication requirements".
+pub const STALE_PROOF: &str = "insufficient_user_authentication";
+
+fn no_identity() -> AuthError {
+    AuthError::not_found("identity_not_found", "No such way in")
+}
 
 /// A refresh token: 256 bits from the operating system's generator, in hex. Only its hash is stored.
 fn new_refresh_token() -> Result<Secret<String>, AuthError> {
@@ -149,11 +204,40 @@ impl Core {
         account_role: Option<String>,
         trail: &mut Trail,
     ) -> Result<Session, AuthError> {
-        let mut user = proof.user().clone();
+        let minted = self.mint_session(method, proof.user(), proof.confirms(), account_role, trail);
+        let Minted {
+            session,
+            refresh_token,
+            access_token,
+            expires_at,
+            now,
+        } = minted.await?;
+        let redeemed = proof.redeem(session, now).await;
+        match redeemed.map_err(store_failed("Database error granting user"))? {
+            Some(user) => {
+                tracing::info!(user_id = %user.id, method = method.name(), "signed in");
+                Ok(self.session(access_token, expires_at, refresh_token, user, now))
+            }
+            // Another request used it up between the check and here.
+            None => Err(trail.refuse("unknown_or_used", proof.used_up())),
+        }
+    }
+
+    /// What every sign-in does before the store makes its session: refuses a banned user, and signs the
+    /// session's token, so that a hook's refusal uses nothing up.
+    async fn mint_session(
+        &self,
+        method: &dyn SignInMethod,
+        user: &User,
+        confirms: bool,
+        account_role: Option<String>,
+        trail: &mut Trail,
+    ) -> Result<Minted, AuthError> {
+        let mut user = user.clone();
         trail.who = Who::User(user.id);
         self.refuse_banned(&user, trail)?;
         let now = self.clock.now();
-        if proof.confirms() {
+        if confirms {
             // As the token will find it once the proof is used up.
             user.confirmed_at = Some(now);
             user.user_metadata.insert("email_verified".to_owned(), true.into());
@@ -174,19 +258,251 @@ impl Core {
             account_role,
         };
         let steps = [session.step.clone()];
-        let method = method.name();
-        let minted = self.mint(&user, session.id, &steps, method, session.account_role.as_deref(), now);
-        let (access_token, expires_at) = minted.await?;
+        let role = session.account_role.as_deref();
+        let (access_token, expires_at) = self.mint(&user, session.id, &steps, method.name(), role, now).await?;
         trail.set("session_id", session.id.to_string());
-        let redeemed = proof.redeem(session, now).await;
-        match redeemed.map_err(store_failed("Database error granting user"))? {
-            Some(user) => {
-                tracing::info!(user_id = %user.id, method, "signed in");
-                Ok(self.session(access_token, expires_at, refresh_token, user, now))
+        Ok(Minted {
+            session,
+            refresh_token,
+            access_token,
+            expires_at,
+            now,
+        })
+    }
+
+    /// The one way to a session for a method that vouches for an address (an account at a provider),
+    /// with the rules of linking, here alone so that no method gets them wrong:
+    ///
+    /// - The account is matched first, by itself (OpenID Connect Core section 5.7: an address "MUST NOT
+    ///   be used as unique identifiers for the End-User").
+    /// - Else the address matches a user only if the method says it verified it (section 5.1's
+    ///   `email_verified`): an address not verified is never an address of the user, and is not even
+    ///   looked up. The account is then added to the user as a way in.
+    /// - If that user's own address was never confirmed, the method's proof confirms it, and every
+    ///   session and every other way in it had is removed: whoever made the user for an address not
+    ///   theirs is locked out.
+    /// - No user, no sign-up: refused. The refusal is the same whether or not an unverified address has
+    ///   a user, after the same store calls.
+    ///
+    /// Then as [`Core::sign_in`]: the ban check, the hook, the tokens, the audit entry; the match, the
+    /// confirmation, the removals and the session are one step of the store ([`crate::store::Identities::link_identity`]).
+    /// Each way in added or removed is an audit entry and an e-mail to the user.
+    pub async fn sign_in_vouched(
+        &self,
+        origin: Origin,
+        method: &dyn SignInMethod,
+        vouched: Result<Vouched, AuthError>,
+        account_role: Option<String>,
+        mut trail: Trail,
+    ) -> Result<Session, AuthError> {
+        trail.set("method", method.name());
+        let linked = match vouched {
+            Ok(vouched) => self.link(method, vouched, account_role, &mut trail).await,
+            Err(refused) => Err(refused),
+        };
+        let (signed_in, changes) = match linked {
+            Ok((session, linked)) => (Ok(session), Some(linked)),
+            Err(refused) => (Err(refused), None),
+        };
+        self.outcome(origin, "signed_in", "sign_in_refused", trail, &signed_in)
+            .await;
+        if let Some(linked) = changes {
+            for identity in &linked.removed {
+                let trail = Trail::of(linked.user.id).with("by", "address_confirmed");
+                self.identity_changed(origin, &linked.user, "removed", identity, trail)
+                    .await;
             }
-            // Another request used it up between the check and here.
-            None => Err(trail.refuse("unknown_or_used", proof.used_up())),
+            if let Some(identity) = &linked.added {
+                let trail = Trail::of(linked.user.id).with("by", "sign_in");
+                self.identity_changed(origin, &linked.user, "added", identity, trail)
+                    .await;
+            }
         }
+        signed_in
+    }
+
+    async fn link(
+        &self,
+        method: &dyn SignInMethod,
+        vouched: Vouched,
+        account_role: Option<String>,
+        trail: &mut Trail,
+    ) -> Result<(Session, Linked), AuthError> {
+        if vouched.subject.is_empty() {
+            return Err(AuthError::internal("The method vouched for no account"));
+        }
+        let (kind, failed) = (method.name(), "Database error finding user");
+        let found = self.store.user_by_identity(kind, &vouched.subject).await;
+        let (user, email) = match found.map_err(store_failed(failed))? {
+            Some(user) => (user, None),
+            None => {
+                let email = match vouched.email.as_deref().map(input::email) {
+                    Some(Ok(email)) if vouched.email_verified => email,
+                    Some(_) if !vouched.email_verified => return Err(trail.refuse("unverified_address", no_user())),
+                    _ => return Err(trail.refuse("no_user", no_user())),
+                };
+                let found = self.store.user_by_email(&email).await.map_err(store_failed(failed))?;
+                let Some(user) = found else {
+                    trail.who = Who::Address(email);
+                    return Err(trail.refuse("no_user", no_user()));
+                };
+                (user, Some(email))
+            }
+        };
+        let confirms = email.is_some() && !user.is_confirmed();
+        let Minted {
+            session,
+            refresh_token,
+            access_token,
+            expires_at,
+            now,
+        } = self.mint_session(method, &user, confirms, account_role, trail).await?;
+        let link = Link {
+            kind: kind.to_owned(),
+            subject: vouched.subject,
+            email,
+        };
+        let linked = self.store.link_identity(link, session, now).await;
+        let linked = linked.map_err(store_failed("Database error granting user"))?;
+        // What it matched changed between the look and the lock: the client may try again.
+        let linked = linked.ok_or_else(|| trail.refuse("unknown_or_used", no_user()))?;
+        if confirms {
+            trail.set("sessions_ended", linked.sessions_ended);
+        }
+        tracing::info!(user_id = %linked.user.id, method = kind, "signed in");
+        let session = self.session(access_token, expires_at, refresh_token, linked.user.clone(), now);
+        Ok((session, linked))
+    }
+
+    /// Whether the caller's session proved itself recently enough to add or remove a way in: its
+    /// newest step within [`AuthConfig::fresh_proof`]. A renewal adds no step, so a session kept alive
+    /// is not a fresh proof. NIST SP 800-63B-4 section 4.1.2: binding an authenticator "requires
+    /// authentication". Refused as RFC 9470 section 3 says (`insufficient_user_authentication`; the
+    /// HTTP API adds its `max_age`).
+    pub fn require_fresh_proof(&self, caller: &Authenticated) -> Result<(), AuthError> {
+        let newest = caller.steps.iter().map(|step| step.at).max();
+        let since = newest.map(|at| self.clock.now().timestamp() - at);
+        if since.is_some_and(|since| since <= self.config.fresh_proof.num_seconds()) {
+            return Ok(());
+        }
+        Err(AuthError::new(
+            401,
+            STALE_PROOF,
+            "More recent authentication is required",
+        ))
+    }
+
+    /// Adds a way in of `method`'s kind to the caller's user, after a fresh proof: what a passkey's
+    /// registration, or an account at a provider linked by a user signed in, calls. Refused when it is
+    /// a user's already (`identity_taken`).
+    pub async fn add_identity(
+        &self,
+        origin: Origin,
+        caller: &Authenticated,
+        method: &dyn SignInMethod,
+        subject: &str,
+    ) -> Result<Identity, AuthError> {
+        let mut trail = Trail::of(caller.user.id).with("by", "user").with("kind", method.name());
+        let added = async {
+            self.require_fresh_proof(caller)?;
+            if subject.is_empty() {
+                return Err(AuthError::internal("The method named no way in"));
+            }
+            let added = self
+                .store
+                .add_identity(caller.user.id, method.name(), subject, self.clock.now());
+            let added = added.await.map_err(store_failed("Database error adding a way in"))?;
+            added.ok_or_else(|| AuthError::new(409, "identity_taken", "This way in is a user's already"))
+        };
+        let added = added.await;
+        match &added {
+            Ok(identity) => {
+                trail.set("identity_id", identity.id.to_string());
+                self.record(origin, "identity_added", trail).await;
+                self.notify(&caller.user, "added", &identity.kind);
+            }
+            Err(_) => {
+                self.outcome(origin, "identity_added", "identity_add_refused", trail, &added)
+                    .await
+            }
+        }
+        added
+    }
+
+    /// Removes a way in of a user's, never its last: the store decides under the user's lock. Who asks
+    /// is the caller's to check first (a fresh proof, or an admin key); `by` names it.
+    async fn remove_identity(
+        &self,
+        origin: Origin,
+        user_id: Uuid,
+        id: &str,
+        by: &'static str,
+    ) -> Result<(), AuthError> {
+        let trail = Trail::of(user_id).with("by", by);
+        let removed = async {
+            let id: Uuid = id.parse().map_err(|_| no_identity())?;
+            let removal = self.store.remove_identity(user_id, id).await;
+            match removal.map_err(store_failed("Database error removing a way in"))? {
+                Removal::Removed(identity, user) => Ok((identity, user)),
+                Removal::NotFound => Err(no_identity()),
+                Removal::Last => Err(AuthError::new(409, "last_identity", "A user keeps one way in at least")),
+            }
+        };
+        match removed.await {
+            Ok((identity, user)) => {
+                self.identity_changed(origin, &user, "removed", &identity, trail).await;
+                Ok(())
+            }
+            Err(refused) => {
+                let refused = Err(refused);
+                self.outcome(origin, "identity_removed", "identity_remove_refused", trail, &refused)
+                    .await;
+                refused
+            }
+        }
+    }
+
+    /// The audit entry of a way in added or removed, and the e-mail that tells the user.
+    async fn identity_changed(
+        &self,
+        origin: Origin,
+        user: &User,
+        change: &'static str,
+        identity: &Identity,
+        trail: Trail,
+    ) {
+        let trail = trail
+            .with("kind", identity.kind.as_str())
+            .with("identity_id", identity.id.to_string());
+        let action = if change == "added" {
+            "identity_added"
+        } else {
+            "identity_removed"
+        };
+        self.record(origin, action, trail).await;
+        self.notify(user, change, &identity.kind);
+    }
+
+    /// E-mails the user's address that a way in was added or removed, once the request is answered.
+    fn notify(&self, user: &User, change: &'static str, kind: &str) {
+        let template = &self.notice.template;
+        let html = template.render(&[
+            ("email", &user.email),
+            ("site_url", &self.config.site_url),
+            ("kind", kind),
+            ("change", change),
+        ]);
+        let email = Email {
+            to: user.email.clone(),
+            subject: template.subject().to_owned(),
+            html: Secret::new(html),
+        };
+        let (mailer, user_id) = (self.notice.mailer.clone(), user.id);
+        self.after_answer(async move {
+            if let Err(error) = mailer.send(email).await {
+                tracing::error!(%user_id, error, "a notice of a way in could not be sent");
+            }
+        });
     }
 
     fn session(
@@ -336,18 +652,22 @@ impl Core {
             .await
             .map_err(store_failed("Database error loading user"))?;
         let user = user.ok_or_else(|| AuthError::new(401, "user_not_found", "The token's user no longer exists"))?;
-        let session = self
+        let steps = self
             .store
             .session_amr(session_id)
             .await
             .map_err(store_failed("Database error loading session"))?;
-        if session.is_none() {
+        let Some(steps) = steps else {
             return Err(AuthError::new(401, "session_ended", "The token's session has ended"));
-        }
+        };
         if user.is_banned(self.clock.now()) {
             return Err(AuthError::forbidden("user_banned", BANNED));
         }
-        Ok(Authenticated { user, session_id })
+        Ok(Authenticated {
+            user,
+            session_id,
+            steps,
+        })
     }
 
     /// Whether a bearer is an admin's: an admin key, signed with the shared secret, whose `role` is an
@@ -450,8 +770,11 @@ fn by_admin(user: Uuid) -> Trail {
 
 impl AuthService {
     /// The service over its ports, with the sign-in methods the host names, each made with its own store,
-    /// mailer and settings. Refuses a configuration that isn't safe, no method at all, and two methods of
-    /// one name. `background` runs what a request for an e-mail leaves to do once it is answered.
+    /// mailer and settings. Refuses a configuration that isn't safe, no method at all, two methods of one
+    /// name, a method named as the address's kind of way in (`email`), and a notice whose template uses a
+    /// variable it does not have. `background` runs what a request leaves to do once it is answered;
+    /// `notice` tells a user a way in was added or removed.
+    #[allow(clippy::too_many_arguments)] // each a port of its own, as the host builds them
     pub fn new(
         config: AuthConfig,
         store: Arc<dyn Store>,
@@ -460,14 +783,20 @@ impl AuthService {
         keys: Arc<dyn Keys>,
         hook: Arc<dyn ClaimsHook>,
         background: Arc<dyn Background>,
+        notice: Notice,
     ) -> Result<Self, String> {
         config.validate()?;
+        fits(&notice.template, NOTICE_VARIABLES)?;
         if methods.is_empty() {
             return Err("name at least one way to sign in".to_owned());
         }
         let mut names = HashSet::new();
         if let Some(twice) = methods.iter().find(|method| !names.insert(method.name())) {
             return Err(format!("two sign-in methods are named {}", twice.name()));
+        }
+        // A method's kind of way in is its name: `email` is the core's, the user's own address.
+        if names.contains(EMAIL) {
+            return Err(format!("a sign-in method can't be named {EMAIL}"));
         }
         let core = Core {
             email_limiter: EmailLimiter::new(config.emails_per_hour),
@@ -477,6 +806,7 @@ impl AuthService {
             keys,
             hook,
             background,
+            notice,
         };
         Ok(Self {
             core: Arc::new(core),
@@ -652,6 +982,29 @@ impl AuthService {
         Ok(user)
     }
 
+    // --- a user's ways in ---------------------------------------------------------------------------
+
+    /// `GET /me/identities`, `GET /admin/users/{id}/identities`: a user's ways in, oldest first.
+    pub async fn identities(&self, user_id: Uuid) -> Result<Value, AuthError> {
+        let all = self.core.store.identities(user_id).await;
+        Ok(json!({ "identities": all.map_err(store_failed("Database error finding ways in"))? }))
+    }
+
+    /// `DELETE /me/identities/{id}`: one of the caller's ways in removed, after a fresh proof
+    /// ([`Core::require_fresh_proof`]), never its last.
+    #[tracing::instrument(skip_all, fields(user_id = %caller.user.id))]
+    pub async fn remove_my_identity(&self, origin: Origin, caller: &Authenticated, id: &str) -> Result<(), AuthError> {
+        if let Err(stale) = self.core.require_fresh_proof(caller) {
+            let trail = Trail::of(caller.user.id).with("by", "user");
+            let refused = Err(stale);
+            let core = &self.core;
+            core.outcome(origin, "identity_removed", "identity_remove_refused", trail, &refused)
+                .await;
+            return refused;
+        }
+        self.core.remove_identity(origin, caller.user.id, id, "user").await
+    }
+
     // --- what a host calls on a schedule ---------------------------------------------------------------
 
     /// Deletes what has run out by the clock's time ([`expiry::rules`], then each method's
@@ -727,15 +1080,12 @@ impl AuthService {
     /// `POST /admin/users`: a user for an address, confirmed if the admin says so.
     #[tracing::instrument(skip_all)]
     pub async fn admin_create_user(&self, origin: Origin, request: AdminUserRequest) -> Result<User, AuthError> {
-        let mut app_metadata = request.app_metadata.unwrap_or_default();
-        app_metadata.insert("provider".to_owned(), "email".into());
-        app_metadata.insert("providers".to_owned(), json!(["email"]));
         let new = NewUser {
             id: Uuid::new_v4(),
             email: input::email(&text(request.email))?,
             confirmed: request.confirmed.unwrap_or(false),
             user_metadata: request.user_metadata.unwrap_or_default(),
-            app_metadata,
+            app_metadata: request.app_metadata.unwrap_or_default(),
             banned_until: self.ban(request.ban_duration.as_deref())?.flatten(),
         };
         let created = self.core.store.create_user(new, self.core.clock.now()).await;
@@ -818,6 +1168,20 @@ impl AuthService {
         }
         self.core.record(origin, "user_deleted", by_admin(id)).await;
         Ok(())
+    }
+
+    /// `GET /admin/users/{id}/identities`.
+    pub async fn admin_identities(&self, id: &str) -> Result<Value, AuthError> {
+        let user = self.admin_get_user(id).await?;
+        self.identities(user.id).await
+    }
+
+    /// `DELETE /admin/users/{id}/identities/{identity}`: a way in of a user's removed, never its last. An
+    /// admin needs no fresh proof: the admin key is the proof, and the audit log says who.
+    #[tracing::instrument(skip_all, fields(user_id = id))]
+    pub async fn admin_remove_identity(&self, origin: Origin, id: &str, identity: &str) -> Result<(), AuthError> {
+        let user = Self::user_id(id)?;
+        self.core.remove_identity(origin, user, identity, "admin").await
     }
 
     /// `GET /admin/users`: a page of users, newest first.

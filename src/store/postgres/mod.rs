@@ -17,6 +17,7 @@ mod audit;
 mod email_code;
 mod expiry;
 mod hook;
+mod identities;
 mod magic_link;
 mod sessions;
 mod users;

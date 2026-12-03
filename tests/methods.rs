@@ -349,6 +349,7 @@ async fn a_host_that_names_no_method_is_refused() {
             Arc::new(keys),
             Arc::new(NoHook),
             Arc::new(Later::default()),
+            notice(Arc::new(Outbox::default())),
         )
         .map(|_| ())
     };

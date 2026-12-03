@@ -54,7 +54,7 @@ async fn migrate_makes_the_schema_once() {
         .fetch_one(&h.pool)
         .await
         .unwrap();
-    assert_eq!(all, 8);
+    assert_eq!(all, 9);
 }
 
 // --- signing in --------------------------------------------------------------------------------------
@@ -126,10 +126,8 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
     for gone in ["role", "aal", "acr", "session_id", "phone", "is_anonymous", "typ"] {
         assert!(claims.get(gone).is_none(), "{gone}");
     }
-    assert_eq!(
-        claims["app_metadata"],
-        json!({"provider": "email", "providers": ["email"]})
-    );
+    // Nothing the crate writes itself: a user's ways in are its identities.
+    assert_eq!(claims["app_metadata"], json!({}));
     assert_eq!(claims["user_metadata"], json!({"email_verified": true})); // the name is the session's, not the token's
     assert_eq!(session["user"]["user_metadata"]["first_name"], "Maria");
     // The header: ES256 under the published key's name, typed as an access token (RFC 9068 section 2.1).
@@ -1739,10 +1737,7 @@ async fn an_admin_makes_changes_and_deletes_users() {
         created["user_metadata"],
         json!({"email_verified": true, "first_name": "Maria"})
     );
-    assert_eq!(
-        created["app_metadata"],
-        json!({"provider": "email", "providers": ["email"]})
-    );
+    assert_eq!(created["app_metadata"], json!({}));
 
     // The address is taken, in any case.
     let taken = h.admin("POST", "/admin/users", body.clone()).await;

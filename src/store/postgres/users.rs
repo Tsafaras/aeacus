@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
-use crate::core::model::{Json, User};
+use crate::core::model::{EMAIL, Json, User};
 use crate::store::{EmailClaim, NewUser, UserChange, Users};
 
 macro_rules! user_columns {
@@ -157,6 +157,8 @@ impl Users for PgStore {
             Err(StoreError::Database(error)) if error.code == "23505" => return Ok(None),
             other => other?,
         };
+        // Its address is its first way in.
+        super::identities::insert(&mut tx, new.id, EMAIL, &new.email, now).await?;
         if new.confirmed {
             confirm(&mut tx, new.id, now).await.map_err(failed)?;
         }

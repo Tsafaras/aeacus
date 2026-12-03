@@ -14,7 +14,9 @@ core                              framework-free: what every way to sign in shar
  │                                renewed and ended, a user's metadata, the admin's calls, the settings
  │   └─ Core                      what a method is given: Core::sign_in, the one way to a session
  │                                (banned check, claims hook, tokens, audit entry); a second factor
- │                                (TOTP) would be a step of it
+ │                                (TOTP) would be a step of it; Core::sign_in_vouched, the same for a
+ │                                method that vouches for an address, with the rules of linking;
+ │                                Core::add_identity and require_fresh_proof, for a way in added
  ├─ input                         the checks of what clients send (an address, PKCE, an account role)
  ├─ template                      an e-mail's subject and body, its variables checked when it is made
  ├─ expiry                        what has run out, and when it is deleted: the rules
@@ -30,7 +32,7 @@ methods                           the ways to sign in, each one unit (SignInMeth
  ├─ email_code::EmailCode         a code e-mailed and typed                         email_code::store::EmailCodeStore
  ├─ magic_link::MagicLink         a link e-mailed and opened, its code traded       magic_link::store::MagicLinkStore
  └─ passkey, OAuth/OIDC, API key  planned: a module each, beside these
-store                             the core's store traits: Users, Sessions, AuditLog, Expiry (together: Store);
+store                             the core's store traits: Users, Identities, Sessions, AuditLog, Expiry (together: Store);
  │                                Migrations, a set of numbered steps of one owner's tables
  ├─ postgres::PgStore             all of them, and each method's, a file to each; migrate, and each owner's
  │                                steps (migrations/postgres/)
@@ -55,6 +57,7 @@ The core has no feature. What a server is made of is optional:
 
 ```rust
 use aeacus::core::ports::{Mailer, SystemClock};
+use aeacus::core::service::{NOTICE_VARIABLES, Notice};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::{email_code, magic_link};
 use aeacus::smtp::SmtpMailer;
@@ -75,7 +78,7 @@ let code = EmailCode::new(
 )?;
 let link = MagicLink::new(
     store.clone(),
-    mailer,
+    mailer.clone(),
     EmailTemplate::new("Sign in", &std::fs::read_to_string("link.html")?, magic_link::VARIABLES)?,
     EmailTemplate::new("Confirm your address", &std::fs::read_to_string("confirm.html")?, magic_link::VARIABLES)?,
     MagicLinkSettings::default(), // fifteen minutes; its code five
@@ -88,6 +91,11 @@ let service = AuthService::new(
     Arc::new(JwkKeys::from_json(&jwks, Some(&admin_secret))?),
     Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?),
     Arc::new(tasks), // a `core::ports::Background`: `fn run(&self, work: Work) { tokio::spawn(work); }`
+    // The e-mail that tells a user a way in was added or removed: not optional.
+    Notice {
+        mailer,
+        template: EmailTemplate::new("Your ways in", &std::fs::read_to_string("notice.html")?, NOTICE_VARIABLES)?,
+    },
 )?;
 let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service)));
 ```
@@ -104,6 +112,8 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /session/refresh` | `{"refresh_token", "account_role"?}`: the session renewed |
 | `DELETE /session?scope=this\|others\|all` | signs out (`all` unless named); 204 |
 | `PATCH /me` | `{"user_metadata"}`: the caller's metadata, over the keys held |
+| `GET /me/identities` | the caller's ways in: `{"identities": [{"id", "kind", "subject", "created_at"}]}`, oldest first |
+| `DELETE /me/identities/{id}` | one of them removed, after a fresh proof, never the last (204) |
 | `POST /email-code` | `{"email"}`: a code e-mailed; answers the code's terms |
 | `POST /email-code/resend` | `{"email"}`: the confirmation's code again |
 | `POST /email-code/verify` | `{"email", "code", "confirmation"?, "account_role"?}`: a session |
@@ -114,6 +124,8 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /magic-link/verify` | `{"token", "confirmation"?, "account_role"?}`: an admin's link's token, for a session |
 | `GET`, `POST /admin/users` | a page of users (`?page&per_page`); a user made |
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed; deleted (204) |
+| `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
+| `DELETE /admin/users/{id}/identities/{identity}` | one of them removed, never the last; no fresh proof (204) |
 | `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link's token for a user, answered and e-mailed to nobody, for `/magic-link/verify` |
 
 A method's routes exist only when the host names the method: `/email-code*` with `EmailCode`,
@@ -138,7 +150,8 @@ one is its `detail`:
 `code` is what a client switches on: `invalid_request`, `invalid_json`, `token_missing`,
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`,
 `link_invalid`, `link_without_flow`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
-`email_taken`, `hook_refused`, `server_error`. A refusal that must not tell its causes apart is the
+`email_taken`, `no_user`, `insufficient_user_authentication`, `identity_not_found`, `identity_taken`,
+`last_identity`, `hook_refused`, `server_error`. A refusal that must not tell its causes apart is the
 same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
 that is not the JSON asked for is told where and of what kind, not with the parser's words, which
 would quote it. A database's own refusal is told under `database` (`{"code", "message", "detail"?,
@@ -150,7 +163,10 @@ Every answer of a route that can carry a token or a code (`/session/refresh`, `/
 `/magic-link/open`, `/magic-link/session`, `/magic-link/verify`, `/admin/magic-links`), its refusals
 too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1: "in any response
 containing tokens, credentials, or other sensitive information"), so its headers say nothing of which
-it was.
+it was. A list of ways in carries no secret (an address, a credential's id, an account at a provider)
+and is not marked: it answers only a request with `Authorization`, and a shared cache "MUST NOT use a
+cached response to a request with an Authorization header field to satisfy any subsequent request"
+(RFC 9111 section 3.5).
 
 ## The access token
 
@@ -232,6 +248,43 @@ one would never expire.
   banned user, signs the token (the hook having its say), has the proof used up as the session is made,
   and writes the audit entry. A method has no other way to a session; its proof is its own type, taken
   only by its own routes, so a proof made for one method is never accepted by another.
+- **A user has one or more ways in, its identities** (`auth.identities`, the store's `Identities`): its
+  own address (kind `email`, the core's, which both e-mail methods sign in by), and those a method owns
+  (kind the method's name: a passkey, an account at a provider), each one user's. A user is made with its
+  address as its first. The address stays on the user too (`users.email`, its contact and the token's
+  `email`), so that one address is one user by one unique index, and a match by address locks the one
+  row that says whether it is confirmed: the row every step that touches the user locks first. A user's
+  ways in are listed and removed by the user (`/me/identities`) and by an admin.
+- **Adding or removing a way in needs a fresh proof** (`Core::require_fresh_proof`, for any method to
+  ask): the session's newest step at most `AuthConfig::fresh_proof` old (five minutes; one to fifteen).
+  A renewal adds no step, so a session kept alive is no proof. NIST SP 800-63B-4 section 4.1.2: binding
+  an authenticator "requires authentication". Refused as RFC 9470 section 3 says: a 401
+  `insufficient_user_authentication` with `WWW-Authenticate: Bearer
+  error="insufficient_user_authentication", error_description="...", max_age="300"`, for the client to
+  sign in again. An admin needs none: the admin key is the proof, and the audit log says who.
+- **The last way in is never removed.** The store counts and removes under the user's lock: of two
+  removals at once, the second counts what the first left.
+- **Linking is the core's, once** (`Core::sign_in_vouched`, for a method that vouches for an address, a
+  provider; its account is found by itself first, the issuer and `sub` together, OpenID Connect Core
+  section 5.7, so one issuer's account never matches another's, RFC 9700 section 4.4):
+  - an address the method does not say is verified (OpenID Connect Core section 5.1's `email_verified`)
+    is never the user's and is not looked up: refused as a way in no user has, the same to the byte and
+    after the same store calls whether or not a user has the address;
+  - a verified address matches the user that has it, and the account is added to it as a way in;
+  - if that user's address was never confirmed, the method's proof confirms it ("affirmative steps to
+    ensure that this e-mail address was controlled by the End-User", section 5.1), and every session
+    (with its refresh tokens) and every other way in it had is removed: whoever made the user for an
+    address not theirs is locked out, and the owner gets it;
+  - a verified address no user has makes none: there is no sign-up (`no_user`, told only to whoever
+    proved the account; an unverified address gets the same).
+
+  The match, the confirmation, the removals and the session are one step of the store
+  (`Identities::link_identity`), under the user's lock, decided by what holds under it: of two sign-ins
+  at once, the second finds the account linked and only signs in.
+- **Every way in added or removed is told**: an audit entry, and an e-mail to the user's address
+  (`Notice`, its template the host's and not optional; NIST SP 800-63B-4 section 4.1.2: "When an
+  authenticator is added, the CSP SHALL notify the subscriber", section 4.5 for one removed, section
+  4.6). The address is told even while unconfirmed: it is where its owner learns of a user made for it.
 - **Asymmetric tokens only.** Access tokens are signed with ES256. A shared secret only verifies an admin
   key, and a token signed with it is nobody's; the algorithm is the key's, never the token's to choose.
   Only an admin key is an admin's: a user's token is not, whatever role its hook gives it.
@@ -241,7 +294,7 @@ one would never expire.
   token is signed before its proof is used up and thrown away if that fails, so a hook's refusal uses
   nothing up.
 - **One lock order.** A step that locks rows takes them in one order: the user's row, then what is the
-  user's (a code, a link, a flow), then a session, then its refresh tokens. A sign-in's use of its proof,
+  user's (a code, a link, a flow, a way in), then a session, then its refresh tokens. A sign-in's use of its proof,
   a sign-out and a code used twice lock the user's row first, as a user's deletion does; a renewal finds
   its session unlocked, locks it, then locks and reads its token again. So no two of them deadlock, and
   none answers a 500 for it.
@@ -307,7 +360,8 @@ one would never expire.
   looks for them.
 - **An unsafe configuration is refused** (`AuthConfig::validate`, each method's settings when it is
   made, `JwkKeys::from_json`): no ES256 signing key, a short shared secret, an issuer over plain HTTP
-  that isn't local, lifetimes and tries out of range, no method named, two methods of one name.
+  that isn't local, lifetimes and tries out of range, no method named, two methods of one name, a
+  method named `email`, a notice's template with a variable the notice does not have.
 
 ## The audit log
 
@@ -321,13 +375,15 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 | `sign_in_requested` | a sign-in or confirmation e-mail was sent | `method`; `sent: confirmation` for a confirmation |
 | `sign_in_request_refused` | one was asked for and not sent (the answer was the same) | `no_user`, `not_confirmed`, `too_soon` (the address's interval), `hourly_limit`, `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
-| `signed_in` | a session was made | `session_id`, `method`; `account_role` if one was named |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); or the error code answered (a hook's refusal: `hook_refused`) |
+| `signed_in` | a session was made | `session_id`, `method`; `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
 | `user_metadata_changed` | a user saved metadata | `keys`: the names of the keys, not their values |
 | `signed_out` | | `session_id`, `scope` (`this`, `others`, `all`) |
+| `identity_added`, `identity_removed` | a way in was added to a user or removed | `kind`, `identity_id`, `by`: `user`, `admin`, `sign_in` (a vouched address linked it), `address_confirmed` (removed as a vouched address confirmed the user's) |
+| `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_not_found`, `last_identity` |
 | `admin_refused` | the admin API was called without an admin key | the error code; the user, if the bearer was a user's token |
 | `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name |
 
@@ -396,6 +452,13 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
   SHOULD revoke (when possible) all tokens previously issued based on that authorization code"). Of two
   trades of one code at once, one makes a session and the other is that second use.
 - The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only.
+- A user's `app_metadata` is the host's: the crate writes nothing in it. Its ways in are its identities.
+- The notice of a way in added or removed (`Notice`) is e-mailed once the request is answered, without
+  the address's interval or the hour's allowance: only the user, or an admin, makes it. Its template's
+  variables (`core::service::NOTICE_VARIABLES`): `{{ email }}`, `{{ site_url }}`, `{{ kind }}` (the way
+  in's: `email`, or the method's name), `{{ change }}` (`added` or `removed`).
+- A user who removed its address as a way in is not found by the e-mail methods any more (as an address
+  without a user); a link e-mailed before stays good for its lifetime.
 - A refresh token is 64 hex characters, of which `auth.refresh_tokens` keeps only the hash. One not
   sent is refused as malformed (400); anything else that is not a token of ours is one nobody has
   (`refresh_token_invalid`), whatever its shape.
@@ -418,6 +481,7 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 |---|---|---|
 | core | `migrations` | `owner`, `step`, `applied_at`: each step applied |
 | core | `users` | `id`, `email` (one user to an address, kept as the crate normalises it, lower-cased, and looked up by equality, never by PostgreSQL's collation-bound `lower()`), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `created_at`, `updated_at` |
+| core | `identities` | `id`, `user_id`, `kind` (`email`, or the method's name), `subject` (what that method knows it by), `created_at`: a user's ways in, each one user's (`kind`, `subject` unique) |
 | core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, `{"method", "amr", "at"}`, so a second factor adds one), `account_role`, `created_at`, `refreshed_at` |
 | core | `refresh_tokens` | `id`, `token_hash`, `session_id`, `parent_hash`, `created_at`, `revoked_at`: hashes only (SHA-256) |
 | core | `audit_log_entries` | `id`, `payload`, `ip_address`, `created_at` |
@@ -474,6 +538,12 @@ can be. A method gives:
 - **its tables**: a `store::Migrations` of its own per backend, the numbered steps that make them,
   which the host passes to `migrate` (below).
 - **its settings** (`settings`): what a client may read of it, the same for everyone.
+- **its kind of way in**, if it adds one (a passkey, an account at a provider): identities of the kind of
+  its name, which it finds with `Identities::user_by_identity` and adds while signed in with
+  `Core::add_identity` (a fresh proof is asked first). The core does not know the kind. A method that
+  vouches for an address (a provider) signs in with `Core::sign_in_vouched` and a `Vouched` (the account,
+  the address, whether the provider verified it), never by matching addresses itself. A method may not
+  be named `email`, the address's kind.
 
 A handler checks what was sent and hands the proof, or the refusal, to `Core::sign_in`. That is the
 only way to a session: the ban check, the claims hook, the tokens and the audit entry are the core's,

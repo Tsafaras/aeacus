@@ -26,7 +26,7 @@ use crate::core::config::{AuthConfig, DAY, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, secret_text, text};
-use crate::core::model::{Session, User};
+use crate::core::model::{EMAIL, Session, User};
 use crate::core::ports::{Email, Mailer};
 use crate::core::redirect::{action_link, landing};
 use crate::core::secret::{Secret, random_hex, sha256_hex};
@@ -496,7 +496,7 @@ impl MagicLink {
         let no_user = || AuthError::not_found("user_not_found", "No user has this address");
         let found = core
             .store
-            .user_by_email(&email)
+            .user_by_identity(EMAIL, &email)
             .await
             .map_err(|error| AuthError::from_store(error, failed))?;
         let user = found.ok_or_else(no_user)?;

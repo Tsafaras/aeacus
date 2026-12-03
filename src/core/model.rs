@@ -56,6 +56,35 @@ impl User {
     }
 }
 
+/// The kind of the way in that is the user's own address, the core's: the e-mail methods sign in by it.
+/// Every other kind is the name of the method that owns it.
+pub const EMAIL: &str = "email";
+
+/// A way in a user has: a row of `identities`. A method adds and finds its own kind only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    /// [`EMAIL`], or the name of the method that owns it.
+    pub kind: String,
+    /// What its method knows it by: the address, a credential's id, an account at a provider.
+    pub subject: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl Serialize for Identity {
+    /// What the user and the admin are shown of it.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde_json::json!({
+            "id": self.id,
+            "kind": self.kind,
+            "subject": self.subject,
+            "created_at": format_time(&self.created_at),
+        })
+        .serialize(serializer)
+    }
+}
+
 /// A step of a session's authentication, as the store keeps it: a second factor adds one, with its own
 /// time. A token's `amr` lists the steps' `amr` values, its `auth_time` the newest step's `at`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
