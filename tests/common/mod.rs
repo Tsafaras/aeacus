@@ -198,7 +198,7 @@ impl Background for Later {
 
 /// What asking for a link answers, whoever asks: the settings' defaults.
 pub fn link_terms() -> Value {
-    json!({"lifetime": 900, "interval": 60})
+    json!({"lifetime": 600, "interval": 60})
 }
 
 /// What asking for a code answers, whoever asks: the settings' defaults.

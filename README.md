@@ -81,7 +81,7 @@ let link = MagicLink::new(
     mailer.clone(),
     EmailTemplate::new("Sign in", &std::fs::read_to_string("link.html")?, magic_link::VARIABLES)?,
     EmailTemplate::new("Confirm your address", &std::fs::read_to_string("confirm.html")?, magic_link::VARIABLES)?,
-    MagicLinkSettings::default(), // fifteen minutes; its code five
+    MagicLinkSettings::default(), // ten minutes; its code five
 )?;
 let config = AuthConfig::new("https://example.com/auth/v1", "https://example.com", "https://api.example.com");
 let service = AuthService::builder(config)
@@ -333,7 +333,8 @@ one would never expire.
 - **An e-mailed code is six digits made safe by everything around it** (`methods/email_code/`): it
   comes from the operating system's generator, every code as likely as any; only its hash is stored, in
   `auth.email_codes`; it
-  is good once, for `EmailCodeSettings::lifetime` (ten minutes); a new code replaces the one before; it
+  is good once, for `EmailCodeSettings::lifetime` (ten minutes, and no more: OWASP ASVS 5.0
+  requirement 6.5.5, "Out of band requests must have a maximum lifetime of 10 minutes"); a new code replaces the one before; it
   allows `EmailCodeSettings::attempts` tries (five), each counted by the database before the code is
   compared, so tries made at once are each counted, and after them the right code is refused too; the
   comparison takes the same time whatever the code, and is made whatever the cause; and every refusal is the same `code_invalid`, to
@@ -350,6 +351,8 @@ one would never expire.
   together are held to `emails_per_hour` e-mails, which at 30 is 150 tries an hour.
 - **A link's token is 224 random bits**, from the same generator: nothing of it follows from the address.
   Only its hash (SHA-256) is stored, in `auth.magic_link_tokens`: whoever reads the table holds no link.
+  It is good for `MagicLinkSettings::lifetime` (ten minutes, and no more, as a code: OWASP ASVS 5.0
+  requirement 6.5.5).
 - **A refresh token is 256 random bits**, from the same generator, and likewise only its hash is stored,
   in `auth.refresh_tokens`, with its parent's hash: whoever reads the table holds no session. A token is
   looked for by its hash.

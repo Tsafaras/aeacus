@@ -253,7 +253,7 @@ async fn a_code_is_good_only_once_its_link_was_opened_and_for_five_minutes() {
 }
 
 #[tokio::test]
-async fn a_link_lasts_fifteen_minutes_and_is_good_once() {
+async fn a_link_lasts_ten_minutes_and_is_good_once() {
     let h = harness!();
     let user = h.user(json!({})).await;
     let generate = || {
@@ -270,7 +270,7 @@ async fn a_link_lasts_fifteen_minutes_and_is_good_once() {
     assert_eq!(fields, ["redirect_to", "token", "user"]);
     assert_eq!(link["redirect_to"], LANDING);
     assert_eq!(link["user"]["id"], user.id.as_str());
-    h.advance(890);
+    h.advance(590);
     h.verify_link(&link["token"]).await.ok();
     assert_eq!(
         h.verify_link(&link["token"]).await.refused(401, "link_invalid"),
@@ -278,7 +278,7 @@ async fn a_link_lasts_fifteen_minutes_and_is_good_once() {
     );
 
     let late = generate().await.ok().clone();
-    h.advance(901);
+    h.advance(601);
     h.verify_link(&late["token"]).await.refused(401, "link_invalid");
 
     // An admin's link has no PKCE flow: opened in a browser, it lands refused, with no token in the

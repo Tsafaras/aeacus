@@ -61,7 +61,9 @@ impl EmailCodeSettings {
     /// Refuses settings that aren't safe, saying which.
     pub fn validate(&self) -> Result<(), String> {
         // A code of six digits is guessed one time in a million a try: few tries, and not for long.
-        within("e-mailed code's lifetime", self.lifetime, 60, 3600)?;
+        // OWASP ASVS 5.0 requirement 6.5.5: "Out of band requests must have a maximum lifetime of
+        // 10 minutes".
+        within("e-mailed code's lifetime", self.lifetime, 60, 600)?;
         if !(1..=10).contains(&self.attempts) {
             return Err("the tries an e-mailed code allows must be between 1 and 10".to_owned());
         }
@@ -419,6 +421,12 @@ mod tests {
             ..good
         };
         assert!(long.validate().unwrap_err().contains("e-mailed code"));
+        let lifetime = |seconds| EmailCodeSettings {
+            lifetime: Duration::seconds(seconds),
+            ..good
+        };
+        assert_eq!(lifetime(600).validate(), Ok(()));
+        assert!(lifetime(601).validate().is_err());
         for attempts in [0, 1000] {
             let settings = EmailCodeSettings { attempts, ..good };
             assert!(settings.validate().unwrap_err().contains("tries"));

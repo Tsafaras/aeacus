@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::{Proof, SignInMethod, fits, recipient};
 use crate::core::audit::{Origin, Trail, Who};
-use crate::core::config::{AuthConfig, DAY, within};
+use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, secret_text, text};
@@ -50,6 +50,7 @@ pub const PKCE_PREFIX: &str = "pkce_";
 /// How long a link is good for, and its code once the link is opened.
 #[derive(Debug, Clone, Copy)]
 pub struct MagicLinkSettings {
+    /// From when the link was e-mailed; ten minutes at most.
     pub lifetime: Duration,
     /// From when the link was opened; ten minutes at most.
     pub code_lifetime: Duration,
@@ -58,7 +59,9 @@ pub struct MagicLinkSettings {
 impl MagicLinkSettings {
     /// Refuses settings that can't work, saying which.
     pub fn validate(&self) -> Result<(), String> {
-        within("link lifetime", self.lifetime, 60, DAY)?;
+        // OWASP ASVS 5.0 requirement 6.5.5: "Out of band requests must have a maximum lifetime of
+        // 10 minutes".
+        within("link lifetime", self.lifetime, 60, 600)?;
         // RFC 6749 section 4.1.2: an authorization code is good for ten minutes at most.
         within("link code lifetime", self.code_lifetime, 30, 600)
     }
@@ -67,7 +70,7 @@ impl MagicLinkSettings {
 impl Default for MagicLinkSettings {
     fn default() -> Self {
         Self {
-            lifetime: Duration::seconds(900),
+            lifetime: Duration::seconds(600),
             code_lifetime: Duration::seconds(300),
         }
     }
@@ -651,6 +654,12 @@ mod tests {
         };
         assert_eq!(check(limit(600)), Ok(()));
         assert!(check(limit(601)).is_err());
+        let link = |seconds| MagicLinkSettings {
+            lifetime: Duration::seconds(seconds),
+            ..good
+        };
+        assert_eq!(check(link(600)), Ok(()));
+        assert!(check(link(601)).unwrap_err().contains("link lifetime"));
         let template = EmailTemplate::new("Sign in", "{{ code }}", &["code"]).unwrap();
         assert!(fits(&template, VARIABLES).unwrap_err().contains("{{ code }}"));
     }

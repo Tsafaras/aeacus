@@ -165,8 +165,8 @@ async fn a_flow_whose_code_was_never_traded_goes_a_day_after_it_ran_out() {
     assert_eq!((flows(&h, &opened).await, flows(&h, &unopened).await), (0, 1));
     h.exchange(&code, &verifier).await.refused(400, "invalid_grant");
 
-    // A link lasts fifteen minutes; the flow of one never opened, a day more.
-    h.advance(600 - 2);
+    // A link lasts ten minutes; the flow of one never opened, a day more.
+    h.advance(300 - 2);
     h.service.delete_expired(HOUR).await.unwrap();
     assert_eq!(flows(&h, &unopened).await, 1);
     // One just made is not touched.
@@ -196,7 +196,7 @@ async fn a_link_s_token_never_used_goes_a_day_after_the_link_ran_out() {
         .unwrap();
     assert!(kept.len() == 64 && !link.contains(&kept), "{kept}");
 
-    h.advance(900 + EXPIRED_KEPT - 1);
+    h.advance(600 + EXPIRED_KEPT - 1);
     h.service.delete_expired(HOUR).await.unwrap();
     assert_eq!(link_tokens(&h, &user).await, 1);
     // One just made is not touched: an admin's link, good for a session.
