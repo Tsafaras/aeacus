@@ -8,6 +8,27 @@
 //!
 //! A new way (a passkey, OAuth, an API key) is a module beside these, implementing [`SignInMethod`]
 //! and [`Proof`]; a second factor would be a step of [`Core::sign_in`].
+//!
+//! # What no method tells
+//!
+//! Nobody who has not proved who they are learns whether an address has a user. Every route of every
+//! method holds to these rules:
+//!
+//! 1. Before someone has proved who they are, an answer (status, headers, body) depends only on the
+//!    shape of the request and on the settings. It is made before the store is asked; what remains goes
+//!    to [`crate::core::ports::Background`].
+//! 2. Where an answer can't come first because it is the result of checking a proof, every refusal of
+//!    a method is the same to the byte, and the same steps are taken whatever the cause: the same store
+//!    calls, the same comparisons.
+//! 3. What is learned after a proof (that a user is banned, that it has a second step) is told only to
+//!    whoever made the proof.
+//!
+//! `tests/leaks.rs` holds every route the server registers to them: each is sent the same request with
+//! the address in each situation (no user, a user, unconfirmed, banned, out of tries, inside its
+//! interval, the hour's allowance spent, the mailer failing), and must answer the same to the byte after
+//! the same store calls, none before a rule 1 answer. A method declares a probe of each of its routes,
+//! and the rule it is held to, in its part of the harness (`tests/common/leaks.rs`); a route without
+//! one fails it.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use aeacus::core::audit::{Trail, Who};
 use aeacus::core::error::StoreError;
 use aeacus::core::model::User as Account;
-use aeacus::core::ports::{NoHook, SystemClock};
+use aeacus::core::ports::{Mailer, NoHook, SystemClock};
 use aeacus::core::service::Core;
 use aeacus::http::{origin, parse, refuse, respond};
 use aeacus::methods::magic_link::store::{AfterLink, MagicLinkStore, Redeemed};
@@ -24,6 +24,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{MethodRouter, post};
 use chrono::{DateTime, Utc};
+use common::leaks::{Part, Probe, Recording, Rule, check};
 use common::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,16 +32,18 @@ use uuid::Uuid;
 
 // --- a method of the test's own -----------------------------------------------------------------------
 
-/// A way to sign in that trusts whoever names an address: one route, `POST /fake/sign-in`. What it
-/// uses up is a one-time token it saves itself, through the links' store, which `PgStore` has.
+/// A way to sign in that trusts whoever names an address and its user's id: one route,
+/// `POST /fake/sign-in`. What it uses up is a one-time token it saves itself, through the links' store,
+/// which `PgStore` has.
 struct Fake {
-    store: Arc<PgStore>,
+    store: Arc<dyn MagicLinkStore>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct FakeRequest {
     email: Option<String>,
+    user_id: Option<Uuid>,
     account_role: Option<String>,
 }
 
@@ -49,13 +52,24 @@ fn fake_refused() -> AuthError {
 }
 
 impl Fake {
-    async fn check(&self, core: &Core, email: &str, trail: &mut Trail) -> Result<FakeProof, AuthError> {
+    async fn check(
+        &self,
+        core: &Core,
+        email: &str,
+        id: Option<Uuid>,
+        trail: &mut Trail,
+    ) -> Result<FakeProof, AuthError> {
         let found = core.store.user_by_email(email).await;
         let found = found.map_err(|error| AuthError::from_store(error, "Database error finding user"))?;
         let Some(user) = found else {
             trail.who = Who::Address(email.to_owned());
             return Err(trail.refuse("no_user", fake_refused()));
         };
+        trail.who = Who::User(user.id);
+        // The same refusal, after the same store call, as for an address without a user.
+        if id != Some(user.id) {
+            return Err(trail.refuse("wrong_id", fake_refused()));
+        }
         let token = Secret::new(format!("fake_{}", Uuid::new_v4().simple()));
         let saved = self
             .store
@@ -71,7 +85,7 @@ impl Fake {
 }
 
 struct FakeProof {
-    store: Arc<PgStore>,
+    store: Arc<dyn MagicLinkStore>,
     user: Account,
     token: Secret<String>,
 }
@@ -129,7 +143,7 @@ async fn fake_sign_in(
     };
     let mut trail = Trail::default();
     let email = request.email.unwrap_or_default();
-    let proof = method.check(&core, &email, &mut trail).await;
+    let proof = method.check(&core, &email, request.user_id, &mut trail).await;
     let from = origin(&core.config, &headers);
     let session = core
         .sign_in(from, method.as_ref(), proof, request.account_role, trail)
@@ -142,6 +156,32 @@ const WITH_FAKE: Methods = Methods {
     link: true,
     others: |store| vec![Arc::new(Fake { store: store.clone() })],
 };
+
+/// What the fake gives the harness that holds every route to the rules: its one route, probed with an
+/// id no user has.
+struct FakePart;
+
+impl Part for FakePart {
+    fn method(&self, store: &Arc<Recording>, _: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
+        Arc::new(Fake { store: store.clone() })
+    }
+
+    fn probes(&self, email: &str) -> Vec<Probe> {
+        let body = json!({"email": email, "user_id": Uuid::nil()});
+        vec![Probe::new(Rule::Proof, "POST", "/fake/sign-in", Some(body))]
+    }
+}
+
+/// A method of the host's own is held to the rules as the crate's are, by the part it supplies.
+#[tokio::test]
+async fn a_method_of_the_host_s_own_tells_nobody_who_has_an_account() {
+    if database_url().is_none() {
+        return;
+    }
+    if let Err(failures) = check(&[&FakePart]).await {
+        panic!("{failures}");
+    }
+}
 
 /// The acceptance test of a method as a unit: one made here, in a test file, is named by the host and
 /// works, and every session it makes is the core's, with the core's ban check, hook and audit entry.
@@ -161,7 +201,7 @@ async fn a_method_of_the_host_s_own_is_added_without_changing_the_core() {
     assert_eq!((off.status, off.text.as_str()), (StatusCode::NOT_FOUND, ""));
 
     // Its route gives a session made the one way: its value in `amr`, the hook's say, renewable.
-    let body = json!({"email": user.email, "account_role": "student"});
+    let body = json!({"email": user.email, "user_id": user.id, "account_role": "student"});
     let session = h.call("POST", "/fake/sign-in", body).await.ok().clone();
     let claims = claims_of(session["access_token"].as_str().unwrap());
     assert_eq!(claims["amr"], json!(["user"]));
@@ -175,7 +215,7 @@ async fn a_method_of_the_host_s_own_is_added_without_changing_the_core() {
     );
 
     // The core refuses for it: a role the hook won't have, a banned user. Its own refusal is its own.
-    let teacher = json!({"email": user.email, "account_role": "teacher"});
+    let teacher = json!({"email": user.email, "user_id": user.id, "account_role": "teacher"});
     h.call("POST", "/fake/sign-in", teacher)
         .await
         .refused(403, "hook_refused");
@@ -185,13 +225,19 @@ async fn a_method_of_the_host_s_own_is_added_without_changing_the_core() {
         .refused(401, "fake_refused");
     let path = format!("/admin/users/{}", user.id);
     h.admin("PATCH", &path, json!({"ban_duration": "1h"})).await.ok();
-    let banned = h.call("POST", "/fake/sign-in", json!({"email": user.email})).await;
+    let wrong = json!({"email": user.email, "user_id": Uuid::nil()});
+    h.call("POST", "/fake/sign-in", wrong)
+        .await
+        .refused(401, "fake_refused");
+    let banned = json!({"email": user.email, "user_id": user.id});
+    let banned = h.call("POST", "/fake/sign-in", banned).await;
     assert_eq!(banned.refused(403, "user_banned"), "The user is banned");
     assert_eq!(
         h.told(&user.id).await,
         [
             "sign_in_refused:banned",
             "sign_in_refused:hook_refused",
+            "sign_in_refused:wrong_id",
             "signed_in",
             "token_refreshed",
             "user_changed"

@@ -276,6 +276,11 @@ impl EmailCode {
         // An address without a user runs the same statement, for an id no user has.
         let user_id = found.as_ref().map_or(Uuid::nil(), |user| user.id);
         let attempt = self.store.code_attempt(user_id, confirmation).await.map_err(failed)?;
+        // The code is hashed and compared whatever the cause of a refusal (with no code waiting, against
+        // its own hash), so no address without a user or a code is refused with less work.
+        let given = stored(found.as_ref().map_or(email, |user| user.email.as_str()), code);
+        let expected = attempt.as_ref().map_or(&given, |attempt| &attempt.code_hash);
+        let right = bool::from(given.expose().as_bytes().ct_eq(expected.expose().as_bytes()));
         let Some(user) = found else {
             return Err(trail.refuse("no_user", refused()));
         };
@@ -288,9 +293,7 @@ impl EmailCode {
         if now > attempt.saved_at + self.settings.lifetime {
             return Err(trail.refuse("expired", refused()));
         }
-        let given = stored(&user.email, code);
-        let right = given.expose().as_bytes().ct_eq(attempt.code_hash.expose().as_bytes());
-        if !bool::from(right) {
+        if !right {
             return Err(trail.refuse("wrong_code", refused()));
         }
         // Only to whoever holds the right code is a ban told: the core checks it next.

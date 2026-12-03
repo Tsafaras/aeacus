@@ -56,6 +56,10 @@ name = "expiry"
 required-features = ["axum", "postgres"]
 
 [[test]]
+name = "leaks"
+required-features = ["axum", "postgres"]
+
+[[test]]
 name = "logs"
 required-features = ["axum", "postgres"]
 

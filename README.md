@@ -248,7 +248,7 @@ section 3.12): it is never a user's token, and a user's token is never an admin 
   is good once, for `EmailCodeSettings::lifetime` (ten minutes); a new code replaces the one before; it
   allows `EmailCodeSettings::attempts` tries (five), each counted by the database before the code is
   compared, so tries made at once are each counted, and after them the right code is refused too; the
-  comparison takes the same time whatever the code; and every refusal is the same `code_invalid`, to
+  comparison takes the same time whatever the code, and is made whatever the cause; and every refusal is the same `code_invalid`, to
   the byte, whether the address has no user, no code is waiting, or the code is wrong, expired, used,
   dead, or used up by another request a moment before. A banned user is told so only for the right
   code. A dead code is not told apart either: to say so without saying the address has a user, an
@@ -433,7 +433,11 @@ A handler checks what was sent and hands the proof, or the refusal, to `Core::si
 only way to a session: the ban check, the claims hook, the tokens and the audit entry are the core's,
 once, for every method. What a method must hold to is under "What it holds to": one refusal for every
 cause, the store deciding what is used once, and no answer that depends on whether an address has a
-user.
+user. The rules of that last are written once, in the documentation of `methods` ("What no method
+tells"), and `tests/leaks.rs` holds every route to them: a method supplies its part of the harness
+(`common::leaks::Part`: a probe of each route and the rule it is held to, and what it keeps in each
+situation of the address), and a route without a probe fails it. `tests/methods.rs` shows one for a
+method of the host's own.
 
 ## Working on it
 
