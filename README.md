@@ -520,6 +520,22 @@ newer build migrated it), and when the `auth` schema has tables but no record of
 and never changed; `migrate` refuses it. A host on 0.1.0 starts from an empty `auth` schema, and its
 users are made again.
 
+## Writing a client
+
+What a client must do for the rules above not to work against its own user. These move to the
+documentation when there is one.
+
+- **Trade a link's code once.** The page a link lands on gets `?code=…`; trade it at
+  `POST /magic-link/session`, then take it out of the address bar. A second trade (a reload, a double
+  click, an effect that runs twice) ends the session the first one made, as RFC 6749 section 4.1.2
+  asks: a code seen twice may have been stolen.
+- **Keep one refresh token per installation**, and share it between tabs. Two holders renewing with
+  the same token look like a thief and the user; past the reuse interval the session is ended.
+- **A refresh that got no answer may be sent again.** Use the token of the answer that arrives last.
+- **After removing a way in that was compromised**, offer to sign the other sessions out
+  (`DELETE /session` with the scope `others`): removing a way in ends no session it made.
+- **A refusal is switched on by its `code`**, never by its `title` or `detail`.
+
 ## Writing a method
 
 A way to sign in is a type that implements `methods::SignInMethod`, in the crate or in the host's own
