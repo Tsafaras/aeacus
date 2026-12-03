@@ -279,8 +279,8 @@ async fn more_than_a_batch_is_deleted_a_batch_at_a_time_and_nothing_twice() {
     let user = h.user(json!({})).await;
     let many = i64::from(BATCH) * 2 + 500;
     sqlx::query(
-        "INSERT INTO magic_link_flows (id, user_id, auth_code, code_challenge, created_at) \
-         SELECT gen_random_uuid(), $1::uuid, gen_random_uuid()::text, 'challenge', $2 FROM generate_series(1, $3)",
+        "INSERT INTO magic_link_flows (id, user_id, code_challenge, created_at) \
+         SELECT gen_random_uuid(), $1::uuid, 'challenge', $2 FROM generate_series(1, $3)",
     )
     .bind(&user.id)
     .bind(chrono::Utc::now() - chrono::Duration::days(30))

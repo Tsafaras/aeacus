@@ -87,7 +87,7 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
             .starts_with("<a href=\"http://localhost:8080/auth/callback?code=")
     );
     let code = &query["code"];
-    assert!(Uuid::parse_str(code).is_ok());
+    assert!(code.len() == 64 && code.chars().all(|c| c.is_ascii_hexdigit()));
 
     // Another browser's verifier is refused, and the code is still good afterwards.
     let wrong = h.exchange(code, &pkce().0).await;
@@ -150,19 +150,34 @@ async fn a_code_is_good_only_once_its_link_was_opened_and_for_five_minutes() {
     let (verifier, challenge) = pkce();
     h.ask_link(&user.email, &challenge).await.ok();
 
-    // The code exists from when the link was asked for; before the link is opened it trades for nothing.
-    let unopened: String = sqlx::query_scalar("SELECT auth_code FROM magic_link_flows WHERE user_id = $1::uuid")
+    // Before the link is opened there is no code: a guess trades for nothing, and the table holds none.
+    h.exchange(&"0".repeat(64), &verifier)
+        .await
+        .refused(401, "link_code_invalid");
+    let before: Option<String> =
+        sqlx::query_scalar("SELECT auth_code_hash FROM magic_link_flows WHERE user_id = $1::uuid")
+            .bind(&user.id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(before, None);
+
+    let (_, query, _) = h.open(&h.link_to(&user.email)).await.landing();
+    let code = query["code"].clone();
+    // 256 random bits in hex; the table holds only its SHA-256.
+    assert_eq!(code.len(), 64);
+    assert!(code.chars().all(|c| c.is_ascii_hexdigit()));
+    let stored: String = sqlx::query_scalar("SELECT auth_code_hash FROM magic_link_flows WHERE user_id = $1::uuid")
         .bind(&user.id)
         .fetch_one(&h.pool)
         .await
         .unwrap();
-    h.exchange(&unopened, &verifier).await.refused(401, "link_code_invalid");
-
-    let (_, query, _) = h.open(&h.link_to(&user.email)).await.landing();
-    assert_eq!(query["code"], unopened);
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(code.as_bytes());
+    assert_eq!(stored, digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    assert_ne!(stored, code);
     h.advance(301);
     assert_eq!(
-        h.exchange(&unopened, &verifier).await.refused(401, "link_code_expired"),
+        h.exchange(&code, &verifier).await.refused(401, "link_code_expired"),
         "The link's code has run out"
     );
 

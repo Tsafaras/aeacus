@@ -15,7 +15,6 @@ use crate::store::NewSession;
 #[derive(Debug, Clone)]
 pub struct NewFlow {
     pub id: Uuid,
-    pub auth_code: Secret<String>,
     pub code_challenge: Secret<String>,
 }
 
@@ -38,14 +37,14 @@ pub struct LinkToken {
 #[derive(Debug, Clone)]
 pub enum AfterLink {
     Session(NewSession),
-    /// The auth code of the link's flow is issued.
-    AuthCode,
+    /// The auth code of the link's flow is issued: only its hash is kept.
+    AuthCode(Secret<String>),
 }
 
 #[derive(Debug, Clone)]
 pub enum Redeemed {
     Session(Box<User>),
-    AuthCode(Secret<String>),
+    AuthCode,
     /// The link was for a code, and no flow is waiting for one: nothing was used up.
     NoFlow,
 }
@@ -77,11 +76,11 @@ pub trait MagicLinkStore: Send + Sync {
         then: AfterLink,
         now: DateTime<Utc>,
     ) -> Result<Option<Redeemed>, StoreError>;
-    async fn flow_by_auth_code(&self, auth_code: &Secret<String>) -> Result<Option<FlowState>, StoreError>;
+    async fn flow_by_auth_code_hash(&self, auth_code_hash: &Secret<String>) -> Result<Option<FlowState>, StoreError>;
     /// Uses the code up, once, and makes the session: None when the code is no longer there.
     async fn redeem_auth_code(
         &self,
-        auth_code: &Secret<String>,
+        auth_code_hash: &Secret<String>,
         session: NewSession,
         now: DateTime<Utc>,
     ) -> Result<Option<User>, StoreError>;

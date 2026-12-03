@@ -50,7 +50,7 @@ pub const PKCE_PREFIX: &str = "pkce_";
 #[derive(Debug, Clone, Copy)]
 pub struct MagicLinkSettings {
     pub lifetime: Duration,
-    /// From when the link was opened.
+    /// From when the link was opened; ten minutes at most.
     pub code_lifetime: Duration,
 }
 
@@ -58,7 +58,8 @@ impl MagicLinkSettings {
     /// Refuses settings that can't work, saying which.
     pub fn validate(&self) -> Result<(), String> {
         within("link lifetime", self.lifetime, 60, DAY)?;
-        within("link code lifetime", self.code_lifetime, 30, 3600)
+        // RFC 6749 section 4.1.2: an authorization code is good for ten minutes at most.
+        within("link code lifetime", self.code_lifetime, 30, 600)
     }
 }
 
@@ -258,7 +259,6 @@ impl MagicLink {
         };
         let flow = challenge.map(|code_challenge| NewFlow {
             id: Uuid::new_v4(),
-            auth_code: Secret::new(Uuid::new_v4().to_string()),
             code_challenge,
         });
         let token = new_token()?;
@@ -365,14 +365,17 @@ impl MagicLink {
     ) -> Result<Secret<String>, AuthError> {
         let checked = self.check_token(core, confirmation, token, trail).await?;
         core.refuse_banned(&checked.user, trail)?;
-        let (then, now) = (AfterLink::AuthCode, core.clock.now());
+        // RFC 6749 section 10.10: 256 random bits, far past the 2^-128 guess bound. Made now, as the link
+        // is opened, so the store never holds it, only its hash.
+        let code = random_hex::<32>().ok_or_else(|| AuthError::internal("Error generating a link's code"))?;
+        let (then, now) = (AfterLink::AuthCode(sha256_hex(&code)), core.clock.now());
         let redeemed = self
             .store
             .redeem_link_token(confirmation, &checked.token_hash, checked.confirms, then, now)
             .await;
         let redeemed = redeemed.map_err(|error| AuthError::from_store(error, "Database error updating user"))?;
         match redeemed {
-            Some(Redeemed::AuthCode(code)) => Ok(code),
+            Some(Redeemed::AuthCode) => Ok(code),
             Some(Redeemed::NoFlow) => Err(trail.refuse(
                 "no_flow",
                 AuthError::bad_request("link_without_flow", "No sign-in is waiting for this link"),
@@ -408,9 +411,10 @@ impl MagicLink {
     ) -> Result<TradeProof, AuthError> {
         let now = core.clock.now();
         let failed = |doing| move |error| AuthError::from_store(error, doing);
+        let code_hash = sha256_hex(&code);
         let flow = self
             .store
-            .flow_by_auth_code(&code)
+            .flow_by_auth_code_hash(&code_hash)
             .await
             .map_err(failed("Database error finding flow state"))?;
         let flow = flow.ok_or_else(|| trail.refuse("no_flow", link_code_invalid()))?;
@@ -445,7 +449,7 @@ impl MagicLink {
         Ok(TradeProof {
             store: self.store.clone(),
             user,
-            code,
+            code_hash,
         })
     }
 
@@ -596,7 +600,7 @@ impl Proof for LinkProof {
 struct TradeProof {
     store: Arc<dyn MagicLinkStore>,
     user: User,
-    code: Secret<String>,
+    code_hash: Secret<String>,
 }
 
 #[async_trait]
@@ -606,7 +610,7 @@ impl Proof for TradeProof {
     }
 
     async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        self.store.redeem_auth_code(&self.code, session, now).await
+        self.store.redeem_auth_code(&self.code_hash, session, now).await
     }
 
     fn used_up(&self) -> AuthError {
@@ -669,6 +673,12 @@ mod tests {
             ..good
         };
         assert!(check(long).unwrap_err().contains("code lifetime"));
+        let limit = |seconds| MagicLinkSettings {
+            code_lifetime: Duration::seconds(seconds),
+            ..good
+        };
+        assert_eq!(check(limit(600)), Ok(()));
+        assert!(check(limit(601)).is_err());
         let template = EmailTemplate::new("Sign in", "{{ code }}", &["code"]).unwrap();
         assert!(fits(&template, VARIABLES).unwrap_err().contains("{{ code }}"));
     }

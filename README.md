@@ -287,7 +287,7 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
   session and told to the hook at every token of it; what roles there are is the hook's to say. A link
   opened in a browser names none.
 - The hook's refusal keeps the hook's status and title, under `hook_refused`.
-- PKCE with `S256` only (`plain` is refused). A link's code trades for a session only once its link was opened.
+- PKCE with `S256` only (`plain` is refused). A link's code is made when its link is opened, 256 random bits (RFC 6749 section 10.10), and the store keeps only its SHA-256; it is good for `MagicLinkSettings::code_lifetime` (300 seconds, 600 at most: RFC 6749 section 4.1.2) and trades for a session once.
 - The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only.
 - A refresh token is 64 hex characters, of which `auth.refresh_tokens` keeps only the hash. One not
   sent is refused as malformed (400); anything else that is not a token of ours is one nobody has
@@ -316,7 +316,7 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | core | `audit_log_entries` | `id`, `payload`, `ip_address`, `created_at` |
 | `email_code` | `email_codes` | `user_id`, `confirmation`, `code_hash`, `attempts`, `created_at`: a sign-in's code and a confirmation's, a user's one of each |
 | `magic_link` | `magic_link_tokens` | `user_id`, `confirmation`, `token_hash`, `flow_id`, `created_at`: likewise, for links |
-| `magic_link` | `magic_link_flows` | `id`, `user_id`, `auth_code`, `code_challenge`, `created_at`, `code_issued_at`: the PKCE flows |
+| `magic_link` | `magic_link_flows` | `id`, `user_id`, `code_challenge`, `created_at`, `auth_code_hash`, `code_issued_at`: the PKCE flows |
 
 A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
 are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`),

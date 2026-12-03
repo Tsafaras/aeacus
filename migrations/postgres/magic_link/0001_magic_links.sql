@@ -3,10 +3,11 @@
 CREATE TABLE auth.magic_link_flows (
     id uuid PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
-    auth_code text NOT NULL UNIQUE,
     code_challenge text NOT NULL,
     created_at timestamptz NOT NULL,
-    -- When the link was opened and the code given to the app: good from then on, for a while.
+    -- When the link was opened and the code given to the app: good from then on, for a while. Until
+    -- then there is no code; after, only its SHA-256.
+    auth_code_hash text UNIQUE,
     code_issued_at timestamptz
 );
 

@@ -29,12 +29,11 @@ impl MagicLinkStore for PgStore {
         let flow_id = flow.as_ref().map(|flow| flow.id);
         if let Some(flow) = flow {
             sqlx::query(
-                "INSERT INTO magic_link_flows (id, user_id, auth_code, code_challenge, created_at) \
-                 VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO magic_link_flows (id, user_id, code_challenge, created_at) \
+                 VALUES ($1, $2, $3, $4)",
             )
             .bind(flow.id)
             .bind(user.id)
-            .bind(flow.auth_code.expose())
             .bind(flow.code_challenge.expose())
             .bind(now)
             .execute(&mut *tx)
@@ -100,22 +99,22 @@ impl MagicLinkStore for PgStore {
         let Some(row) = row else { return Ok(None) };
         let id: Uuid = row.try_get("user_id").map_err(failed)?;
         let flow_id: Option<Uuid> = row.try_get("flow_id").map_err(failed)?;
-        let code = match &then {
-            AfterLink::Session(_) => None,
-            AfterLink::AuthCode => {
-                let code: Option<String> = sqlx::query_scalar(
-                    "UPDATE magic_link_flows SET code_issued_at = $2 WHERE id = $1 RETURNING auth_code",
-                )
-                .bind(flow_id)
-                .bind(now)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(failed)?;
+        let code_issued = match &then {
+            AfterLink::Session(_) => false,
+            AfterLink::AuthCode(code_hash) => {
+                let issued =
+                    sqlx::query("UPDATE magic_link_flows SET code_issued_at = $2, auth_code_hash = $3 WHERE id = $1")
+                        .bind(flow_id)
+                        .bind(now)
+                        .bind(code_hash.expose())
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(failed)?;
                 // Dropping the transaction here leaves the token as it was.
-                let Some(code) = code else {
+                if issued.rows_affected() == 0 {
                     return Ok(Some(Redeemed::NoFlow));
-                };
-                Some(Secret::new(code))
+                }
+                true
             }
         };
         // The user's other link, of the other kind, goes too: a link used ends what was asked.
@@ -127,28 +126,29 @@ impl MagicLinkStore for PgStore {
         if confirm_address {
             confirm(&mut tx, id, now).await.map_err(failed)?;
         }
-        let redeemed = match (then, code) {
-            (AfterLink::Session(session), _) => {
+        let redeemed = match then {
+            AfterLink::Session(session) => {
                 create_session(&mut tx, &session, now).await.map_err(failed)?;
                 user(&mut tx, id)
                     .await
                     .map_err(failed)?
                     .map(|user| Redeemed::Session(Box::new(user)))
             }
-            (AfterLink::AuthCode, Some(code)) => Some(Redeemed::AuthCode(code)),
-            (AfterLink::AuthCode, None) => Some(Redeemed::NoFlow),
+            AfterLink::AuthCode(_) if code_issued => Some(Redeemed::AuthCode),
+            AfterLink::AuthCode(_) => Some(Redeemed::NoFlow),
         };
         tx.commit().await.map_err(failed)?;
         Ok(redeemed)
     }
 
-    async fn flow_by_auth_code(&self, auth_code: &Secret<String>) -> Result<Option<FlowState>, StoreError> {
-        let row =
-            sqlx::query("SELECT user_id, code_challenge, code_issued_at FROM magic_link_flows WHERE auth_code = $1")
-                .bind(auth_code.expose())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(failed)?;
+    async fn flow_by_auth_code_hash(&self, auth_code_hash: &Secret<String>) -> Result<Option<FlowState>, StoreError> {
+        let row = sqlx::query(
+            "SELECT user_id, code_challenge, code_issued_at FROM magic_link_flows WHERE auth_code_hash = $1",
+        )
+        .bind(auth_code_hash.expose())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
         let flow = |row: sqlx::postgres::PgRow| -> Result<FlowState, sqlx::Error> {
             Ok(FlowState {
                 user_id: row.try_get("user_id")?,
@@ -161,15 +161,15 @@ impl MagicLinkStore for PgStore {
 
     async fn redeem_auth_code(
         &self,
-        auth_code: &Secret<String>,
+        auth_code_hash: &Secret<String>,
         session: NewSession,
         now: DateTime<Utc>,
     ) -> Result<Option<User>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         // The single use, as for a link's token.
         let deleted: Option<Uuid> =
-            sqlx::query_scalar("DELETE FROM magic_link_flows WHERE auth_code = $1 RETURNING user_id")
-                .bind(auth_code.expose())
+            sqlx::query_scalar("DELETE FROM magic_link_flows WHERE auth_code_hash = $1 RETURNING user_id")
+                .bind(auth_code_hash.expose())
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(failed)?;
