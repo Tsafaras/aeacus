@@ -1,0 +1,74 @@
+[package]
+name = "aeacus-demo"
+version = "0.0.0"
+description = "A host of aeacus to try its ways to sign in by hand, in a browser or the desktop app"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# The server: aeacus's API, the pages rendered and their server functions. cargo-leptos builds the
+# binary with it.
+ssr = [
+    "dep:aeacus",
+    "dep:axum",
+    "dep:base64",
+    "dep:leptos_axum",
+    "dep:p256",
+    "dep:rand",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:tokio",
+    "dep:tower",
+    "dep:url",
+    "leptos/ssr",
+    "leptos_router/ssr",
+]
+# The pages hydrated in the browser, as wasm: the forms submit without a reload. cargo-leptos builds
+# the library with it.
+hydrate = ["dep:wasm-bindgen", "leptos/hydrate"]
+
+[dependencies]
+leptos = "0.8.23"
+leptos_router = "0.8.17"
+
+aeacus = { path = "..", features = ["axum", "postgres", "smtp"], optional = true }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"], optional = true }
+base64 = { version = "0.23.1", optional = true }
+leptos_axum = { version = "0.8.10", optional = true }
+p256 = { version = "0.14.0", default-features = false, features = ["std"], optional = true }
+rand = { version = "0.10.4", optional = true }
+serde_json = { version = "1.0.154", optional = true }
+sha2 = { version = "0.11.1", optional = true }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread"], optional = true }
+tower = { version = "0.5.3", features = ["util"], optional = true }
+url = { version = "2.5.9", optional = true }
+
+wasm-bindgen = { version = "0.2.130", optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[package.metadata.leptos]
+output-name = "aeacus-demo"
+# Under the package (demo/target/site): the wasm and its JS, which the server serves.
+site-root = "target/site"
+site-pkg-dir = "pkg"
+site-addr = "127.0.0.1:3000"
+reload-port = 3001
+bin-features = ["ssr"]
+bin-default-features = false
+lib-features = ["hydrate"]
+lib-default-features = false

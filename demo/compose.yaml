@@ -1,0 +1,24 @@
+# The demo's services, throwaway and on this machine only: PostgreSQL for aeacus's tables, and
+# Mailpit, which catches every e-mail the demo sends, to any address (http://localhost:58025).
+# Ports away from the usual ones, so another project's services can run beside them.
+name: aeacus-demo
+
+services:
+  postgres:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_USER: aeacus
+      POSTGRES_PASSWORD: aeacus
+      POSTGRES_DB: aeacus
+    ports:
+      - "127.0.0.1:55433:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "aeacus"]
+      interval: 2s
+      retries: 15
+
+  mailpit:
+    image: axllent/mailpit:v1.34
+    ports:
+      - "127.0.0.1:51025:1025"
+      - "127.0.0.1:58025:8025"

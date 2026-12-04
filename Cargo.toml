@@ -8,7 +8,7 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = ["xtask"]
+members = ["demo", "xtask"]
 
 [features]
 default = []

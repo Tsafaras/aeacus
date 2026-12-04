@@ -1,0 +1,32 @@
+//! A module to each way to sign in the server names, and the session's: each with its page and its
+//! server functions. A method added to aeacus gets a module here, a route in `app.rs` and an entry in
+//! its navigation.
+
+use leptos::prelude::*;
+
+pub mod email_code;
+pub mod magic_link;
+pub mod session;
+
+/// What a server function's refusal says: the API's `detail` and `code`.
+pub fn refusal(error: ServerFnError) -> String {
+    match error {
+        ServerFnError::ServerError(message) => message,
+        other => other.to_string(),
+    }
+}
+
+/// The refusal of an action's last call, if it was refused: shown with or without JavaScript (without,
+/// the server function's redirect carries it in the URL).
+pub fn refused<S>(action: ServerAction<S>) -> impl Fn() -> Option<String> + Copy
+where
+    S: leptos::server_fn::ServerFn<Error = ServerFnError> + Clone + Send + Sync + 'static,
+    S::Output: Send + Sync + 'static,
+{
+    move || {
+        let error = action
+            .value()
+            .with(|value| value.as_ref().and_then(|result| result.as_ref().err().cloned()));
+        error.map(refusal)
+    }
+}
