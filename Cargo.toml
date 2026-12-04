@@ -8,7 +8,7 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = ["demo", "xtask"]
+members = ["demo", "demo/src-tauri", "xtask"]
 
 [features]
 default = []

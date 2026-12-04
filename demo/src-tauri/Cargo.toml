@@ -1,0 +1,31 @@
+[package]
+name = "aeacus-demo-app"
+version = "0.0.0"
+description = "The aeacus demo as an app: a Tauri 2 window on the demo server"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+publish = false
+
+# Tauri 2's layout: the app is a library, which a desktop binary (main.rs) runs, and which mobile
+# builds (`cargo tauri android|ios init`, not set up yet) load through its mobile entry point.
+[lib]
+name = "aeacus_demo_app"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.0", features = [] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

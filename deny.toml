@@ -30,10 +30,16 @@ allow = [
 confidence-threshold = 0.9
 # The demo's alone (`cargo deny --workspace check`), never the library's: each crate by name, so no
 # other crate under these licences comes in unseen. Leptos hashes with xxhash-rust (BSL-1.0) and
-# base16 (CC0-1.0).
+# base16 (CC0-1.0); Tauri parses HTML with cssparser, selectors and dtoa-short, and finds
+# directories with option-ext (MPL-2.0, file-level copyleft on their own files only).
 exceptions = [
     { crate = "base16", allow = ["CC0-1.0"] },
     { crate = "xxhash-rust", allow = ["BSL-1.0"] },
+    { crate = "cssparser", allow = ["MPL-2.0"] },
+    { crate = "cssparser-macros", allow = ["MPL-2.0"] },
+    { crate = "dtoa-short", allow = ["MPL-2.0"] },
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    { crate = "selectors", allow = ["MPL-2.0"] },
 ]
 
 [licenses.private]
