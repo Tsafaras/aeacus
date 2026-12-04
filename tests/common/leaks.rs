@@ -440,6 +440,7 @@ async fn send(pool: &sqlx::PgPool, parts: &[&dyn Part], probe: &Probe, situation
                 user_metadata: Json::new(),
                 app_metadata: Json::new(),
                 banned_until: (situation == Situation::Banned).then(|| now + Duration::hours(1)),
+                signed_up: false,
             };
             base.create_user(new, now).await.unwrap()
         }

@@ -188,7 +188,7 @@ impl MagicLink {
         })
     }
 
-    /// `POST /magic-link`: e-mails a user's confirmed address a link, once the request is answered. A
+    /// `POST /magic-link`: e-mails a link to a user's confirmed address, or one signing up, once the request is answered. A
     /// malformed request is refused; any other gets the one answer.
     #[tracing::instrument(skip_all)]
     pub fn request(
@@ -235,7 +235,7 @@ impl MagicLink {
         let (method, work_core) = (self.clone(), core.clone());
         core.after_answer(async move {
             let asked = method
-                .send(&work_core, &email, challenge, page, confirmation, &mut trail)
+                .send(&work_core, origin, &email, challenge, page, confirmation, &mut trail)
                 .await;
             let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
             work_core.outcome(origin, done, refused, trail, &asked).await;
@@ -244,16 +244,19 @@ impl MagicLink {
     }
 
     /// E-mails a link: the trail is told who asked and why nothing was sent; an error is the store's.
+    // Each argument is the request's own; a struct for them would be used here alone.
+    #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
         core: &Core,
+        origin: Origin,
         email: &str,
         challenge: Secret<String>,
         page: String,
         confirmation: bool,
         trail: &mut Trail,
     ) -> Result<(), AuthError> {
-        let Some(to) = recipient(core, email, confirmation, trail).await? else {
+        let Some(to) = recipient(core, origin, email, confirmation, trail).await? else {
             return Ok(());
         };
         let flow = Some(NewFlow {

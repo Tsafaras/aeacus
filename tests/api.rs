@@ -2178,15 +2178,15 @@ async fn the_keys_the_settings_and_the_health_are_public() {
     );
     assert!(key.get("d").is_none() && !jwks.text.contains(PRIVATE_PART));
 
-    // The ways to sign in that are on, each with its terms.
+    // The ways to sign in that are on, each with its terms, and whether sign-up is.
     let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
     assert_eq!(
         settings,
-        json!({"methods": {"email_code": code_terms(), "magic_link": link_terms()}})
+        json!({"methods": {"email_code": code_terms(), "magic_link": link_terms()}, "sign_up": false})
     );
     assert!(h.send("GET", "/health", &[], None).await.ok()["version"].is_string());
 
-    // No other route, and a route that isn't there says nothing else: no sign-up, OAuth, MFA or SSO,
+    // No other route, and a route that isn't there says nothing else: no sign-up route, OAuth, MFA or SSO,
     // and none of the routes this API had before.
     for path in [
         "/signup",

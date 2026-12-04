@@ -171,7 +171,7 @@ fn notices(h: &Harness, email: &str) -> Vec<String> {
 }
 
 /// A user made for an address that is not its maker's: unconfirmed, with a way in of the maker's, and
-/// signed in by it, then given another while the proof is fresh. The crate has no sign-up, so the maker's
+/// signed in by it, then given another while the proof is fresh. Only an e-mailed proof signs up, so the maker's
 /// first way in is put in through the store, as a sign-up would; the rest goes through the routes.
 async fn prepared(h: &Harness) -> (User, Value) {
     let user = h.user(json!({"confirmed": false})).await;
@@ -229,10 +229,7 @@ async fn an_unverified_address_is_nobody_s_and_matches_no_user() {
 
     let nobody = format!("nobody-{}@example.test", Uuid::new_v4().simple());
     let refusal = vouch(&h, "stranger", &user.email, false).await;
-    assert_eq!(
-        refusal.refused(403, "no_user"),
-        "No user has this way in, and there is no sign-up"
-    );
+    assert_eq!(refusal.refused(403, "no_user"), "No user has this way in");
     // The same to the byte as for an address nobody has, verified or not: an unverified address tells
     // nothing of who has it.
     for (email, verified) in [
@@ -255,7 +252,7 @@ async fn an_unverified_address_is_nobody_s_and_matches_no_user() {
     assert_eq!(h.audited(&nobody).await, ["sign_in_refused:no_user"]);
 }
 
-/// There is no sign-up: a verified address no user has makes none, and is refused as an unverified one.
+/// A provider signs nobody up: a verified address no user has makes none, and is refused as an unverified one.
 #[tokio::test]
 async fn a_verified_address_without_a_user_makes_none() {
     let h = harness!(|_| {}, None, WITH_PROVIDER);

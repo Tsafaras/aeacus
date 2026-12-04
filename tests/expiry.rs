@@ -28,6 +28,10 @@ async fn count(h: &Harness, query: &str, value: &str) -> i64 {
         .unwrap()
 }
 
+async fn users(h: &Harness, email: &str) -> i64 {
+    count(h, "SELECT count(*) FROM users WHERE email = $1", email).await
+}
+
 async fn refresh_tokens(h: &Harness, token: &Value) -> i64 {
     let query = "SELECT count(*) FROM refresh_tokens WHERE token_hash = encode(sha256(convert_to($1, 'UTF8')), 'hex')";
     count(h, query, token.as_str().unwrap()).await
@@ -312,4 +316,31 @@ async fn more_than_a_batch_is_deleted_a_batch_at_a_time_and_nothing_twice() {
         }
     );
     assert_eq!(h.service.delete_expired(HOUR).await.unwrap(), Deleted::default());
+}
+
+#[tokio::test]
+async fn a_user_signed_up_and_never_confirmed_goes_a_day_after_its_proof_ran_out() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let h = harness!(|config| config.sign_up = true, None);
+    let address = || format!("new-{}@example.test", uuid::Uuid::new_v4().simple());
+    let (kept, gone) = (address(), address());
+    h.ask_code(&gone).await.ok();
+    h.ask_code(&kept).await.ok();
+    h.verify_code(&kept, &h.code_to(&kept)).await.ok();
+    // An admin's user never confirmed is the admin's to delete.
+    let admins = h.user(json!({"confirmed": false})).await;
+
+    // Its code good for ten minutes, then kept a day, as what has run out is.
+    h.advance(600 + EXPIRED_KEPT - 1);
+    h.service.delete_expired(HOUR).await.unwrap();
+    assert_eq!(users(&h, &gone).await, 1);
+    h.advance(2);
+    let deleted = h.service.delete_expired(HOUR).await.unwrap();
+    assert!(deleted.unconfirmed_users >= 1, "{deleted:?}");
+    assert_eq!(users(&h, &gone).await, 0);
+    assert_eq!(users(&h, &kept).await, 1);
+    assert_eq!(users(&h, &admins.email).await, 1);
+    // Gone, it signs up again.
+    h.ask_code(&gone).await.ok();
+    assert_eq!(users(&h, &gone).await, 1);
 }

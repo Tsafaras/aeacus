@@ -156,7 +156,7 @@ impl EmailCode {
         })
     }
 
-    /// `POST /email-code`: e-mails a user's confirmed address a code, once the request is answered. A
+    /// `POST /email-code`: e-mails a code to a user's confirmed address, or one signing up, once the request is answered. A
     /// malformed request is refused; any other gets the one answer.
     #[tracing::instrument(skip_all)]
     pub fn request(
@@ -197,7 +197,7 @@ impl EmailCode {
         }
         let (method, work_core) = (self.clone(), core.clone());
         core.after_answer(async move {
-            let asked = method.send(&work_core, &email, confirmation, &mut trail).await;
+            let asked = method.send(&work_core, origin, &email, confirmation, &mut trail).await;
             let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
             work_core.outcome(origin, done, refused, trail, &asked).await;
         });
@@ -205,8 +205,15 @@ impl EmailCode {
     }
 
     /// E-mails a code: the trail is told who asked and why nothing was sent; an error is the store's.
-    async fn send(&self, core: &Core, email: &str, confirmation: bool, trail: &mut Trail) -> Result<(), AuthError> {
-        let Some(to) = recipient(core, email, confirmation, trail).await? else {
+    async fn send(
+        &self,
+        core: &Core,
+        origin: Origin,
+        email: &str,
+        confirmation: bool,
+        trail: &mut Trail,
+    ) -> Result<(), AuthError> {
+        let Some(to) = recipient(core, origin, email, confirmation, trail).await? else {
             return Ok(());
         };
         let code = new_code()?;

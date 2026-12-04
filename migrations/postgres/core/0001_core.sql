@@ -21,12 +21,18 @@ CREATE TABLE auth.users (
     user_metadata jsonb NOT NULL DEFAULT '{}',
     app_metadata jsonb NOT NULL DEFAULT '{}',
     banned_until timestamptz,
+    -- Made by signing up, not by an admin: deleted if never confirmed.
+    signed_up boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL,
     updated_at timestamptz NOT NULL
 );
 
 -- One user to an address.
 CREATE UNIQUE INDEX users_email_key ON auth.users (email);
+
+-- The users signed up and never confirmed, which `delete_expired` looks for.
+CREATE INDEX users_unconfirmed_sign_ups ON auth.users (COALESCE(email_sent_at, created_at))
+    WHERE signed_up AND confirmed_at IS NULL;
 
 -- A user's ways in, a row each. `kind` is whose: `email`, the core's, for the user's own address (its
 -- `subject`), which both e-mail methods sign in by; any other is the name of the method that owns it (a

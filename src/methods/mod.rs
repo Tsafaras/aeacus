@@ -37,12 +37,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
-use crate::core::audit::{Trail, Who};
+use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
-use crate::core::model::{EMAIL, User};
+use crate::core::model::{EMAIL, Json, User};
 use crate::core::service::Core;
-use crate::store::{EmailClaim, NewSession};
+use crate::store::{EmailClaim, NewSession, NewUser};
+use uuid::Uuid;
 
 pub mod email_code;
 pub mod magic_link;
@@ -117,22 +118,44 @@ pub(crate) struct Recipient {
     pub now: DateTime<Utc>,
 }
 
-/// What every way to sign in by e-mail does before it sends one: finds the user (sign-up is closed),
-/// and holds the address to its interval and all addresses to the hour's allowance. None when nothing
-/// is sent, with the reason on the trail: whoever asked is never told which.
+/// What every way to sign in by e-mail does before it sends one: finds the user, or makes one when
+/// sign-up is on, and holds the address to its interval and all addresses to the hour's allowance.
+/// None when nothing is sent, with the reason on the trail: whoever asked is never told which.
 pub(crate) async fn recipient(
     core: &Core,
+    origin: Origin,
     email: &str,
     confirmation: bool,
     trail: &mut Trail,
 ) -> Result<Option<Recipient>, AuthError> {
     let now = core.clock.now();
-    // By the address as a way in: a user who removed it is signed in by it no more.
-    let found = core
-        .store
-        .user_by_identity(EMAIL, email)
-        .await
-        .map_err(|error| AuthError::from_store(error, "Database error finding user"))?;
+    let find = || async {
+        // By the address as a way in: a user who removed it is signed in by it no more.
+        let found = core.store.user_by_identity(EMAIL, email).await;
+        found.map_err(|error| AuthError::from_store(error, "Database error finding user"))
+    };
+    let mut found = find().await?;
+    let sign_up = core.config.sign_up && !confirmation;
+    if found.is_none() && sign_up {
+        // The hour's allowance first: a user is made only to be e-mailed, or anyone could fill the table.
+        if !core.email_limiter.allow(now) {
+            trail.who = Who::Address(email.to_owned());
+            tracing::warn!("the hourly e-mail limit is reached");
+            return trail.refuse("hourly_limit", Ok(None));
+        }
+        // Of two requests at once, the one that finds the address taken has spent an e-mail it won't
+        // send: the allowance errs on the side of fewer.
+        let made = sign_up_user(core, email, now).await?;
+        if let Some(user) = made {
+            trail.who = Who::User(user.id);
+            let entry = Trail::of(user.id).with("method", trail.details.get("method").cloned().unwrap_or_default());
+            core.record(origin, "signed_up", entry).await;
+            // Its interval, claimed with the allowance already taken.
+            return claimed(core, user, now, &|| true, trail).await;
+        }
+        // Made by a request at the same moment: that one is answered as any user is.
+        found = find().await?;
+    }
     trail.who = match &found {
         Some(user) => Who::User(user.id),
         None => Who::Address(email.to_owned()),
@@ -141,18 +164,50 @@ pub(crate) async fn recipient(
         // A confirmation is resent only to a user still waiting for one.
         Some(user) if confirmation && !user.is_confirmed() => user,
         _ if confirmation => return trail.refuse("nothing_to_confirm", Ok(None)),
-        Some(user) if user.is_confirmed() => user,
-        // Sign-up is closed: no user is made for an address without one, or with one never confirmed.
+        // With sign-up on, a user never confirmed asks again as it would sign up: its proof confirms it.
+        Some(user) if user.is_confirmed() || sign_up => user,
         Some(_) => return trail.refuse("not_confirmed", Ok(None)),
         None => return trail.refuse("no_user", Ok(None)),
     };
+    let allowed = || core.email_limiter.allow(now);
+    claimed(core, user, now, &allowed, trail).await
+}
+
+/// A user made for an address by signing up, unconfirmed, with the address as its way in: None when
+/// the address is taken, by a request at the same moment or by a user that removed it as a way in.
+async fn sign_up_user(core: &Core, email: &str, now: DateTime<Utc>) -> Result<Option<User>, AuthError> {
+    let new = NewUser {
+        id: Uuid::new_v4(),
+        email: email.to_owned(),
+        confirmed: false,
+        user_metadata: Json::new(),
+        app_metadata: Json::new(),
+        banned_until: None,
+        signed_up: true,
+    };
+    let made = core.store.create_user(new, now).await;
+    let made = made.map_err(|error| AuthError::from_store(error, "Database error signing up"))?;
+    if let Some(user) = &made {
+        tracing::info!(user_id = %user.id, "signed up");
+    }
+    Ok(made)
+}
+
+/// Claims the address's interval for an e-mail to the user, `allowed` saying whether the hour's
+/// allowance has one.
+async fn claimed(
+    core: &Core,
+    user: User,
+    now: DateTime<Utc>,
+    allowed: &(dyn Fn() -> bool + Sync),
+    trail: &mut Trail,
+) -> Result<Option<Recipient>, AuthError> {
     // One e-mail to an address in the interval, whichever method sent the last, then the hour's
     // allowance for all addresses. Claimed before what is sent is saved: if sending fails, the address
     // still waits out its interval.
-    let allowed = || core.email_limiter.allow(now);
     let claim = core
         .store
-        .claim_email(user.id, now, core.config.email_interval, &allowed)
+        .claim_email(user.id, now, core.config.email_interval, allowed)
         .await
         .map_err(|error| AuthError::from_store(error, "Database error stamping the e-mail"))?;
     match claim {

@@ -6,8 +6,8 @@ use url::Url;
 use crate::core::redirect::Pattern;
 
 /// What the service is set up with: what every way to sign in shares. Each method has its own settings
-/// (`methods::*`), checked when it is made. There is no setting for sign-up, passwords, anonymous users
-/// or confirming addresses unproven: the service has none of them.
+/// (`methods::*`), checked when it is made. There is no setting for passwords, anonymous users or
+/// confirming addresses unproven: the service has none of them.
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
     /// Where clients find the server: its tokens' `iss` and the start of the links it e-mails.
@@ -22,6 +22,9 @@ pub struct AuthConfig {
     /// Its tokens' `client_id` (RFC 9068 section 2.2): the host's application, the one client there
     /// is, since the API takes no client registration. The site URL unless named.
     pub client_id: String,
+    /// Whether asking for an e-mail with an address no user has makes one, unconfirmed, which the
+    /// e-mailed proof confirms. On by default; off, only an admin makes users.
+    pub sign_up: bool,
     /// The `role` claims that make an admin key (a token signed with the shared secret) an admin's.
     pub admin_roles: Vec<String>,
     pub access_token_lifetime: Duration,
@@ -66,6 +69,7 @@ impl AuthConfig {
             redirect_allow_list: Vec::new(),
             audience: audience.to_owned(),
             client_id: site_url.to_owned(),
+            sign_up: true,
             admin_roles: vec!["service_role".to_owned()],
             access_token_lifetime: Duration::seconds(3600),
             email_interval: Duration::seconds(60),

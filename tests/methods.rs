@@ -195,7 +195,7 @@ async fn a_method_of_the_host_s_own_is_added_without_changing_the_core() {
     let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
     assert_eq!(
         settings,
-        json!({"methods": {"magic_link": link_terms(), "fake": {"trusts": "anyone"}}})
+        json!({"methods": {"magic_link": link_terms(), "fake": {"trusts": "anyone"}}, "sign_up": false})
     );
     let off = h.ask_code(&user.email).await;
     assert_eq!((off.status, off.text.as_str()), (StatusCode::NOT_FOUND, ""));
@@ -322,7 +322,7 @@ async fn a_server_with_one_method_has_no_route_of_the_other() {
             );
         }
         let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
-        assert_eq!(settings, json!({"methods": {named: terms}}));
+        assert_eq!(settings, json!({"methods": {named: terms}, "sign_up": false}));
         // The method that is on works.
         let user = h.user(json!({})).await;
         if named == "email_code" {

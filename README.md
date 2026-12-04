@@ -1,10 +1,10 @@
 # aeacus
 
-A sign-in server as a library, with its HTTP API and its tables in the `auth` schema: users made by an
-admin, who sign in by e-mail (a code sent to the user's confirmed address and typed into the app, or a
-link sent there, opened, and its code traded for a session with PKCE: the host names which, or both),
-sessions renewed with refresh tokens used once, ES256 access tokens whose claims a hook of the host
-application completes.
+A sign-in server as a library, with its HTTP API and its tables in the `auth` schema: users who sign up
+by e-mail or are made by an admin, who sign in by e-mail (a code sent to the user's address and typed
+into the app, or a link sent there, opened, and its code traded for a session with PKCE: the host names
+which, or both), sessions renewed with refresh tokens used once, ES256 access tokens whose claims a
+hook of the host application completes.
 
 ## Shape
 
@@ -109,7 +109,7 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | Route | What it does |
 |---|---|
 | `GET /health` | the server's name and version |
-| `GET /settings` | the ways to sign in that are on, each with its terms: `{"methods": {"email_code": {...}, "magic_link": {...}}}` |
+| `GET /settings` | the ways to sign in that are on, each with its terms, and whether sign-up is: `{"methods": {"email_code": {...}, "magic_link": {...}}, "sign_up": true}` |
 | `GET /.well-known/jwks.json` | the public keys |
 | `POST /session/refresh` | `{"refresh_token", "account_role"?}`: the session renewed |
 | `POST /session/revoke` | a form, `token=…&token_type_hint=…`: RFC 7009's revocation, the way to sign out (below); 200, no body |
@@ -133,7 +133,8 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 
 A method's routes exist only when the host names the method: `/email-code*` with `EmailCode`,
 `/magic-link*` and `/admin/magic-links` with `MagicLink`. Any route that does not exist is a 404 with no
-body: there is no sign-up, password, anonymous or phone sign-in, OAuth, MFA or SSO.
+body: there is no password, anonymous or phone sign-in, OAuth, MFA or SSO, and no route of sign-up's
+own (below).
 
 A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at", "refresh_token",
 "user"}`. A user is `{"id", "email", "confirmed_at", "user_metadata", "app_metadata",
@@ -266,8 +267,18 @@ one would never expire.
 
 ## What it holds to
 
-- **No password, no sign-up, no anonymous user.** There is no setting and no route for any; a password
-  given to the admin API is not kept.
+- **No password, no anonymous user.** There is no setting and no route for either; a password given to
+  the admin API is not kept.
+- **Sign-up is asking for an e-mail** (`AuthConfig::sign_up`, on by default; off, only an admin makes
+  users). `POST /email-code` or `POST /magic-link` with an address no user has makes one, unconfirmed,
+  with the address as its way in, and e-mails it a code or a link to sign in with; using it confirms the
+  address and makes the session. A user never confirmed asks again the same way. Nothing in the answer
+  differs (below), and the work is the background's. The hour's allowance is taken before the user is
+  made, so no request past it makes one; the user is made with its interval claimed, and of two
+  requests at once for one address, the unique index makes one user and the interval lets one e-mail
+  go. A user signed up and never confirmed is deleted by `delete_expired` (below), and its owner can
+  sign up again. A confirmation (`/resend`) signs nobody up. The request takes no metadata: a user's
+  is its own to set once signed in (`PATCH /me`).
 - **Asking for an e-mail tells nothing about the address.** `POST /email-code`, `POST /magic-link` and
   their `/resend` refuse a malformed request (400: what the request is, not whose address it names) and
   give every other the same 200, to the byte: whether the address has a user, whether it is confirmed
@@ -315,8 +326,8 @@ one would never expire.
     ensure that this e-mail address was controlled by the End-User", section 5.1), and every session
     (with its refresh tokens) and every other way in it had is removed: whoever made the user for an
     address not theirs is locked out, and the owner gets it;
-  - a verified address no user has makes none: there is no sign-up (`no_user`, told only to whoever
-    proved the account; an unverified address gets the same).
+  - a verified address no user has makes none: sign-up is by an e-mailed proof only (`no_user`, told
+    only to whoever proved the account; an unverified address gets the same).
 
   The match, the confirmation, the removals and the session are one step of the store
   (`Identities::link_identity`), under the user's lock, decided by what holds under it: of two sign-ins
@@ -364,7 +375,9 @@ one would never expire.
   session, and the client of a stolen session may come back only after months away. Once deleted it is a
   token nobody knows, which gets no session either. A token that is not revoked is never deleted, and a
   session goes only when it has no refresh token left (or at once, when reuse ends it). A link's code
-  used is kept until it would have run out, so that its second use is told apart.
+  used is kept until it would have run out, so that its second use is told apart. A user signed up and
+  never confirmed goes `expired_retention` after the last proof e-mailed to it ran out (ten minutes
+  after it was sent, the longest either method allows); a user an admin made is never deleted by it.
 - **An e-mailed code is six digits made safe by everything around it** (`methods/email_code/`): it
   comes from the operating system's generator, every code as likely as any; only its hash is stored, in
   `auth.email_codes`; it
@@ -421,7 +434,8 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 | `action` | Written when | `reason`, details |
 |---|---|---|
 | `sign_in_requested` | a sign-in or confirmation e-mail was sent | `method`; `sent: confirmation` for a confirmation |
-| `sign_in_request_refused` | one was asked for and not sent (the answer was the same) | `no_user`, `not_confirmed`, `too_soon` (the address's interval), `hourly_limit`, `send_failed`, `nothing_to_confirm` |
+| `signed_up` | an address no user had asked for an e-mail, and a user was made for it | `method` |
+| `sign_in_request_refused` | one was asked for and not sent (the answer was the same) | `no_user` (sign-up off, or the address no longer a way in), `not_confirmed` (sign-up off), `too_soon` (the address's interval), `hourly_limit` (about the address when no user was made), `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
 | `signed_in` | a session was made | `session_id`, `method`; `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended |
 | `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
@@ -532,7 +546,7 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | Owner | Table | Columns |
 |---|---|---|
 | core | `migrations` | `owner`, `step`, `applied_at`: each step applied |
-| core | `users` | `id`, `email` (one user to an address, kept as the crate normalises it, lower-cased, and looked up by equality, never by PostgreSQL's collation-bound `lower()`), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `created_at`, `updated_at` |
+| core | `users` | `id`, `email` (one user to an address, kept as the crate normalises it, lower-cased, and looked up by equality, never by PostgreSQL's collation-bound `lower()`), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `signed_up` (made by signing up, not by an admin), `created_at`, `updated_at` |
 | core | `identities` | `id`, `user_id`, `kind` (`email`, or the method's name), `subject` (what that method knows it by), `created_at`: a user's ways in, each one user's (`kind`, `subject` unique) |
 | core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, `{"method", "amr", "at"}`, so a second factor adds one), `account_role`, `created_at`, `refreshed_at` |
 | core | `refresh_tokens` | `id`, `token_hash`, `session_id`, `parent_hash`, `created_at`, `revoked_at`: hashes only (SHA-256) |

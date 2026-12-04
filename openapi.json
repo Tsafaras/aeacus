@@ -231,9 +231,14 @@
       "Settings": {
         "type": "object",
         "required": [
-          "methods"
+          "methods",
+          "sign_up"
         ],
         "properties": {
+          "sign_up": {
+            "type": "boolean",
+            "description": "Whether asking for an e-mail with an address no user has makes one, which the e-mailed proof confirms."
+          },
           "methods": {
             "type": "object",
             "description": "The ways to sign in that are on, by name, each with its terms.",
@@ -525,7 +530,7 @@
     },
     "/settings": {
       "get": {
-        "summary": "The ways to sign in that are on, each with its terms.",
+        "summary": "The ways to sign in that are on, each with its terms, and whether sign-up is.",
         "responses": {
           "200": {
             "description": "OK",
@@ -1100,7 +1105,7 @@
     },
     "/email-code": {
       "post": {
-        "summary": "E-mails a code to sign in with. The same answer for every well-formed request, made before the address is looked at.",
+        "summary": "E-mails a code to sign in with; with sign-up on, makes an unconfirmed user for an address no user has, which the code confirms. The same answer for every well-formed request, made before the address is looked at.",
         "tags": [
           "email_code"
         ],
@@ -1208,7 +1213,7 @@
     },
     "/magic-link": {
       "post": {
-        "summary": "E-mails a link to sign in with. The same answer for every well-formed request, made before the address is looked at.",
+        "summary": "E-mails a link to sign in with; with sign-up on, makes an unconfirmed user for an address no user has, which the link confirms. The same answer for every well-formed request, made before the address is looked at.",
         "tags": [
           "magic_link"
         ],

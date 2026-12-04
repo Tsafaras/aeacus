@@ -140,8 +140,8 @@ impl Users for PgStore {
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         let inserted = sqlx::query(
-            "INSERT INTO users (id, email, app_metadata, user_metadata, created_at, updated_at, banned_until) \
-             VALUES ($1, $2, $3, $4, $5, $5, $6)",
+            "INSERT INTO users (id, email, app_metadata, user_metadata, created_at, updated_at, banned_until, \
+             signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7)",
         )
         .bind(new.id)
         .bind(&new.email)
@@ -149,6 +149,7 @@ impl Users for PgStore {
         .bind(Value::Object(new.user_metadata))
         .bind(now)
         .bind(new.banned_until)
+        .bind(new.signed_up)
         .execute(&mut *tx)
         .await;
         match inserted.map_err(failed) {

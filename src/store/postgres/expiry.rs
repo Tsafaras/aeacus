@@ -42,6 +42,17 @@ impl Expiry for PgStore {
                 .execute(&self.pool)
                 .await
             }
+            // With its rows, by `ON DELETE CASCADE`: its way in, a code or a link it was never sent.
+            Expired::UnconfirmedSignUps { emailed_before } => {
+                sqlx::query(
+                    "DELETE FROM users WHERE id IN (SELECT id FROM users WHERE signed_up AND confirmed_at IS NULL \
+                     AND COALESCE(email_sent_at, created_at) < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
+                )
+                .bind(emailed_before)
+                .bind(limit)
+                .execute(&self.pool)
+                .await
+            }
         };
         Ok(deleted.map_err(failed)?.rows_affected())
     }

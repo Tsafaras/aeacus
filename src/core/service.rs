@@ -198,9 +198,9 @@ struct Minted {
 
 const BANNED: &str = "The user is banned";
 
-/// The refusal of a sign-in whose way in no user has: there is no sign-up.
+/// The refusal of a sign-in whose way in no user has: only an e-mailed proof signs up.
 fn no_user() -> AuthError {
-    AuthError::forbidden("no_user", "No user has this way in, and there is no sign-up")
+    AuthError::forbidden("no_user", "No user has this way in")
 }
 
 /// RFC 9470 section 3's error: "The authentication event associated with the access token presented
@@ -393,7 +393,7 @@ impl Core {
     /// - If that user's own address was never confirmed, the method's proof confirms it, and every
     ///   session and every other way in it had is removed: whoever made the user for an address not
     ///   theirs is locked out.
-    /// - No user, no sign-up: refused. The refusal is the same whether or not an unverified address has
+    /// - No user: refused, since only an e-mailed proof signs up. The refusal is the same whether or not an unverified address has
     ///   a user, after the same store calls.
     ///
     /// Then as [`Core::sign_in`]: the ban check, the hook, the tokens, the audit entry; the match, the
@@ -1141,6 +1141,7 @@ impl AuthService {
                 Expired::RevokedRefreshTokens { .. } => &mut deleted.refresh_tokens,
                 Expired::SessionsWithoutRefreshToken => &mut deleted.sessions,
                 Expired::AuditEntries { .. } => &mut deleted.audit_entries,
+                Expired::UnconfirmedSignUps { .. } => &mut deleted.unconfirmed_users,
             };
             let store = &self.core.store;
             *count += expiry::in_batches(|limit| store.delete_expired(rule, limit)).await?;
@@ -1161,14 +1162,15 @@ impl AuthService {
         self.core.keys.jwks()
     }
 
-    /// `GET /settings`: the ways to sign in that are on, each with its terms.
+    /// `GET /settings`: the ways to sign in that are on, each with its terms, and whether an address
+    /// with no user may sign up.
     pub fn settings(&self) -> Value {
         let methods: Json = self
             .methods
             .iter()
             .map(|method| (method.name().to_owned(), method.settings(&self.core.config)))
             .collect();
-        json!({ "methods": methods })
+        json!({ "methods": methods, "sign_up": self.core.config.sign_up })
     }
 
     pub fn health(&self) -> Value {
@@ -1209,6 +1211,7 @@ impl AuthService {
             user_metadata: request.user_metadata.unwrap_or_default(),
             app_metadata: request.app_metadata.unwrap_or_default(),
             banned_until: self.ban(request.ban_duration.as_deref())?.flatten(),
+            signed_up: false,
         };
         let created = self.core.store.create_user(new, self.core.clock.now()).await;
         let user = created

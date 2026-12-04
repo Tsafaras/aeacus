@@ -354,6 +354,8 @@ impl Harness {
         let mut config = AuthConfig::new(ISSUER, SITE, AUDIENCE);
         config.redirect_allow_list = vec![Pattern::new("https://app.example.test/**").unwrap()];
         config.emails_per_hour = 1000;
+        // Off unless a test turns it on: with it off, only an admin makes users.
+        config.sign_up = false;
         configure(&mut config);
         let clock = Arc::new(TestClock(Mutex::new(Utc::now())));
         let outbox = Arc::new(Outbox::default());

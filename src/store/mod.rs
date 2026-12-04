@@ -63,6 +63,8 @@ pub struct NewUser {
     pub user_metadata: Json,
     pub app_metadata: Json,
     pub banned_until: Option<DateTime<Utc>>,
+    /// Made by signing up, not by an admin: deleted if never confirmed ([`Expired::UnconfirmedSignUps`]).
+    pub signed_up: bool,
 }
 
 /// A change to a user. In the metadata, a key with `null` is removed and any other is set.
@@ -94,6 +96,8 @@ pub enum Expired {
     SessionsWithoutRefreshToken,
     /// Audit entries written before this time.
     AuditEntries { written_before: DateTime<Utc> },
+    /// Users made by signing up, never confirmed, last e-mailed before this time.
+    UnconfirmedSignUps { emailed_before: DateTime<Utc> },
 }
 
 /// The users.

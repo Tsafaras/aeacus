@@ -10,6 +10,9 @@ use crate::core::config::AuthConfig;
 use crate::core::error::StoreError;
 use crate::store::Expired;
 
+/// The longest an e-mailed code or link is good for, by either method's settings.
+const LONGEST_EMAILED_PROOF: Duration = Duration::seconds(600);
+
 /// How many rows one step deletes: few enough that it is over in milliseconds.
 pub const BATCH: u32 = 1000;
 
@@ -19,6 +22,7 @@ pub struct Deleted {
     pub refresh_tokens: u64,
     pub sessions: u64,
     pub audit_entries: u64,
+    pub unconfirmed_users: u64,
     pub methods: BTreeMap<&'static str, u64>,
 }
 
@@ -55,6 +59,11 @@ where
 ///   this run if it would pass that age before the next one (`next_run_in` from now). The earliest an
 ///   entry goes is therefore at the age of `audit_retention` less `next_run_in`.
 ///
+/// - **A user made by signing up and never confirmed** goes `expired_retention` after the last proof
+///   e-mailed to it ran out, at most ten minutes after it was sent (the longest either e-mail method
+///   allows, OWASP ASVS 5.0 requirement 6.5.5): nothing can confirm it then, and its owner can sign up
+///   again. A user an admin made is kept, confirmed or not.
+///
 /// What ran out is kept for `expired_retention` so that a client late with it is still told it has
 /// expired, not that it never was.
 pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> Vec<Expired> {
@@ -74,5 +83,8 @@ pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> 
         },
         Expired::SessionsWithoutRefreshToken,
         Expired::AuditEntries { written_before },
+        Expired::UnconfirmedSignUps {
+            emailed_before: now - LONGEST_EMAILED_PROOF - config.expired_retention,
+        },
     ]
 }
