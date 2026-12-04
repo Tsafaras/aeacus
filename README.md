@@ -790,6 +790,28 @@ tells"), and `tests/leaks.rs` holds every route to them: a method supplies its p
 situation of the address), and a route without a probe fails it. `tests/methods.rs` shows one for a
 method of the host's own.
 
+## Trying it by hand
+
+`demo/` is a host to try the ways to sign in by hand, on this machine only: a Leptos site rendered
+by an axum server that also serves the API under `/auth/v1` (one origin, `http://localhost:3000`),
+and a desktop app (Tauri 2, `demo/src-tauri/`) that opens the same pages. The pages are HTML forms
+posted to the server, which calls the API and keeps the session in `HttpOnly` cookies: they work
+without JavaScript, and hydrated (wasm) they submit without a reload. The signing key is made at
+each start, so an access token of an earlier run is refused.
+
+```sh
+cd demo
+docker compose up -d --wait     # PostgreSQL, and Mailpit to catch the e-mails: http://localhost:58025
+cp .env.example .env            # local settings only; .env is ignored by git
+cargo leptos watch              # the site, rebuilt on change (`cargo install cargo-leptos`, `rustup target add wasm32-unknown-unknown`)
+cargo run -p aeacus-demo-app    # the app, in another terminal, once the site is up
+docker compose down -v          # done: the services and their data removed
+```
+
+Sign in with any made-up address (`demo@example.test`): the code or the link is in Mailpit. A link
+is traded where it was asked for, with the PKCE verifier kept in that browser's cookie; in the app,
+paste the link into the magic link page rather than opening it from Mailpit in a browser.
+
 ## Working on it
 
 The toolchain is pinned (`rust-toolchain.toml`) and the lockfile committed. `cargo xtask doctor` checks
