@@ -2,3 +2,4 @@
 /demo/target/
 /demo/src-tauri/gen/
 .env
+.playwright-mcp
