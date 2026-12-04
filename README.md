@@ -3,8 +3,9 @@
 A sign-in server as a library, with its HTTP API and its tables in the `auth` schema: users who sign up
 by e-mail or are made by an admin, who sign in by e-mail (a code sent to the user's address and typed
 into the app, or a link sent there, opened, and its code traded for a session with PKCE: the host names
-which, or both), sessions renewed with refresh tokens used once, ES256 access tokens whose claims a
-hook of the host application completes.
+which, or both), a second step by an authenticator app for those who turn it on, or for everyone,
+sessions renewed with refresh tokens used once, ES256 access tokens whose claims a hook of the host
+application completes.
 
 ## Shape
 
@@ -32,6 +33,7 @@ methods                           the ways to sign in, each one unit (SignInMeth
  │                                settings, its store trait, its e-mail, its routes and its Proof
  ├─ email_code::EmailCode         a code e-mailed and typed                         email_code::store::EmailCodeStore
  ├─ magic_link::MagicLink         a link e-mailed and opened, its code traded       magic_link::store::MagicLinkStore
+ ├─ totp::Totp (SecondStep)       a second step: a code of an authenticator app    totp::store::TotpStore
  └─ passkey, OAuth/OIDC, API key  planned: a module each, beside these
 store                             the core's store traits: Users, Identities, Sessions, AuditLog, Expiry (together: Store);
  │                                Migrations, a set of numbered steps of one owner's tables
@@ -55,6 +57,7 @@ The core has no feature. What a server is made of is optional:
 | `postgres` | `store::postgres`: `PgStore` on the `auth` schema's tables; `migrate`, which brings them up to date (below); `PgFunctionHook` |
 | `smtp` | `SmtpMailer`: sends each e-mail as HTML |
 | `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`) |
+| `totp` | `methods::totp`: the second step by an authenticator app (`Totp`), with the crates that compute its codes (`hmac`, `sha1`) and encrypt its secrets (`chacha20poly1305`) |
 
 ```rust
 use aeacus::core::ports::{Mailer, SystemClock};
@@ -63,7 +66,9 @@ use aeacus::core::template::EmailTemplate;
 use aeacus::methods::{email_code, magic_link};
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
-use aeacus::{AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings};
+use aeacus::{
+    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Totp, TotpSettings,
+};
 
 let pool = postgres::connect(&database_url, 10).await?;
 // The core's tables, and those of the methods the host names.
@@ -97,6 +102,10 @@ let service = AuthService::builder(config)
         mailer,
         template: EmailTemplate::new("Your ways in", &std::fs::read_to_string("notice.html")?, NOTICE_VARIABLES)?,
     })
+    // Optional: a second step, offered to users (`required: true` asks it of everyone). Its secrets are
+    // encrypted under a key of the host's: 32 random bytes, kept where its other keys are. Its tables:
+    // `postgres::TOTP`, passed to `migrate` with the methods'.
+    .second_step(Arc::new(Totp::new(store.clone(), totp_key, TotpSettings::new("Example"))?))
     // Optional: without a hook, tokens carry the crate's claims only. The clock is the system's.
     .hook(Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?))
     .build()?;
@@ -110,7 +119,7 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | Route | What it does |
 |---|---|
 | `GET /health` | the server's name and version |
-| `GET /settings` | the ways to sign in that are on, each with its terms, and whether sign-up is: `{"methods": {"email_code": {...}, "magic_link": {...}}, "sign_up": true}` |
+| `GET /settings` | the ways to sign in that are on, each with its terms, whether sign-up is, and the second step if there is one: `{"methods": {"email_code": {...}, "magic_link": {...}}, "sign_up": true, "second_step": {"totp": {...}}}` |
 | `GET /.well-known/jwks.json` | the public keys |
 | `POST /session/refresh` | `{"refresh_token", "account_role"?}`: the session renewed |
 | `POST /session/revoke` | a form, `token=…&token_type_hint=…`: RFC 7009's revocation, the way to sign out (below); 200, no body |
@@ -126,6 +135,10 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET /magic-link/open?token&confirmation?&redirect_to` | the link opened: a 303 to the landing page, with a code or why not |
 | `POST /magic-link/session` | `{"code", "code_verifier", "account_role"?}`: an opened link's code, for a session, or the caller proved again |
 | `POST /magic-link/verify` | `{"token", "confirmation"?, "account_role"?}`: an admin's link's token, for a session, or the caller proved again |
+| `POST /totp/enroll` | `{"ticket"?}`: a secret for an authenticator app, shown once: `{"secret", "uri"}` |
+| `POST /totp/verify` | `{"ticket"?, "code"}` or `{"ticket"?, "recovery_code"}`: the second step, for the session, or as a step of the caller's; the first code of a secret turns it on and answers `recovery_codes` too |
+| `POST /totp/disable` | `{"code"}` or `{"recovery_code"}`: the caller's second step turned off (204) |
+| `DELETE /admin/users/{id}/totp` | a user's second step removed (204) |
 | `GET`, `POST /admin/users` | a page of users (`?page&per_page`); a user made |
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed; deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
@@ -133,11 +146,12 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link's token for a user, answered and e-mailed to nobody, for `/magic-link/verify` |
 
 A method's routes exist only when the host names the method: `/email-code*` with `EmailCode`,
-`/magic-link*` and `/admin/magic-links` with `MagicLink`. A `MagicLink` made by
+`/magic-link*` and `/admin/magic-links` with `MagicLink`, `/totp/*` and `/admin/users/{id}/totp` with
+a second step (`Totp`). A `MagicLink` made by
 `MagicLink::admin_links(store, settings)`, with no mailer or templates, e-mails nothing, has
 `/admin/magic-links` and `/magic-link/verify` alone, and `GET /settings` does not list it: a host that
 signs users in by code alone keeps an admin's way to a session. Any route that does not exist is a 404 with no body: there is no password, anonymous or phone
-sign-in, OAuth, MFA or SSO, and no route of sign-up's own (below).
+sign-in, OAuth or SSO, and no route of sign-up's own (below).
 
 A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at", "refresh_token",
 "user"}`. A user is `{"id", "email", "confirmed_at", "user_metadata", "app_metadata",
@@ -168,7 +182,7 @@ one is its `detail`:
 ```
 
 `code` is what a client switches on: `invalid_request`, `invalid_json`, `token_missing`,
-`token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`,
+`token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
 `link_invalid`, `link_without_flow`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`,
 `identity_taken`, `last_identity`, `hook_refused`, `server_error`. A refusal that must not tell its causes apart is the
@@ -181,7 +195,7 @@ met, a user's id among them, and is not told.
 
 Every answer of a route that can carry a token or a code (`/session/refresh`, `/session/revoke`,
 `/email-code/verify`, `/magic-link/open`, `/magic-link/session`, `/magic-link/verify`,
-`/admin/magic-links`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
+`/admin/magic-links`, `/totp/enroll`, `/totp/verify`, `/totp/disable`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
 section 5.1: "in any response containing tokens, credentials, or other sensitive information"), so its
 headers say nothing of which it was. A list of ways in carries no secret (an address, a credential's id, an account at a provider)
 and is not marked: it answers only a request with `Authorization`, and a shared cache "MUST NOT use a
@@ -453,6 +467,61 @@ one would never expire.
   together are held to `emails_per_hour` e-mails in any hour (a sliding window, not a bucket that
   refills, which would allow twice as many in some hours), which at 30 is 150 tries an hour, for each
   instance of the server: the count is in memory, starts over at a restart, and is not shared.
+- **A second step is a code from an authenticator app** (`methods/totp/`, the `totp` feature), after any
+  first step and never a way in by itself. The codes are RFC 6238's as the apps make them: HMAC-SHA-1
+  (RFC 4226 section 5.3), six digits, a time step of thirty seconds. They are computed here, in a few
+  lines over the `hmac` and `sha1` crates, and held to the test vectors of RFC 4226 Appendix D and RFC
+  6238 Appendix B.
+  - **Off, offered or required.** Off is a host that names none. Named, it is asked of every user who
+    turned it on; with `TotpSettings::required`, of every user, and one without it is given a ticket
+    that says `"enroll": true`, good for `/totp/enroll` and then `/totp/verify`: its secret is made and
+    confirmed before it has any session.
+  - **Turning it on** is for a user who has just proved itself again (above; OWASP ASVS 5.0 requirement
+    7.5.1 names "MFA configuration"): `POST /totp/enroll` answers the secret once, as text and as the
+    `otpauth://` URI of a QR code (the Key URI format the apps share, which no standard defines). It
+    counts only once a code made from it is typed at `/totp/verify`; the answer then has ten recovery
+    codes, once. A secret never confirmed is replaced by the next and deleted by `delete_expired`; one
+    turned on is never made over (`second_step_on`).
+  - **The secret** is 160 bits from the operating system's generator (RFC 4226 section 4, R6; the
+    length of the HMAC's output, RFC 6238 section 5.1), a `Secret` in memory, and stored encrypted under
+    a key the host gives (section 5.1: "storing the keys securely in the validation system"):
+    XChaCha20-Poly1305 with a random nonce, bound to the user's id, so that a row copied to another
+    user opens nothing. Whoever reads `auth.totp_secrets` makes no code.
+  - **A code is accepted once.** The store keeps the time step of the last code accepted and takes only
+    a later one, in the statement that uses the code up: the same code sent again is refused, even
+    inside its thirty seconds, and of two requests at once one wins (RFC 6238 section 5.2: the verifier
+    "MUST NOT accept the second attempt"; OWASP ASVS 5.0 requirement 6.5.1).
+  - **A code of the step before or after the server's is accepted, no more** (RFC 6238 section 5.2: "at
+    most one time step is allowed as the network delay"; section 6, for a clock that runs ahead). So a
+    code is good for up to ninety seconds, not the thirty OWASP ASVS 5.0 requirement 6.5.5 would allow
+    a TOTP: phones' clocks drift, and the single use above is what bounds a code seen by someone else.
+    The time is the server's (requirement 6.5.8).
+  - **Tries are counted by the store before the code is compared**, in one statement, so tries made at
+    once are each counted; and for the user, whatever ticket or session they come with, as RFC 4226
+    section 7.3 asks ("across login sessions to prevent attacks based on multiple parallel guessing").
+    After `TotpSettings::attempts` (five), every code is refused, the right one too, until no try was
+    made for `second_step_lifetime`: longer than the ticket that made the last try has left, so that
+    ticket is dead. Recovery codes are tried on the same count.
+  - **Every refusal of the step is the same**, `second_step_invalid`, to the byte and after the same
+    store calls and the same comparisons: a ticket unknown, used or run out, a code wrong, used or out
+    of its steps, the tries spent, no second step. A banned user is told so only with the right code.
+    That a user has a second step is told only to whoever passed the first: `tests/totp.rs` holds every
+    route to it with the harness, the first step's included.
+  - **A recovery code** is 120 random bits, shown as six groups of four letters and digits, and stored
+    as its SHA-256 alone (OWASP ASVS 5.0 requirement 6.5.2 takes a plain hash to be enough from 112
+    bits). It works once, in place of a code, and is used up by the statement that deletes its row.
+  - **Turning it off needs a code or a recovery code** (`POST /totp/disable`), not just a session, used
+    up in the step that removes the secret and its recovery codes. An admin removes a user's second
+    step (`DELETE /admin/users/{id}/totp`: a phone lost; OWASP ASVS 5.0 requirement 6.5.6). Either is
+    an audit entry and an e-mail to the user (`Notice`, its `kind` `totp`).
+  - **The token says so**: `amr` has the step's `otp` after the first step's (RFC 8176 section 2 names
+    `otp` for RFC 4226 and RFC 6238; a recovery code, used once, is one too), and `acr` its one value
+    (above).
+  - **The odds**: three codes are right at any time, so a guess is right three times in a million, and
+    five tries one time in 66 667. Then nothing is compared until five minutes pass without a try, so
+    whoever keeps at it gets five tries in five minutes at best: 0.018 % an hour, 0.43 % in a day of
+    it. And each try needs the ticket of a first step, or the user's session: whoever guesses has the
+    user's inbox already, where each ticket cost an e-mail.
 - **A link's token is 224 random bits**, from the same generator: nothing of it follows from the address.
   Only its hash (SHA-256) is stored, in `auth.magic_link_tokens`: whoever reads the table holds no link.
   It is good for `MagicLinkSettings::lifetime` (ten minutes, and no more, as a code: OWASP ASVS 5.0
@@ -496,12 +565,15 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
 | `user_metadata_changed` | a user saved metadata | `keys`: the names of the keys, not their values |
 | `signed_out` | a session ended: revoked, or by `DELETE /session` | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session` |
+| `second_step_added` | a user turned its second step on: the first code of a secret was right | `by: user` |
+| `second_step_add_refused` | a secret was asked for and not made | `no_ticket`, or the error code: `insufficient_user_authentication`, `second_step_on`, `second_step_invalid` (a ticket's user has one on) |
+| `second_step_removed`, `second_step_remove_refused` | a second step was turned off by its user, or removed by an admin; or was not | `by`: `user`, `admin`; a refusal's reason as a second step's below, or `second_step_not_found` |
 | `identity_added`, `identity_removed` | a way in was added to a user or removed | `kind`, `identity_id`, `by`: `user`, `admin`, `sign_in` (a vouched address linked it), `address_confirmed` (removed as a vouched address confirmed the user's) |
 | `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_not_found`, `last_identity` |
 | `admin_refused` | the admin API was called without an admin key | the error code; the user, if the bearer was a user's token |
@@ -528,6 +600,10 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 
 ## Behaviour to know
 
+- The second step keeps no way to see whether it is on but a sign-in's answer: there is no route that
+  lists it, and no way to make new recovery codes but turning it off and on.
+- The key the secrets are encrypted under is one, for good: there is no rotation yet. Without it no
+  code is right, and an admin removes each user's second step.
 - The host names the ways to sign in (`AuthService::builder`), one or both e-mail methods; with none the
   service is refused. Asking for an e-mail answers the method's terms, in seconds, as `GET /settings`
   does: `{"lifetime", "max_attempts", "interval"}` for a code (how long it is good for, the tries it
@@ -614,10 +690,13 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | `magic_link` | `magic_link_tokens` | `user_id`, `confirmation`, `token_hash`, `flow_id`, `created_at`: likewise, for links |
 | `magic_link` | `magic_link_flows` | `id`, `user_id`, `code_challenge`, `created_at`, `auth_code_hash`, `code_issued_at`, `code_used_at`, `session_id` (the session its code made): the PKCE flows |
 
+| `totp` | `totp_secrets` | `user_id`, `secret` (encrypted: the nonce, then the ciphertext), `confirmed_at`, `last_step` (the time step of the last code accepted), `attempts`, `attempted_at`, `created_at`: a user's one |
+| `totp` | `totp_recovery_codes` | `user_id`, `code_hash`: hashes only (SHA-256), a row deleted as its code is used |
+
 A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
 are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`),
 built into the crate, and each is a `store::Migrations`: `postgres::CORE`, `postgres::EMAIL_CODE`,
-`postgres::MAGIC_LINK`. A step once released never changes; a change is a step added.
+`postgres::MAGIC_LINK`, `postgres::TOTP`. A step once released never changes; a change is a step added.
 
 `store::postgres::migrate(&pool, methods)` applies the core's steps, always, and those of each set it is
 given: the methods the host names, and a method of its own with its own steps. It applies what is not
@@ -662,7 +741,11 @@ documentation when there is one.
   `insufficient_user_authentication` asks for it. Send the proof (a code, a link's code) to the route
   that takes it, with the access token; the answer is `{"auth_time"}`, and the change may be sent again
   with the token already held. Renew the session if the host's services read `auth_time`.
-- **An answer with a `ticket` is not a session.** Ask for the second step and trade both.
+- **An answer with a `ticket` is not a session.** Ask the user for the code of its authenticator app
+  and trade both at `POST /totp/verify`; with `"enroll": true`, show the secret of `POST /totp/enroll`
+  first. Show the recovery codes when they are answered: they are not answered again.
+- **Count the tries**: `GET /settings` says how many a user has. After them the right code is refused
+  too, for five minutes after the last try.
 - **After removing a way in that was compromised**, offer to sign the other sessions out
   (`DELETE /session` with the scope `others`): removing a way in ends no session it made.
 - **A refusal is switched on by its `code`**, never by its `title` or `detail`.

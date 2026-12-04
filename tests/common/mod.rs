@@ -15,7 +15,8 @@ use aeacus::core::template::EmailTemplate;
 use aeacus::methods::{email_code, magic_link};
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
 use aeacus::{
-    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Secret, SignInMethod,
+    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, SecondStep, Secret,
+    SignInMethod,
 };
 use async_trait::async_trait;
 use axum::Router;
@@ -133,7 +134,12 @@ pub fn database_url() -> Option<&'static str> {
                 let url = format!("{base}/{name}");
                 let pool = postgres::connect(&url, 2).await.unwrap();
                 // An empty database: migrate makes the schema, the core's tables and both methods'.
-                let methods = [postgres::EMAIL_CODE, postgres::MAGIC_LINK];
+                let methods = [
+                    postgres::EMAIL_CODE,
+                    postgres::MAGIC_LINK,
+                    #[cfg(feature = "totp")]
+                    postgres::TOTP,
+                ];
                 assert!(postgres::migrate(&pool, &methods).await.unwrap() >= 3);
                 sqlx::raw_sql(HOST_APPLICATION).execute(&pool).await.unwrap();
                 url
@@ -298,6 +304,8 @@ pub struct Methods {
     pub link: bool,
     /// Methods of the test's own, made on the server's store.
     pub others: fn(&Arc<PgStore>) -> Vec<Arc<dyn SignInMethod>>,
+    /// The second step, if the server has one.
+    pub second: fn(&Arc<PgStore>) -> Option<Arc<dyn SecondStep>>,
 }
 
 impl Methods {
@@ -305,16 +313,19 @@ impl Methods {
         code: true,
         link: true,
         others: |_| Vec::new(),
+        second: |_| None,
     };
     pub const CODE: Self = Self {
         code: true,
         link: false,
         others: |_| Vec::new(),
+        second: |_| None,
     };
     pub const LINK: Self = Self {
         code: false,
         link: true,
         others: |_| Vec::new(),
+        second: |_| None,
     };
 }
 
@@ -394,7 +405,11 @@ impl Harness {
         named.extend((methods.others)(&store));
         let time = clock.clone();
         let notice = notice(mailer.clone());
-        let service = AuthService::builder(config)
+        let mut builder = AuthService::builder(config);
+        if let Some(second) = (methods.second)(&store) {
+            builder = builder.second_step(second);
+        }
+        let service = builder
             .store(store)
             .methods(named)
             .clock(time)

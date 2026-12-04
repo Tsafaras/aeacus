@@ -3,7 +3,7 @@
   "info": {
     "title": "aeacus",
     "version": "0.1.0",
-    "description": "Sign-in by an e-mailed code or a magic link, sessions renewed with rotating refresh tokens, ES256 access tokens. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`) exist only when the host names that method; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) of type `about:blank`, its `title` the HTTP status phrase, its `detail` the occurrence's words, and its `code` what a client switches on. Every answer of a route that can carry a token or a code, refusals included, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1)."
+    "description": "Sign-in by an e-mailed code or a magic link, sessions renewed with rotating refresh tokens, ES256 access tokens. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`) exist only when the host names that method, and those of the second step (`/totp`, `/admin/users/{id}/totp`) only when it names one; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) of type `about:blank`, its `title` the HTTP status phrase, its `detail` the occurrence's words, and its `code` what a client switches on. Every answer of a route that can carry a token or a code, refusals included, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1)."
   },
   "components": {
     "securitySchemes": {
@@ -259,6 +259,11 @@
             "description": "The second step, by name, with its terms: present when the host named one.",
             "additionalProperties": {
               "type": "object"
+            },
+            "properties": {
+              "totp": {
+                "$ref": "#/components/schemas/TotpTerms"
+              }
             }
           }
         }
@@ -567,6 +572,110 @@
           },
           {
             "$ref": "#/components/schemas/ProvedAgain"
+          }
+        ]
+      },
+      "TotpTerms": {
+        "type": "object",
+        "required": [
+          "required",
+          "digits",
+          "period",
+          "max_attempts",
+          "ticket_lifetime"
+        ],
+        "properties": {
+          "required": {
+            "type": "boolean",
+            "description": "Asked of every user: one without it turns it on with the ticket of its first step. Otherwise of those who turned it on."
+          },
+          "digits": {
+            "const": 6
+          },
+          "period": {
+            "const": 30,
+            "description": "Seconds: the time step of RFC 6238."
+          },
+          "max_attempts": {
+            "type": "integer",
+            "description": "The tries a user has before every code is refused, until none was made for `ticket_lifetime`."
+          },
+          "ticket_lifetime": {
+            "type": "integer",
+            "description": "Seconds a first step's ticket is good for."
+          }
+        }
+      },
+      "TotpEnrollRequest": {
+        "type": "object",
+        "properties": {
+          "ticket": {
+            "type": "string",
+            "description": "The ticket of a first step, where the second step is required and the user has none. Without one, the caller's token."
+          }
+        }
+      },
+      "TotpSecret": {
+        "type": "object",
+        "required": [
+          "secret",
+          "uri"
+        ],
+        "properties": {
+          "secret": {
+            "type": "string",
+            "description": "160 random bits in base 32 (RFC 4648), to type into an authenticator app. Shown once."
+          },
+          "uri": {
+            "type": "string",
+            "description": "The same as an `otpauth://totp/` URI, for a QR code: SHA1, 6 digits, 30 seconds."
+          }
+        }
+      },
+      "TotpCodeRequest": {
+        "type": "object",
+        "description": "A code or a recovery code, exactly one.",
+        "properties": {
+          "ticket": {
+            "type": "string",
+            "description": "The ticket of the first step (`/totp/verify` alone). Without one, the caller's token."
+          },
+          "code": {
+            "type": "string",
+            "description": "Six digits from the authenticator app."
+          },
+          "recovery_code": {
+            "type": "string",
+            "description": "One of the ten recovery codes, good once; dashes, spaces and case are ignored."
+          }
+        }
+      },
+      "TotpVerified": {
+        "description": "A session (with a ticket), or the step added to the caller's session; and `recovery_codes` when this code was the first typed of a secret, which turns the second step on.",
+        "allOf": [
+          {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Session"
+              },
+              {
+                "$ref": "#/components/schemas/ProvedAgain"
+              }
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "recovery_codes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 10,
+                "maxItems": 10,
+                "description": "Shown once: only their hashes are kept."
+              }
+            }
           }
         ]
       }
@@ -1532,6 +1641,186 @@
           },
           "400": {
             "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/totp/enroll": {
+      "post": {
+        "summary": "A secret for an authenticator app, shown once. It is the user's second step only once a code made from it is typed (`/totp/verify`). From a user signed in who has just proved itself again (else a 401 `insufficient_user_authentication` with `WWW-Authenticate`, RFC 9470 section 3), or with the ticket of a first step where the step is required. Never over a second step that is on (409 `second_step_on`; with a ticket, the one refusal `second_step_invalid`).",
+        "tags": [
+          "totp"
+        ],
+        "security": [
+          {},
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TotpEnrollRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TotpSecret"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/totp/verify": {
+      "post": {
+        "summary": "The second step: a code (RFC 6238: the server's time step, the one before or the one after) or a recovery code. With the ticket of the first step, the session, of both steps; from a user signed in, a step of its session. A code is accepted once; tries are counted for the user before the code is compared. Every refusal is the same `second_step_invalid`, to the byte.",
+        "tags": [
+          "totp"
+        ],
+        "security": [
+          {},
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TotpCodeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TotpVerified"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/totp/disable": {
+      "post": {
+        "summary": "The caller's second step turned off, with a code or a recovery code: a session alone does not. The user is e-mailed.",
+        "tags": [
+          "totp"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TotpCodeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Turned off."
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/admin/users/{id}/totp": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "delete": {
+        "summary": "A user's second step removed by an admin (a phone lost): an audit entry, and the user is e-mailed.",
+        "tags": [
+          "totp"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
           },
           "401": {
             "$ref": "#/components/responses/Problem"

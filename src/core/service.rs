@@ -319,6 +319,15 @@ impl Core {
             .to_owned()
     }
 
+    /// The ticket a first step left, by its token, while it is good: for the second step to check and
+    /// give back with its proof ([`Proof::follows`]). None for one unknown, used or run out.
+    pub async fn ticket(&self, token: &Secret<String>) -> Result<Option<Ticket>, AuthError> {
+        let found = self.store.ticket(&sha256_hex(token)).await;
+        let found = found.map_err(store_failed("Database error finding the ticket"))?;
+        let good_until = |ticket: &Ticket| ticket.created_at + self.config.second_step_lifetime;
+        Ok(found.filter(|ticket| self.clock.now() <= good_until(ticket)))
+    }
+
     /// The refusal of a banned user, with its reason on the trail; for a method that refuses before any
     /// session is asked for (a link opened for a code). [`Core::sign_in`] checks it itself.
     pub fn refuse_banned(&self, user: &User, trail: &mut Trail) -> Result<(), AuthError> {

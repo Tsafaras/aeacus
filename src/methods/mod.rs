@@ -5,6 +5,7 @@
 //!
 //! - [`email_code`]: a code e-mailed and typed.
 //! - [`magic_link`]: a link e-mailed and opened, its code traded for a session with PKCE.
+//! - `totp` (the `totp` feature): a second step, codes from an authenticator app.
 //!
 //! A new way (a passkey, OAuth, an API key) is a module beside these, implementing [`SignInMethod`]
 //! and [`Proof`]. A second step ([`SecondStep`]) is asked by [`Core::sign_in`] after any first one, and
@@ -48,6 +49,8 @@ use uuid::Uuid;
 
 pub mod email_code;
 pub mod magic_link;
+#[cfg(feature = "totp")]
+pub mod totp;
 
 /// A way to sign in, as the service holds it.
 #[async_trait]

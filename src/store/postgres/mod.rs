@@ -20,6 +20,8 @@ mod hook;
 mod identities;
 mod magic_link;
 mod sessions;
+#[cfg(feature = "totp")]
+mod totp;
 mod users;
 
 pub use hook::PgFunctionHook;
@@ -85,6 +87,13 @@ pub const MAGIC_LINK: Migrations = Migrations {
     steps: &[include_str!(
         "../../../migrations/postgres/magic_link/0001_magic_links.sql"
     )],
+};
+
+/// The tables of the second step by an authenticator app ([`crate::methods::totp`]).
+#[cfg(feature = "totp")]
+pub const TOTP: Migrations = Migrations {
+    owner: crate::methods::totp::NAME,
+    steps: &[include_str!("../../../migrations/postgres/totp/0001_totp.sql")],
 };
 
 /// Brings the schema up to date: the core's steps ([`CORE`]) and those of each set given (the methods

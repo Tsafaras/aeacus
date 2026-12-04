@@ -28,7 +28,8 @@ use aeacus::store::{
     Rotation, Sessions, SignOutScope, UserChange, Users,
 };
 use aeacus::{
-    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Secret, SignInMethod,
+    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, SecondStep, Secret,
+    SignInMethod,
 };
 use async_trait::async_trait;
 use axum::body::Body;
@@ -125,6 +126,10 @@ impl Probe {
 pub trait Part: Send + Sync {
     /// The method, on the harness's store and mailer.
     fn method(&self, store: &Arc<Recording>, mailer: Arc<dyn Mailer>) -> Arc<dyn SignInMethod>;
+    /// The second step, if the part is one's: asked after the part's method.
+    fn second_step(&self, _store: &Arc<Recording>) -> Option<Arc<dyn SecondStep>> {
+        None
+    }
     /// A probe of each of its routes, for `email`. A route without one fails the harness.
     fn probes(&self, email: &str) -> Vec<Probe>;
     /// Puts what it keeps into `situation`, for the address's user if it has one; the harness has made
@@ -421,7 +426,11 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation, sig
     .unwrap();
     let mut config = AuthConfig::new(ISSUER, SITE, AUDIENCE);
     config.sign_up = sign_up;
-    let service = AuthService::builder(config)
+    let mut builder = AuthService::builder(config);
+    if let Some(second) = parts.iter().find_map(|part| part.second_step(store)) {
+        builder = builder.second_step(second);
+    }
+    let service = builder
         .store(store.clone())
         .methods(parts.iter().map(|part| part.method(store, mailer.clone())))
         .keys(Arc::new(keys))

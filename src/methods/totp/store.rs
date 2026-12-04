@@ -1,0 +1,81 @@
+//! What only the second step by an authenticator app keeps, in tables of its own: a user's secret,
+//! encrypted, the time step of the last code accepted, the tries, and the hashes of its recovery codes.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use crate::core::error::StoreError;
+use crate::core::model::User;
+use crate::core::secret::Secret;
+use crate::store::Grant;
+
+/// One try at a user's second step, counted: what the code is compared against.
+#[derive(Debug, Clone)]
+pub struct Attempt {
+    /// The secret as it is kept: encrypted.
+    pub sealed: Vec<u8>,
+    /// Whether a code made from the secret was ever typed: until then it is not the user's second step.
+    pub confirmed: bool,
+    /// The time step of the last code accepted.
+    pub last_step: u64,
+    /// How many tries this makes since the last quiet spell.
+    pub attempts: u32,
+    /// Whether the recovery code tried is one of the user's, unused.
+    pub recovery: bool,
+}
+
+/// What a right try is used up as.
+#[derive(Debug, Clone)]
+pub enum Code {
+    /// A code of this time step: no code of it, or of an earlier one, is accepted after.
+    Step(u64),
+    /// A recovery code, by its hash.
+    Recovery(Secret<String>),
+}
+
+/// A right try, to use up.
+#[derive(Debug, Clone)]
+pub struct Use {
+    pub user_id: Uuid,
+    /// The secret the code was checked against, as it is kept: the try is good only while it is still
+    /// the user's.
+    pub sealed: Vec<u8>,
+    pub code: Code,
+    /// The hash of the ticket's token the try came with, used up with it.
+    pub ticket_hash: Option<Secret<String>>,
+    /// The first code typed of a secret: it turns the second step on, with these recovery codes, as
+    /// their hashes.
+    pub confirm: Option<Vec<Secret<String>>>,
+}
+
+#[async_trait]
+pub trait TotpStore: Send + Sync {
+    /// Whether the user has a second step: a secret, confirmed.
+    async fn is_on(&self, user_id: Uuid) -> Result<bool, StoreError>;
+    /// Saves a secret not yet confirmed, in place of one never confirmed: false when the user has one
+    /// confirmed, which is kept, or is gone.
+    async fn save_secret(&self, user_id: Uuid, sealed: &[u8], now: DateTime<Utc>) -> Result<bool, StoreError>;
+    /// Counts one try at the user's second step, in the same step as it reads the secret, so that tries
+    /// made at once are each counted, whatever ticket or session they come with (RFC 4226 section 7.3:
+    /// "across login sessions"). The count starts over when the last try was at or before `quiet_before`.
+    /// None when the user has no secret.
+    async fn attempt(
+        &self,
+        user_id: Uuid,
+        recovery_hash: Option<&Secret<String>>,
+        now: DateTime<Utc>,
+        quiet_before: DateTime<Utc>,
+    ) -> Result<Option<Attempt>, StoreError>;
+    /// Uses a right try up, once, with its ticket, and makes what is granted in the same step, under the
+    /// user's lock: None when the code's time step is no longer after the last accepted, the recovery
+    /// code or the ticket is gone, the secret is no longer the one checked, or nothing could be made.
+    async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+    /// Removes the user's second step, its secret and its recovery codes: with `used`, only if that try
+    /// is used up in the same step (the user's own removal); without, an admin's. False when nothing was
+    /// removed.
+    async fn remove(&self, user_id: Uuid, used: Option<Use>, now: DateTime<Utc>) -> Result<bool, StoreError>;
+    /// Deletes secrets never confirmed made before `made_before`, `limit` at most, in one short step
+    /// that waits for no row another request holds: how many it deleted.
+    async fn delete_unconfirmed(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+}
