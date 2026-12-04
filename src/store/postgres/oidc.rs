@@ -77,8 +77,8 @@ impl OidcStore for PgStore {
 
     async fn answered(&self, code_hash: &Secret<String>) -> Result<Option<Answered>, StoreError> {
         let row = sqlx::query(
-            "SELECT provider, code_challenge, code_issued_at, subject, email, email_verified FROM oidc_flows \
-             WHERE code_hash = $1",
+            "SELECT provider, code_challenge, code_issued_at, subject, email, email_verified, code_used_at \
+             FROM oidc_flows WHERE code_hash = $1",
         )
         .bind(code_hash.expose())
         .fetch_optional(&self.pool)
@@ -90,8 +90,10 @@ impl OidcStore for PgStore {
                 provider: row.try_get("provider")?,
                 code_challenge: Secret::new(row.try_get("code_challenge")?),
                 code_issued_at: row.try_get("code_issued_at")?,
+                used: row.try_get::<Option<DateTime<Utc>>, _>("code_used_at")?.is_some(),
                 account: Account {
-                    subject: row.try_get("subject")?,
+                    // Forgotten once the code is traded.
+                    subject: row.try_get::<Option<String>, _>("subject")?.unwrap_or_default(),
                     email: row.try_get("email")?,
                     email_verified: row.try_get("email_verified")?,
                 },
@@ -109,20 +111,39 @@ impl OidcStore for PgStore {
     ) -> Result<Option<Linked>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         // The user's row first (the one lock order), then the flow: of two trades of one code at once, the
-        // second finds no row, and its linking and session are rolled back.
+        // second finds it used, and its linking and session are rolled back. The code is remembered, with
+        // the session it made; the account is not.
         let Some(linked) = linked(&mut tx, &link, &grant, now).await? else {
             return Ok(None);
         };
-        let used = sqlx::query("DELETE FROM oidc_flows WHERE code_hash = $1")
-            .bind(code_hash.expose())
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
+        let used = sqlx::query(
+            "UPDATE oidc_flows SET code_used_at = $2, session_id = $3, subject = NULL, email = NULL, \
+             email_verified = false WHERE code_hash = $1 AND code_used_at IS NULL",
+        )
+        .bind(code_hash.expose())
+        .bind(now)
+        .bind(grant.new_session())
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
         if used.rows_affected() != 1 {
             return Ok(None);
         }
         tx.commit().await.map_err(failed)?;
         Ok(Some(linked))
+    }
+
+    async fn end_reused(&self, code_hash: &Secret<String>) -> Result<u64, StoreError> {
+        // Its refresh tokens go with it (ON DELETE CASCADE), and the bearer check refuses its access tokens.
+        let ended = sqlx::query(
+            "DELETE FROM sessions WHERE id = (SELECT session_id FROM oidc_flows \
+             WHERE code_hash = $1 AND code_used_at IS NOT NULL)",
+        )
+        .bind(code_hash.expose())
+        .execute(&self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(ended.rows_affected())
     }
 
     async fn delete_expired_flows(

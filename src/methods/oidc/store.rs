@@ -50,6 +50,8 @@ pub struct Answered {
     pub provider: String,
     pub code_challenge: Secret<String>,
     pub code_issued_at: DateTime<Utc>,
+    /// Whether the code was traded already.
+    pub used: bool,
     pub account: Account,
 }
 
@@ -68,11 +70,11 @@ pub trait OidcStore: Send + Sync {
         account: &Account,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError>;
-    /// The flow of a code's hash, while the code is not used: left as it is.
+    /// The flow of a code's hash, used or not, until it is deleted: left as it is.
     async fn answered(&self, code_hash: &Secret<String>) -> Result<Option<Answered>, StoreError>;
     /// Uses the code up and makes the linking step ([`crate::store::Identities::link_identity`]'s) with
-    /// what is granted, in one step: None, using nothing up, when the code is gone or the link found
-    /// nothing.
+    /// what is granted, in one step, the code remembered with the session it made: None, using nothing
+    /// up, when the code is gone or used, or the link found nothing.
     async fn redeem(
         &self,
         code_hash: &Secret<String>,
@@ -80,6 +82,10 @@ pub trait OidcStore: Send + Sync {
         grant: Grant,
         now: DateTime<Utc>,
     ) -> Result<Option<Linked>, StoreError>;
+    /// Ends the session a code that was traded made, with its refresh tokens: how many (RFC 6749 section
+    /// 4.1.2: a code used twice "SHOULD revoke (when possible) all tokens previously issued based on
+    /// that authorization code").
+    async fn end_reused(&self, code_hash: &Secret<String>) -> Result<u64, StoreError>;
     /// Deletes flows never answered, made before `unanswered_before`, and flows whose code was issued
     /// before `issued_before`, `limit` at most, in one short step that waits for no row another request
     /// holds: how many it deleted.

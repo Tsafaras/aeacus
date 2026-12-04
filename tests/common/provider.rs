@@ -1,0 +1,507 @@
+//! Providers run in the test itself, over HTTPS: two OpenID Connect issuers and a GitHub, on one local
+//! server with a certificate made for the run, which the method is told to trust
+//! (`OidcSettings::roots`), its HTTPS checks left whole. Its ID tokens are signed with a key the test
+//! holds. And what a test plays at them: a sign-in started, answered, and its code traded.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use aeacus::http::answer as json_answer;
+use aeacus::methods::oidc::{Protocol, Provider};
+use aeacus::store::postgres::PgStore;
+use aeacus::{Oidc, OidcSettings, Secret, SignInMethod};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use chrono::Utc;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use p256::pkcs8::EncodePrivateKey;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::{Answer, Harness, ISSUER, JWKS, LANDING, Methods, SITE, STRANGER_JWKS, pkce};
+
+// --- the providers ---------------------------------------------------------------------------------------
+
+pub const CLIENT_ID: &str = "the-test-client";
+pub const CLIENT_SECRET: &str = "the-test-client-secret";
+
+/// What an ID token or GitHub's answer is made to say, for the case a test plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Twist {
+    None,
+    WrongNonce,
+    OtherKey,
+    OtherIssuer,
+    Expired,
+    OtherAudience,
+    /// The address only at UserInfo (OpenID Connect Core section 5.4), not in the ID token.
+    ClaimsAtUserInfo,
+    /// The same, UserInfo answering of another `sub` (section 5.3.2).
+    UserInfoOfAnother,
+    /// The ID token names a `kid` the provider never published.
+    MadeUpKid,
+}
+
+/// The sign-in a test plays at a provider: who signs in there, and what was asked.
+#[derive(Debug, Clone)]
+pub struct Grant_ {
+    pub tenant: String,
+    pub sub: String,
+    pub emails: Vec<(String, bool, bool)>,
+    pub nonce: String,
+    pub challenge: String,
+    pub redirect_uri: String,
+    pub twist: Twist,
+}
+
+pub struct Server {
+    pub base: String,
+    pub roots: String,
+    pub codes: Mutex<HashMap<String, Grant_>>,
+    pub tokens: Mutex<HashMap<String, Grant_>>,
+    /// Every token the providers gave: secrets of the run.
+    pub issued: Mutex<Vec<String>>,
+    /// How often each tenant's discovery document and keys were asked for.
+    pub hits: Mutex<HashMap<String, usize>>,
+    /// The tenants whose signing key was rotated.
+    pub rotated: Mutex<std::collections::HashSet<String>>,
+}
+
+/// The providers' server, started once for the run on a thread and a runtime of its own.
+pub fn server() -> &'static Server {
+    static SERVER: OnceLock<&'static Server> = OnceLock::new();
+    SERVER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(serve(sender));
+        });
+        receiver.recv().unwrap()
+    })
+}
+
+pub async fn serve(ready: std::sync::mpsc::Sender<&'static Server>) {
+    use tokio_rustls::rustls;
+    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![made.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into()),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server: &'static Server = Box::leak(Box::new(Server {
+        base: format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port()),
+        roots: made.cert.pem(),
+        codes: Mutex::default(),
+        tokens: Mutex::default(),
+        issued: Mutex::default(),
+        hits: Mutex::default(),
+        rotated: Mutex::default(),
+    }));
+    let app = Router::new()
+        .route("/{tenant}/.well-known/openid-configuration", get(discovery))
+        .route("/{tenant}/jwks", get(jwks))
+        .route("/{tenant}/token", post(token))
+        .route("/{tenant}/userinfo", get(userinfo))
+        .route("/github/login/oauth/access_token", post(github_token))
+        .route("/github/api/user", get(github_user))
+        .route("/github/api/user/emails", get(github_emails))
+        .with_state(server);
+    ready.send(server).unwrap();
+    loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (acceptor, app) = (acceptor.clone(), app.clone());
+        tokio::spawn(async move {
+            let Ok(stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            let service = hyper_util::service::TowerToHyperService::new(app);
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+    }
+}
+
+pub type Provided = State<&'static Server>;
+
+impl Server {
+    fn hit(&self, tenant: &str, what: &str) {
+        *self.hits.lock().unwrap().entry(format!("{tenant} {what}")).or_default() += 1;
+    }
+
+    /// How often a tenant's discovery document (`discovery`) or keys (`jwks`) were asked for.
+    pub fn hits(&self, tenant: &str, what: &str) -> usize {
+        self.hits
+            .lock()
+            .unwrap()
+            .get(&format!("{tenant} {what}"))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+pub fn issuer(tenant: &str) -> String {
+    format!("{}/{tenant}", server().base)
+}
+
+pub async fn discovery(State(server): Provided, Path(tenant): Path<String>) -> Response {
+    server.hit(&tenant, "discovery");
+    let issuer = format!("{}/{tenant}", server.base);
+    cached(json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/authorize"),
+        "token_endpoint": format!("{issuer}/token"),
+        "jwks_uri": format!("{issuer}/jwks"),
+        "userinfo_endpoint": format!("{issuer}/userinfo"),
+        "response_types_supported": ["code"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["ES256"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+        // RFC 9207 section 3: this provider says it sends `iss` with its answers.
+        "authorization_response_iss_parameter_supported": true,
+    }))
+}
+
+/// The test's signing key, published: its public part.
+/// The test's signing key, published: its public part; and, once the tenant's key is rotated, the new
+/// one too, under its own `kid`.
+pub async fn jwks(State(server): Provided, Path(tenant): Path<String>) -> Response {
+    server.hit(&tenant, "jwks");
+    let public = |jwks: &str, kid: &str| {
+        let key: Value = serde_json::from_str::<Vec<Value>>(jwks).unwrap().remove(0);
+        json!({"kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": kid, "x": key["x"], "y": key["y"]})
+    };
+    let mut keys = vec![public(JWKS, "test-key")];
+    if server.rotated.lock().unwrap().contains(&tenant) {
+        keys.push(public(STRANGER_JWKS, ROTATED_KID));
+    }
+    cached(json!({"keys": keys}))
+}
+
+/// The `kid` of a tenant's key once rotated.
+pub const ROTATED_KID: &str = "rotated-key";
+
+/// A JSON answer its server says may be kept ten minutes (RFC 9111 section 5.2.2.1).
+pub fn cached(body: Value) -> Response {
+    let mut answer = json(body);
+    let age = axum::http::HeaderValue::from_static("public, max-age=600");
+    answer.headers_mut().insert("cache-control", age);
+    answer
+}
+
+pub fn signing_key(jwks: &str) -> EncodingKey {
+    let key: Value = serde_json::from_str::<Vec<Value>>(jwks).unwrap().remove(0);
+    let private = URL_SAFE_NO_PAD.decode(key["d"].as_str().unwrap()).unwrap();
+    let der = p256::SecretKey::from_slice(&private).unwrap().to_pkcs8_der().unwrap();
+    EncodingKey::from_ec_der(der.as_bytes())
+}
+
+/// The code of a grant, if the token request fits it: the client's credentials, the redirection URI,
+/// and the PKCE verifier of its challenge.
+pub fn redeemed(server: &Server, form: &HashMap<String, String>, client_ok: bool) -> Option<Grant_> {
+    let grant = server.codes.lock().unwrap().remove(form.get("code")?)?;
+    let verifier = form.get("code_verifier")?;
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let fits = client_ok
+        && form.get("grant_type").map(String::as_str) == Some("authorization_code")
+        && form.get("redirect_uri") == Some(&grant.redirect_uri)
+        && challenge == grant.challenge;
+    fits.then_some(grant)
+}
+
+pub fn bad_grant() -> Response {
+    json_answer(StatusCode::BAD_REQUEST, &json!({"error": "invalid_grant"}))
+}
+
+pub async fn token(State(server): Provided, Path(tenant): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    let form = form_of(&body);
+    let basic = format!("Basic {}", STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}")));
+    let client_ok = headers
+        .get("authorization")
+        .is_some_and(|value| value == basic.as_str());
+    let Some(grant) = redeemed(server, &form, client_ok).filter(|grant| grant.tenant == tenant) else {
+        return bad_grant();
+    };
+    let now = Utc::now().timestamp();
+    let (email, verified) = grant
+        .emails
+        .first()
+        .map_or((None, false), |(email, _, verified)| (Some(email.clone()), *verified));
+    let mut claims = json!({"iss": issuer(&tenant), "sub": grant.sub, "aud": CLIENT_ID, "iat": now,
+        "exp": now + 3600, "nonce": grant.nonce, "email": email, "email_verified": verified});
+    let mut key = signing_key(JWKS);
+    let mut kid = "test-key".to_owned();
+    if server.rotated.lock().unwrap().contains(&tenant) {
+        (key, kid) = (signing_key(STRANGER_JWKS), ROTATED_KID.to_owned());
+    }
+    match grant.twist {
+        Twist::None => {}
+        Twist::WrongNonce => claims["nonce"] = json!("another-sign-in-s-nonce"),
+        Twist::OtherKey => key = signing_key(STRANGER_JWKS),
+        Twist::OtherIssuer => claims["iss"] = json!(issuer("other")),
+        Twist::Expired => claims["exp"] = json!(now - 600),
+        Twist::OtherAudience => claims["aud"] = json!("someone-else"),
+        Twist::MadeUpKid => kid = format!("made-up-{}", Uuid::new_v4()),
+        Twist::ClaimsAtUserInfo | Twist::UserInfoOfAnother => {
+            let claims = claims.as_object_mut().unwrap();
+            claims.remove("email");
+            claims.remove("email_verified");
+        }
+    }
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some(kid);
+    let id_token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+    let access = Uuid::new_v4().to_string();
+    server.issued.lock().unwrap().extend([access.clone(), id_token.clone()]);
+    server.tokens.lock().unwrap().insert(access.clone(), grant);
+    json(json!({"access_token": access, "token_type": "Bearer", "expires_in": 3600, "id_token": id_token}))
+}
+
+/// UserInfo (OpenID Connect Core section 5.3), for the access token the token endpoint gave.
+pub async fn userinfo(State(server): Provided, headers: HeaderMap) -> Response {
+    let bearer = headers.get("authorization").and_then(|value| value.to_str().ok());
+    let bearer = bearer
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let Some(grant) = server.tokens.lock().unwrap().get(bearer).cloned() else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let sub = match grant.twist {
+        Twist::UserInfoOfAnother => "someone-else".to_owned(),
+        _ => grant.sub.clone(),
+    };
+    let (email, verified) = grant
+        .emails
+        .first()
+        .cloned()
+        .map_or((None, false), |(e, _, v)| (Some(e), v));
+    json(json!({"sub": sub, "email": email, "email_verified": verified}))
+}
+
+pub fn json(body: Value) -> Response {
+    json_answer(StatusCode::OK, &body)
+}
+
+pub fn form_of(body: &Bytes) -> HashMap<String, String> {
+    url::form_urlencoded::parse(body).into_owned().collect()
+}
+
+pub async fn github_token(State(server): Provided, body: Bytes) -> Response {
+    let form = form_of(&body);
+    // GitHub takes the client's credentials in the body.
+    let client_ok = form.get("client_id").map(String::as_str) == Some(CLIENT_ID)
+        && form.get("client_secret").map(String::as_str) == Some(CLIENT_SECRET);
+    let Some(grant) = redeemed(server, &form, client_ok) else {
+        return bad_grant();
+    };
+    let access = Uuid::new_v4().to_string();
+    server.issued.lock().unwrap().push(access.clone());
+    server.tokens.lock().unwrap().insert(access.clone(), grant);
+    json(json!({"access_token": access, "token_type": "bearer", "scope": "user:email"}))
+}
+
+pub fn github_grant(server: &Server, headers: &HeaderMap) -> Option<Grant_> {
+    let bearer = headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")?;
+    let known = headers.get("user-agent").is_some() && headers.get("x-github-api-version").is_some();
+    known.then(|| server.tokens.lock().unwrap().get(bearer).cloned())?
+}
+
+pub async fn github_user(State(server): Provided, headers: HeaderMap) -> Response {
+    match github_grant(server, &headers) {
+        Some(grant) => json(json!({"id": grant.sub.parse::<u64>().unwrap(), "login": "someone"})),
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+pub async fn github_emails(State(server): Provided, headers: HeaderMap) -> Response {
+    let Some(grant) = github_grant(server, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let emails: Vec<Value> = grant
+        .emails
+        .iter()
+        .map(|(email, primary, verified)| {
+            json!({"email": email, "primary": primary, "verified": verified, "visibility": null})
+        })
+        .collect();
+    json(json!(emails))
+}
+
+// --- a server with the providers -----------------------------------------------------------------------
+
+pub fn settings() -> OidcSettings {
+    let server = server();
+    let secret = || Secret::new(CLIENT_SECRET.to_owned());
+    let github = Provider {
+        name: "github".to_owned(),
+        protocol: Protocol::GitHub {
+            authorization: format!("{}/github/login/oauth/authorize", server.base),
+            token: format!("{}/github/login/oauth/access_token", server.base),
+            api: format!("{}/github/api", server.base),
+        },
+        client_id: CLIENT_ID.to_owned(),
+        client_secret: secret(),
+        scopes: vec!["user:email".to_owned()],
+    };
+    let mut settings = OidcSettings::new(vec![
+        Provider::openid_connect("good", &issuer("good"), CLIENT_ID, secret()),
+        Provider::openid_connect("other", &issuer("other"), CLIENT_ID, secret()),
+        github,
+    ]);
+    settings.roots = Some(server.roots.clone());
+    settings
+}
+
+/// The method with one provider, the tenant of that name, alone: what it keeps is the test's own.
+pub fn at_tenant(store: &Arc<PgStore>, tenant: &str) -> Vec<Arc<dyn SignInMethod>> {
+    let secret = Secret::new(CLIENT_SECRET.to_owned());
+    let mut settings = OidcSettings::new(vec![Provider::openid_connect(
+        tenant,
+        &issuer(tenant),
+        CLIENT_ID,
+        secret,
+    )]);
+    settings.roots = Some(server().roots.clone());
+    vec![Arc::new(Oidc::new(store.clone(), settings).unwrap())]
+}
+
+pub fn oidc(store: &Arc<PgStore>) -> Vec<Arc<dyn SignInMethod>> {
+    vec![Arc::new(Oidc::new(store.clone(), settings()).unwrap())]
+}
+
+pub const PROVIDERS: Methods = Methods {
+    others: oidc,
+    ..Methods::BOTH
+};
+
+/// A sign-in started by the app: where the provider was asked, with what, the browser's cookie, and the
+/// app's verifier.
+pub struct Started {
+    pub asked: HashMap<String, String>,
+    pub cookie: String,
+    pub verifier: String,
+}
+
+pub async fn start(h: &Harness, provider: &str) -> Started {
+    let (verifier, challenge) = pkce();
+    let uri = format!(
+        "/oidc/{provider}/authorize?code_challenge={challenge}&code_challenge_method=S256&redirect_to={LANDING}"
+    );
+    let started = h.send("GET", &uri, &[], None).await;
+    assert!(started.not_stored());
+    let cookie = started.headers["set-cookie"].to_str().unwrap().to_owned();
+    assert!(
+        cookie.ends_with("; Path=/auth/v1/oidc; Max-Age=600; Secure; HttpOnly; SameSite=Lax"),
+        "{cookie}"
+    );
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    let (page, asked, _) = started.landing();
+    let at = if provider == "github" {
+        format!("{}/github/login/oauth/authorize", server().base)
+    } else {
+        format!("{}/authorize", issuer(provider))
+    };
+    assert_eq!(page, at);
+    assert_eq!(asked["response_type"], "code");
+    assert_eq!(asked["client_id"], CLIENT_ID);
+    assert_eq!(asked["code_challenge_method"], "S256");
+    assert_eq!(asked["redirect_uri"], format!("{ISSUER}/oidc/{provider}/callback"));
+    Started {
+        asked,
+        cookie,
+        verifier,
+    }
+}
+
+/// The provider's sign-in, as the test plays it: the code it answers with.
+pub fn at_provider(started: &Started, tenant: &str, sub: &str, emails: &[(&str, bool, bool)], twist: Twist) -> String {
+    let code = Uuid::new_v4().to_string();
+    let grant = Grant_ {
+        tenant: tenant.to_owned(),
+        sub: sub.to_owned(),
+        emails: emails.iter().map(|(e, p, v)| ((*e).to_owned(), *p, *v)).collect(),
+        nonce: started.asked.get("nonce").cloned().unwrap_or_default(),
+        challenge: started.asked["code_challenge"].clone(),
+        redirect_uri: started.asked["redirect_uri"].clone(),
+        twist,
+    };
+    server().codes.lock().unwrap().insert(code.clone(), grant);
+    code
+}
+
+/// The browser back at the callback, with its cookie.
+pub async fn callback(h: &Harness, provider: &str, query: &str, cookie: &str) -> Answer {
+    let uri = format!("/oidc/{provider}/callback?{query}");
+    h.send("GET", &uri, &[("cookie", cookie)], None).await
+}
+
+/// The provider's answer as it sends it: the code, the state, and its issuer (RFC 9207).
+pub fn answer(started: &Started, code: &str, tenant: &str) -> String {
+    let state = &started.asked["state"];
+    format!("code={code}&state={state}&iss={}", issuer(tenant))
+}
+
+pub async fn trade(h: &Harness, code: &str, verifier: &str) -> Answer {
+    let body = json!({"code": code, "code_verifier": verifier});
+    h.call("POST", "/oidc/session", body).await
+}
+
+/// A whole sign-in at an OpenID Connect provider: the session's answer.
+pub async fn sign_in(h: &Harness, sub: &str, email: &str, verified: bool) -> Answer {
+    sign_in_with(h, sub, email, verified, Twist::None).await
+}
+
+/// The same, with what the provider is made to say.
+pub async fn sign_in_with(h: &Harness, sub: &str, email: &str, verified: bool, twist: Twist) -> Answer {
+    sign_in_at(h, "good", sub, email, verified, twist).await
+}
+
+/// The same, at a provider of the tenant's name.
+pub async fn sign_in_at(h: &Harness, tenant: &str, sub: &str, email: &str, verified: bool, twist: Twist) -> Answer {
+    let started = start(h, tenant).await;
+    let code = at_provider(&started, tenant, sub, &[(email, true, verified)], twist);
+    let landed = callback(h, tenant, &answer(&started, &code, tenant), &started.cookie).await;
+    let (page, query, _) = landed.landing();
+    assert_eq!(page, LANDING, "{query:?}");
+    trade(h, &query["code"], &started.verifier).await
+}
+
+/// The one refusal of the callback.
+pub fn refused_landing() -> String {
+    format!(
+        "{SITE}?error=access_denied&error_code=provider_invalid&error_description=The+provider%27s+answer+is+wrong%2C+used+or+has+run+out"
+    )
+}
+
+pub fn seen(answer: &Answer) -> (StatusCode, Vec<(String, String)>, String) {
+    let mut headers: Vec<(String, String)> = answer
+        .headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+        .collect();
+    headers.sort();
+    (answer.status, headers, answer.text.clone())
+}
+
+pub fn account(sub: &str) -> String {
+    format!("{} {sub}", issuer("good"))
+}

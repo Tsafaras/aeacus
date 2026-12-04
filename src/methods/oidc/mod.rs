@@ -20,7 +20,10 @@
 //!   has its own redirection URI, the flow names its provider, and the `iss` of the answer (RFC 9207) and
 //!   of the ID token are the issuer's;
 //! - every refusal of the callback is the same, to the byte, the audit log saying why;
-//! - the code is traded once, with the app's verifier, in the step that makes the session.
+//! - the code is traded once, with the app's verifier, in the step that makes the session; traded again,
+//!   the session it made ends (RFC 6749 section 4.1.2);
+//! - an ID token without the address has it asked of UserInfo, whose `sub` must be the ID token's
+//!   (Core sections 5.4 and 5.3.2).
 
 use std::sync::Arc;
 
@@ -249,7 +252,7 @@ fn nonce_of(key: &Secret<String>) -> String {
 
 impl Oidc {
     /// The method, with its store and its settings, which are refused if they aren't safe. Nothing is
-    /// called yet: a provider's discovery document is read at each sign-in.
+    /// called yet: a provider's discovery document is fetched at its first sign-in, and kept.
     pub fn new(store: Arc<dyn OidcStore>, settings: OidcSettings) -> Result<Self, String> {
         within("provider sign-in's lifetime", settings.lifetime, 60, 1800)?;
         within("provider code's lifetime", settings.code_lifetime, 30, 600)?;
@@ -314,6 +317,7 @@ impl Oidc {
             nonce: &nonce_of(&key),
             verifier: &key,
             callback: &callback,
+            now: core.clock.now(),
         };
         let url = self
             .http
@@ -423,6 +427,7 @@ impl Oidc {
             nonce: &nonce_of(&key),
             verifier: &key,
             callback: &callback,
+            now,
         };
         let account = self
             .http
@@ -485,6 +490,13 @@ impl Oidc {
             return Err(trail.refuse("no_flow", invalid_grant()));
         };
         trail.set("provider", answered.provider.as_str());
+        if answered.used {
+            // RFC 6749 section 4.1.2: a code used twice may have been stolen; the session it made ends.
+            let ended = self.store.end_reused(code_hash).await;
+            let ended = ended.map_err(|error| AuthError::from_store(error, "Database error ending a session"))?;
+            trail.set("sessions_ended", ended);
+            return Err(trail.refuse("code_reused", invalid_grant()));
+        }
         // RFC 7636 section 4.6: BASE64URL-ENCODE(SHA256(ASCII(code_verifier))) == code_challenge.
         let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
         if !bool::from(digest.as_bytes().ct_eq(answered.code_challenge.expose().as_bytes())) {
@@ -530,7 +542,7 @@ impl SignInMethod for Oidc {
         json!({"providers": providers, "lifetime": self.settings.lifetime.num_seconds()})
     }
 
-    /// A flow goes `kept` after it ran out, answered or not; a traded one went as it was traded.
+    /// A flow goes `kept` after it ran out, answered, traded or not.
     async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
         let unanswered_before = now - self.settings.lifetime - kept;
         let issued_before = now - self.settings.code_lifetime - kept;

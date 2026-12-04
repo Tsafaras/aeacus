@@ -33,6 +33,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 pub mod leaks;
+#[cfg(feature = "oidc")]
+pub mod provider;
 #[cfg(feature = "totp")]
 pub mod totp;
 

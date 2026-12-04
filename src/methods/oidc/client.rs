@@ -4,25 +4,28 @@
 //! `jwks_uri` and its `token_endpoint` (or GitHub's settings). Nothing a provider answers sends a call
 //! anywhere else.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use oauth2::basic::BasicClient;
 use openidconnect::core::{
     CoreAuthDisplay, CoreClaimName, CoreClaimType, CoreClient, CoreClientAuthMethod, CoreGrantType, CoreJsonWebKey,
     CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm, CoreResponseMode, CoreResponseType,
-    CoreSubjectIdentifierType,
+    CoreSubjectIdentifierType, CoreUserInfoClaims,
 };
-use openidconnect::http::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
+use openidconnect::http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, USER_AGENT};
 use openidconnect::url::Url;
 use openidconnect::{
     AdditionalProviderMetadata, AsyncHttpClient, AuthType, AuthUrl, AuthenticationFlow, AuthorizationCode,
     ClaimsVerificationError, ClientId, ClientSecret, CsrfToken, HttpRequest, HttpResponse, IssuerUrl, JsonWebKeySet,
     Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, ProviderMetadata, RedirectUrl, Scope,
-    TokenResponse, TokenUrl,
+    SignatureVerificationError, TokenResponse, TokenUrl, UserInfoError,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
 
 use super::store::Account;
 use super::{Protocol, Provider};
@@ -58,9 +61,56 @@ pub(super) type Metadata = ProviderMetadata<
     CoreSubjectIdentifierType,
 >;
 
-/// The HTTP client every provider is called with.
+/// The HTTP client every provider is called with, and what it keeps of each issuer.
 pub(super) struct Http {
     client: reqwest::Client,
+    cache: Mutex<HashMap<String, Arc<AsyncMutex<Option<Entry>>>>>,
+}
+
+/// A JWK Set, as openidconnect reads it.
+type Keys = JsonWebKeySet<CoreJsonWebKey>;
+
+/// The least, the most and, without a `max-age`, the time a discovery document or a key set is kept.
+const KEPT_LEAST: i64 = 300;
+const KEPT_MOST: i64 = 86_400;
+const KEPT_DEFAULT: i64 = 3_600;
+/// The least time, in seconds, between two fetches of an issuer's keys for a `kid` they lack.
+pub(super) const REFETCH_EVERY: i64 = 60;
+
+/// What is kept of an issuer: its discovery document with its keys, until when each is fresh, and when
+/// its keys were last fetched again for a `kid` they lacked.
+struct Entry {
+    metadata: Metadata,
+    document_until: DateTime<Utc>,
+    keys_until: DateTime<Utc>,
+    refetched_at: Option<DateTime<Utc>>,
+}
+
+/// How long an answer is kept: its `Cache-Control: max-age` (RFC 9111 section 5.2.2.1; section 4.2.1:
+/// "If the max-age response directive ... is present, use its value"), held between [`KEPT_LEAST`] and
+/// [`KEPT_MOST`]; [`KEPT_DEFAULT`] without one. `no-store` or `no-cache` (sections 5.2.2.5 and 5.2.2.4)
+/// keep it the least: a parsed document is no HTTP cache's, and not asking at every sign-in is what
+/// keeps the provider from being hammered.
+fn kept_for(headers: &openidconnect::http::HeaderMap) -> Duration {
+    let directives = headers
+        .get_all(CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|directive| directive.trim().to_ascii_lowercase());
+    let mut seconds = KEPT_DEFAULT;
+    for directive in directives {
+        if directive == "no-store" || directive == "no-cache" {
+            return Duration::seconds(KEPT_LEAST);
+        }
+        if let Some(age) = directive
+            .strip_prefix("max-age=")
+            .and_then(|age| age.parse::<i64>().ok())
+        {
+            seconds = age;
+        }
+    }
+    Duration::seconds(seconds.clamp(KEPT_LEAST, KEPT_MOST))
 }
 
 /// The client, allowed one URL.
@@ -113,6 +163,7 @@ pub(super) struct Start<'a> {
     pub nonce: &'a str,
     pub verifier: &'a Secret<String>,
     pub callback: &'a str,
+    pub now: DateTime<Utc>,
 }
 
 impl Http {
@@ -136,7 +187,10 @@ impl Http {
         let client = builder
             .build()
             .map_err(|error| format!("the HTTP client for providers: {error}"))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            cache: Mutex::default(),
+        })
     }
 
     fn to(&self, url: &Url) -> To {
@@ -146,44 +200,99 @@ impl Http {
         }
     }
 
-    /// The provider's discovery document and its keys (OpenID Connect Discovery 1.0 section 4), its
-    /// `issuer` exactly the one asked for (section 4.3).
-    pub(super) async fn discover(&self, issuer: &str) -> Result<Metadata, Why> {
-        let issuer = IssuerUrl::new(issuer.to_owned()).map_err(|error| refused("discovery_failed", error))?;
+    /// A GET of one URL, as JSON: the answer, or why not.
+    async fn get(&self, url: &Url, why: Why) -> Result<HttpResponse, Why> {
+        let mut request = HttpRequest::new(Vec::new());
+        *request.uri_mut() = url.as_str().parse().map_err(|error| refused(why, error))?;
+        let json = "application/json".parse().map_err(|error| refused(why, error))?;
+        request.headers_mut().insert(ACCEPT, json);
+        let answer = self.to(url).call(request).await.map_err(|error| refused(why, error))?;
+        if !answer.status().is_success() {
+            return Err(refused(why, answer.status()));
+        }
+        Ok(answer)
+    }
+
+    /// The provider's discovery document, fetched from the issuer (OpenID Connect Discovery 1.0 section
+    /// 4), its `issuer` exactly the one asked for (section 4.3), and until when it is kept.
+    async fn fetch_document(&self, issuer: &IssuerUrl, now: DateTime<Utc>) -> Result<(Metadata, DateTime<Utc>), Why> {
         // Section 4: the path appended to the issuer, a terminating "/" removed (section 4.1).
         let url = format!(
             "{}/.well-known/openid-configuration",
             issuer.as_str().trim_end_matches('/')
         );
         let url = Url::parse(&url).map_err(|error| refused("discovery_failed", error))?;
-        let mut request = HttpRequest::new(Vec::new());
-        *request.uri_mut() = url
-            .as_str()
-            .parse()
-            .map_err(|error| refused("discovery_failed", error))?;
-        request.headers_mut().insert(
-            ACCEPT,
-            "application/json"
-                .parse()
-                .map_err(|error| refused("discovery_failed", error))?,
-        );
-        let answer = self
-            .to(&url)
-            .call(request)
-            .await
-            .map_err(|error| refused("discovery_failed", error))?;
-        if !answer.status().is_success() {
-            return Err(refused("discovery_failed", answer.status()));
-        }
+        let answer = self.get(&url, "discovery_failed").await?;
         let metadata: Metadata =
             serde_json::from_slice(answer.body()).map_err(|error| refused("discovery_failed", error))?;
-        if metadata.issuer() != &issuer {
+        if metadata.issuer() != issuer {
             return Err(refused("discovery_failed", "the document names another issuer"));
         }
-        let jwks_uri = metadata.jwks_uri().url().clone();
-        let keys = JsonWebKeySet::fetch_async(metadata.jwks_uri(), &self.to(&jwks_uri)).await;
-        let keys = keys.map_err(|error| refused("discovery_failed", error))?;
-        Ok(metadata.set_jwks(keys))
+        Ok((metadata, now + kept_for(answer.headers())))
+    }
+
+    /// The keys at the document's own `jwks_uri`, and until when they are kept.
+    async fn fetch_keys(&self, metadata: &Metadata, now: DateTime<Utc>) -> Result<(Keys, DateTime<Utc>), Why> {
+        let answer = self.get(metadata.jwks_uri().url(), "keys_failed").await?;
+        let keys: Keys = serde_json::from_slice(answer.body()).map_err(|error| refused("keys_failed", error))?;
+        Ok((keys, now + kept_for(answer.headers())))
+    }
+
+    /// The cache's place for an issuer: one lock to each, so that sign-ins at once share one fetch.
+    fn slot(&self, issuer: &str) -> Arc<AsyncMutex<Option<Entry>>> {
+        let mut slots = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.entry(issuer.to_owned()).or_default().clone()
+    }
+
+    /// The provider's discovery document with its keys: kept in memory while fresh, else fetched, the
+    /// document from the issuer and the keys from its `jwks_uri`. A fetch that fails leaves what was kept
+    /// as it was, to be tried again by the next sign-in.
+    pub(super) async fn discover(&self, issuer: &str, now: DateTime<Utc>) -> Result<Metadata, Why> {
+        let issuer_url = IssuerUrl::new(issuer.to_owned()).map_err(|error| refused("discovery_failed", error))?;
+        let slot = self.slot(issuer);
+        let mut kept = slot.lock().await;
+        if let Some(entry) = kept.as_mut().filter(|entry| now < entry.document_until) {
+            if now >= entry.keys_until {
+                let (keys, until) = self.fetch_keys(&entry.metadata, now).await?;
+                entry.metadata = entry.metadata.clone().set_jwks(keys);
+                entry.keys_until = until;
+            }
+            return Ok(entry.metadata.clone());
+        }
+        let (metadata, document_until) = self.fetch_document(&issuer_url, now).await?;
+        let (keys, keys_until) = self.fetch_keys(&metadata, now).await?;
+        let metadata = metadata.set_jwks(keys);
+        let refetched_at = kept.as_ref().and_then(|entry| entry.refetched_at);
+        *kept = Some(Entry {
+            metadata: metadata.clone(),
+            document_until,
+            keys_until,
+            refetched_at,
+        });
+        Ok(metadata)
+    }
+
+    /// The keys fetched again for an ID token whose `kid` the kept ones lack (OpenID Connect Core section
+    /// 10.1.1: a key rotated in), at most once in [`REFETCH_EVERY`] for each issuer, so that tokens of
+    /// made-up `kid`s can't have the provider asked at every request: the document with its new keys, or
+    /// None when the last refetch was too recent.
+    pub(super) async fn refetch_keys(&self, issuer: &str, now: DateTime<Utc>) -> Result<Option<Metadata>, Why> {
+        let slot = self.slot(issuer);
+        let mut kept = slot.lock().await;
+        let Some(entry) = kept.as_mut() else {
+            return Ok(None);
+        };
+        if entry
+            .refetched_at
+            .is_some_and(|at| now < at + Duration::seconds(REFETCH_EVERY))
+        {
+            return Ok(None);
+        }
+        entry.refetched_at = Some(now);
+        let (keys, until) = self.fetch_keys(&entry.metadata, now).await?;
+        entry.metadata = entry.metadata.clone().set_jwks(keys);
+        entry.keys_until = until;
+        Ok(Some(entry.metadata.clone()))
     }
 
     /// Where the browser is sent to sign in at the provider.
@@ -197,9 +306,12 @@ impl Http {
         let scopes = scopes.map(|scope| Scope::new(scope.clone()));
         match &provider.protocol {
             Protocol::OpenIdConnect { issuer } => {
-                let client =
-                    CoreClient::from_provider_metadata(self.discover(issuer).await?, client_id(provider), None)
-                        .set_redirect_uri(redirect);
+                let client = CoreClient::from_provider_metadata(
+                    self.discover(issuer, start.now).await?,
+                    client_id(provider),
+                    None,
+                )
+                .set_redirect_uri(redirect);
                 let nonce = start.nonce.to_owned();
                 let (url, _, _) = client
                     .authorize_url(
@@ -244,7 +356,7 @@ impl Http {
         let redirect = RedirectUrl::new(start.callback.to_owned()).map_err(|error| refused("bad_settings", error))?;
         match &provider.protocol {
             Protocol::OpenIdConnect { issuer } => {
-                let metadata = self.discover(issuer).await?;
+                let metadata = self.discover(issuer, now).await?;
                 // RFC 9207 section 2.4: the `iss` of the answer is the issuer's, compared as strings, and
                 // required of a provider whose metadata says it sends one.
                 let says_iss = metadata
@@ -266,6 +378,7 @@ impl Http {
                     .token_endpoint()
                     .map(|url| url.url().clone())
                     .ok_or_else(|| refused("discovery_failed", "no token endpoint"))?;
+                let userinfo_url = metadata.userinfo_endpoint().map(|url| url.url().clone());
                 let client = CoreClient::from_provider_metadata(metadata, client_id(provider), Some(secret(provider)))
                     .set_redirect_uri(redirect)
                     .set_auth_type(if post {
@@ -287,15 +400,52 @@ impl Http {
                 // Core section 3.1.3.7: the signature by the provider's published keys, the issuer exactly
                 // (step 2), this client in the audience and no audience it does not trust (step 3), `exp`
                 // not passed (step 9), and the nonce of this sign-in (step 11).
-                let verifier = client.id_token_verifier().set_time_fn(move || now);
-                let claims = id_token
-                    .claims(&verifier, &Nonce::new(nonce.to_owned()))
-                    .map_err(|error| refused(why(&error), error))?;
+                let nonce = Nonce::new(nonce.to_owned());
+                let checked = id_token.claims(&client.id_token_verifier().set_time_fn(move || now), &nonce);
+                let checked = match checked {
+                    // Section 10.1.1: a `kid` the kept keys lack may be a key rotated in: the keys are
+                    // fetched again, at most once in a while, and the token checked once more.
+                    Err(ClaimsVerificationError::SignatureVerification(SignatureVerificationError::NoMatchingKey)) => {
+                        match self.refetch_keys(issuer, now).await? {
+                            Some(metadata) => {
+                                let fresh = CoreClient::from_provider_metadata(metadata, client_id(provider), None);
+                                id_token.claims(&fresh.id_token_verifier().set_time_fn(move || now), &nonce)
+                            }
+                            None => checked,
+                        }
+                    }
+                    checked => checked,
+                };
+                let claims = checked.map_err(|error| refused(why(&error), error))?;
                 let subject = format!("{} {}", claims.issuer().as_str(), claims.subject().as_str());
+                let (email, email_verified) = match (claims.email(), claims.email_verified()) {
+                    (Some(email), Some(verified)) => (Some(email.as_str().to_owned()), verified),
+                    // Core section 5.4: with an access token issued, the `email` scope's claims "are returned
+                    // from the UserInfo Endpoint". The address and whether it is verified are taken together,
+                    // from one place.
+                    _ => match &userinfo_url {
+                        Some(url) => {
+                            // Section 5.3.2: its `sub` "MUST be verified to exactly match the sub Claim in the
+                            // ID Token", or its values "MUST NOT be used".
+                            let asked = client
+                                .user_info(tokens.access_token().clone(), Some(claims.subject().clone()))
+                                .map_err(|error| refused("bad_settings", error))?;
+                            let info: CoreUserInfoClaims = asked
+                                .request_async(&self.to(url))
+                                .await
+                                .map_err(|error| refused(userinfo_why(&error), error))?;
+                            let email = info.email().map(|email| email.as_str().to_owned());
+                            (email, info.email_verified() == Some(true))
+                        }
+                        None => (None, false),
+                    },
+                };
+                // The provider's tokens go here, unkept: what they open is not this server's business.
+                drop(tokens);
                 Ok(Account {
                     subject,
-                    email: claims.email().map(|email| email.as_str().to_owned()),
-                    email_verified: claims.email_verified() == Some(true),
+                    email,
+                    email_verified,
                 })
             }
             Protocol::GitHub { token, api, .. } => {
@@ -391,6 +541,14 @@ fn client_id(provider: &Provider) -> ClientId {
 
 fn secret(provider: &Provider) -> ClientSecret {
     ClientSecret::new(provider.client_secret.expose().clone())
+}
+
+/// Why a UserInfo response was refused, for the audit log.
+fn userinfo_why<E: std::error::Error>(error: &UserInfoError<E>) -> Why {
+    match error {
+        UserInfoError::ClaimsVerification(ClaimsVerificationError::InvalidSubject(_)) => "wrong_subject",
+        _ => "userinfo_failed",
+    }
 }
 
 /// Why an ID token was refused, for the audit log.

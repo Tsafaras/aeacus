@@ -2503,7 +2503,7 @@
     },
     "/oidc/session": {
       "post": {
-        "summary": "The code a provider's sign-in landed with, and the app's PKCE verifier, for a session. Every refusal of the code is `invalid_grant` (400): unknown, expired, used, or a wrong verifier. The account the provider vouched for is matched by the core's rules of linking: by itself, else by a verified address, which links it; a 403 `no_user` when neither has a user. With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`). A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
+        "summary": "The code a provider's sign-in landed with, and the app's PKCE verifier, for a session. Every refusal of the code is `invalid_grant` (400): unknown, expired, used, or a wrong verifier; a code traded a second time also ends the session it made (RFC 6749 section 4.1.2). The account the provider vouched for is matched by the core's rules of linking: by itself, else by a verified address, which links it; a 403 `no_user` when neither has a user. With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`). A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
         "tags": [
           "oidc"
         ],

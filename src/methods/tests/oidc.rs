@@ -35,6 +35,9 @@ impl OidcStore for Nowhere {
     ) -> Result<Option<Linked>, StoreError> {
         Ok(None)
     }
+    async fn end_reused(&self, _: &Secret<String>) -> Result<u64, StoreError> {
+        Ok(0)
+    }
     async fn delete_expired_flows(&self, _: DateTime<Utc>, _: DateTime<Utc>, _: u32) -> Result<u64, StoreError> {
         Ok(0)
     }

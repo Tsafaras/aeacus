@@ -685,8 +685,14 @@ one would never expire.
     the provider's token endpoint with the verifier, and the ID token taken only with a good signature by
     the provider's published keys, its `iss` exactly the issuer, this client in `aud` and no audience it
     does not trust, an `exp` not passed and this sign-in's `nonce` (OpenID Connect Core section 3.1.3.7,
-    steps 2, 3, 6, 9 and 11). The provider's tokens are then thrown away, never stored: what they open
-    is not this server's business.
+    steps 2, 3, 6, 9 and 11). The address and whether it is verified are the ID token's when it has both;
+    else, both are asked of the provider's UserInfo endpoint with its access token (section 5.4: with an
+    access token issued, the `email` scope's claims "are returned from the UserInfo Endpoint"), whose
+    `sub` must be the ID token's exactly, or nothing of it is used and the answer refused (section 5.3.2:
+    "MUST be verified to exactly match"). GitLab's documentation has `email` and `email_verified` in
+    both, when the application has the `email` scope and the user a public address; any provider that
+    gives them at UserInfo alone is served the same. The provider's tokens are then thrown away, never
+    stored: what they open is not this server's business.
   - **The answer is taken only from the provider it was asked of** (RFC 9700 section 4.4.2, against
     mix-up): each provider has its own redirection URI (section 4.4.2.2) and the flow names its
     provider; the answer's `iss` (RFC 9207 section 2.4) must be the issuer, compared as strings, and is
@@ -706,11 +712,13 @@ one would never expire.
   - **Every refusal of the callback is the same**, to the byte: a 303 to the site with `error=access_denied`,
     `error_code=provider_invalid` and its `error_description`, the cookie cleared, whatever went wrong
     (a state unknown, used, run out, of another provider or another browser; the provider's error; a
-    token refused; an ID token of another key, issuer, audience or nonce, or run out; the provider
-    unreachable). The audit log says why. Every refusal of a code is `invalid_grant` (400): unknown,
-    run out, used, or a wrong verifier. Unlike a link's code, a traded code is not remembered: traded
-    again it is unknown, and the session it made is not ended (RFC 6749 section 4.1.2: "SHOULD revoke
-    (when possible)"). Its flow's row goes as it is traded, so nothing of the account is kept after.
+    token refused; an ID token of another key, issuer, audience or nonce, or run out; a UserInfo of
+    another `sub`; the provider unreachable). The audit log says why. Every refusal of a code is
+    `invalid_grant` (400): unknown, run out, used, or a wrong verifier. A traded code is remembered until
+    it would have run out, with the session it made: traded again, it is refused and that session ended,
+    with its refresh tokens (RFC 6749 section 4.1.2: the server "SHOULD revoke (when possible) all tokens
+    previously issued based on that authorization code"), the audit log saying `code_reused`. The account
+    it vouched for is forgotten as it is traded.
   - **Whose account it is, is the core's** (`Core::sign_in_vouched_with`, the linking rules above): the
     account is the issuer and `sub` together (GitHub's: its origin and the user's id), an address
     counts only if the provider says it is verified (`email_verified`), and a verified address no user
@@ -718,10 +726,17 @@ one would never expire.
     tokens. With the token of a user signed in, the account proves the user again.
   - **Calls to a provider** go over HTTPS only, follow no redirect (openidconnect's documentation:
     following one "opens the client up to SSRF"), have the timeout, and each goes only to the URL it is
-    for, the discovery document's: the document itself, its `jwks_uri` and its `token_endpoint` (for
-    GitHub, its settings' three URLs). The document is read at each sign-in, so a provider's new keys
-    are taken at once. The client authenticates with `client_secret_basic`, Discovery's default, unless
+    for, the discovery document's: the document itself, its `jwks_uri`, its `token_endpoint` and its
+    `userinfo_endpoint` (for GitHub, its settings' three URLs). The client authenticates with `client_secret_basic`, Discovery's default, unless
     the provider lists only `client_secret_post`; to GitHub, in the body.
+  - **What is kept of a provider**: its discovery document and its keys, in memory, each for its
+    answer's `Cache-Control: max-age` (RFC 9111 sections 4.2.1 and 5.2.2.1) held between five minutes
+    and a day, an hour without one, and five minutes for `no-store` or `no-cache`. A fresh document
+    is always fetched from the issuer, so a changed one points no call elsewhere. Sign-ins at once share
+    one fetch (a lock to each issuer), and a fetch that fails keeps nothing and leaves what was kept as
+    it was. An ID token whose `kid` the kept keys lack has them fetched again from `jwks_uri` (OpenID
+    Connect Core section 10.1.1, a key rotated in), at most once a minute for each issuer, so tokens of
+    made-up `kid`s can't have the provider asked at every request.
 - **A link's token is 224 random bits**, from the same generator: nothing of it follows from the address.
   Only its hash (SHA-256) is stored, in `auth.magic_link_tokens`: whoever reads the table holds no link.
   It is good for `MagicLinkSettings::lifetime` (ten minutes, and no more, as a code: OWASP ASVS 5.0
@@ -741,7 +756,7 @@ one would never expire.
 - **Links land only where allowed**: on the site, or a page of the allow list.
 - **Nothing secret is logged.** Tokens, codes, links, hashes, e-mails' bodies and keys are `Secret`s,
   which print as `[redacted]`; spans record ids and outcomes. `tests/logs.rs` listens to a whole run,
-  the second step's routes included, and looks for them.
+  the second step's and a provider's routes included, and looks for them.
 - **An unsafe configuration is refused** (`AuthConfig::validate`, each method's settings when it is
   made, `JwkKeys::from_json`): no ES256 signing key, a short shared secret, an issuer over plain HTTP
   that isn't local, lifetimes and tries out of range, no method named, two methods of one name, a
@@ -767,7 +782,7 @@ a provider's sign-in its provider as `provider`.
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`; a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `code_reused` (traded again: `sessions_ended` says if the session it made was ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
@@ -897,7 +912,7 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | `totp` | `totp_recovery_codes` | `user_id`, `code_hash`: hashes only (SHA-256), a row deleted as its code is used |
 | `passkeys` | `passkeys` | `identity_id` (its way in, which it goes with), `credential` (the credential record, as webauthn-rs keeps it: the public key, the flags, the counter), `sign_count`, `name`, `created_at` |
 | `passkeys` | `passkey_challenges` | `id`, `user_id` (a registration's; none for a sign-in's), `state` (the ceremony's, the challenge in it), `created_at`: a row deleted as its challenge is used |
-| `oidc` | `oidc_flows` | `id`, `state_hash` (null once answered), `browser_hash`, `provider`, `code_challenge` (the app's), `redirect_to`, `created_at`, `code_hash`, `code_issued_at`, `subject`, `email`, `email_verified` (the account the provider vouched for, until the code is traded): hashes only (SHA-256), a row deleted as its code is traded; the provider's tokens never |
+| `oidc` | `oidc_flows` | `id`, `state_hash` (null once answered), `browser_hash`, `provider`, `code_challenge` (the app's), `redirect_to`, `created_at`, `code_hash`, `code_issued_at`, `subject`, `email`, `email_verified` (the account the provider vouched for, until the code is traded), `code_used_at`, `session_id` (the session its code made): hashes only (SHA-256), a row kept until its code would have run out; the provider's tokens never |
 
 A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
 are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`),

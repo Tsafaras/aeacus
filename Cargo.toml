@@ -24,7 +24,7 @@ totp = ["dep:chacha20poly1305", "dep:hmac", "dep:sha1"]
 passkeys = ["dep:webauthn-rs"]
 # Signing in with a provider: OpenID Connect, and OAuth 2.0 alone for GitHub, by the openidconnect and
 # oauth2 crates, over reqwest with rustls.
-oidc = ["dep:openidconnect", "dep:oauth2", "dep:reqwest"]
+oidc = ["dep:openidconnect", "dep:oauth2", "dep:reqwest", "dep:tokio"]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -47,6 +47,8 @@ sha2 = "0.11.1"
 sqlx = { version = "0.9.1", default-features = false, features = ["chrono", "json", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs-native-roots", "uuid"], optional = true }
 subtle = "2.6.1"
 thiserror = "2.0.21"
+# One fetch of a provider's discovery document at a time, shared by the sign-ins waiting on it.
+tokio = { version = "1.54.1", default-features = false, features = ["sync"], optional = true }
 tracing = "0.1.44"
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["serde", "v4"] }

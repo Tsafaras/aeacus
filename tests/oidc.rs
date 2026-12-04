@@ -1,416 +1,30 @@
-//! Signing in with a provider, against providers run in the test itself over HTTPS: two OpenID Connect
-//! issuers and a GitHub, on one local server with a certificate made for the run, which the method is
-//! told to trust (`OidcSettings::roots`), its HTTPS checks left whole. Its ID tokens are signed with a
-//! key the test holds. A sign-in that links the account to the user of its verified address, and one by
-//! the account alone; GitHub's primary address; every refusal of the callback the same to the byte (a
-//! replayed state, a wrong nonce, another key, another issuer, an expired token, another audience,
-//! another browser, another provider's answer); the code traded once with the app's verifier; and what
+//! Signing in with a provider, against the providers run in the test itself (`common::provider`): a
+//! sign-in that links the account to the user of its verified address, and one by the account alone;
+//! the address at UserInfo when the ID token has none; GitHub's primary address; every refusal of the
+//! callback the same to the byte (a replayed state, a wrong nonce, another key, another issuer, an expired
+//! token, another audience, a UserInfo of another `sub`, another browser, another provider's answer); the
+//! code traded once with the app's verifier, and its second trade ending the session it made; and what
 //! none of it tells.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use aeacus::core::error::StoreError;
 use aeacus::core::ports::Mailer;
-use aeacus::http::answer as json_answer;
 use aeacus::methods::oidc::store::{Account, Answered, Flow, NewFlow, OidcStore};
-use aeacus::methods::oidc::{Protocol, Provider};
-use aeacus::store::postgres::PgStore;
 use aeacus::store::{Grant, Link, Linked};
-use aeacus::{Oidc, OidcSettings, Secret, SignInMethod};
+use aeacus::{Oidc, Secret, SignInMethod};
 use async_trait::async_trait;
-use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use common::leaks::{Part, Probe, Recording, Rule, check};
+use common::provider::*;
 use common::*;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use p256::pkcs8::EncodePrivateKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-
-// --- the providers ---------------------------------------------------------------------------------------
-
-const CLIENT_ID: &str = "the-test-client";
-const CLIENT_SECRET: &str = "the-test-client-secret";
-
-/// What an ID token or GitHub's answer is made to say, for the case a test plays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Twist {
-    None,
-    WrongNonce,
-    OtherKey,
-    OtherIssuer,
-    Expired,
-    OtherAudience,
-}
-
-/// The sign-in a test plays at a provider: who signs in there, and what was asked.
-#[derive(Debug, Clone)]
-struct Grant_ {
-    tenant: String,
-    sub: String,
-    emails: Vec<(String, bool, bool)>,
-    nonce: String,
-    challenge: String,
-    redirect_uri: String,
-    twist: Twist,
-}
-
-struct Server {
-    base: String,
-    roots: String,
-    codes: Mutex<HashMap<String, Grant_>>,
-    tokens: Mutex<HashMap<String, Grant_>>,
-}
-
-/// The providers' server, started once for the run on a thread and a runtime of its own.
-fn server() -> &'static Server {
-    static SERVER: OnceLock<&'static Server> = OnceLock::new();
-    SERVER.get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(serve(sender));
-        });
-        receiver.recv().unwrap()
-    })
-}
-
-async fn serve(ready: std::sync::mpsc::Sender<&'static Server>) {
-    use tokio_rustls::rustls;
-    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![made.cert.der().clone()],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into()),
-        )
-        .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let server: &'static Server = Box::leak(Box::new(Server {
-        base: format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port()),
-        roots: made.cert.pem(),
-        codes: Mutex::default(),
-        tokens: Mutex::default(),
-    }));
-    let app = Router::new()
-        .route("/{tenant}/.well-known/openid-configuration", get(discovery))
-        .route("/{tenant}/jwks", get(jwks))
-        .route("/{tenant}/token", post(token))
-        .route("/github/login/oauth/access_token", post(github_token))
-        .route("/github/api/user", get(github_user))
-        .route("/github/api/user/emails", get(github_emails))
-        .with_state(server);
-    ready.send(server).unwrap();
-    loop {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (acceptor, app) = (acceptor.clone(), app.clone());
-        tokio::spawn(async move {
-            let Ok(stream) = acceptor.accept(stream).await else {
-                return;
-            };
-            let service = hyper_util::service::TowerToHyperService::new(app);
-            let io = hyper_util::rt::TokioIo::new(stream);
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
-    }
-}
-
-type Provided = State<&'static Server>;
-
-fn issuer(tenant: &str) -> String {
-    format!("{}/{tenant}", server().base)
-}
-
-async fn discovery(State(server): Provided, Path(tenant): Path<String>) -> Response {
-    let issuer = format!("{}/{tenant}", server.base);
-    json(json!({
-        "issuer": issuer,
-        "authorization_endpoint": format!("{issuer}/authorize"),
-        "token_endpoint": format!("{issuer}/token"),
-        "jwks_uri": format!("{issuer}/jwks"),
-        "response_types_supported": ["code"],
-        "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": ["ES256"],
-        "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic"],
-        // RFC 9207 section 3: this provider says it sends `iss` with its answers.
-        "authorization_response_iss_parameter_supported": true,
-    }))
-}
-
-/// The test's signing key, published: its public part.
-async fn jwks() -> Response {
-    let key: Value = serde_json::from_str::<Vec<Value>>(JWKS).unwrap().remove(0);
-    json(
-        json!({"keys": [{"kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": key["kid"],
-        "x": key["x"], "y": key["y"]}]}),
-    )
-}
-
-fn signing_key(jwks: &str) -> EncodingKey {
-    let key: Value = serde_json::from_str::<Vec<Value>>(jwks).unwrap().remove(0);
-    let private = URL_SAFE_NO_PAD.decode(key["d"].as_str().unwrap()).unwrap();
-    let der = p256::SecretKey::from_slice(&private).unwrap().to_pkcs8_der().unwrap();
-    EncodingKey::from_ec_der(der.as_bytes())
-}
-
-/// The code of a grant, if the token request fits it: the client's credentials, the redirection URI,
-/// and the PKCE verifier of its challenge.
-fn redeemed(server: &Server, form: &HashMap<String, String>, client_ok: bool) -> Option<Grant_> {
-    let grant = server.codes.lock().unwrap().remove(form.get("code")?)?;
-    let verifier = form.get("code_verifier")?;
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let fits = client_ok
-        && form.get("grant_type").map(String::as_str) == Some("authorization_code")
-        && form.get("redirect_uri") == Some(&grant.redirect_uri)
-        && challenge == grant.challenge;
-    fits.then_some(grant)
-}
-
-fn bad_grant() -> Response {
-    json_answer(StatusCode::BAD_REQUEST, &json!({"error": "invalid_grant"}))
-}
-
-async fn token(State(server): Provided, Path(tenant): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
-    let form = form_of(&body);
-    let basic = format!("Basic {}", STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}")));
-    let client_ok = headers
-        .get("authorization")
-        .is_some_and(|value| value == basic.as_str());
-    let Some(grant) = redeemed(server, &form, client_ok).filter(|grant| grant.tenant == tenant) else {
-        return bad_grant();
-    };
-    let now = Utc::now().timestamp();
-    let (email, verified) = grant
-        .emails
-        .first()
-        .map_or((None, false), |(email, _, verified)| (Some(email.clone()), *verified));
-    let mut claims = json!({"iss": issuer(&tenant), "sub": grant.sub, "aud": CLIENT_ID, "iat": now,
-        "exp": now + 300, "nonce": grant.nonce, "email": email, "email_verified": verified});
-    let mut key = signing_key(JWKS);
-    match grant.twist {
-        Twist::None => {}
-        Twist::WrongNonce => claims["nonce"] = json!("another-sign-in-s-nonce"),
-        Twist::OtherKey => key = signing_key(STRANGER_JWKS),
-        Twist::OtherIssuer => claims["iss"] = json!(issuer("other")),
-        Twist::Expired => claims["exp"] = json!(now - 600),
-        Twist::OtherAudience => claims["aud"] = json!("someone-else"),
-    }
-    let mut header = Header::new(Algorithm::ES256);
-    header.kid = Some("test-key".to_owned());
-    let id_token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
-    json(
-        json!({"access_token": Uuid::new_v4().to_string(), "token_type": "Bearer", "expires_in": 3600,
-        "id_token": id_token}),
-    )
-}
-
-fn json(body: Value) -> Response {
-    json_answer(StatusCode::OK, &body)
-}
-
-fn form_of(body: &Bytes) -> HashMap<String, String> {
-    url::form_urlencoded::parse(body).into_owned().collect()
-}
-
-async fn github_token(State(server): Provided, body: Bytes) -> Response {
-    let form = form_of(&body);
-    // GitHub takes the client's credentials in the body.
-    let client_ok = form.get("client_id").map(String::as_str) == Some(CLIENT_ID)
-        && form.get("client_secret").map(String::as_str) == Some(CLIENT_SECRET);
-    let Some(grant) = redeemed(server, &form, client_ok) else {
-        return bad_grant();
-    };
-    let access = Uuid::new_v4().to_string();
-    server.tokens.lock().unwrap().insert(access.clone(), grant);
-    json(json!({"access_token": access, "token_type": "bearer", "scope": "user:email"}))
-}
-
-fn github_grant(server: &Server, headers: &HeaderMap) -> Option<Grant_> {
-    let bearer = headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")?;
-    let known = headers.get("user-agent").is_some() && headers.get("x-github-api-version").is_some();
-    known.then(|| server.tokens.lock().unwrap().get(bearer).cloned())?
-}
-
-async fn github_user(State(server): Provided, headers: HeaderMap) -> Response {
-    match github_grant(server, &headers) {
-        Some(grant) => json(json!({"id": grant.sub.parse::<u64>().unwrap(), "login": "someone"})),
-        None => StatusCode::UNAUTHORIZED.into_response(),
-    }
-}
-
-async fn github_emails(State(server): Provided, headers: HeaderMap) -> Response {
-    let Some(grant) = github_grant(server, &headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let emails: Vec<Value> = grant
-        .emails
-        .iter()
-        .map(|(email, primary, verified)| {
-            json!({"email": email, "primary": primary, "verified": verified, "visibility": null})
-        })
-        .collect();
-    json(json!(emails))
-}
-
-// --- a server with the providers -----------------------------------------------------------------------
-
-fn settings() -> OidcSettings {
-    let server = server();
-    let secret = || Secret::new(CLIENT_SECRET.to_owned());
-    let github = Provider {
-        name: "github".to_owned(),
-        protocol: Protocol::GitHub {
-            authorization: format!("{}/github/login/oauth/authorize", server.base),
-            token: format!("{}/github/login/oauth/access_token", server.base),
-            api: format!("{}/github/api", server.base),
-        },
-        client_id: CLIENT_ID.to_owned(),
-        client_secret: secret(),
-        scopes: vec!["user:email".to_owned()],
-    };
-    let mut settings = OidcSettings::new(vec![
-        Provider::openid_connect("good", &issuer("good"), CLIENT_ID, secret()),
-        Provider::openid_connect("other", &issuer("other"), CLIENT_ID, secret()),
-        github,
-    ]);
-    settings.roots = Some(server.roots.clone());
-    settings
-}
-
-fn oidc(store: &Arc<PgStore>) -> Vec<Arc<dyn SignInMethod>> {
-    vec![Arc::new(Oidc::new(store.clone(), settings()).unwrap())]
-}
-
-const PROVIDERS: Methods = Methods {
-    others: oidc,
-    ..Methods::BOTH
-};
-
-/// A sign-in started by the app: where the provider was asked, with what, the browser's cookie, and the
-/// app's verifier.
-struct Started {
-    asked: HashMap<String, String>,
-    cookie: String,
-    verifier: String,
-}
-
-async fn start(h: &Harness, provider: &str) -> Started {
-    let (verifier, challenge) = pkce();
-    let uri = format!(
-        "/oidc/{provider}/authorize?code_challenge={challenge}&code_challenge_method=S256&redirect_to={LANDING}"
-    );
-    let started = h.send("GET", &uri, &[], None).await;
-    assert!(started.not_stored());
-    let cookie = started.headers["set-cookie"].to_str().unwrap().to_owned();
-    assert!(
-        cookie.ends_with("; Path=/auth/v1/oidc; Max-Age=600; Secure; HttpOnly; SameSite=Lax"),
-        "{cookie}"
-    );
-    let cookie = cookie.split(';').next().unwrap().to_owned();
-    let (page, asked, _) = started.landing();
-    let at = if provider == "github" {
-        format!("{}/github/login/oauth/authorize", server().base)
-    } else {
-        format!("{}/authorize", issuer(provider))
-    };
-    assert_eq!(page, at);
-    assert_eq!(asked["response_type"], "code");
-    assert_eq!(asked["client_id"], CLIENT_ID);
-    assert_eq!(asked["code_challenge_method"], "S256");
-    assert_eq!(asked["redirect_uri"], format!("{ISSUER}/oidc/{provider}/callback"));
-    Started {
-        asked,
-        cookie,
-        verifier,
-    }
-}
-
-/// The provider's sign-in, as the test plays it: the code it answers with.
-fn at_provider(started: &Started, tenant: &str, sub: &str, emails: &[(&str, bool, bool)], twist: Twist) -> String {
-    let code = Uuid::new_v4().to_string();
-    let grant = Grant_ {
-        tenant: tenant.to_owned(),
-        sub: sub.to_owned(),
-        emails: emails.iter().map(|(e, p, v)| ((*e).to_owned(), *p, *v)).collect(),
-        nonce: started.asked.get("nonce").cloned().unwrap_or_default(),
-        challenge: started.asked["code_challenge"].clone(),
-        redirect_uri: started.asked["redirect_uri"].clone(),
-        twist,
-    };
-    server().codes.lock().unwrap().insert(code.clone(), grant);
-    code
-}
-
-/// The browser back at the callback, with its cookie.
-async fn callback(h: &Harness, provider: &str, query: &str, cookie: &str) -> Answer {
-    let uri = format!("/oidc/{provider}/callback?{query}");
-    h.send("GET", &uri, &[("cookie", cookie)], None).await
-}
-
-/// The provider's answer as it sends it: the code, the state, and its issuer (RFC 9207).
-fn answer(started: &Started, code: &str, tenant: &str) -> String {
-    let state = &started.asked["state"];
-    format!("code={code}&state={state}&iss={}", issuer(tenant))
-}
-
-async fn trade(h: &Harness, code: &str, verifier: &str) -> Answer {
-    let body = json!({"code": code, "code_verifier": verifier});
-    h.call("POST", "/oidc/session", body).await
-}
-
-/// A whole sign-in at an OpenID Connect provider: the session's answer.
-async fn sign_in(h: &Harness, sub: &str, email: &str, verified: bool) -> Answer {
-    let started = start(h, "good").await;
-    let code = at_provider(&started, "good", sub, &[(email, true, verified)], Twist::None);
-    let landed = callback(h, "good", &answer(&started, &code, "good"), &started.cookie).await;
-    let (page, query, _) = landed.landing();
-    assert_eq!(page, LANDING, "{query:?}");
-    trade(h, &query["code"], &started.verifier).await
-}
-
-/// The one refusal of the callback.
-fn refused_landing() -> String {
-    format!(
-        "{SITE}?error=access_denied&error_code=provider_invalid&error_description=The+provider%27s+answer+is+wrong%2C+used+or+has+run+out"
-    )
-}
-
-fn seen(answer: &Answer) -> (StatusCode, Vec<(String, String)>, String) {
-    let mut headers: Vec<(String, String)> = answer
-        .headers
-        .iter()
-        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
-        .collect();
-    headers.sort();
-    (answer.status, headers, answer.text.clone())
-}
-
-fn account(sub: &str) -> String {
-    format!("{} {sub}", issuer("good"))
-}
 
 // --- the tests -------------------------------------------------------------------------------------------
 
@@ -494,6 +108,29 @@ async fn a_provider_s_sign_in_is_a_first_step_and_the_second_is_asked() {
         .find(|entry| entry["action"] == "second_step_asked")
         .unwrap();
     assert_eq!((&entry["method"], &entry["provider"]), (&json!("oidc"), &json!("good")));
+}
+
+/// An ID token without the address: it is asked of UserInfo (OpenID Connect Core section 5.4), and
+/// counts only if UserInfo says it is verified.
+#[tokio::test]
+async fn the_address_is_asked_of_userinfo_when_the_id_token_has_none() {
+    let h = harness!(|_| {}, None, PROVIDERS);
+    let user = h.user(json!({})).await;
+    let unverified = sign_in_with(&h, "info-1", &user.email, false, Twist::ClaimsAtUserInfo).await;
+    unverified.refused(403, "no_user");
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT payload ->> 'reason' FROM audit_log_entries WHERE payload ->> 'action' = 'sign_in_refused' \
+         AND payload ->> 'provider' = 'good'",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert!(
+        reasons.iter().any(|reason| reason == "unverified_address"),
+        "{reasons:?}"
+    );
+    let session = sign_in_with(&h, "info-2", &user.email, true, Twist::ClaimsAtUserInfo).await;
+    assert_eq!(session.ok()["user"]["id"], user.id.as_str());
 }
 
 #[tokio::test]
@@ -595,6 +232,7 @@ async fn every_refusal_of_the_callback_is_the_same_to_the_byte() {
         (Twist::OtherIssuer, "wrong_issuer"),
         (Twist::Expired, "expired_token"),
         (Twist::OtherAudience, "wrong_audience"),
+        (Twist::UserInfoOfAnother, "wrong_subject"),
     ] {
         let (query, cookie) = twisted(twist).await;
         refuse(query, "good", &cookie, why).await;
@@ -689,12 +327,29 @@ async fn the_code_is_traded_once_and_only_with_the_app_s_verifier() {
     let wrong = trade(&h, code, &other).await;
     let detail = wrong.refused(400, "invalid_grant").to_owned();
     assert!(wrong.not_stored());
-    trade(&h, code, &started.verifier).await.ok();
+    let session = trade(&h, code, &started.verifier).await.ok().clone();
+    let token = session["access_token"].as_str().unwrap();
+    h.as_user(token, "PATCH", "/me", json!({})).await.ok();
+    // Traded again, it is refused, and the session it made ends (RFC 6749 section 4.1.2).
     let used = trade(&h, code, &started.verifier).await;
     assert_eq!(used.refused(400, "invalid_grant"), detail);
     assert_eq!(used.text, wrong.text);
-    // Nothing of it is kept but hashes, and the traded flow is gone.
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM oidc_flows WHERE code_hash IS NOT NULL AND subject = $1")
+    h.as_user(token, "PATCH", "/me", json!({}))
+        .await
+        .refused(401, "session_ended");
+    h.refresh(&session["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+    let reused: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM audit_log_entries WHERE payload ->> 'reason' = 'code_reused' \
+         AND payload ->> 'method' = 'oidc'",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert!(reused.iter().any(|e| e["sessions_ended"] == 1), "{reused:?}");
+    // Nothing of the account is kept once its code is traded, but hashes.
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM oidc_flows WHERE subject = $1")
         .bind(account("trader"))
         .fetch_one(&h.pool)
         .await
@@ -786,6 +441,10 @@ impl OidcStore for Recording {
         self.note("redeem");
         self.inner.redeem(code_hash, link, grant, now).await
     }
+    async fn end_reused(&self, code_hash: &Secret<String>) -> Result<u64, StoreError> {
+        self.note("end_reused");
+        self.inner.end_reused(code_hash).await
+    }
     async fn delete_expired_flows(
         &self,
         unanswered_before: DateTime<Utc>,
@@ -830,4 +489,102 @@ async fn no_route_of_signing_in_with_a_provider_tells_who_has_an_account() {
     if let Err(failures) = check(&[&OidcPart]).await {
         panic!("{failures}");
     }
+}
+
+// --- what is kept of a provider -----------------------------------------------------------------------------
+
+/// A sign-in at the tenant's provider by the user, which must succeed.
+async fn signed_in_at(h: &Harness, tenant: &str, user: &User) {
+    let session = sign_in_at(h, tenant, "kept-account", &user.email, true, Twist::None).await;
+    assert_eq!(session.ok()["user"]["id"], user.id.as_str());
+}
+
+#[tokio::test]
+async fn discovery_and_keys_are_kept_between_sign_ins() {
+    let methods = Methods {
+        others: |store| at_tenant(store, "kept"),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let user = h.user(json!({})).await;
+    signed_in_at(&h, "kept", &user).await;
+    signed_in_at(&h, "kept", &user).await;
+    // Both sign-ins, each asking at its start and at its answer: one fetch of each.
+    assert_eq!(
+        (server().hits("kept", "discovery"), server().hits("kept", "jwks")),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn what_is_kept_is_fetched_again_once_its_max_age_has_passed() {
+    let methods = Methods {
+        others: |store| at_tenant(store, "aging"),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let user = h.user(json!({})).await;
+    signed_in_at(&h, "aging", &user).await;
+    h.advance(599);
+    signed_in_at(&h, "aging", &user).await;
+    assert_eq!(
+        (server().hits("aging", "discovery"), server().hits("aging", "jwks")),
+        (1, 1)
+    );
+    // The provider's `max-age=600` has passed.
+    h.advance(2);
+    signed_in_at(&h, "aging", &user).await;
+    assert_eq!(
+        (server().hits("aging", "discovery"), server().hits("aging", "jwks")),
+        (2, 2)
+    );
+}
+
+#[tokio::test]
+async fn a_key_rotated_in_is_fetched_for_its_unknown_kid() {
+    let methods = Methods {
+        others: |store| at_tenant(store, "rotating"),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let user = h.user(json!({})).await;
+    signed_in_at(&h, "rotating", &user).await;
+    server().rotated.lock().unwrap().insert("rotating".to_owned());
+    // Signed with the new key: its `kid` is not among those kept, so the keys are fetched again.
+    signed_in_at(&h, "rotating", &user).await;
+    assert_eq!(
+        (
+            server().hits("rotating", "discovery"),
+            server().hits("rotating", "jwks")
+        ),
+        (1, 2)
+    );
+}
+
+#[tokio::test]
+async fn made_up_kids_fetch_the_keys_again_at_most_once_a_minute() {
+    let methods = Methods {
+        others: |store| at_tenant(store, "made-up"),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let user = h.user(json!({})).await;
+    signed_in_at(&h, "made-up", &user).await;
+    let made_up = async || {
+        let started = start(&h, "made-up").await;
+        let emails = [(user.email.as_str(), true, true)];
+        let code = at_provider(&started, "made-up", "kept-account", &emails, Twist::MadeUpKid);
+        let query = answer(&started, &code, "made-up");
+        let landed = callback(&h, "made-up", &query, &started.cookie).await;
+        assert_eq!(landed.headers["location"], refused_landing().as_str());
+    };
+    for _ in 0..3 {
+        made_up().await;
+    }
+    assert_eq!(server().hits("made-up", "jwks"), 2);
+    h.advance(60);
+    made_up().await;
+    made_up().await;
+    assert_eq!(server().hits("made-up", "jwks"), 3);
+    assert_eq!(server().hits("made-up", "discovery"), 1);
 }

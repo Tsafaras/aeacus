@@ -162,6 +162,8 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
 
     #[cfg(feature = "totp")]
     second_step(&mut secrets).await;
+    #[cfg(feature = "oidc")]
+    provider(&mut secrets).await;
 
     // The audit log is held to the same: it says what happened, with no secret of the run in it.
     let audited: Vec<String> = sqlx::query_scalar("SELECT payload::text || ' ' || ip_address FROM audit_log_entries")
@@ -190,6 +192,11 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         "sending a link failed",
     ];
     for expected in expected.into_iter().chain([user.id.as_str()]) {
+        assert!(logged.contains(expected), "{expected:?} is not in the log");
+    }
+    // A provider's sign-in, answered and refused, was recorded too.
+    #[cfg(feature = "oidc")]
+    for expected in ["a provider answered", "a provider's answer was refused", "wrong_nonce"] {
         assert!(logged.contains(expected), "{expected:?} is not in the log");
     }
     for secret in &secrets {
@@ -293,4 +300,53 @@ async fn second_step(secrets: &mut Vec<String>) {
     let key: String = KEY.1.iter().map(|byte| format!("{byte:02x}")).collect();
     let uri = enrolled["uri"].as_str().unwrap().to_owned();
     secrets.extend([text, uri, key, "7, 7, 7, 7".to_owned()]);
+}
+
+/// Signing in with a provider, through each of its routes: at an OpenID Connect provider, with the
+/// address in the ID token and at UserInfo, a refused answer, a code traded twice, and at GitHub. The
+/// client secret, each `state`, browser key (the cookie and the provider's PKCE verifier), nonce, the
+/// provider's codes and tokens, its ID tokens, the codes issued and the app's verifiers are secrets of
+/// the run.
+#[cfg(feature = "oidc")]
+async fn provider(secrets: &mut Vec<String>) {
+    use common::provider::*;
+    let Some(h) = Harness::with_methods(|_| {}, None, PROVIDERS).await else {
+        return;
+    };
+    let user = h.user(json!({})).await;
+    secrets.push(CLIENT_SECRET.to_owned());
+    let flows = [
+        ("good", Twist::None),
+        ("good", Twist::ClaimsAtUserInfo),
+        ("good", Twist::WrongNonce),
+        ("github", Twist::None),
+    ];
+    for (n, (provider, twist)) in flows.into_iter().enumerate() {
+        let started = start(&h, provider).await;
+        let sub = (1000 + n).to_string();
+        let code = at_provider(&started, provider, &sub, &[(&user.email, true, true)], twist);
+        let mut query = format!("code={code}&state={}", started.asked["state"]);
+        if provider == "good" {
+            query = answer(&started, &code, provider);
+        }
+        let landed = callback(&h, provider, &query, &started.cookie).await;
+        let (_, landed, _) = landed.landing();
+        let key = started.cookie.trim_start_matches("aeacus_oidc=").to_owned();
+        secrets.extend([code, started.cookie.clone(), key, started.verifier.clone()]);
+        secrets.extend(
+            ["state", "nonce"]
+                .iter()
+                .filter_map(|name| started.asked.get(*name).cloned()),
+        );
+        let Some(issued) = landed.get("code") else {
+            assert_eq!(twist, Twist::WrongNonce);
+            continue;
+        };
+        let session = trade(&h, issued, &started.verifier).await.ok().clone();
+        // Traded again: refused, and the session it made ends.
+        trade(&h, issued, &started.verifier).await.refused(400, "invalid_grant");
+        secrets.push(issued.clone());
+        secrets.extend(["access_token", "refresh_token"].map(|name| session[name].as_str().unwrap().to_owned()));
+    }
+    secrets.extend(server().issued.lock().unwrap().iter().cloned());
 }
