@@ -1,7 +1,7 @@
 //! The repository's own commands:
 //! - `cargo xtask doctor`: checks the tools and setup the checks of README.md need.
 //! - `cargo xtask release`: bumps the version from the commits since the last tag (git-cliff),
-//!   writes CHANGELOG.md, commits and tags. Pushing is left to you.
+//!   commits and tags. Pushing is left to you.
 
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -44,7 +44,7 @@ enum Task {
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Bump the version with git-cliff, write CHANGELOG.md, commit and tag
+    /// Bump the version with git-cliff, commit and tag
     Release,
 }
 
@@ -223,8 +223,7 @@ fn release() -> Result<(), String> {
     fs::write(MANIFEST, manifest).map_err(|e| e.to_string())?;
 
     run("cargo", &["update", "--offline", "--package", "aeacus"])?;
-    run("git", &["cliff", "--tag", &version, "--output", "CHANGELOG.md"])?;
-    run("git", &["add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"])?;
+    run("git", &["add", "Cargo.toml", "Cargo.lock"])?;
     run("git", &["commit", "--message", &format!("chore(release): {version}")])?;
     run("git", &["tag", "--annotate", &version, "--message", &version])?;
     println!("{OK}released {version}{OK:#}; publish it with: git push --follow-tags");
