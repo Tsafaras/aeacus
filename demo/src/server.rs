@@ -10,10 +10,13 @@ use aeacus::core::template::EmailTemplate;
 use aeacus::methods::{email_code, magic_link};
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgStore};
-use aeacus::{AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Secret};
+use aeacus::{
+    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Secret, Totp,
+    TotpKeys, TotpSettings,
+};
 use axum::Router;
 use axum::body::Body;
-use axum::http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Request};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -33,6 +36,8 @@ use crate::pages;
 pub const API: &str = "/auth/v1";
 const ACCESS_COOKIE: &str = "demo_access";
 const REFRESH_COOKIE: &str = "demo_refresh";
+/// The ticket of a first step, while the second waits.
+pub const TICKET_COOKIE: &str = "demo_ticket";
 /// How long the browser keeps the refresh token: the session itself lasts until it is revoked.
 const REFRESH_COOKIE_AGE: i64 = 30 * 86_400;
 
@@ -54,10 +59,32 @@ pub struct Api {
 impl Api {
     /// POSTs to the API: the answer's JSON (null for no body), or the refusal's `detail` and `code`.
     pub async fn post(&self, path: &str, content_type: &str, body: String) -> Result<Value, String> {
-        let request = Request::post(path)
-            .header(CONTENT_TYPE, content_type)
-            .body(Body::from(body))
-            .map_err(|error| error.to_string())?;
+        self.send("POST", path, None, content_type, body).await
+    }
+
+    /// Calls the API as the user signed in, with the access token of the request's cookie.
+    pub async fn as_user(&self, method: &str, path: &str, body: &Value) -> Result<Value, String> {
+        let token = access_token().ok_or("Not signed in.")?;
+        self.send(method, path, Some(&token), "application/json", body.to_string())
+            .await
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        content_type: &str,
+        body: String,
+    ) -> Result<Value, String> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(CONTENT_TYPE, content_type);
+        if let Some(token) = bearer {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = request.body(Body::from(body)).map_err(|error| error.to_string())?;
         let Ok(response) = self.router.clone().oneshot(request).await;
         let ok = response.status().is_success();
         let body = axum::body::to_bytes(response.into_body(), 1 << 20)
@@ -100,6 +127,18 @@ impl Api {
             self.cookie(ACCESS_COOKIE, &token("access_token"), lifetime),
             self.cookie(REFRESH_COOKIE, &token("refresh_token"), REFRESH_COOKIE_AGE),
         ]
+    }
+
+    /// The cookies a first step's answer is kept in, and the page to go to: the session's, or, for a
+    /// user with a second step, the ticket and the page that trades it with a code.
+    pub fn after_first_step(&self, answer: &Value) -> (Vec<String>, &'static str) {
+        match answer["ticket"].as_str() {
+            Some(ticket) => {
+                let lifetime = answer["expires_in"].as_i64().unwrap_or_default();
+                (vec![self.cookie(TICKET_COOKIE, ticket, lifetime)], "/totp")
+            }
+            None => (self.session_cookies(answer), "/session"),
+        }
     }
 }
 
@@ -223,12 +262,13 @@ pub async fn run() -> Result<(), String> {
     axum::serve(listener, app).await.map_err(|error| error.to_string())
 }
 
-/// Both of aeacus's ways to sign in, on PostgreSQL, e-mailing through SMTP (Mailpit, locally).
+/// Both of aeacus's ways to sign in, and the second step offered, on PostgreSQL, e-mailing through
+/// SMTP (Mailpit, locally).
 async fn auth_service(site: &str) -> Result<AuthService, String> {
     let pool = postgres::connect(&setting("DATABASE_URL")?, 5)
         .await
         .map_err(|error| format!("PostgreSQL: {error}"))?;
-    postgres::migrate(&pool, &[postgres::EMAIL_CODE, postgres::MAGIC_LINK])
+    postgres::migrate(&pool, &[postgres::EMAIL_CODE, postgres::MAGIC_LINK, postgres::TOTP])
         .await
         .map_err(|error| format!("migrations: {error}"))?;
     let store = Arc::new(PgStore::new(pool));
@@ -246,8 +286,11 @@ async fn auth_service(site: &str) -> Result<AuthService, String> {
         EmailTemplate::new("Confirm your address", CONFIRM_EMAIL, magic_link::VARIABLES)?,
         MagicLinkSettings::default(),
     )?;
+    let keys = TotpKeys::new(vec![("demo".to_owned(), totp_key()?)])?;
+    let totp = Totp::new(store.clone(), keys, TotpSettings::new("aeacus demo"))?;
     let config = AuthConfig::new(&format!("{site}{API}"), site, &format!("{site}/resources"));
     AuthService::builder(config)
+        .second_step(Arc::new(totp))
         .store(store)
         .method(Arc::new(code))
         .method(Arc::new(link))
@@ -277,6 +320,31 @@ fn new_signing_key() -> Result<Secret<String>, String> {
         "x": URL_SAFE_NO_PAD.encode(x), "y": URL_SAFE_NO_PAD.encode(y), "d": URL_SAFE_NO_PAD.encode(d),
     });
     Ok(Secret::new(json!([jwk]).to_string()))
+}
+
+/// The key the second step's secrets are encrypted under: made at the first start and kept in
+/// `demo/target/totp.key` (ignored by git), unlike the signing key, so that an authenticator app's entry
+/// outlives a restart. Gone with `cargo clean`: then `docker compose down -v` too.
+fn totp_key() -> Result<Secret<[u8; 32]>, String> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/totp.key");
+    let hex = |byte: &u8| format!("{byte:02x}");
+    let kept = std::fs::read_to_string(path).ok().and_then(|text| {
+        let bytes = text.trim().as_bytes().chunks(2).map(|pair| {
+            let pair = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(pair, 16).ok()
+        });
+        bytes.collect::<Option<Vec<u8>>>()?.try_into().ok()
+    });
+    if let Some(key) = kept {
+        return Ok(Secret::new(key));
+    }
+    let mut key = [0u8; 32];
+    SysRng.try_fill_bytes(&mut key).map_err(|_| "no randomness")?;
+    let text: String = key.iter().map(hex).collect();
+    std::fs::create_dir_all(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+        .and_then(|()| std::fs::write(path, text))
+        .map_err(|error| format!("{path}: {error}"))?;
+    Ok(Secret::new(key))
 }
 
 /// A setting: the environment's, else the one in `demo/.env`.

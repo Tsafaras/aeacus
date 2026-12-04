@@ -7,6 +7,7 @@ use leptos::prelude::*;
 pub mod email_code;
 pub mod magic_link;
 pub mod session;
+pub mod totp;
 
 /// What a server function's refusal says: the API's `detail` and `code`.
 pub fn refusal(error: ServerFnError) -> String {

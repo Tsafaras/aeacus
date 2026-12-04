@@ -921,6 +921,13 @@ Sign in with any made-up address (`demo@example.test`): the code or the link is 
 is traded where it was asked for, with the PKCE verifier kept in that browser's cookie; in the app,
 paste the link into the magic link page rather than opening it from Mailpit in a browser.
 
+The second step is offered: on the authenticator app page, signed in, prove yourself again with a
+code e-mailed to you (sent with your access token), turn it on, scan the QR code (drawn as SVG in the
+server) or type the secret into an authenticator app, and type its first code: the recovery codes
+are shown once. Signing in then asks for a code or a recovery code after the e-mail. The page also
+makes new recovery codes and turns it off. Its secrets are encrypted under a key made at the first
+start and kept in `demo/target/totp.key`, so an app's entry outlives a restart.
+
 ## Working on it
 
 The toolchain is pinned (`rust-toolchain.toml`) and the lockfile committed. `cargo xtask doctor` checks

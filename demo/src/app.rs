@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use leptos_router::components::{A, Route, Router, Routes};
 use leptos_router::{SsrMode, path};
 
-use crate::pages::{email_code, magic_link, session};
+use crate::pages::{email_code, magic_link, session, totp};
 
 /// Where Mailpit shows what the demo e-mailed (`compose.yaml`).
 pub const MAILPIT: &str = "http://localhost:58025";
@@ -42,6 +42,7 @@ pub fn App() -> impl IntoView {
                 <A href="/email-code">"E-mailed code"</A>
                 <A href="/magic-link">"Magic link"</A>
                 <A href="/session">"Session"</A>
+                <A href="/totp">"Authenticator app"</A>
             </nav>
             <main>
                 <Routes fallback=|| "Not found.">
@@ -50,6 +51,7 @@ pub fn App() -> impl IntoView {
                     <Route path=path!("/magic-link") view=magic_link::Page />
                     // Rendered whole before it is sent: without JavaScript, nothing fills a fallback in.
                     <Route path=path!("/session") view=session::Page ssr=SsrMode::Async />
+                    <Route path=path!("/totp") view=totp::Page ssr=SsrMode::Async />
                 </Routes>
             </main>
         </Router>
@@ -68,6 +70,7 @@ fn Home() -> impl IntoView {
             <li><A href="/email-code">"A code e-mailed and typed"</A></li>
             <li><A href="/magic-link">"A link e-mailed and opened"</A></li>
             <li><A href="/session">"The session: its token's claims, and signing out"</A></li>
+            <li><A href="/totp">"A second step by an authenticator app: turned on by a QR code, asked at sign-in"</A></li>
         </ul>
     }
 }

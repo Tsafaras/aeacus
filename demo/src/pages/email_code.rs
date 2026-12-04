@@ -18,18 +18,21 @@ pub async fn request_code(email: String) -> Result<(), ServerFnError> {
     Ok(())
 }
 
-/// Trades the code for a session, kept in cookies.
+/// Trades the code for a session, kept in cookies; or, for a user with a second step, for a ticket.
 #[server]
 pub async fn verify_code(email: String, code: String) -> Result<(), ServerFnError> {
     use crate::server;
     let api = server::api()?;
     let body = serde_json::json!({ "email": email, "code": code.trim() });
-    let session = api
+    let answer = api
         .post_json("/email-code/verify", &body)
         .await
         .map_err(ServerFnError::new)?;
-    server::keep_session(&api, &session);
-    leptos_axum::redirect("/session");
+    let (cookies, next) = api.after_first_step(&answer);
+    for cookie in cookies {
+        server::set_cookie(&cookie);
+    }
+    leptos_axum::redirect(next);
     Ok(())
 }
 

@@ -105,9 +105,10 @@ async fn landing(
     };
     let mut cookies = vec![api.cookie(VERIFIER_COOKIE, "", 0)];
     match outcome {
-        Ok(session) => {
-            cookies.extend(api.session_cookies(&session));
-            server::see_other("/session", &cookies)
+        Ok(answer) => {
+            let (kept, next) = api.after_first_step(&answer);
+            cookies.extend(kept);
+            server::see_other(next, &cookies)
         }
         Err(refusal) => server::see_other(&format!("/magic-link?error={}", server::encode(&refusal)), &cookies),
     }
