@@ -1169,6 +1169,7 @@ impl AuthService {
             .methods
             .iter()
             .map(|method| (method.name().to_owned(), method.settings(&self.core.config)))
+            .filter(|(_, terms)| !terms.is_null())
             .collect();
         json!({ "methods": methods, "sign_up": self.core.config.sign_up })
     }

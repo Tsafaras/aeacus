@@ -6,7 +6,8 @@
 //! Its routes: `POST /magic-link` (a link to sign in with), `POST /magic-link/resend` (the
 //! confirmation's link again), `GET /magic-link/open` (the link opened), `POST /magic-link/session` (its
 //! code traded), `POST /magic-link/verify` (an admin's link's token, for a session) and
-//! `POST /admin/magic-links` (a link made for an admin, e-mailed to nobody).
+//! `POST /admin/magic-links` (a link made for an admin, e-mailed to nobody). Made by
+//! [`MagicLink::admin_links`], it e-mails nothing and has the last two alone.
 
 use std::sync::{Arc, OnceLock};
 
@@ -76,14 +77,18 @@ impl Default for MagicLinkSettings {
     }
 }
 
-/// Links: their store, the mailer, the templates of the e-mail that signs in and of the one that
-/// confirms an address, and the settings.
+/// Links: their store, their e-mails (none when only an admin makes links) and the settings.
 pub struct MagicLink {
     store: Arc<dyn MagicLinkStore>,
+    emails: Option<Emails>,
+    settings: MagicLinkSettings,
+}
+
+/// The mailer, and the templates of the e-mail that signs in and of the one that confirms an address.
+struct Emails {
     mailer: Arc<dyn Mailer>,
     sign_in: EmailTemplate,
     confirmation: EmailTemplate,
-    settings: MagicLinkSettings,
 }
 
 /// `POST /magic-link` and `POST /magic-link/resend`.
@@ -179,13 +184,33 @@ impl MagicLink {
         settings.validate()?;
         fits(&sign_in, VARIABLES, &["link"])?;
         fits(&confirmation, VARIABLES, &["link"])?;
-        Ok(Self {
-            store,
+        let emails = Some(Emails {
             mailer,
             sign_in,
             confirmation,
+        });
+        Ok(Self {
+            store,
+            emails,
             settings,
         })
+    }
+
+    /// Links an admin makes alone: no e-mail, so no mailer or templates. It has `POST /admin/magic-links`
+    /// and `POST /magic-link/verify` only, and `GET /settings` does not list it: a host that signs users
+    /// in by code alone keeps an admin's way to a session.
+    pub fn admin_links(store: Arc<dyn MagicLinkStore>, settings: MagicLinkSettings) -> Result<Self, String> {
+        settings.validate()?;
+        Ok(Self {
+            store,
+            emails: None,
+            settings,
+        })
+    }
+
+    /// Whether users ask for links themselves.
+    pub fn is_public(&self) -> bool {
+        self.emails.is_some()
     }
 
     /// `POST /magic-link`: e-mails a link to a user's confirmed address, or one signing up, once the request is answered. A
@@ -225,6 +250,9 @@ impl MagicLink {
         referer: Option<&str>,
         confirmation: bool,
     ) -> Result<Value, AuthError> {
+        if !self.is_public() {
+            return Err(AuthError::not_found("not_public", "Links are not asked for here"));
+        }
         let email = input::email(&text(request.email))?;
         let challenge = input::pkce(request.code_challenge, request.code_challenge_method)?;
         let page = core.landing_page(request.redirect_to.as_deref(), referer);
@@ -256,6 +284,10 @@ impl MagicLink {
         confirmation: bool,
         trail: &mut Trail,
     ) -> Result<(), AuthError> {
+        // Refused by `ask` before this; checked first, so nothing is claimed for an e-mail never sent.
+        let Some(emails) = &self.emails else {
+            return Ok(());
+        };
         let Some(to) = recipient(core, origin, email, confirmation, trail).await? else {
             return Ok(());
         };
@@ -270,9 +302,9 @@ impl MagicLink {
             .map_err(|error| AuthError::from_store(error, "Error sending magic link email"))?;
         let link = action_link(&core.config.issuer, token.expose(), confirmation, &page);
         let template = if confirmation {
-            &self.confirmation
+            &emails.confirmation
         } else {
-            &self.sign_in
+            &emails.sign_in
         };
         let minutes = self.settings.lifetime.num_minutes().to_string();
         let html = template.render(&[
@@ -287,7 +319,7 @@ impl MagicLink {
             subject: template.subject().to_owned(),
             html: Secret::new(html),
         };
-        if let Err(error) = self.mailer.send(email).await {
+        if let Err(error) = emails.mailer.send(email).await {
             tracing::error!(user_id = %to.user.id, error, "sending a link failed");
             return trail.refuse("send_failed", Ok(()));
         }
@@ -620,8 +652,12 @@ impl SignInMethod for MagicLink {
         "otp"
     }
 
-    /// How long a link is good for, and the wait before another to the same address.
+    /// How long a link is good for, and the wait before another to the same address. Nothing when
+    /// users can't ask for one.
     fn settings(&self, config: &AuthConfig) -> Value {
+        if !self.is_public() {
+            return Value::Null;
+        }
         json!({"lifetime": self.settings.lifetime.num_seconds(), "interval": config.email_interval.num_seconds()})
     }
 

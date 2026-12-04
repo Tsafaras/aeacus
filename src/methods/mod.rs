@@ -56,7 +56,8 @@ pub trait SignInMethod: Send + Sync {
     /// What a token's `amr` says of it: a value of the IANA registry RFC 8176 section 6.1 made, since
     /// OpenID Connect Core section 2 says the values "SHOULD be from those registered".
     fn amr(&self) -> &'static str;
-    /// What `GET /settings` says of it: its terms, the same for everyone.
+    /// What `GET /settings` says of it: its terms, the same for everyone. Null leaves it out, for a
+    /// method users can't use themselves.
     fn settings(&self, config: &AuthConfig) -> Value;
     /// Deletes what it keeps that has run out by `now`, once kept `kept` more, in its own tables and a
     /// batch at a time ([`crate::core::expiry::in_batches`]): how many rows. A method that keeps nothing

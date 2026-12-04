@@ -14,6 +14,7 @@ use aeacus::core::ports::Mailer;
 use aeacus::core::service::Core;
 use aeacus::http::{origin, parse, refuse, respond};
 use aeacus::methods::magic_link::store::{AfterLink, MagicLinkStore, Redeemed};
+use aeacus::methods::magic_link::{MagicLink, MagicLinkSettings};
 use aeacus::store::NewSession;
 use aeacus::store::postgres::PgStore;
 use aeacus::{AuthConfig, AuthError, AuthService, JwkKeys, Proof, Secret, SignInMethod};
@@ -332,6 +333,47 @@ async fn a_server_with_one_method_has_no_route_of_the_other() {
             h.sign_in(&user).await;
         }
     }
+}
+
+/// Links an admin makes alone: an admin's link still gives a session, and nothing else of links is
+/// there, not even in `GET /settings`. A host that signs in by code alone has them this way.
+#[tokio::test]
+async fn links_that_are_not_public_are_an_admin_s_alone() {
+    const CODE_AND_ADMIN_LINKS: Methods = Methods {
+        code: true,
+        link: false,
+        others: |store| {
+            let link = MagicLink::admin_links(store.clone(), MagicLinkSettings::default());
+            vec![Arc::new(link.unwrap())]
+        },
+    };
+    let h = harness!(|_| {}, None, CODE_AND_ADMIN_LINKS);
+    for (method, path) in [
+        ("POST", "/magic-link"),
+        ("POST", "/magic-link/resend"),
+        ("GET", "/magic-link/open?token=x"),
+        ("POST", "/magic-link/session"),
+    ] {
+        let answer = h.send(method, path, &[], Some("{}")).await;
+        assert_eq!(
+            (answer.status, answer.text.as_str()),
+            (StatusCode::NOT_FOUND, ""),
+            "{path}"
+        );
+    }
+    let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
+    assert_eq!(
+        settings,
+        json!({"methods": {"email_code": code_terms()}, "sign_up": false})
+    );
+    let user = h.user(json!({})).await;
+    let link = h
+        .admin("POST", "/admin/magic-links", json!({"email": user.email}))
+        .await
+        .ok()
+        .clone();
+    let session = h.verify_link(&link["token"]).await.ok().clone();
+    assert_eq!(session["user"]["id"], user.id.as_str());
 }
 
 /// A host names at least one method, and no two of one name.

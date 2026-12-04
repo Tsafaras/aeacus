@@ -132,9 +132,11 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link's token for a user, answered and e-mailed to nobody, for `/magic-link/verify` |
 
 A method's routes exist only when the host names the method: `/email-code*` with `EmailCode`,
-`/magic-link*` and `/admin/magic-links` with `MagicLink`. Any route that does not exist is a 404 with no
-body: there is no password, anonymous or phone sign-in, OAuth, MFA or SSO, and no route of sign-up's
-own (below).
+`/magic-link*` and `/admin/magic-links` with `MagicLink`. A `MagicLink` made by
+`MagicLink::admin_links(store, settings)`, with no mailer or templates, e-mails nothing, has
+`/admin/magic-links` and `/magic-link/verify` alone, and `GET /settings` does not list it: a host that
+signs users in by code alone keeps an admin's way to a session. Any route that does not exist is a 404 with no body: there is no password, anonymous or phone
+sign-in, OAuth, MFA or SSO, and no route of sign-up's own (below).
 
 A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at", "refresh_token",
 "user"}`. A user is `{"id", "email", "confirmed_at", "user_metadata", "app_metadata",

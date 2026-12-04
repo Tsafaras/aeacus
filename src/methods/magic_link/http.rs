@@ -18,15 +18,21 @@ use crate::http::{bearer, no_store, origin, parameter, parse, referer, refuse, r
 type Of = State<(Arc<MagicLink>, Arc<Core>)>;
 
 pub(super) fn routes(method: Arc<MagicLink>, core: Arc<Core>) -> Vec<(&'static str, MethodRouter)> {
+    let public = method.is_public();
     let state = (method, core);
-    vec![
-        ("/magic-link", post(request).with_state(state.clone())),
-        ("/magic-link/resend", post(resend).with_state(state.clone())),
-        ("/magic-link/open", get(open).with_state(state.clone())),
-        ("/magic-link/session", post(session).with_state(state.clone())),
+    let mut routes = vec![
         ("/magic-link/verify", post(verify).with_state(state.clone())),
-        ("/admin/magic-links", post(generate).with_state(state)),
-    ]
+        ("/admin/magic-links", post(generate).with_state(state.clone())),
+    ];
+    if public {
+        routes.extend([
+            ("/magic-link", post(request).with_state(state.clone())),
+            ("/magic-link/resend", post(resend).with_state(state.clone())),
+            ("/magic-link/open", get(open).with_state(state.clone())),
+            ("/magic-link/session", post(session).with_state(state)),
+        ]);
+    }
+    routes
 }
 
 async fn request(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
