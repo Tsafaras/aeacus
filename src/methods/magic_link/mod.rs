@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient};
+use super::{NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient, session_of};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
@@ -248,11 +248,11 @@ impl MagicLink {
         bearer: &Secret<String>,
     ) -> Result<Value, AuthError> {
         let asked = self.asked(core, request, referer)?;
-        let Some(user) = caller(core, bearer, &asked.email).await else {
+        let Some(caller) = caller(core, bearer, &asked.email).await else {
             return Ok(self.ask(core, origin, asked, false));
         };
-        let mut trail = Trail::of(user.id).with("method", NAME).with("again", true);
-        let sent = match again(core, user, &mut trail) {
+        let mut trail = Trail::of(caller.0.id).with("method", NAME).with("again", true);
+        let sent = match again(core, caller, &mut trail) {
             Ok(to) => self.send(core, to, asked, false, &mut trail).await,
             Err(refused) => Err(refused),
         };
@@ -434,7 +434,9 @@ impl MagicLink {
         }
     }
 
-    /// `POST /magic-link/session`: a link's code and the verifier of its challenge, for a session.
+    /// `POST /magic-link/session`: a link's code and the verifier of its challenge, for a session. A link
+    /// asked for to prove the user again is opened in a browser, which carries no bearer: its code is
+    /// traded here only with the bearer of the session that asked for it, since here the proof counts.
     #[tracing::instrument(skip_all)]
     pub async fn trade(
         &self,
@@ -449,7 +451,10 @@ impl MagicLink {
             (Err(AuthError::validation("code and code_verifier are required")), None)
         } else {
             match input::role(request.account_role) {
-                Ok(role) => (self.check_code(core, code, &verifier, &mut trail).await, role),
+                Ok(role) => {
+                    let session = session_of(core, bearer).await;
+                    (self.check_code(core, code, &verifier, session, &mut trail).await, role)
+                }
                 Err(refused) => (Err(refused), None),
             }
         };
@@ -464,6 +469,7 @@ impl MagicLink {
         core: &Core,
         code: Secret<String>,
         verifier: &Secret<String>,
+        session: Option<Uuid>,
         trail: &mut Trail,
     ) -> Result<TradeProof, AuthError> {
         let now = core.clock.now();
@@ -484,6 +490,10 @@ impl MagicLink {
             // A code is good from when its link was opened, and never before.
             (CodeOutcome::Verified, None) => "link_not_opened",
             (CodeOutcome::Verified, Some(issued_at)) if now > issued_at + self.settings.code_lifetime => "flow_expired",
+            // Asked for to prove the user again: by that session alone. The code is not used up.
+            (CodeOutcome::Verified, Some(_)) if tried.asked_by.is_some_and(|asked| session != Some(asked)) => {
+                "other_session"
+            }
             (CodeOutcome::Verified, Some(_)) => {
                 return Ok(TradeProof {
                     store: self.store.clone(),
@@ -587,7 +597,7 @@ impl MagicLink {
         let redirect_to = core.landing_page(request.redirect_to.as_deref(), None);
         let token = new_token()?;
         self.store
-            .save_link_token(&user, false, &sha256_hex(&token), None, false, core.clock.now())
+            .save_link_token(&user, false, &sha256_hex(&token), None, None, core.clock.now())
             .await
             .map_err(|error| AuthError::from_store(error, "Database error updating user for recovery"))?;
         let user = core

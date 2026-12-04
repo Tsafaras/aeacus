@@ -1,7 +1,8 @@
 //! Proving oneself again by e-mail, signed in: the code or the link is sent at once, outside the
-//! address's interval, so a user who has just signed up adds a way in at once; its codes' tries are
-//! counted for the user, across codes; the hour's allowance refuses the caller with a 429 and a wait,
-//! and strangers in silence, as before.
+//! address's interval, so a user who has just signed up adds a way in at once; it is taken only with
+//! the session that asked, so strangers' tries reach nothing; its codes' tries are counted for the
+//! user, across codes; the hour's allowance refuses the caller with a 429 and a wait, and strangers in
+//! silence, as before.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -217,15 +218,16 @@ async fn tries_at_codes_to_prove_oneself_again_are_the_user_s_across_codes_until
             .await
             .refused(401, "code_invalid");
     }
-    // A new code is no way round them: the right one is refused, the same to the byte, without the token
-    // too, until no try was made for the quiet spell (five minutes).
+    // A new code is no way round them: the right one is refused, the same to the byte, until no try was
+    // made for the quiet spell (five minutes). Without the token the code is not reached at all.
     ask_code_again(&h, &token, &user.email).await.ok();
     let third = h.code_to(&user.email);
     let refused = verify_again(&h, &token, &user.email, &third).await;
     let wrong_one = verify_again(&h, &token, &user.email, &wrong(&third)).await;
     assert_eq!(refused.text, wrong_one.text);
     refused.refused(401, "code_invalid");
-    h.verify_code(&user.email, &third).await.refused(401, "code_invalid");
+    let anonymous = h.verify_code(&user.email, &third).await;
+    assert_eq!(anonymous.text, wrong_one.text);
     h.advance(299);
     ask_code_again(&h, &token, &user.email).await.ok();
     let fourth = h.code_to(&user.email);
@@ -243,8 +245,10 @@ async fn tries_at_codes_to_prove_oneself_again_are_the_user_s_across_codes_until
         .into_iter()
         .filter(|said| said.ends_with(":too_many_attempts_again"))
         .count();
-    // The right third code, a wrong one, the third without the token, and the fourth.
-    assert_eq!(spent, 4);
+    // The right third code, a wrong one, and the fourth; the third without the token reached nothing.
+    assert_eq!(spent, 3);
+    let other = h.audited(&user.id).await;
+    assert!(other.contains(&"sign_in_refused:other_session".to_owned()));
     // The right code started the count over.
     let tries: i64 = sqlx::query_scalar("SELECT count(*) FROM email_code_tries WHERE user_id = $1::uuid")
         .bind(&user.id)
@@ -289,4 +293,102 @@ async fn the_hour_s_allowance_refuses_the_caller_with_a_wait_and_strangers_in_si
     let stranger = new_address();
     assert_eq!(h.ask_code(&stranger).await.ok(), &code_terms());
     assert_eq!(h.emails_to(&stranger), 0);
+}
+
+/// The user's tries at codes to prove itself again, as the store holds them.
+async fn again_tries(h: &Harness, user: &User) -> Option<i16> {
+    sqlx::query_scalar("SELECT attempts FROM email_code_tries WHERE user_id = $1::uuid")
+        .bind(&user.id)
+        .fetch_optional(&h.pool)
+        .await
+        .unwrap()
+}
+
+/// How many of the user's refusals say the proof waits for another session.
+async fn other_session(h: &Harness, user: &User) -> usize {
+    let said = h.audited(&user.id).await;
+    said.iter().filter(|said| said.ends_with(":other_session")).count()
+}
+
+#[tokio::test]
+async fn strangers_tries_while_a_code_to_prove_oneself_again_waits_reach_nothing_and_lock_nobody_out() {
+    let h = open!();
+    let (user, session) = signed_up(&h).await;
+    let (nobody_waiting, _) = signed_up(&h).await;
+    let mine = token(&session);
+    ask_code_again(&h, &mine, &user.email).await.ok();
+    let code = h.code_to(&user.email);
+    // Far past the user's tries, anonymously: each refused as at an address with no code waiting, or
+    // with no user, to the byte, and none counted.
+    let no_code = h.verify_code(&nobody_waiting.email, &code).await;
+    no_code.refused(401, "code_invalid");
+    assert_eq!(h.verify_code(&new_address(), &code).await.text, no_code.text);
+    for _ in 0..12 {
+        assert_eq!(h.verify_code(&user.email, &wrong(&code)).await.text, no_code.text);
+    }
+    assert_eq!(again_tries(&h, &user).await, None);
+    assert_eq!(other_session(&h, &user).await, 12);
+    let proved = verify_again(&h, &mine, &user.email, &code).await;
+    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
+}
+
+#[tokio::test]
+async fn a_code_to_prove_oneself_again_is_taken_only_with_the_session_that_asked() {
+    let h = open!();
+    let (user, session) = signed_up(&h).await;
+    let (_, theirs) = signed_up(&h).await;
+    let mine = token(&session);
+    let another = token(&h.sign_in(&user).await);
+    ask_code_again(&h, &mine, &user.email).await.ok();
+    let code = h.code_to(&user.email);
+    let wrong_one = verify_again(&h, &mine, &user.email, &wrong(&code)).await;
+    wrong_one.refused(401, "code_invalid");
+    // The right code without a token, with garbage, with another session of the user's, and with
+    // another user's: each the refusal of a wrong code, to the byte.
+    assert_eq!(h.verify_code(&user.email, &code).await.text, wrong_one.text);
+    for bearer in ["not-a-token".to_owned(), another, token(&theirs)] {
+        assert_eq!(verify_again(&h, &bearer, &user.email, &code).await.text, wrong_one.text);
+    }
+    assert_eq!(other_session(&h, &user).await, 4);
+    // Only the wrong try with the session that asked counted for the user.
+    assert_eq!(again_tries(&h, &user).await, Some(1));
+
+    // A request for a sign-in code takes the waiting one away no more, and tries at it count for it
+    // alone.
+    h.advance(61);
+    h.ask_code(&user.email).await.ok();
+    let sign_in = h.code_to(&user.email);
+    h.verify_code(&user.email, &wrong(&sign_in))
+        .await
+        .refused(401, "code_invalid");
+    assert_eq!(again_tries(&h, &user).await, Some(1));
+    let proved = verify_again(&h, &mine, &user.email, &code).await;
+    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
+    turn_on(&h, &mine).await.ok();
+}
+
+#[tokio::test]
+async fn a_link_to_prove_oneself_again_is_traded_only_with_the_session_that_asked() {
+    let h = open!();
+    let (user, session) = signed_up(&h).await;
+    let mine = token(&session);
+    let another = token(&h.sign_in(&user).await);
+    let (verifier, challenge) = pkce();
+    let body = json!({"email": user.email, "code_challenge": challenge, "code_challenge_method": "S256"});
+    h.as_user(&mine, "POST", "/magic-link", body).await.ok();
+    // Opened in a browser, which has no token: the code is given, as for any link.
+    let (_, query, _) = h.open(&h.link_to(&user.email)).await.landing();
+    let traded = json!({"code": query["code"], "code_verifier": verifier});
+    let unknown = h.exchange(&"0".repeat(64), &verifier).await;
+    unknown.refused(400, "invalid_grant");
+    // Traded without the session that asked: refused as an unknown code, and not used up.
+    let anonymous = h.call("POST", "/magic-link/session", traded.clone()).await;
+    assert_eq!(anonymous.text, unknown.text);
+    for bearer in ["not-a-token".to_owned(), another] {
+        let refused = h.as_user(&bearer, "POST", "/magic-link/session", traded.clone()).await;
+        assert_eq!(refused.text, unknown.text);
+    }
+    assert_eq!(other_session(&h, &user).await, 3);
+    let proved = h.as_user(&mine, "POST", "/magic-link/session", traded).await;
+    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
 }

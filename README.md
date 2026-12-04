@@ -439,9 +439,10 @@ one would never expire.
   strangers' inboxes quiet and say nothing of who has a user; this one is the user's own, who has proved
   who it is, so it neither waits for the interval, nor claims it, nor moves it (`email_sent_at` is left as
   it was): it can't send an anonymous request sooner, nor hold one back. Its answer is made once the
-  e-mail is sent, or refused (below). A code sent so is marked as one (`email_codes.again`), and its
-  guessing is held by the user's own count of tries instead of the interval (the odds, below). The
-  hour's allowance holds it too.
+  e-mail is sent, or refused (below). A code or link sent so is taken only with the session that asked
+  for it (`email_codes.session_id`, `magic_link_flows.asked_by`): with no token or any other, it is as
+  if it were not there. A code's guessing is held by the user's own count of tries instead of the
+  interval (the odds, below). The hour's allowance holds it too.
 - **The last way in is never removed.** The store counts and removes under the user's lock: of two
   removals at once, the second counts what the first left.
 - **Linking is the core's, once** (`Core::sign_in_vouched`, for a method that vouches for an address, a
@@ -532,20 +533,33 @@ one would never expire.
     twice as many in some hours), which at 30 is 150 tries an hour, for each instance of the server (the
     count is in memory, starts over at a restart, and is not shared).
   - *Asked for to prove oneself again* (the user's token): no interval, so a new code at any time; but
-    every try at such a code is also counted for the user, by the store before the code is compared,
-    whichever code it is at and whatever token comes with it, or none (`auth.email_code_tries`; RFC 4226
-    section 7.3 counts "across login sessions to prevent attacks based on multiple parallel
-    guessing"). After `EmailCodeSettings::attempts` (five) every such code is refused, the right one
-    too, until no try was made for `EmailCodeSettings::again_quiet` (five minutes; one to sixty): five
-    tries in five minutes at best, 60 an hour: 0.006 % an hour, 0.14 % in a day of it. At the shortest
-    quiet spell allowed, a minute, it is the anonymous path's 300 an hour, no more. And each new code
-    needs the user's live session, and goes to the user's inbox. The right code starts the count over.
-    Whoever has the session and asks anonymously too adds the two: 360 an hour, 0.036 %.
+    such a code is bound to the session that asked for it (`email_codes.session_id`), and reached only
+    by a try with that session's token: so only whoever holds the session guesses at it. A try without
+    it (no token, a token no good, another session's, another user's) is at the address's sign-in code,
+    as if this one were not waiting: it is not compared, not counted, and refused as at an address with
+    no code, to the byte (the audit log says `other_session`). Such a code waits beside the address's
+    sign-in code, and neither replaces the other, so a stranger asking for a sign-in code takes it away
+    no more. Every try with the session is also counted for the user, by the store before the code is
+    compared, whichever code it is at (`auth.email_code_tries`; RFC 4226 section 7.3 counts "across
+    login sessions to prevent attacks based on multiple parallel guessing"): this bounds a stolen
+    session. After `EmailCodeSettings::attempts` (five) every such code is refused, the right one too,
+    until no try was made for `EmailCodeSettings::again_quiet` (five minutes; one to sixty): five tries
+    in five minutes at best, 60 an hour: 0.006 % an hour, 0.14 % in a day of it. At the shortest quiet
+    spell allowed, a minute, it is the anonymous path's 300 an hour, no more. And each new code needs
+    the user's live session, and goes to the user's inbox. The right code starts the count over.
+    Whoever has the session and asks anonymously too adds the two: 360 an hour, 0.036 %. Strangers
+    can't spend the count, so they can't lock a user out of proving itself again: only the session's
+    holder can, the user or its thief.
 
   The count is not kept for links: a link's token is 224 random bits, its code 256, each tried once
   (a wrong verifier uses the code up), so a guess is right one time in 2^224 at best and nothing is
   gained by counting. The interval never held a link's guessing; it keeps strangers from filling an
-  inbox, and a user asking for its own link is no stranger.
+  inbox, and a user asking for its own link is no stranger. A link asked for to prove oneself again is
+  bound too, by its flow (`magic_link_flows.asked_by`): it is opened in a browser, which carries no
+  token, so opening it gives its code as for any link, and the binding is where the proof counts, at
+  `/magic-link/session`, which trades the code only with the token of the session that asked. Without
+  it the code is refused as an unknown one (`invalid_grant`; the audit log says `other_session`) and
+  not used up. Its token, a PKCE link's, is never taken at `/magic-link/verify`.
 - **A second step is a code from an authenticator app** (`methods/totp/`, the `totp` feature), after any
   first step and never a way in by itself. The codes are RFC 6238's as the apps make them: HMAC-SHA-1
   (RFC 4226 section 5.3), six digits, a time step of thirty seconds. They are computed here, in a few
@@ -861,7 +875,7 @@ a provider's sign-in its provider as `provider`.
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `too_many_attempts_again` (the user's tries at codes to prove itself again are spent), `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `code_reused` (traded again: `sessions_ended` says if the session it made was ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `too_many_attempts_again` (the user's tries at codes to prove itself again are spent), `other_session` (only a code to prove the user again waits, for another session's token: not tried), `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `other_session` (a link to prove the user again traded without the token of the session that asked: not used up), `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `code_reused` (traded again: `sessions_ended` says if the session it made was ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
@@ -984,10 +998,10 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | core | `second_step_tickets` | `token_hash`, `user_id`, `session_id` (when the first step was made while signed in), `step` (the first), `account_role`, `created_at`: what a first step leaves for the second |
 | core | `refresh_tokens` | `id`, `token_hash`, `session_id`, `parent_hash`, `created_at`, `revoked_at`: hashes only (SHA-256) |
 | core | `audit_log_entries` | `id`, `payload`, `ip_address`, `created_at` |
-| `email_code` | `email_codes` | `user_id`, `confirmation`, `code_hash`, `attempts`, `again` (asked for to prove the user again), `created_at`: a sign-in's code and a confirmation's, a user's one of each |
+| `email_code` | `email_codes` | `user_id`, `confirmation`, `code_hash`, `attempts`, `again` (asked for to prove the user again), `session_id` (the session that asked, for such a code), `created_at`: a sign-in's code and a confirmation's, a user's one of each, and beside them one to prove the user again |
 | `email_code` | `email_code_tries` | `user_id`, `attempts`, `attempted_at`: a user's tries at codes to prove itself again, since the last quiet spell, whichever codes; deleted with the right code, or by `delete_expired` once a quiet spell is past |
-| `magic_link` | `magic_link_tokens` | `user_id`, `confirmation`, `token_hash`, `flow_id`, `created_at`: likewise, for links |
-| `magic_link` | `magic_link_flows` | `id`, `user_id`, `code_challenge`, `created_at`, `auth_code_hash`, `code_issued_at`, `code_used_at`, `session_id` (the session its code made): the PKCE flows |
+| `magic_link` | `magic_link_tokens` | `user_id`, `confirmation`, `again`, `token_hash`, `flow_id`, `created_at`: likewise, for links |
+| `magic_link` | `magic_link_flows` | `id`, `user_id`, `code_challenge`, `created_at`, `auth_code_hash`, `code_issued_at`, `code_used_at`, `session_id` (the session its code made), `asked_by` (the session that asked, for a link to prove the user again): the PKCE flows |
 
 | `totp` | `totp_secrets` | `user_id`, `secret` (encrypted: the nonce, then the ciphertext), `key_id` (the id of the host's key it is under; null if kept before keys had ids), `confirmed_at`, `last_step` (the time step of the last code accepted), `attempts`, `attempted_at`, `created_at`: a user's one |
 | `totp` | `totp_recovery_codes` | `user_id`, `code_hash`: hashes only (SHA-256), a row deleted as its code is used |
@@ -1067,6 +1081,9 @@ documentation when there is one.
 - **Count the tries**: `GET /settings` says how many a user has. After them the right code is refused
   too, for five minutes after the last try; for codes asked for to prove the user again, the tries are
   the user's across those codes, so a new code does not bring them back.
+- **Prove the user again with the token that asked**: a code or link asked for with a session's token
+  is taken only with that same token (the access token renewed in the same session will do), at
+  `/email-code/verify` and `/magic-link/session`; without it, it is refused as a wrong code.
 - **After removing a way in that was compromised**, offer to sign the other sessions out
   (`DELETE /session` with the scope `others`): removing a way in ends no session it made.
 - **A refusal is switched on by its `code`**, never by its `title` or `detail`.

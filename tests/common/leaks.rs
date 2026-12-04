@@ -19,7 +19,7 @@ use aeacus::core::error::StoreError;
 use aeacus::core::model::{AmrEntry, Identity, Json, Ticket, User as Account};
 use aeacus::core::ports::Mailer;
 use aeacus::core::template::EmailTemplate;
-use aeacus::methods::email_code::store::{CodeAttempt, EmailCodeStore};
+use aeacus::methods::email_code::store::{EmailCodeStore, Tried};
 use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed};
 use aeacus::methods::{NotUsed, email_code, magic_link};
 use aeacus::store::postgres::{self, PgStore};
@@ -244,15 +244,16 @@ recorded! {
             user: &Account,
             confirmation: bool,
             code_hash: &Secret<String>,
-            again: bool,
+            again: Option<Uuid>,
             now: DateTime<Utc>
         ) -> Result<(), StoreError>;
         fn code_attempt(
             user_id: Uuid,
             confirmation: bool,
+            session: Option<Uuid>,
             now: DateTime<Utc>,
             quiet_before: DateTime<Utc>
-        ) -> Result<Option<CodeAttempt>, StoreError>;
+        ) -> Result<Tried, StoreError>;
         fn redeem_code(
             confirmation: bool,
             code_hash: &Secret<String>,
@@ -272,7 +273,7 @@ recorded! {
             confirmation: bool,
             token_hash: &Secret<String>,
             flow: Option<NewFlow>,
-            again: bool,
+            again: Option<Uuid>,
             now: DateTime<Utc>
         ) -> Result<(), StoreError>;
         fn link_token(confirmation: bool, token_hash: &Secret<String>) -> Result<Option<LinkToken>, StoreError>;
@@ -595,10 +596,10 @@ impl Part for EmailCodePart {
         let Some(user) = user else { return };
         let hash = Secret::new("0".repeat(56));
         let now = Utc::now();
-        store.save_code(user, false, &hash, false, now).await.unwrap();
+        store.save_code(user, false, &hash, None, now).await.unwrap();
         if situation == Situation::OutOfTries {
             for _ in 0..EmailCodeSettings::default().attempts {
-                store.code_attempt(user.id, false, now, now).await.unwrap();
+                store.code_attempt(user.id, false, None, now, now).await.unwrap();
             }
         }
     }

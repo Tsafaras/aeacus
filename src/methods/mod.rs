@@ -164,15 +164,22 @@ impl NotUsed {
 pub(crate) struct Recipient {
     pub user: User,
     pub now: DateTime<Utc>,
-    /// Asked for by the user signed in, to prove itself again: sent without the address's interval,
-    /// which it neither claims nor stamps.
-    pub again: bool,
+    /// Asked for by the user signed in, to prove itself again: the session that asked, the only one
+    /// the proof is taken with. Sent without the address's interval, which it neither claims nor stamps.
+    pub again: Option<Uuid>,
+}
+
+/// The session of a valid bearer: the only one a proof asked for to prove the user again is taken with.
+/// None for a bearer missing, invalid, expired, of a session ended or a user banned.
+pub(crate) async fn session_of(core: &Core, bearer: Option<&Secret<String>>) -> Option<Uuid> {
+    Some(core.authenticate(Some(bearer?)).await.ok()?.session_id)
 }
 
 /// The caller of a request for an e-mail, when it is signed in and asks for one to its own address as
-/// a way in, to prove itself again: the user of a valid bearer. None for any other request, which is
-/// anyone's: a bearer missing, invalid, expired, of a session ended or a user banned, or another address.
-pub(crate) async fn caller(core: &Core, bearer: &Secret<String>, email: &str) -> Option<User> {
+/// a way in, to prove itself again: the user of a valid bearer, and its session. None for any other
+/// request, which is anyone's: a bearer missing, invalid, expired, of a session ended or a user banned,
+/// or another address.
+pub(crate) async fn caller(core: &Core, bearer: &Secret<String>, email: &str) -> Option<(User, Uuid)> {
     let caller = core.authenticate(Some(bearer)).await.ok()?;
     // Another address is not looked up: the answer to it is anyone's, made before the store is asked
     // about it.
@@ -181,16 +188,20 @@ pub(crate) async fn caller(core: &Core, bearer: &Secret<String>, email: &str) ->
     }
     // By the address as a way in: a code to an address that is none would not prove the user.
     let found = core.store.user_by_identity(EMAIL, email).await.ok()??;
-    (found.id == caller.user.id).then_some(found)
+    (found.id == caller.user.id).then_some((found, caller.session_id))
 }
 
 /// An e-mail to the caller signed in, to prove itself again: no interval, which is for strangers'
 /// requests, but the hour's allowance, which is the server's. Past it, a 429 that says how long to wait
 /// (RFC 6585 section 4): the caller proved who it is, and is told of nobody else.
-pub(crate) fn again(core: &Core, user: User, trail: &mut Trail) -> Result<Recipient, AuthError> {
+pub(crate) fn again(core: &Core, (user, session): (User, Uuid), trail: &mut Trail) -> Result<Recipient, AuthError> {
     let now = core.clock.now();
     match core.email_limiter.take(now) {
-        Ok(()) => Ok(Recipient { user, now, again: true }),
+        Ok(()) => Ok(Recipient {
+            user,
+            now,
+            again: Some(session),
+        }),
         Err(wait) => {
             tracing::warn!("the hourly e-mail limit is reached");
             // Whole seconds, rounded up, and one at least: a client that waits that long finds room.
@@ -299,11 +310,7 @@ async fn claimed(
         .await
         .map_err(|error| AuthError::from_store(error, "Database error stamping the e-mail"))?;
     match claim {
-        EmailClaim::Claimed => Ok(Some(Recipient {
-            user,
-            now,
-            again: false,
-        })),
+        EmailClaim::Claimed => Ok(Some(Recipient { user, now, again: None })),
         EmailClaim::TooSoon => trail.refuse("too_soon", Ok(None)),
         EmailClaim::OverAllowance => {
             tracing::warn!("the hourly e-mail limit is reached");

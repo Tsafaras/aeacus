@@ -1,6 +1,6 @@
 //! What only links keep, in tables of their own: a user's link token, as its hash, and the PKCE flows a
 //! link's code is traded in. A link is either a sign-in's or a confirmation's (`confirmation`); a user
-//! has one of each at most.
+//! has one of each at most, and beside its sign-in link one asked for by a session to prove it again.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -25,6 +25,8 @@ pub struct CodeTry {
     pub user: User,
     /// When its link was opened: None while it is not.
     pub code_issued_at: Option<DateTime<Utc>>,
+    /// For a link asked for to prove the user again, the session that asked: the only one it is traded with.
+    pub asked_by: Option<Uuid>,
     pub outcome: CodeOutcome,
 }
 
@@ -67,15 +69,16 @@ pub enum Redeemed {
 #[async_trait]
 pub trait MagicLinkStore: Send + Sync {
     /// Replaces the user's link of this kind with the new token's hash and its flow if any, and stamps
-    /// the user's last e-mail, but for a link asked for to prove the user again (`again`), which is
-    /// outside the address's interval.
+    /// the user's last e-mail, but for a link asked for to prove the user again (`again`, the session
+    /// that asked), which is outside the address's interval, kept beside the user's sign-in link, and
+    /// its flow bound to that session.
     async fn save_link_token(
         &self,
         user: &User,
         confirmation: bool,
         token_hash: &Secret<String>,
         flow: Option<NewFlow>,
-        again: bool,
+        again: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
     async fn link_token(

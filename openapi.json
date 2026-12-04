@@ -1611,7 +1611,7 @@
     },
     "/email-code/verify": {
       "post": {
-        "summary": "A code typed, for a session. Every refusal of a code is the same `code_invalid`. With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`): the user proving itself again; a proof of another user's is a 403 `other_user`. A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
+        "summary": "A code typed, for a session. Every refusal of a code is the same `code_invalid`. With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`): the user proving itself again; a proof of another user's is a 403 `other_user`. A code asked for to prove the user again (`/email-code` with the token) is taken only with a token of the session that asked: without it, it is as if it were not waiting, and refused as a wrong code. A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
         "tags": [
           "email_code"
         ],
@@ -1797,7 +1797,7 @@
     },
     "/magic-link/session": {
       "post": {
-        "summary": "An opened link's code and the PKCE verifier, for a session. Every refusal of the code is `invalid_grant` (400; RFC 6749 section 5.2, RFC 7636 section 4.6): unknown, expired, used, or a wrong verifier, which uses the code up. A code used a second time also ends the session it made (RFC 6749 section 4.1.2). With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`): the user proving itself again; a proof of another user's is a 403 `other_user`. A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
+        "summary": "An opened link's code and the PKCE verifier, for a session. Every refusal of the code is `invalid_grant` (400; RFC 6749 section 5.2, RFC 7636 section 4.6): unknown, expired, used, or a wrong verifier, which uses the code up. A code used a second time also ends the session it made (RFC 6749 section 4.1.2). With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`): the user proving itself again; a proof of another user's is a 403 `other_user`. The code of a link asked for to prove the user again (`/magic-link` with the token) is traded only with a token of the session that asked: without it, `invalid_grant`, and the code is not used up. A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
         "tags": [
           "magic_link"
         ],

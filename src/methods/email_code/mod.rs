@@ -24,7 +24,7 @@ use sha2::{Digest, Sha224};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient};
+use super::{NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient, session_of};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
@@ -41,7 +41,7 @@ use crate::store::Grant;
 mod http;
 pub mod store;
 
-use store::EmailCodeStore;
+use store::{EmailCodeStore, Tried};
 
 /// The method's name: in a session's steps, the audit log and `GET /settings`.
 pub const NAME: &str = "email_code";
@@ -195,11 +195,11 @@ impl EmailCode {
         bearer: &Secret<String>,
     ) -> Result<Value, AuthError> {
         let email = input::email(&text(request.email))?;
-        let Some(user) = caller(core, bearer, &email).await else {
+        let Some(caller) = caller(core, bearer, &email).await else {
             return Ok(self.ask(core, origin, email, false));
         };
-        let mut trail = Trail::of(user.id).with("method", NAME).with("again", true);
-        let sent = match again(core, user, &mut trail) {
+        let mut trail = Trail::of(caller.0.id).with("method", NAME).with("again", true);
+        let sent = match again(core, caller, &mut trail) {
             Ok(to) => self.send(core, to, false, &mut trail).await,
             Err(refused) => Err(refused),
         };
@@ -272,6 +272,8 @@ impl EmailCode {
 
     /// `POST /email-code/verify`: a session for the code of an e-mail, with the address it went to. Once.
     /// With `bearer`, the token of a user signed in, the code proves the user again ([`Core::sign_in`]).
+    /// A code asked for to prove the user again is tried only with the bearer of the session that asked
+    /// for it: any other try is at the user's sign-in code, as if that code were not waiting.
     #[tracing::instrument(skip_all)]
     pub async fn verify(
         &self,
@@ -289,7 +291,10 @@ impl EmailCode {
                     // Nothing typed is not a try.
                     None => Err(AuthError::validation("A code is required")),
                     Some(code) => match input::email(&text(request.email)) {
-                        Ok(email) => self.check(core, &email, &code, confirmation, &mut trail).await,
+                        Ok(email) => {
+                            let session = session_of(core, bearer).await;
+                            self.check(core, &email, &code, confirmation, session, &mut trail).await
+                        }
                         Err(refused) => Err(refused),
                     },
                 };
@@ -307,6 +312,7 @@ impl EmailCode {
         email: &str,
         code: &Secret<String>,
         confirmation: bool,
+        session: Option<Uuid>,
         trail: &mut Trail,
     ) -> Result<CodeProof, AuthError> {
         let now = core.clock.now();
@@ -317,11 +323,18 @@ impl EmailCode {
             None => Who::Address(email.to_owned()),
         };
         // The try is counted first, whatever the code: no more than the allowed number are ever compared.
-        // An address without a user runs the same statement, for an id no user has.
+        // An address without a user runs the same statement, for an id no user has. Only the session that
+        // asked for a code to prove the user again reaches it, so no one else spends the user's tries.
         let user_id = found.as_ref().map_or(Uuid::nil(), |user| user.id);
         let quiet_before = now - self.settings.again_quiet;
-        let attempt = self.store.code_attempt(user_id, confirmation, now, quiet_before);
-        let attempt = attempt.await.map_err(failed)?;
+        let tried = self
+            .store
+            .code_attempt(user_id, confirmation, session, now, quiet_before);
+        let (attempt, other_session) = match tried.await.map_err(failed)? {
+            Tried::Code(attempt) => (Some(attempt), false),
+            Tried::OtherSession => (None, true),
+            Tried::NoCode => (None, false),
+        };
         // The code is hashed and compared whatever the cause of a refusal (with no code waiting, against
         // its own hash), so no address without a user or a code is refused with less work.
         let given = stored(found.as_ref().map_or(email, |user| user.email.as_str()), code);
@@ -331,7 +344,9 @@ impl EmailCode {
             return Err(trail.refuse("no_user", refused()));
         };
         let Some(attempt) = attempt else {
-            return Err(trail.refuse("no_code", refused()));
+            // A code to prove the user again waits for another session's bearer, which this try lacks.
+            let cause = if other_session { "other_session" } else { "no_code" };
+            return Err(trail.refuse(cause, refused()));
         };
         if attempt.attempts > self.settings.attempts {
             return Err(trail.refuse("too_many_attempts", refused()));

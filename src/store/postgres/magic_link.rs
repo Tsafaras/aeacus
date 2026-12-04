@@ -40,7 +40,7 @@ impl MagicLinkStore for PgStore {
         confirmation: bool,
         token_hash: &Secret<String>,
         flow: Option<NewFlow>,
-        again: bool,
+        again: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
@@ -49,25 +49,28 @@ impl MagicLinkStore for PgStore {
         let flow_id = flow.as_ref().map(|flow| flow.id);
         if let Some(flow) = flow {
             sqlx::query(
-                "INSERT INTO magic_link_flows (id, user_id, code_challenge, created_at) \
-                 VALUES ($1, $2, $3, $4)",
+                "INSERT INTO magic_link_flows (id, user_id, code_challenge, created_at, asked_by) \
+                 VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(flow.id)
             .bind(user.id)
             .bind(flow.code_challenge.expose())
             .bind(now)
+            .bind(again)
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
         }
-        // One link of a kind to a user: the one before is gone.
+        // One link of a kind to a user, and one to prove it again beside it, so that a stranger's request
+        // for a sign-in link takes no such link away: the one before is gone.
         sqlx::query(
-            "INSERT INTO magic_link_tokens (user_id, confirmation, token_hash, flow_id, created_at) \
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (user_id, confirmation) \
-             DO UPDATE SET token_hash = $3, flow_id = $4, created_at = $5",
+            "INSERT INTO magic_link_tokens (user_id, confirmation, again, token_hash, flow_id, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (user_id, confirmation, again) \
+             DO UPDATE SET token_hash = $4, flow_id = $5, created_at = $6",
         )
         .bind(user.id)
         .bind(confirmation)
+        .bind(again.is_some())
         .bind(token_hash.expose())
         .bind(flow_id)
         .bind(now)
@@ -75,7 +78,7 @@ impl MagicLinkStore for PgStore {
         .await
         .map_err(failed)?;
         // A link to prove the user again is outside the address's interval: it neither claims nor moves it.
-        if !again {
+        if again.is_none() {
             stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
         }
         tx.commit().await.map_err(failed)
@@ -201,7 +204,7 @@ impl MagicLinkStore for PgStore {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT id, code_challenge, code_issued_at, code_used_at, session_id FROM magic_link_flows \
+            "SELECT id, code_challenge, code_issued_at, code_used_at, session_id, asked_by FROM magic_link_flows \
              WHERE auth_code_hash = $1 AND user_id = $2 FOR UPDATE",
         )
         .bind(auth_code_hash.expose())
@@ -214,6 +217,7 @@ impl MagicLinkStore for PgStore {
         let code_issued_at: Option<DateTime<Utc>> = row.try_get("code_issued_at").map_err(failed)?;
         let used_at: Option<DateTime<Utc>> = row.try_get("code_used_at").map_err(failed)?;
         let session_id: Option<Uuid> = row.try_get("session_id").map_err(failed)?;
+        let asked_by: Option<Uuid> = row.try_get("asked_by").map_err(failed)?;
         let challenge = Secret::new(row.try_get("code_challenge").map_err(failed)?);
         let outcome = if used_at.is_some() {
             end_session(&mut tx, session_id).await.map_err(failed)?;
@@ -237,6 +241,7 @@ impl MagicLinkStore for PgStore {
         Ok(Some(CodeTry {
             user,
             code_issued_at,
+            asked_by,
             outcome,
         }))
     }
@@ -295,7 +300,7 @@ impl MagicLinkStore for PgStore {
 
     async fn delete_expired_links(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
         let deleted = sqlx::query(
-            "DELETE FROM magic_link_tokens WHERE (user_id, confirmation) IN (SELECT user_id, confirmation FROM \
+            "DELETE FROM magic_link_tokens WHERE token_hash IN (SELECT token_hash FROM \
              magic_link_tokens WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
         .bind(saved_before)
