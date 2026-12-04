@@ -60,16 +60,13 @@ pub(super) async fn lock_user(connection: &mut PgConnection, id: Uuid) -> Result
     Ok(locked.is_some())
 }
 
-/// A user confirmed: the address confirmed, and the metadata saying so.
+/// A user confirmed: the address confirmed.
 pub(super) async fn confirm(connection: &mut PgConnection, id: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE users SET confirmed_at = $2, updated_at = $2, \
-         user_metadata = user_metadata || '{\"email_verified\": true}'::jsonb WHERE id = $1",
-    )
-    .bind(id)
-    .bind(now)
-    .execute(&mut *connection)
-    .await?;
+    sqlx::query("UPDATE users SET confirmed_at = $2, updated_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(now)
+        .execute(&mut *connection)
+        .await?;
     Ok(())
 }
 

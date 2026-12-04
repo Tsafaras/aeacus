@@ -8,7 +8,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha224};
 
 const REFUSED: &str = "The code is wrong or has run out";
@@ -522,7 +522,7 @@ async fn an_address_is_confirmed_by_a_code_too() {
         .ok()
         .clone();
     assert!(confirmed["user"]["confirmed_at"].is_string());
-    assert_eq!(confirmed["user"]["user_metadata"]["email_verified"], Value::Bool(true));
+    assert!(confirmed["user"]["user_metadata"].get("email_verified").is_none());
     // Confirmed, it signs in by code like any other.
     h.advance(61);
     h.ask_code(&user.email).await.ok();

@@ -122,13 +122,14 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
         .unwrap();
     assert_eq!(owner, user.id);
     assert_eq!(claims["email"], user.email.as_str());
+    assert_eq!(claims["email_verified"], true);
     // Nothing of another server's: no role, no assurance level that the methods don't reach.
     for gone in ["role", "aal", "acr", "session_id", "phone", "is_anonymous", "typ"] {
         assert!(claims.get(gone).is_none(), "{gone}");
     }
     // Nothing the crate writes itself: a user's ways in are its identities.
     assert_eq!(claims["app_metadata"], json!({}));
-    assert_eq!(claims["user_metadata"], json!({"email_verified": true})); // the name is the session's, not the token's
+    assert_eq!(claims["user_metadata"], json!({})); // the name is the session's, not the token's
     assert_eq!(session["user"]["user_metadata"]["first_name"], "Maria");
     // The header: ES256 under the published key's name, typed as an access token (RFC 9068 section 2.1).
     let header = jsonwebtoken::decode_header(token).unwrap();
@@ -686,7 +687,7 @@ async fn a_confirmation_is_resent_only_to_a_user_waiting_for_one() {
         .ok()
         .clone();
     assert!(confirmed["confirmed_at"].is_string());
-    assert_eq!(confirmed["user_metadata"]["email_verified"], true);
+    assert!(confirmed["user_metadata"].get("email_verified").is_none());
     let session = h.exchange(&query["code"], &verifier).await.ok().clone();
     assert_eq!(
         claims_of(session["access_token"].as_str().unwrap())["amr"],
@@ -1380,7 +1381,7 @@ async fn metadata_is_saved_over_the_keys_held_and_nothing_else_is_the_client_s()
         .clone();
     assert_eq!(
         chosen["user_metadata"],
-        json!({"account_role": "student", "email_verified": true, "first_name": "Maria", "last_name": "Pappa"})
+        json!({"account_role": "student", "first_name": "Maria", "last_name": "Pappa"})
     );
     let renamed = put(json!({"user_metadata": {"first_name": "Eleni", "last_name": null}}))
         .await
@@ -1388,7 +1389,7 @@ async fn metadata_is_saved_over_the_keys_held_and_nothing_else_is_the_client_s()
         .clone();
     assert_eq!(
         renamed["user_metadata"],
-        json!({"account_role": "student", "email_verified": true, "first_name": "Eleni"})
+        json!({"account_role": "student", "first_name": "Eleni"})
     );
     assert_eq!(put(json!({})).await.ok()["user_metadata"], renamed["user_metadata"]);
     assert_eq!(put(json!({"user_metadata": {}})).await.ok()["id"], user.id.as_str());
@@ -1859,10 +1860,7 @@ async fn an_admin_makes_changes_and_deletes_users() {
     assert_eq!(fields, USER_FIELDS);
     assert!(created["confirmed_at"].is_string());
     assert!(created["banned_until"].is_null() && created["last_sign_in_at"].is_null());
-    assert_eq!(
-        created["user_metadata"],
-        json!({"email_verified": true, "first_name": "Maria"})
-    );
+    assert_eq!(created["user_metadata"], json!({"first_name": "Maria"}));
     assert_eq!(created["app_metadata"], json!({}));
 
     // The address is taken, in any case.
@@ -1908,7 +1906,7 @@ async fn an_admin_makes_changes_and_deletes_users() {
         .clone();
     assert_eq!(
         changed["user_metadata"],
-        json!({"email_verified": true, "first_name": "Eleni", "last_name": "Pappa"})
+        json!({"first_name": "Eleni", "last_name": "Pappa"})
     );
     assert_eq!(changed["app_metadata"]["plan"], "free");
     h.admin("PATCH", &path, json!({"email": "other@example.test"}))

@@ -187,6 +187,8 @@ async fn prepared(h: &Harness) -> (User, Value) {
     let session = vouch(h, &maker, "maker@example.test", true).await.ok().clone();
     assert_eq!(session["user"]["id"], user.id.as_str());
     assert!(session["user"]["confirmed_at"].is_null());
+    let token = session["access_token"].as_str().unwrap();
+    assert_eq!(common::claims_of(token)["email_verified"], false);
     link(h, &session["access_token"], &named(&user, "maker-2")).await.ok();
     (user, session)
 }
@@ -282,7 +284,12 @@ async fn a_prepared_user_goes_to_the_owner_of_its_address() {
     let owner = vouch(&h, &named(&user, "owner"), &user.email, true).await.ok().clone();
     assert_eq!(owner["user"]["id"], user.id.as_str());
     assert!(owner["user"]["confirmed_at"].is_string());
-    assert_eq!(owner["user"]["user_metadata"]["email_verified"], true);
+    assert_eq!(
+        common::claims_of(owner["access_token"].as_str().unwrap())["email_verified"],
+        true
+    );
+    // Confirmation is the server's to say, never the user's own metadata.
+    assert!(owner["user"]["user_metadata"].get("email_verified").is_none());
     assert_eq!(
         ways_in(&h, &user).await.0,
         [email_way(&user), provider_way(&named(&user, "owner"))]

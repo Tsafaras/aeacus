@@ -222,6 +222,7 @@ A JWT access token as RFC 9068 profiles it, signed with ES256.
 | claim | `amr` | the RFC 8176 value of each step of the session: `otp` for a code and for a link | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2 |
 | claim | `sid` | the session's id | OpenID Connect Front-Channel Logout 1.0 section 3 (IANA JWT claims registry) |
 | claim | `email` | the user's address | OpenID Connect Core section 5.1 |
+| claim | `email_verified` | whether the address is confirmed (`confirmed_at` set); never the user's own metadata | OpenID Connect Core section 5.1 |
 | claim | `app_metadata`, `user_metadata` | the user's, as the hook leaves them | RFC 9068 section 2.2.2: the host's own, for its services alone |
 
 There is no `acr`: see the deviations below. A session keeps its steps in `auth.sessions.amr`, each

@@ -352,7 +352,6 @@ impl Core {
         if confirms {
             // As the token will find it once the proof is used up.
             user.confirmed_at = Some(now);
-            user.user_metadata.insert("email_verified".to_owned(), true.into());
         }
         if let Some(role) = &account_role {
             trail.set("account_role", role.as_str());
@@ -670,6 +669,7 @@ impl Core {
             "sid": session_id,
             // OpenID Connect Core section 5.1.
             "email": user.email,
+            "email_verified": user.confirmed_at.is_some(),
             // The host's own, for its services alone (RFC 9068 section 2.2.2).
             "app_metadata": user.app_metadata,
             "user_metadata": user.user_metadata,
