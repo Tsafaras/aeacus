@@ -1,6 +1,7 @@
-//! A sign-in server as a library: users made by an admin, who sign in by e-mail (a code typed into
-//! the app, a link opened and its code traded for a session with PKCE, or both), sessions renewed with
-//! rotating refresh tokens, ES256 access tokens whose claims a hook of the host application completes.
+//! A sign-in server as a library: users who sign up by e-mail or are made by an admin, who sign in by
+//! e-mail (a code typed into the app, a link opened and its code traded for a session with PKCE, or
+//! both), sessions renewed with rotating refresh tokens, ES256 access tokens whose claims a hook of the
+//! host application completes.
 //! Its tables are in the `auth` schema.
 //!
 //! Three parts. The core ([`core`]) is [`AuthService`] and everything every way to sign in shares,
