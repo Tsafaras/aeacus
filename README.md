@@ -274,7 +274,7 @@ one would never expire.
   with the address as its way in, and e-mails it a code or a link to sign in with; using it confirms the
   address and makes the session. A user never confirmed asks again the same way. Nothing in the answer
   differs (below), and the work is the background's. The hour's allowance is taken before the user is
-  made, so no request past it makes one; the user is made with its interval claimed, and of two
+  made, so no request past it makes one, and given back when none is made; the user is made with its interval claimed, and of two
   requests at once for one address, the unique index makes one user and the interval lets one e-mail
   go. A user signed up and never confirmed is deleted by `delete_expired` (below), and its owner can
   sign up again. A confirmation (`/resend`) signs nobody up. The request takes no metadata: a user's

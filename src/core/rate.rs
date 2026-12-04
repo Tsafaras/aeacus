@@ -36,6 +36,14 @@ impl EmailLimiter {
         }
         allowed
     }
+
+    /// Gives back an e-mail taken at `at` and not sent.
+    pub fn give_back(&self, at: DateTime<Utc>) {
+        let Ok(mut sent) = self.sent.lock() else { return };
+        if let Some(taken) = sent.iter().rposition(|&sent| sent == at) {
+            sent.remove(taken);
+        }
+    }
 }
 
 #[cfg(test)]

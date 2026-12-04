@@ -143,9 +143,13 @@ pub(crate) async fn recipient(
             tracing::warn!("the hourly e-mail limit is reached");
             return trail.refuse("hourly_limit", Ok(None));
         }
-        // Of two requests at once, the one that finds the address taken has spent an e-mail it won't
-        // send: the allowance errs on the side of fewer.
-        let made = sign_up_user(core, email, now).await?;
+        let made = sign_up_user(core, email, now).await;
+        if !matches!(made, Ok(Some(_))) {
+            // No user made, so no e-mail sent: of two requests at once, the one that finds the address
+            // taken is answered as any user is, and takes the allowance again only if it sends one.
+            core.email_limiter.give_back(now);
+        }
+        let made = made?;
         if let Some(user) = made {
             trail.who = Who::User(user.id);
             let entry = Trail::of(user.id).with("method", trail.details.get("method").cloned().unwrap_or_default());

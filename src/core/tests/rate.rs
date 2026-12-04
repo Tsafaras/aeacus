@@ -22,3 +22,16 @@ fn at_most_the_setting_in_any_hour() {
     assert!(!limiter.allow(at(600)));
     assert!(!EmailLimiter::new(0).allow(start));
 }
+
+#[test]
+fn an_e_mail_given_back_can_be_taken_again() {
+    let limiter = EmailLimiter::new(1);
+    let start = Utc::now();
+    assert!(limiter.allow(start));
+    limiter.give_back(start);
+    assert!(limiter.allow(start));
+    assert!(!limiter.allow(start));
+    // What was never taken is not given back.
+    limiter.give_back(start + Duration::minutes(1));
+    assert!(!limiter.allow(start));
+}

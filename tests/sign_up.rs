@@ -154,3 +154,33 @@ async fn no_user_is_made_past_the_hour_s_allowance_or_for_a_confirmation() {
     assert!(users(&h, &third).await.is_empty());
     assert_eq!(h.told(&third).await, ["sign_in_request_refused:nothing_to_confirm"]);
 }
+
+#[tokio::test]
+async fn a_request_that_finds_the_address_taken_gives_its_e_mail_back() {
+    let h = harness!(
+        |config| {
+            config.sign_up = true;
+            config.emails_per_hour = 2;
+        },
+        None
+    );
+    let email = new_address();
+    h.later.held.store(true, Ordering::SeqCst);
+    let origin = aeacus::core::audit::Origin::default();
+    let (code, core) = (h.code.clone().unwrap(), h.service.core());
+    for _ in 0..8 {
+        let by_code = serde_json::from_value(json!({"email": email})).unwrap();
+        code.request(core, origin, by_code).unwrap();
+    }
+    let work = std::mem::take(&mut *h.later.work.lock().unwrap());
+    let running: Vec<_> = work.into_iter().map(tokio::spawn).collect();
+    for task in running {
+        task.await.unwrap();
+    }
+    h.later.held.store(false, Ordering::SeqCst);
+    assert_eq!(h.emails_to(&email), 1);
+    // One e-mail of the two went out: the other is still there for the next address.
+    let next = new_address();
+    h.ask_code(&next).await.ok();
+    assert_eq!(h.emails_to(&next), 1);
+}
