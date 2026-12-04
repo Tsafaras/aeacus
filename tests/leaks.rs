@@ -116,7 +116,10 @@ async fn the_harness_fails_a_method_that_answers_differently_for_an_unknown_addr
     }
     // Even held to the rule of a proof, which allows the store to be asked first.
     let failed = failures("/leaky/body", Rule::Proof, true).await;
-    assert!(failed.starts_with("POST /leaky/body: answered (200"), "{failed}");
+    assert!(
+        failed.starts_with("POST /leaky/body (sign-up on): answered (200"),
+        "{failed}"
+    );
     assert!(
         failed.contains(r#"\"known\":true"#) && failed.contains(r#"\"known\":false"#),
         "{failed}"
@@ -124,7 +127,7 @@ async fn the_harness_fails_a_method_that_answers_differently_for_an_unknown_addr
     assert!(
         failed
             .lines()
-            .all(|line| line.starts_with("POST /leaky/body: answered")),
+            .all(|line| line.starts_with("POST /leaky/body (sign-up o") && line.contains("): answered")),
         "{failed}"
     );
 }
@@ -135,14 +138,18 @@ async fn the_harness_fails_a_method_that_asks_the_store_before_answering() {
         return;
     }
     let failed = failures("/leaky/early", Rule::Shape, true).await;
-    // Answered the same, and the same calls in each situation, but made before the answer.
-    assert_eq!(failed.lines().count(), 8, "{failed}");
-    assert!(
-        failed.lines().all(
-            |line| line.starts_with(r#"POST /leaky/early: the store was asked ["user_by_email"] before answering"#)
-        ),
-        "{failed}"
-    );
+    // Answered the same, and the same calls in each situation, but made before the answer: with
+    // sign-up on and off.
+    assert_eq!(failed.lines().count(), 16, "{failed}");
+    for sign_up in ["on", "off"] {
+        let said =
+            format!(r#"POST /leaky/early (sign-up {sign_up}): the store was asked ["user_by_email"] before answering"#);
+        assert_eq!(
+            failed.lines().filter(|line| line.starts_with(&said)).count(),
+            8,
+            "{failed}"
+        );
+    }
 }
 
 #[tokio::test]

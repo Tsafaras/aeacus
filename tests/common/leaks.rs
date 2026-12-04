@@ -1,7 +1,8 @@
 //! The harness that holds every route to the rules of `aeacus::methods` (no answer tells
 //! whoever has not proved who they are whether an address has a user). It walks the routes the server
 //! registered, the core's and each method's, and fails for one without a declared probe. Each probe is
-//! sent once in each [`Situation`] of the address it names, each time on a fresh server whose store
+//! sent once in each [`Situation`] of the address it names, with sign-up on and off, each time on a
+//! fresh server whose store
 //! records the name of every store call; the answers (status, headers, body) and the calls must be the
 //! same in all of them, and what the probe's [`Rule`] asks besides.
 //!
@@ -333,7 +334,7 @@ pub async fn check(parts: &[&dyn Part]) -> Result<(), String> {
 
     // Every route registered has a probe, and every probe a route.
     let store = Arc::new(Recording::new(PgStore::new(pool.clone())));
-    let registered: BTreeSet<&str> = aeacus::http::routes(server(&store, parts, Situation::NoUser))
+    let registered: BTreeSet<&str> = aeacus::http::routes(server(&store, parts, Situation::NoUser, true))
         .into_iter()
         .map(|(route, _)| route)
         .collect();
@@ -348,11 +349,17 @@ pub async fn check(parts: &[&dyn Part]) -> Result<(), String> {
         }
     }
 
-    for probe in &probes {
-        let name = format!("{} {}", probe.method, probe.uri);
+    // Sign-up changes what is done after the answer, never the answer: held to it both ways.
+    for (probe, sign_up) in probes.iter().flat_map(|probe| [(probe, true), (probe, false)]) {
+        let name = format!(
+            "{} {} (sign-up {})",
+            probe.method,
+            probe.uri,
+            if sign_up { "on" } else { "off" }
+        );
         let mut seen = Vec::new();
         for situation in SITUATIONS {
-            seen.push((situation, send(&pool, parts, probe, situation, &email).await));
+            seen.push((situation, send(&pool, parts, probe, situation, &email, sign_up).await));
         }
         let (first, answer) = &seen[0];
         for (situation, other) in &seen[1..] {
@@ -400,7 +407,7 @@ pub async fn check(parts: &[&dyn Part]) -> Result<(), String> {
 }
 
 /// A server on `store` with the parts' methods, the mailer failing in that situation.
-fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation) -> Arc<AuthService> {
+fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation, sign_up: bool) -> Arc<AuthService> {
     let outbox = Outbox::default();
     outbox
         .broken
@@ -411,7 +418,9 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation) -> 
         Some(&Secret::new(ADMIN_SECRET.to_owned())),
     )
     .unwrap();
-    let service = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE))
+    let mut config = AuthConfig::new(ISSUER, SITE, AUDIENCE);
+    config.sign_up = sign_up;
+    let service = AuthService::builder(config)
         .store(store.clone())
         .methods(parts.iter().map(|part| part.method(store, mailer.clone())))
         .keys(Arc::new(keys))
@@ -423,7 +432,14 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation) -> 
 }
 
 /// The probe sent in a situation, on a server of its own.
-async fn send(pool: &sqlx::PgPool, parts: &[&dyn Part], probe: &Probe, situation: Situation, email: &str) -> Seen {
+async fn send(
+    pool: &sqlx::PgPool,
+    parts: &[&dyn Part],
+    probe: &Probe,
+    situation: Situation,
+    email: &str,
+    sign_up: bool,
+) -> Seen {
     let store = Arc::new(Recording::new(PgStore::new(pool.clone())));
     let base = &store.inner;
     if let Some(before) = base.user_by_email(email).await.unwrap() {
@@ -452,7 +468,7 @@ async fn send(pool: &sqlx::PgPool, parts: &[&dyn Part], probe: &Probe, situation
     for part in parts {
         part.prepare(situation, user.as_ref(), base).await;
     }
-    let service = server(&store, parts, situation);
+    let service = server(&store, parts, situation, sign_up);
     if situation == Situation::AllowanceSpent {
         while service.core().email_limiter.allow(now) {}
     }
