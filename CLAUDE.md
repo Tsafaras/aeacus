@@ -46,6 +46,9 @@ No weak methods: no passwords, SMS codes, security questions, implicit flow or s
 - `src/store/`: the core's store traits; `postgres/` implements them and each method's.
 - `migrations/<backend>/<owner>/NNNN_*.sql`: numbered steps, the core's and each method's.
 - `openapi.json`: the HTTP API. A test holds the router to it.
+- `tests/`: the API's tests, from outside, through public items only. A module's own tests are never
+  inline: module `x` of folder `F` (`F/x.rs`, or `F/x/mod.rs`) declares `#[cfg(test)] mod tests;`
+  with `#[path]` to `F/tests/x.rs`.
 
 No stubs for what isn't built. No new dependency for a few lines. An account is a "user".
 
