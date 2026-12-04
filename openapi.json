@@ -3,7 +3,7 @@
   "info": {
     "title": "aeacus",
     "version": "0.1.0",
-    "description": "Sign-in by an e-mailed code or a magic link, sessions renewed with rotating refresh tokens, ES256 access tokens. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`) exist only when the host names that method, and those of the second step (`/totp`, `/admin/users/{id}/totp`) only when it names one; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) of type `about:blank`, its `title` the HTTP status phrase, its `detail` the occurrence's words, and its `code` what a client switches on. Every answer of a route that can carry a token or a code, refusals included, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1)."
+    "description": "Sign-in by an e-mailed code or a magic link, sessions renewed with rotating refresh tokens, ES256 access tokens. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`, `/passkeys`) exist only when the host names that method, and those of the second step (`/totp`, `/admin/users/{id}/totp`) only when it names one; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) of type `about:blank`, its `title` the HTTP status phrase, its `detail` the occurrence's words, and its `code` what a client switches on. Every answer of a route that can carry a token or a code, refusals included, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1)."
   },
   "components": {
     "securitySchemes": {
@@ -60,6 +60,7 @@
               "user_banned",
               "not_admin",
               "code_invalid",
+              "passkey_invalid",
               "link_invalid",
               "link_without_flow",
               "invalid_grant",
@@ -248,6 +249,9 @@
               },
               "magic_link": {
                 "$ref": "#/components/schemas/LinkTerms"
+              },
+              "passkeys": {
+                "$ref": "#/components/schemas/PasskeyTerms"
               }
             },
             "additionalProperties": {
@@ -678,6 +682,129 @@
             }
           }
         ]
+      },
+      "PasskeyTerms": {
+        "type": "object",
+        "required": [
+          "lifetime"
+        ],
+        "properties": {
+          "lifetime": {
+            "type": "integer",
+            "description": "Seconds a challenge is good for."
+          }
+        }
+      },
+      "PasskeyChallenge": {
+        "type": "object",
+        "required": [
+          "challenge_id",
+          "options"
+        ],
+        "description": "A ceremony's challenge: its id, to send back with the answer, and the options for the device.",
+        "properties": {
+          "challenge_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "options": {
+            "type": "object",
+            "description": "`{\"publicKey\": ...}`: the `CredentialRequestOptions` (a sign-in) or `CredentialCreationOptions` (a registration) of WebAuthn Level 3, its binary members base64url, for `PublicKeyCredential.parseRequestOptionsFromJSON()` or `parseCreationOptionsFromJSON()`."
+          }
+        }
+      },
+      "PasskeyVerifyRequest": {
+        "type": "object",
+        "required": [
+          "challenge_id",
+          "credential"
+        ],
+        "properties": {
+          "challenge_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "credential": {
+            "type": "object",
+            "description": "What `navigator.credentials.get()` gave, as `PublicKeyCredential.toJSON()` makes it, `response.userHandle` included."
+          },
+          "account_role": {
+            "$ref": "#/components/schemas/Role"
+          }
+        }
+      },
+      "PasskeyAddRequest": {
+        "type": "object",
+        "required": [
+          "challenge_id",
+          "credential",
+          "name"
+        ],
+        "properties": {
+          "challenge_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "credential": {
+            "type": "object",
+            "description": "What `navigator.credentials.create()` gave, as `PublicKeyCredential.toJSON()` makes it."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "What the user calls it."
+          }
+        }
+      },
+      "PasskeyRenameRequest": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      },
+      "Passkey": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "created_at"
+        ],
+        "description": "A passkey: its id is its way in's (`/me/identities`), by which it is removed.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "PasskeyList": {
+        "type": "object",
+        "required": [
+          "passkeys"
+        ],
+        "properties": {
+          "passkeys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Passkey"
+            }
+          }
+        }
       }
     }
   },
@@ -1821,6 +1948,247 @@
         "responses": {
           "204": {
             "description": "Removed."
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/passkeys/challenge": {
+      "post": {
+        "summary": "A sign-in's challenge, for anyone: it names no user, and asks the device for a discoverable credential with the user verified. Good once, for `lifetime`.",
+        "tags": [
+          "passkeys"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyChallenge"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/passkeys/verify": {
+      "post": {
+        "summary": "The device's answer to a sign-in's challenge, for a session: a passkey is two factors by itself, so no second step is asked. Every refusal of an answer is the same `passkey_invalid`: a challenge unknown, used or run out, a credential nobody has, another origin or site's id, a bad signature, a user not verified, a counter gone backwards. With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`); a proof of another user's is a 403 `other_user`.",
+        "tags": [
+          "passkeys"
+        ],
+        "security": [
+          {},
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyVerifyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedIn"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/passkeys/register": {
+      "post": {
+        "summary": "A registration's challenge for the caller. From a user signed in who has just proved itself again (else a 401 `insufficient_user_authentication` with `WWW-Authenticate`, RFC 9470 section 3). Good once, for `lifetime`.",
+        "tags": [
+          "passkeys"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyChallenge"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/passkeys": {
+      "get": {
+        "summary": "The caller's passkeys, oldest first.",
+        "tags": [
+          "passkeys"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "summary": "The device's answer to a registration's challenge: the passkey added to the caller as a way in, with its name. From a user signed in who has just proved itself again (else a 401 `insufficient_user_authentication` with `WWW-Authenticate`, RFC 9470 section 3). The challenge is used up by the answer, whatever becomes of it; a refused answer is `passkey_invalid`, a credential that is a user's already `identity_taken` (409). The user is e-mailed.",
+        "tags": [
+          "passkeys"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyAddRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Passkey"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/passkeys/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "patch": {
+        "summary": "One of the caller's passkeys named again.",
+        "tags": [
+          "passkeys"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyRenameRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Named."
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
           },
           "401": {
             "$ref": "#/components/responses/Problem"

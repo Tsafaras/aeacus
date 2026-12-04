@@ -3,8 +3,8 @@
 A sign-in server as a library, with its HTTP API and its tables in the `auth` schema: users who sign up
 by e-mail or are made by an admin, who sign in by e-mail (a code sent to the user's address and typed
 into the app, or a link sent there, opened, and its code traded for a session with PKCE: the host names
-which, or both), a second step by an authenticator app for those who turn it on, or for everyone,
-sessions renewed with refresh tokens used once, ES256 access tokens whose claims a hook of the host
+which, or both) or with a passkey they added once signed in, a second step by an authenticator app
+for those who turn it on, or for everyone, sessions renewed with refresh tokens used once, ES256 access tokens whose claims a hook of the host
 application completes.
 
 ## Shape
@@ -33,8 +33,9 @@ methods                           the ways to sign in, each one unit (SignInMeth
  │                                settings, its store trait, its e-mail, its routes and its Proof
  ├─ email_code::EmailCode         a code e-mailed and typed                         email_code::store::EmailCodeStore
  ├─ magic_link::MagicLink         a link e-mailed and opened, its code traded       magic_link::store::MagicLinkStore
+ ├─ passkeys::Passkeys            a passkey (WebAuthn), two factors by itself     passkeys::store::PasskeyStore
  ├─ totp::Totp (SecondStep)       a second step: a code of an authenticator app    totp::store::TotpStore
- └─ passkey, OAuth/OIDC, API key  planned: a module each, beside these
+ └─ OAuth/OIDC, API key           planned: a module each, beside these
 store                             the core's store traits: Users, Identities, Sessions, AuditLog, Expiry (together: Store);
  │                                Migrations, a set of numbered steps of one owner's tables
  ├─ postgres::PgStore             all of them, and each method's, a file to each; migrate, and each owner's
@@ -58,6 +59,7 @@ The core has no feature. What a server is made of is optional:
 | `smtp` | `SmtpMailer`: sends each e-mail as HTML |
 | `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`) |
 | `totp` | `methods::totp`: the second step by an authenticator app (`Totp`), with the crates that compute its codes (`hmac`, `sha1`) and encrypt its secrets (`chacha20poly1305`) |
+| `passkeys` | `methods::passkeys`: signing in with a passkey (`Passkeys`), its WebAuthn ceremonies the `webauthn-rs` crate's (below) |
 
 ```rust
 use aeacus::core::ports::{Mailer, SystemClock};
@@ -67,7 +69,8 @@ use aeacus::methods::{email_code, magic_link};
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
 use aeacus::{
-    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Totp, TotpSettings,
+    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, PasskeySettings,
+    Passkeys, Totp, TotpSettings,
 };
 
 let pool = postgres::connect(&database_url, 10).await?;
@@ -106,6 +109,9 @@ let service = AuthService::builder(config)
     // encrypted under a key of the host's: 32 random bytes, kept where its other keys are. Its tables:
     // `postgres::TOTP`, passed to `migrate` with the methods'.
     .second_step(Arc::new(Totp::new(store.clone(), totp_key, TotpSettings::new("Example"))?))
+    // Optional, the `passkeys` feature: a way in of its own, with the site's id and its origins. Its
+    // tables: `postgres::PASSKEYS`.
+    .method(Arc::new(Passkeys::new(store.clone(), PasskeySettings::new("example.com", &["https://example.com"]))?))
     // Optional: without a hook, tokens carry the crate's claims only. The clock is the system's.
     .hook(Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?))
     .build()?;
@@ -139,6 +145,11 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /totp/verify` | `{"ticket"?, "code"}` or `{"ticket"?, "recovery_code"}`: the second step, for the session, or as a step of the caller's; the first code of a secret turns it on and answers `recovery_codes` too |
 | `POST /totp/disable` | `{"code"}` or `{"recovery_code"}`: the caller's second step turned off (204) |
 | `DELETE /admin/users/{id}/totp` | a user's second step removed (204) |
+| `POST /passkeys/challenge` | a sign-in's challenge, for anyone: `{"challenge_id", "options"}`, `options` WebAuthn's `{"publicKey"}` in JSON |
+| `POST /passkeys/verify` | `{"challenge_id", "credential", "account_role"?}`: the device's answer, for a session, or the caller proved again |
+| `POST /passkeys/register` | a registration's challenge for the caller, after a fresh proof: `{"challenge_id", "options"}` |
+| `GET`, `POST /passkeys` | the caller's passkeys, `{"passkeys": [{"id", "name", "created_at"}]}`, oldest first; `{"challenge_id", "credential", "name"}`, the device's answer to a registration: the passkey added, after a fresh proof |
+| `PATCH /passkeys/{id}` | `{"name"}`: one of the caller's passkeys named again (204); removed as any way in (`DELETE /me/identities/{id}`) |
 | `GET`, `POST /admin/users` | a page of users (`?page&per_page`); a user made |
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed; deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
@@ -146,8 +157,8 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link's token for a user, answered and e-mailed to nobody, for `/magic-link/verify` |
 
 A method's routes exist only when the host names the method: `/email-code*` with `EmailCode`,
-`/magic-link*` and `/admin/magic-links` with `MagicLink`, `/totp/*` and `/admin/users/{id}/totp` with
-a second step (`Totp`). A `MagicLink` made by
+`/magic-link*` and `/admin/magic-links` with `MagicLink`, `/passkeys*` with `Passkeys`, `/totp/*` and
+`/admin/users/{id}/totp` with a second step (`Totp`). A `MagicLink` made by
 `MagicLink::admin_links(store, settings)`, with no mailer or templates, e-mails nothing, has
 `/admin/magic-links` and `/magic-link/verify` alone, and `GET /settings` does not list it: a host that
 signs users in by code alone keeps an admin's way to a session. Any route that does not exist is a 404 with no body: there is no password, anonymous or phone
@@ -183,7 +194,7 @@ one is its `detail`:
 
 `code` is what a client switches on: `invalid_request`, `invalid_json`, `token_missing`,
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
-`link_invalid`, `link_without_flow`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
+`passkey_invalid`, `link_invalid`, `link_without_flow`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`,
 `identity_taken`, `last_identity`, `hook_refused`, `server_error`. A refusal that must not tell its causes apart is the
 same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
@@ -195,7 +206,8 @@ met, a user's id among them, and is not told.
 
 Every answer of a route that can carry a token or a code (`/session/refresh`, `/session/revoke`,
 `/email-code/verify`, `/magic-link/open`, `/magic-link/session`, `/magic-link/verify`,
-`/admin/magic-links`, `/totp/enroll`, `/totp/verify`, `/totp/disable`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
+`/admin/magic-links`, `/totp/enroll`, `/totp/verify`, `/totp/disable`, and a passkey's challenges and
+sign-in, `/passkeys/challenge`, `/passkeys/register`, `/passkeys/verify`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
 section 5.1: "in any response containing tokens, credentials, or other sensitive information"), so its
 headers say nothing of which it was. A list of ways in carries no secret (an address, a credential's id, an account at a provider)
 and is not marked: it answers only a request with `Authorization`, and a shared cache "MUST NOT use a
@@ -249,8 +261,8 @@ A JWT access token as RFC 9068 profiles it, signed with ES256.
 | claim | `iat` | when the token was signed | RFC 9068 section 2.2; RFC 7519 section 4.1.6 |
 | claim | `jti` | a random UUID, new to each token | RFC 9068 section 2.2; RFC 7519 section 4.1.7 |
 | claim | `auth_time` | when the user last proved itself: the session's newest step, the same at every renewal | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 9470 section 6.1 |
-| claim | `amr` | the RFC 8176 value of each step of the session, in the order they were made: `otp` for a code and for a link | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2 |
-| claim | `acr` | only when the session has a second step: the issuer followed by `/acr/second-step` | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 9470 section 6.1 |
+| claim | `amr` | the RFC 8176 value of each step of the session, in the order they were made: `otp` for a code and for a link, `pop` for a passkey | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2; OpenID Connect EAP ACR Values 1.0 section 3 |
+| claim | `acr` | only when the session has a second step, or a passkey's: the issuer followed by `/acr/second-step` | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 9470 section 6.1 |
 | claim | `sid` | the session's id | OpenID Connect Front-Channel Logout 1.0 section 3 (IANA JWT claims registry) |
 | claim | `email` | the user's address | OpenID Connect Core section 5.1 |
 | claim | `email_verified` | whether the address is confirmed (`confirmed_at` set); never the user's own metadata | OpenID Connect Core section 5.1 |
@@ -301,6 +313,10 @@ one would never expire.
   authentication information"); a link's token is the same kind of secret, carried in a URL instead of
   typed, so `otp` is the least wrong of the registered values (OpenID Connect Core section 2: values
   "SHOULD be from those registered").
+- **A passkey's user handle is the user's id**, 16 random bytes, where WebAuthn Level 3 section 14.6.1
+  finds it "RECOMMENDED to let the user handle be 64 random bytes": webauthn-rs takes a UUID for it,
+  and the user's id is random and names nothing personal, which is what the section asks ("MUST NOT
+  include personally identifying information").
 - **No `acr` for one e-mailed step.** OpenID Connect Core section 2 asks for a value with an agreed
   meaning, an absolute URI or an RFC 6711 name; `0` there means "no confidence that the same person is
   actually there", which is not true either. OWASP ASVS 5.0 requirement 6.3.6 asks "that email is not
@@ -522,6 +538,61 @@ one would never expire.
     whoever keeps at it gets five tries in five minutes at best: 0.018 % an hour, 0.43 % in a day of
     it. And each try needs the ticket of a first step, or the user's session: whoever guesses has the
     user's inbox already, where each ticket cost an e-mail.
+- **A passkey is a key pair made on the user's device and bound to the site** (`methods/passkeys/`, the
+  `passkeys` feature): WebAuthn Level 3, a W3C Recommendation of 25 August 2026, its ceremonies (section
+  7.1, registering; 7.2, verifying an assertion) done by the `webauthn-rs` crate (0.6), not by hand.
+  Nothing is typed, nothing can be phished, and the server keeps a public key.
+  - **The settings** (`PasskeySettings`): the site's id (the RP ID, section 4: the origins' domain or a
+    suffix of it), its origins, exactly (section 13.4.9: "exactly equal some element of a list of
+    allowed origins"; `https://`, or `http://localhost`), the name a device shows, and how long a
+    challenge is good for (five minutes; five to ten, section 15.1's range, which section 13.4.3 holds
+    challenges to). Checked when the method is made: an origin of another site, over plain HTTP, or with
+    a path is refused.
+  - **A passkey is never how a user is made**: a user starts with its address, signs in by it, and adds
+    a passkey as a way in (an identity of kind `passkeys`, its subject the credential's id, base64url).
+    Adding one (`POST /passkeys/register`, then `POST /passkeys` with the device's answer and a name) is
+    for a user who has just proved itself again (above), as any way in added is; the answer is an
+    audit entry and an e-mail to the user. A credential's id that is a user's already is refused
+    (section 7.1 step 26: `identity_taken`), and so is one over 1023 bytes (step 25). The registration
+    asks for a discoverable credential (section 5.4.6, `residentKey: "required"`) and the user verified,
+    and excludes the user's passkeys, so one device is not added twice. Attestation is not asked
+    (`none`): the server trusts no maker of devices, and keeps no claim about one.
+  - **Signing in names nobody.** `POST /passkeys/challenge` gives anyone a challenge with no
+    `allowCredentials`: the device offers the passkeys it keeps for the site, and its answer's user
+    handle (the user's id) names the user, which must be the passkey's owner (section 7.2 step 6). So
+    there is no address to try. The answer goes to `POST /passkeys/verify`; with the token of a user
+    signed in, it proves the user again.
+  - **The user is verified by the device** (a fingerprint, a face, a PIN), not merely present:
+    `userVerification: "required"`, and an answer without the UV flag is refused (section 7.2 step 17).
+    Such a passkey is two factors by itself: no second step is asked after it, and the token has `acr`
+    as for a second step. Its `amr` is `pop`, "Proof-of-possession of a key", which OpenID Connect EAP
+    ACR Values 1.0 section 3 registered for a key that may be hardware- or software-secured, as a passkey
+    synced between devices is: not RFC 8176's `hwk` or `swk`, since the server can't tell which without
+    attestation; not `user`, a presence test, which is less; not `pin`, `fpt` or `face`, which the device
+    does not say.
+  - **A challenge is 32 random bytes** (section 13.4.3: "at least 16 bytes"), made by the server, and good
+    once: its ceremony's state is kept by the store (`auth.passkey_challenges`; section 13.4.3: "store the
+    challenge temporarily until the operation is complete"), and used up in the step that makes the
+    session, or for a registration as the answer is read. It is never sent to the client to keep. Asking
+    for one is the one answer to an unknown caller that waits on the store: it keeps the challenge, for
+    whoever asks, and looks at no user.
+  - **An answer for another origin or another site's id is refused** (section 7.2 steps 12 and 15), and so
+    is one for another challenge or ceremony.
+  - **A counter that goes backwards is refused** (section 7.2 step 22, which leaves it to the server):
+    "a cloned authenticator may exist" (section 6.1.1). The audit log says `counter_backwards`, and a
+    warning is logged. A counter is kept apart and set by the statement that uses the challenge up, only
+    if it went up (or both are zero, a device that keeps none): of two answers at once, one counts.
+  - **Every refusal of a sign-in is the same**, `passkey_invalid`, to the byte and after the same store
+    calls: a challenge unknown, used or run out, a credential nobody has, a bad signature, another
+    origin or site's id, a user not verified, a counter gone backwards. A credential nobody has is checked
+    against a record of nobody's, so its answer is checked as fully (section 14.6.2: "indistinguishable
+    whether verification failed because the signature is invalid or because no such user or credential
+    is registered"). The library stops at the first check that fails, so a wrong origin is refused
+    sooner than a bad signature; neither depends on whose the credential is. A banned user is told so
+    only for a right answer. `tests/passkeys.rs` holds the routes to it with the harness.
+  - **What is kept** (`auth.passkeys`): the credential record (section 7.1 step 27: the public key, the
+    counter, the flags, as webauthn-rs keeps it), the counter, a name the user gives it, and when it was
+    added. It is removed as any way in is (`DELETE /me/identities/{id}`, never the last), and by an admin.
 - **A link's token is 224 random bits**, from the same generator: nothing of it follows from the address.
   Only its hash (SHA-256) is stored, in `auth.magic_link_tokens`: whoever reads the table holds no link.
   It is good for `MagicLinkSettings::lifetime` (ten minutes, and no more, as a code: OWASP ASVS 5.0
@@ -553,7 +624,7 @@ one would never expire.
 An entry in `auth.audit_log_entries` for each event below: `created_at` is its time, `payload` its JSON
 (`action`, `user_id`, `reason` and the details named here), `ip_address` the client's address or empty.
 They answer whether someone tried to get in, and why someone who should get in can't. Every sign-in
-entry names its method (`email_code`, `magic_link`, or the host's own) as `method`.
+entry names its method (`email_code`, `magic_link`, `passkeys`, or the host's own) as `method`.
 
 | `action` | Written when | `reason`, details |
 |---|---|---|
@@ -565,7 +636,7 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
@@ -575,7 +646,8 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 | `second_step_add_refused` | a secret was asked for and not made | `no_ticket`, or the error code: `insufficient_user_authentication`, `second_step_on`, `second_step_invalid` (a ticket's user has one on) |
 | `second_step_removed`, `second_step_remove_refused` | a second step was turned off by its user, or removed by an admin; or was not | `by`: `user`, `admin`; a refusal's reason as a second step's below, or `second_step_not_found` |
 | `identity_added`, `identity_removed` | a way in was added to a user or removed | `kind`, `identity_id`, `by`: `user`, `admin`, `sign_in` (a vouched address linked it), `address_confirmed` (removed as a vouched address confirmed the user's) |
-| `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_not_found`, `last_identity` |
+| `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_not_found`, `last_identity`; a passkey's answer refused, as a passkey's sign-in (`no_challenge`, `wrong_origin`, ...) |
+| `passkey_renamed`, `passkey_rename_refused` | a user named one of its passkeys again; or did not | `identity_id`; `identity_not_found` |
 | `admin_refused` | the admin API was called without an admin key | the error code; the user, if the bearer was a user's token |
 | `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name |
 
@@ -692,11 +764,13 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 
 | `totp` | `totp_secrets` | `user_id`, `secret` (encrypted: the nonce, then the ciphertext), `confirmed_at`, `last_step` (the time step of the last code accepted), `attempts`, `attempted_at`, `created_at`: a user's one |
 | `totp` | `totp_recovery_codes` | `user_id`, `code_hash`: hashes only (SHA-256), a row deleted as its code is used |
+| `passkeys` | `passkeys` | `identity_id` (its way in, which it goes with), `credential` (the credential record, as webauthn-rs keeps it: the public key, the flags, the counter), `sign_count`, `name`, `created_at` |
+| `passkeys` | `passkey_challenges` | `id`, `user_id` (a registration's; none for a sign-in's), `state` (the ceremony's, the challenge in it), `created_at`: a row deleted as its challenge is used |
 
 A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
 are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`),
 built into the crate, and each is a `store::Migrations`: `postgres::CORE`, `postgres::EMAIL_CODE`,
-`postgres::MAGIC_LINK`, `postgres::TOTP`. A step once released never changes; a change is a step added.
+`postgres::MAGIC_LINK`, `postgres::TOTP`, `postgres::PASSKEYS`. A step once released never changes; a change is a step added.
 
 `store::postgres::migrate(&pool, methods)` applies the core's steps, always, and those of each set it is
 given: the methods the host names, and a method of its own with its own steps. It applies what is not
@@ -744,6 +818,12 @@ documentation when there is one.
 - **An answer with a `ticket` is not a session.** Ask the user for the code of its authenticator app
   and trade both at `POST /totp/verify`; with `"enroll": true`, show the secret of `POST /totp/enroll`
   first. Show the recovery codes when they are answered: they are not answered again.
+- **Hand the device what the server answers, and the server what the device gives.** With a
+  passkey's challenge, `PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey)` (or
+  `parseCreationOptionsFromJSON` to add one) makes the options, and `credential.toJSON()` the answer
+  to send with the `challenge_id`. A sign-in's challenge names nobody: ask for it as the sign-in page
+  opens, with `mediation: "conditional"` for the browser to offer passkeys in an address field's
+  autofill, or without for a dialog. A challenge is good for five minutes, and once.
 - **Count the tries**: `GET /settings` says how many a user has. After them the right code is refused
   too, for five minutes after the last try.
 - **After removing a way in that was compromised**, offer to sign the other sessions out
@@ -774,7 +854,8 @@ can be. A method gives:
 - **its settings** (`settings`): what a client may read of it, the same for everyone.
 - **its kind of way in**, if it adds one (a passkey, an account at a provider): identities of the kind of
   its name, which it finds with `Identities::user_by_identity` and adds while signed in with
-  `Core::add_identity` (a fresh proof is asked first). The core does not know the kind. A method that
+  `Core::add_identity` (a fresh proof is asked first), or `Core::add_identity_with` when its store keeps a
+  record of its own with the way in, added in the same step (a passkey's credential). The core does not know the kind. A method that
   vouches for an address (a provider) signs in with `Core::sign_in_vouched` and a `Vouched` (the account,
   the address, whether the provider verified it), never by matching addresses itself. A method may not
   be named `email`, the address's kind.

@@ -20,6 +20,8 @@ smtp = ["dep:lettre"]
 axum = ["dep:axum"]
 # A second step: codes from an authenticator app (RFC 6238), its secrets encrypted under a host's key.
 totp = ["dep:chacha20poly1305", "dep:hmac", "dep:sha1"]
+# Signing in with a passkey (WebAuthn Level 3), its ceremonies those of the webauthn-rs crate.
+passkeys = ["dep:webauthn-rs"]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -42,11 +44,13 @@ thiserror = "2.0.21"
 tracing = "0.1.44"
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
+webauthn-rs = { version = "0.6.2", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
 
 [[test]]
 name = "api"
@@ -78,7 +82,11 @@ required-features = ["axum", "postgres"]
 
 [[test]]
 name = "openapi"
-required-features = ["axum", "postgres", "totp"]
+required-features = ["axum", "postgres", "passkeys", "totp"]
+
+[[test]]
+name = "passkeys"
+required-features = ["axum", "postgres", "passkeys", "totp"]
 
 [[test]]
 name = "totp"

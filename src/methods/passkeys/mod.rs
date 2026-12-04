@@ -1,0 +1,580 @@
+//! Signing in with a passkey: WebAuthn Level 3 (W3C Recommendation, 25 August 2026), its ceremonies
+//! those of the webauthn-rs crate. A key pair made on the user's device and bound to the site: nothing
+//! typed, nothing to phish, and nothing secret on the server. Its routes: `POST /passkeys/challenge`
+//! and `POST /passkeys/verify` (signing in, with no address), `POST /passkeys/register` and
+//! `POST /passkeys` (one added, signed in, after a fresh proof), `GET /passkeys` and
+//! `PATCH /passkeys/{id}`. A passkey is a way in, removed as any is (`DELETE /me/identities/{id}`).
+//!
+//! What holds:
+//! - a challenge is 32 random bytes, made by the server (section 13.4.3), good once and for
+//!   [`PasskeySettings::lifetime`], its state kept by the store and used up in the step that makes
+//!   the session;
+//! - the user is verified by the device, not only present: a passkey is two factors by itself
+//!   ([`Factor::Both`]), and one that did not verify its user is refused;
+//! - an answer for another origin or another site's id is refused (sections 13.4.9 and 7.2 step 15);
+//! - a counter that goes backwards is refused, the audit log saying `counter_backwards` (section 6.1.1);
+//! - a sign-in names no user: the device offers the site's discoverable credentials, and the answer's
+//!   user handle names the user, checked against the passkey's owner (section 7.2 step 6);
+//! - every refusal of a sign-in is the same, to the byte, after the same store calls; a credential
+//!   nobody has is checked against one of nobody's (section 14.6.2).
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Duration, Utc};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use url::Url;
+use uuid::Uuid;
+use webauthn_rs::prelude::{
+    DiscoverableAuthentication, Passkey, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    Webauthn, WebauthnBuilder, WebauthnError,
+};
+
+use super::{Proof, SignInMethod};
+use crate::core::audit::{Origin, Trail, Who};
+use crate::core::config::{AuthConfig, within};
+use crate::core::error::{AuthError, StoreError};
+use crate::core::expiry::in_batches;
+use crate::core::input::{self, text};
+use crate::core::model::{Factor, SignedIn, User, format_time};
+use crate::core::secret::Secret;
+use crate::core::service::{Authenticated, Core};
+use crate::store::Grant;
+
+#[cfg(feature = "axum")]
+mod http;
+pub mod store;
+
+use store::{Listed, NewPasskey, PasskeyStore, Use};
+
+/// Its name: in a session's steps, the audit log, `GET /settings`, and the kind of its ways in.
+pub const NAME: &str = "passkeys";
+/// Section 7.1 step 25: "Credential IDs larger than this many bytes SHOULD cause the RP to fail".
+const LONGEST_ID: usize = 1023;
+/// What a passkey's name may be, in characters.
+const LONGEST_NAME: usize = 64;
+
+/// The site's id and its origins, and how long a challenge is good for.
+#[derive(Debug, Clone)]
+pub struct PasskeySettings {
+    /// The RP ID (section 4): the site's domain, which every origin's is or ends with. A passkey is bound
+    /// to it, and an answer made for another is refused.
+    pub rp_id: String,
+    /// The origins the site is served at, exactly (section 13.4.9: "exactly equal some element of a list
+    /// of allowed origins"): `https://`, or `http://localhost` for development.
+    pub origins: Vec<String>,
+    /// What the device shows the site as when a passkey is made.
+    pub rp_name: String,
+    /// How long a challenge is good for, and the ceremony's timeout: section 13.4.3 asks for "a duration
+    /// similar to" section 15.1's, "300000 milliseconds to 600000 milliseconds".
+    pub lifetime: Duration,
+}
+
+impl PasskeySettings {
+    /// The site's id, its origins, its id as its name, and five minutes (section 15.1's default).
+    pub fn new(rp_id: &str, origins: &[&str]) -> Self {
+        Self {
+            rp_id: rp_id.to_owned(),
+            origins: origins.iter().map(|origin| (*origin).to_owned()).collect(),
+            rp_name: rp_id.to_owned(),
+            lifetime: Duration::seconds(300),
+        }
+    }
+
+    /// What does the ceremonies, made from the settings, or why they aren't safe.
+    fn webauthn(&self) -> Result<Webauthn, String> {
+        within("passkey challenge's lifetime", self.lifetime, 300, 600)?;
+        let mut origins = Vec::new();
+        for origin in &self.origins {
+            let url = Url::parse(origin).map_err(|_| format!("the passkey origin {origin:?} is no URL"))?;
+            // WebAuthn is for secure contexts only (section 5.1); an origin has no path.
+            let secure = url.scheme() == "https" || (url.scheme() == "http" && url.host_str() == Some("localhost"));
+            if !secure || url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+                return Err(format!(
+                    "the passkey origin {origin:?} must be https:// (or http://localhost), with no path"
+                ));
+            }
+            // Section 5.1.3: the RP ID is the origin's effective domain or a suffix of it.
+            if WebauthnBuilder::new(&self.rp_id, &url).is_err() {
+                return Err(format!(
+                    "the passkey site's id {:?} is not {origin:?}'s domain or a suffix of it",
+                    self.rp_id
+                ));
+            }
+            origins.push(url);
+        }
+        let Some((first, others)) = origins.split_first() else {
+            return Err("name at least one origin passkeys are used at".to_owned());
+        };
+        if self.rp_name.trim().is_empty() {
+            return Err("the name a device shows the site as must be set".to_owned());
+        }
+        let timeout = self
+            .lifetime
+            .to_std()
+            .map_err(|_| "the passkey challenge's lifetime".to_owned())?;
+        let builder = WebauthnBuilder::new(&self.rp_id, first).map_err(|_| "the passkey site's id".to_owned())?;
+        let builder = others
+            .iter()
+            .fold(builder, |builder, origin| builder.append_allowed_origin(origin));
+        builder
+            .rp_name(&self.rp_name)
+            .timeout(timeout)
+            .build()
+            .map_err(|error| format!("the passkey settings: {error}"))
+    }
+}
+
+/// Passkeys: their store, the ceremonies, and the settings.
+pub struct Passkeys {
+    store: Arc<dyn PasskeyStore>,
+    webauthn: Webauthn,
+    settings: PasskeySettings,
+}
+
+/// `POST /passkeys/verify`: the answer to a sign-in's challenge.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct VerifyRequest {
+    pub challenge_id: Option<Uuid>,
+    /// What `navigator.credentials.get()` gave, as `PublicKeyCredential.toJSON()` makes it.
+    pub credential: Option<PublicKeyCredential>,
+    /// The role the session is for.
+    pub account_role: Option<String>,
+}
+
+/// `POST /passkeys`: the answer to a registration's challenge, and the passkey's name.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AddRequest {
+    pub challenge_id: Option<Uuid>,
+    /// What `navigator.credentials.create()` gave, as `PublicKeyCredential.toJSON()` makes it.
+    pub credential: Option<RegisterPublicKeyCredential>,
+    pub name: Option<String>,
+}
+
+/// `PATCH /passkeys/{id}`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RenameRequest {
+    pub name: Option<String>,
+}
+
+/// The one refusal of a passkey's answer, whatever the cause.
+fn refused() -> AuthError {
+    AuthError::new(401, "passkey_invalid", "The passkey's answer is wrong or has run out")
+}
+
+fn store_failed(error: StoreError) -> AuthError {
+    AuthError::from_store(error, "Database error with a passkey")
+}
+
+fn unreadable(_: serde_json::Error) -> AuthError {
+    AuthError::internal("A passkey's record or challenge could not be read or written")
+}
+
+/// Why the library refused an answer, for the audit log.
+fn why(error: &WebauthnError) -> &'static str {
+    match error {
+        WebauthnError::InvalidRPOrigin => "wrong_origin",
+        WebauthnError::InvalidRPIDHash => "wrong_rp_id",
+        WebauthnError::MismatchedChallenge => "wrong_challenge",
+        WebauthnError::InvalidClientDataType => "wrong_ceremony",
+        WebauthnError::UserNotPresent => "user_not_present",
+        WebauthnError::UserNotVerified => "user_not_verified",
+        WebauthnError::CredentialPossibleCompromise => "counter_backwards",
+        WebauthnError::AuthenticationFailure => "bad_signature",
+        _ => "invalid_answer",
+    }
+}
+
+/// A passkey's name as its user gave it: trimmed, one to 64 characters, none a control.
+fn name_of(name: Option<String>) -> Result<String, AuthError> {
+    let name = text(name).trim().to_owned();
+    let length = name.chars().count();
+    if !(1..=LONGEST_NAME).contains(&length) || name.chars().any(char::is_control) {
+        return Err(AuthError::validation(
+            "A passkey's name is 1 to 64 characters, none a control character",
+        ));
+    }
+    Ok(name)
+}
+
+/// A record of nobody's, for a credential nobody has: its public key is one whose private key nobody
+/// here holds, so the answer is checked as fully as against a real one, and refused.
+fn nobody(credential_id: &str) -> Value {
+    json!({"cred": {
+        "cred_id": credential_id,
+        "cred": {"type_": "ES256", "key": {"EC_EC2": {"curve": "SECP256R1",
+            "x": [194, 126, 127, 109, 252, 23, 131, 21, 252, 6, 223, 99, 44, 254, 140, 27, 230, 17, 94, 5, 133, 28,
+                104, 41, 144, 69, 171, 149, 161, 26, 200, 243],
+            "y": [143, 123, 183, 156, 24, 178, 21, 248, 117, 159, 162, 69, 171, 52, 188, 252, 26, 59, 6, 47, 103, 92,
+                19, 58, 117, 103, 249, 0, 219, 8, 95, 196]}}},
+        "counter": 0, "transports": null, "user_verified": true, "backup_eligible": false, "backup_state": false,
+        "registration_policy": "required", "extensions": {},
+        "attestation": {"data": "None", "metadata": "None"}, "attestation_format": "none"
+    }})
+}
+
+/// What a client is shown of a passkey.
+fn shown(passkey: &Listed) -> Value {
+    json!({"id": passkey.id, "name": passkey.name, "created_at": format_time(&passkey.created_at)})
+}
+
+impl Passkeys {
+    /// The method, with its store and its settings, which are refused if they aren't safe.
+    pub fn new(store: Arc<dyn PasskeyStore>, settings: PasskeySettings) -> Result<Self, String> {
+        let webauthn = settings.webauthn()?;
+        Ok(Self {
+            store,
+            webauthn,
+            settings,
+        })
+    }
+
+    /// Keeps a ceremony's state, for its user or for a sign-in: its challenge's id.
+    async fn keep(&self, user_id: Option<Uuid>, state: Value, now: DateTime<Utc>) -> Result<Uuid, AuthError> {
+        let id = Uuid::new_v4();
+        let kept = self.store.save_challenge(id, user_id, &state, now).await;
+        kept.map_err(store_failed)?;
+        Ok(id)
+    }
+
+    /// `POST /passkeys/challenge`: a sign-in's challenge, for anyone, naming nobody and asking for a
+    /// discoverable credential (`allowCredentials` empty). The answer is the same for everyone but its
+    /// random values; the store is asked only to keep the challenge.
+    #[tracing::instrument(skip_all)]
+    pub async fn challenge(&self, now: DateTime<Utc>) -> Result<Value, AuthError> {
+        let started = self.webauthn.start_discoverable_authentication();
+        let (mut options, state) = started.map_err(|_| AuthError::internal("Error making a challenge"))?;
+        // The library asks for conditional mediation (autofill); the client chooses how it asks.
+        options.mediation = None;
+        let id = self
+            .keep(None, serde_json::to_value(&state).map_err(unreadable)?, now)
+            .await?;
+        Ok(json!({"challenge_id": id, "options": options}))
+    }
+
+    /// `POST /passkeys/verify`: a session for the answer to a sign-in's challenge. With `bearer`, the
+    /// token of a user signed in, the passkey proves the user again ([`Core::sign_in`]).
+    #[tracing::instrument(skip_all)]
+    pub async fn verify(
+        &self,
+        core: &Core,
+        origin: Origin,
+        request: VerifyRequest,
+        bearer: Option<&Secret<String>>,
+    ) -> Result<SignedIn, AuthError> {
+        let mut trail = Trail::default();
+        let (proof, account_role) = match input::role(request.account_role) {
+            Ok(role) => {
+                let proof = match (request.challenge_id, &request.credential) {
+                    (Some(id), Some(credential)) => self.check(core, id, credential, &mut trail).await,
+                    _ => Err(AuthError::validation("A challenge_id and a credential are required")),
+                };
+                (proof, role)
+            }
+            Err(refused) => (Err(refused), None),
+        };
+        core.sign_in(origin, self, proof, account_role, bearer, trail).await
+    }
+
+    /// Checks a sign-in's answer without using its challenge up: [`Core::sign_in`] does that as the
+    /// session is made. Section 7.2, by the library, and what it leaves to the server around it.
+    async fn check(
+        &self,
+        core: &Core,
+        challenge_id: Uuid,
+        credential: &PublicKeyCredential,
+        trail: &mut Trail,
+    ) -> Result<PasskeyProof, AuthError> {
+        let credential_id = URL_SAFE_NO_PAD.encode(&credential.raw_id);
+        // Both are asked, whatever the cause of a refusal.
+        let challenge = self.store.challenge(challenge_id).await.map_err(store_failed)?;
+        let found = self.store.passkey(&credential_id).await.map_err(store_failed)?;
+        if let Some(found) = &found {
+            trail.who = Who::User(found.user.id);
+        }
+        let Some(challenge) = challenge else {
+            return Err(trail.refuse("no_challenge", refused()));
+        };
+        if core.clock.now() > challenge.created_at + self.settings.lifetime {
+            return Err(trail.refuse("expired", refused()));
+        }
+        let state: DiscoverableAuthentication = serde_json::from_value(challenge.state).map_err(unreadable)?;
+        // Section 14.6.2: "indistinguishable whether verification failed because the signature is invalid
+        // or because no such user or credential is registered".
+        let record = found
+            .as_ref()
+            .map_or_else(|| nobody(&credential_id), |found| found.credential.clone());
+        let mut passkey: Passkey = serde_json::from_value(record).map_err(unreadable)?;
+        let checked = self
+            .webauthn
+            .finish_discoverable_authentication_v2(credential, state, &passkey);
+        let Some(found) = found else {
+            return Err(trail.refuse("unknown_credential", refused()));
+        };
+        let result = match checked {
+            Ok(result) => result,
+            Err(error) => {
+                let why = why(&error);
+                if why == "counter_backwards" {
+                    // Section 6.1.1: "a cloned authenticator may exist".
+                    tracing::warn!(user_id = %found.user.id, "a passkey's counter went backwards: it may be copied");
+                }
+                return Err(trail.refuse(why, refused()));
+            }
+        };
+        // Section 7.2 step 6: with no user named before, the answer's user handle must be the owner's.
+        if credential.get_user_unique_id() != Some(found.user.id.as_bytes().as_slice()) {
+            return Err(trail.refuse("other_user_handle", refused()));
+        }
+        // Step 17, which the library holds to as well: only a user the device verified is two factors.
+        if !result.user_verified() {
+            return Err(trail.refuse("user_not_verified", refused()));
+        }
+        // Step 24: the counter and the backup state as the answer leaves them.
+        passkey.update_credential(&result);
+        let used = Use {
+            challenge_id,
+            user_id: found.user.id,
+            credential_id,
+            credential: serde_json::to_value(&passkey).map_err(unreadable)?,
+            sign_count: result.counter(),
+        };
+        Ok(PasskeyProof {
+            store: self.store.clone(),
+            user: found.user,
+            used,
+        })
+    }
+
+    /// `POST /passkeys/register`: a registration's challenge for the caller, after a fresh proof
+    /// ([`Core::require_fresh_proof`]). It asks for a discoverable credential, which the device keeps and
+    /// offers at a sign-in that names nobody, and for the user to be verified; the caller's passkeys are
+    /// excluded, so one device is not added twice.
+    #[tracing::instrument(skip_all)]
+    pub async fn register(
+        &self,
+        core: &Core,
+        origin: Origin,
+        bearer: Option<&Secret<String>>,
+    ) -> Result<Value, AuthError> {
+        let caller = core.authenticate(bearer).await?;
+        let started = self.start(core, &caller).await;
+        if started.is_err() {
+            let trail = Trail::of(caller.user.id).with("by", "user").with("kind", NAME);
+            core.outcome(origin, "identity_added", "identity_add_refused", trail, &started)
+                .await;
+        }
+        started
+    }
+
+    async fn start(&self, core: &Core, caller: &Authenticated) -> Result<Value, AuthError> {
+        core.require_fresh_proof(caller)?;
+        let user = &caller.user;
+        let held = self.store.passkeys(user.id).await.map_err(store_failed)?;
+        let exclude = held
+            .iter()
+            .filter_map(|passkey| URL_SAFE_NO_PAD.decode(&passkey.credential_id).ok())
+            .collect();
+        // The user handle is the user's id: 16 random bytes, nothing personal (section 14.6.1).
+        let started = self
+            .webauthn
+            .start_passkey_registration(user.id, &user.email, &user.email, Some(exclude));
+        let (options, state) = started.map_err(|_| AuthError::internal("Error making a challenge"))?;
+        let mut options = serde_json::to_value(options).map_err(unreadable)?;
+        // Section 5.4.6: "required", "the client MUST return an error if a client-side discoverable
+        // credential cannot be created": a sign-in names nobody, so only one the device keeps will do.
+        if let Some(selection) = options
+            .pointer_mut("/publicKey/authenticatorSelection")
+            .and_then(Value::as_object_mut)
+        {
+            selection.insert("residentKey".to_owned(), "required".into());
+            selection.insert("requireResidentKey".to_owned(), true.into());
+        }
+        let state = serde_json::to_value(&state).map_err(unreadable)?;
+        let id = self.keep(Some(user.id), state, core.clock.now()).await?;
+        Ok(json!({"challenge_id": id, "options": options}))
+    }
+
+    /// `POST /passkeys`: the passkey a registration's answer made, added to the caller as a way in with
+    /// its name ([`Core::add_identity_with`]: a fresh proof, an audit entry and the notice). The
+    /// challenge is used up as it is read, whatever becomes of the answer.
+    #[tracing::instrument(skip_all)]
+    pub async fn add(
+        &self,
+        core: &Core,
+        origin: Origin,
+        request: AddRequest,
+        bearer: Option<&Secret<String>>,
+    ) -> Result<Value, AuthError> {
+        let caller = core.authenticate(bearer).await?;
+        let mut trail = Trail::of(caller.user.id).with("by", "user").with("kind", NAME);
+        let new = match self.made(core, &caller, request, &mut trail).await {
+            Ok(new) => new,
+            Err(refusal) => {
+                let refused = Err(refusal);
+                core.outcome(origin, "identity_added", "identity_add_refused", trail, &refused)
+                    .await;
+                return refused;
+            }
+        };
+        let now = core.clock.now();
+        let add = self.store.add_passkey(caller.user.id, &new, now);
+        let identity = core
+            .add_identity_with(origin, &caller, self, &new.credential_id, add)
+            .await?;
+        Ok(shown(&Listed {
+            id: identity.id,
+            credential_id: new.credential_id,
+            name: new.name,
+            created_at: identity.created_at,
+        }))
+    }
+
+    /// The passkey a registration's answer made: section 7.1, by the library, and what it leaves to the
+    /// server around it.
+    async fn made(
+        &self,
+        core: &Core,
+        caller: &Authenticated,
+        request: AddRequest,
+        trail: &mut Trail,
+    ) -> Result<NewPasskey, AuthError> {
+        let (Some(challenge_id), Some(credential)) = (request.challenge_id, request.credential) else {
+            return Err(AuthError::validation("A challenge_id and a credential are required"));
+        };
+        let name = name_of(request.name)?;
+        // Before the challenge is used up: a stale proof leaves it for after the user proves itself.
+        core.require_fresh_proof(caller)?;
+        let taken = self.store.take_challenge(challenge_id, caller.user.id).await;
+        let Some(challenge) = taken.map_err(store_failed)? else {
+            return Err(trail.refuse("no_challenge", refused()));
+        };
+        if core.clock.now() > challenge.created_at + self.settings.lifetime {
+            return Err(trail.refuse("expired", refused()));
+        }
+        let state: PasskeyRegistration = serde_json::from_value(challenge.state).map_err(unreadable)?;
+        let finished = self.webauthn.finish_passkey_registration(&credential, &state);
+        let passkey = finished.map_err(|error| trail.refuse(why(&error), refused()))?;
+        if passkey.cred_id().len() > LONGEST_ID {
+            return Err(trail.refuse("credential_id_too_long", refused()));
+        }
+        let record = serde_json::to_value(&passkey).map_err(unreadable)?;
+        // Section 7.1 step 27: the record's signCount is the authenticator data's.
+        let counter = record.pointer("/cred/counter").and_then(Value::as_u64);
+        let sign_count = counter
+            .and_then(|counter| u32::try_from(counter).ok())
+            .ok_or_else(|| AuthError::internal("A passkey's record has no counter"))?;
+        Ok(NewPasskey {
+            credential_id: URL_SAFE_NO_PAD.encode(passkey.cred_id()),
+            credential: record,
+            sign_count,
+            name,
+        })
+    }
+
+    /// `GET /passkeys`: the caller's passkeys, oldest first: `{"passkeys": [{"id", "name", "created_at"}]}`.
+    pub async fn list(&self, core: &Core, bearer: Option<&Secret<String>>) -> Result<Value, AuthError> {
+        let caller = core.authenticate(bearer).await?;
+        let held = self.store.passkeys(caller.user.id).await.map_err(store_failed)?;
+        Ok(json!({ "passkeys": held.iter().map(shown).collect::<Vec<_>>() }))
+    }
+
+    /// `PATCH /passkeys/{id}`: one of the caller's passkeys named again. No fresh proof: a name changes
+    /// no way in.
+    #[tracing::instrument(skip_all)]
+    pub async fn rename(
+        &self,
+        core: &Core,
+        origin: Origin,
+        id: &str,
+        request: RenameRequest,
+        bearer: Option<&Secret<String>>,
+    ) -> Result<(), AuthError> {
+        let caller = core.authenticate(bearer).await?;
+        let name = name_of(request.name)?;
+        let no_passkey = || AuthError::not_found("identity_not_found", "No such way in");
+        let trail = Trail::of(caller.user.id).with("identity_id", id);
+        let renamed = async {
+            let id: Uuid = id.parse().map_err(|_| no_passkey())?;
+            let renamed = self.store.rename_passkey(caller.user.id, id, &name).await;
+            if renamed.map_err(store_failed)? {
+                Ok(())
+            } else {
+                Err(no_passkey())
+            }
+        };
+        let renamed = renamed.await;
+        core.outcome(origin, "passkey_renamed", "passkey_rename_refused", trail, &renamed)
+            .await;
+        renamed
+    }
+}
+
+/// A sign-in's answer, checked, its challenge not yet used up.
+struct PasskeyProof {
+    store: Arc<dyn PasskeyStore>,
+    user: User,
+    used: Use,
+}
+
+#[async_trait]
+impl Proof for PasskeyProof {
+    fn user(&self) -> &User {
+        &self.user
+    }
+
+    /// Something the user has and something it is or knows, the device's check: no second step after.
+    fn factor(&self) -> Factor {
+        Factor::Both
+    }
+
+    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+        self.store.redeem(self.used.clone(), grant, now).await
+    }
+
+    fn used_up(&self) -> AuthError {
+        refused()
+    }
+}
+
+#[async_trait]
+impl SignInMethod for Passkeys {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    /// `pop`: "Proof-of-possession of a key", registered by OpenID Connect EAP ACR Values 1.0 section 3
+    /// for a key that may be hardware- or software-secured, which a passkey (a synced one too) is. Not
+    /// `hwk` or `swk` (RFC 8176 section 2): the server can't tell which, with no attestation; not `user`,
+    /// a presence test, which is less than the device's verification; not `pin` or `fpt`, which the
+    /// device does not say.
+    fn amr(&self) -> &'static str {
+        "pop"
+    }
+
+    /// How long a challenge is good for: the same for everyone.
+    fn settings(&self, _: &AuthConfig) -> Value {
+        json!({ "lifetime": self.settings.lifetime.num_seconds() })
+    }
+
+    /// A challenge goes `kept` after it ran out; a used one went as it was used.
+    async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
+        let made_before = now - self.settings.lifetime - kept;
+        in_batches(|limit| self.store.delete_expired_challenges(made_before, limit)).await
+    }
+
+    #[cfg(feature = "axum")]
+    fn routes(self: Arc<Self>, core: Arc<Core>) -> Vec<(&'static str, axum::routing::MethodRouter)> {
+        http::routes(self, core)
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/passkeys.rs"]
+mod tests;

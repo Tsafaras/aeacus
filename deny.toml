@@ -40,6 +40,13 @@ exceptions = [
     { crate = "dtoa-short", allow = ["MPL-2.0"] },
     { crate = "option-ext", allow = ["MPL-2.0"] },
     { crate = "selectors", allow = ["MPL-2.0"] },
+    # The library's, with the `passkeys` feature: WebAuthn's ceremonies are the webauthn-rs project's,
+    # not written by hand (MPL-2.0, file-level copyleft on their own files only; used unchanged).
+    { crate = "crypto-glue", allow = ["MPL-2.0"] },
+    { crate = "webauthn-attestation-ca", allow = ["MPL-2.0"] },
+    { crate = "webauthn-rs", allow = ["MPL-2.0"] },
+    { crate = "webauthn-rs-core", allow = ["MPL-2.0"] },
+    { crate = "webauthn-rs-proto", allow = ["MPL-2.0"] },
 ]
 
 [licenses.private]

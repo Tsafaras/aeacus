@@ -79,6 +79,9 @@ pub enum Rule {
     Bearer,
     /// Needs the admin key: without one, refused (401), the store asked only to record the refusal.
     Admin,
+    /// Rule 1 for a challenge given to anyone: answered from the shape and the settings, its random
+    /// values aside (the probe's `varies`), and the store asked only to keep it (the call named).
+    Challenge(&'static str),
 }
 
 /// A request to a route, as someone unknown sends it.
@@ -92,6 +95,8 @@ pub struct Probe {
     pub body: Option<Value>,
     /// A form sent instead of `body`, as `application/x-www-form-urlencoded`.
     pub form: Option<String>,
+    /// Where the answer's JSON has random values (JSON pointers): blanked before answers are compared.
+    pub varies: &'static [&'static str],
 }
 
 impl Probe {
@@ -103,7 +108,12 @@ impl Probe {
             uri: route.to_owned(),
             body,
             form: None,
+            varies: &[],
         }
+    }
+
+    pub fn varying(self, varies: &'static [&'static str]) -> Self {
+        Self { varies, ..self }
     }
 
     pub fn form(rule: Rule, method: &'static str, route: &'static str, form: String) -> Self {
@@ -386,10 +396,11 @@ pub async fn check(parts: &[&dyn Part]) -> Result<(), String> {
             }
         }
         for (situation, seen) in &seen {
-            let allowed: &[&str] = match probe.rule {
+            let allowed: &[&str] = match &probe.rule {
                 Rule::Proof => continue,
                 Rule::Shape | Rule::Bearer => &[],
                 Rule::Admin => &["record_audit"],
+                Rule::Challenge(call) => std::slice::from_ref(call),
             };
             if seen.calls != allowed {
                 failures.push(format!(
@@ -505,10 +516,19 @@ async fn send(
         .collect();
     headers.sort_by(|one, two| one.0.cmp(&two.0));
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let mut body = String::from_utf8_lossy(&bytes).into_owned();
+    if let (false, Ok(mut json)) = (probe.varies.is_empty(), serde_json::from_str::<Value>(&body)) {
+        for pointer in probe.varies {
+            if let Some(value) = json.pointer_mut(pointer) {
+                *value = Value::Null;
+            }
+        }
+        body = json.to_string();
+    }
     Seen {
         status,
         headers,
-        body: String::from_utf8_lossy(&bytes).into_owned(),
+        body,
         calls,
     }
 }

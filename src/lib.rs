@@ -30,6 +30,8 @@ pub use crate::core::secret::Secret;
 pub use crate::core::service::AuthService;
 pub use crate::methods::email_code::{EmailCode, EmailCodeSettings};
 pub use crate::methods::magic_link::{MagicLink, MagicLinkSettings};
+#[cfg(feature = "passkeys")]
+pub use crate::methods::passkeys::{PasskeySettings, Passkeys};
 #[cfg(feature = "totp")]
 pub use crate::methods::totp::{Totp, TotpSettings};
 pub use crate::methods::{Proof, SecondStep, SignInMethod};

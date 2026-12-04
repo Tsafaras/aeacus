@@ -19,6 +19,8 @@ mod expiry;
 mod hook;
 mod identities;
 mod magic_link;
+#[cfg(feature = "passkeys")]
+mod passkeys;
 mod sessions;
 #[cfg(feature = "totp")]
 mod totp;
@@ -94,6 +96,13 @@ pub const MAGIC_LINK: Migrations = Migrations {
 pub const TOTP: Migrations = Migrations {
     owner: crate::methods::totp::NAME,
     steps: &[include_str!("../../../migrations/postgres/totp/0001_totp.sql")],
+};
+
+/// The tables of passkeys ([`crate::methods::passkeys`]).
+#[cfg(feature = "passkeys")]
+pub const PASSKEYS: Migrations = Migrations {
+    owner: crate::methods::passkeys::NAME,
+    steps: &[include_str!("../../../migrations/postgres/passkeys/0001_passkeys.sql")],
 };
 
 /// Brings the schema up to date: the core's steps ([`CORE`]) and those of each set given (the methods

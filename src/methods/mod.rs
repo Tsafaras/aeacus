@@ -5,9 +5,10 @@
 //!
 //! - [`email_code`]: a code e-mailed and typed.
 //! - [`magic_link`]: a link e-mailed and opened, its code traded for a session with PKCE.
+//! - `passkeys` (the `passkeys` feature): a passkey, WebAuthn's, two factors by itself.
 //! - `totp` (the `totp` feature): a second step, codes from an authenticator app.
 //!
-//! A new way (a passkey, OAuth, an API key) is a module beside these, implementing [`SignInMethod`]
+//! A new way (OAuth, an API key) is a module beside these, implementing [`SignInMethod`]
 //! and [`Proof`]. A second step ([`SecondStep`]) is asked by [`Core::sign_in`] after any first one, and
 //! is never a way in by itself. A method's ways in are identities of
 //! the kind of its name ([`crate::store::Identities`]), added through [`Core::add_identity`]; one that
@@ -21,7 +22,9 @@
 //!
 //! 1. Before someone has proved who they are, an answer (status, headers, body) depends only on the
 //!    shape of the request and on the settings. It is made before the store is asked; what remains goes
-//!    to [`crate::core::ports::Background`].
+//!    to [`crate::core::ports::Background`]. A challenge given to anyone (a passkey's) is the one answer
+//!    that waits on the store, to keep the challenge: the same for everyone but its random values, and
+//!    about no user.
 //! 2. Where an answer can't come first because it is the result of checking a proof, every refusal of
 //!    a method is the same to the byte, and the same steps are taken whatever the cause: the same store
 //!    calls, the same comparisons.
@@ -49,6 +52,8 @@ use uuid::Uuid;
 
 pub mod email_code;
 pub mod magic_link;
+#[cfg(feature = "passkeys")]
+pub mod passkeys;
 #[cfg(feature = "totp")]
 pub mod totp;
 

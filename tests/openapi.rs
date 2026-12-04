@@ -16,7 +16,8 @@ use aeacus::methods::totp::{Totp, TotpSettings};
 use aeacus::methods::{email_code, magic_link};
 use aeacus::store::postgres::PgStore;
 use aeacus::{
-    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Secret, SignInMethod,
+    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, PasskeySettings,
+    Passkeys, Secret, SignInMethod,
 };
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -65,7 +66,8 @@ async fn the_description_and_the_router_have_the_same_routes() {
         MagicLinkSettings::default(),
     )
     .unwrap();
-    let methods: Vec<Arc<dyn SignInMethod>> = vec![Arc::new(code), Arc::new(link)];
+    let passkeys = Passkeys::new(store.clone(), PasskeySettings::new("localhost", &[SITE])).unwrap();
+    let methods: Vec<Arc<dyn SignInMethod>> = vec![Arc::new(code), Arc::new(link), Arc::new(passkeys)];
     let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
     let totp = Totp::new(store.clone(), Secret::new([0; 32]), TotpSettings::new("Test")).unwrap();
     let service = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE))

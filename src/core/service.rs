@@ -661,16 +661,29 @@ impl Core {
         method: &dyn SignInMethod,
         subject: &str,
     ) -> Result<Identity, AuthError> {
+        let added = self
+            .store
+            .add_identity(caller.user.id, method.name(), subject, self.clock.now());
+        self.add_identity_with(origin, caller, method, subject, added).await
+    }
+
+    /// The same, for a method that keeps a record of its own with the way in (a passkey's credential):
+    /// `add` is the method's store's step that adds both, run only once the fresh proof is checked.
+    pub async fn add_identity_with(
+        &self,
+        origin: Origin,
+        caller: &Authenticated,
+        method: &dyn SignInMethod,
+        subject: &str,
+        add: impl Future<Output = Result<Option<Identity>, StoreError>> + Send,
+    ) -> Result<Identity, AuthError> {
         let mut trail = Trail::of(caller.user.id).with("by", "user").with("kind", method.name());
         let added = async {
             self.require_fresh_proof(caller)?;
             if subject.is_empty() {
                 return Err(AuthError::internal("The method named no way in"));
             }
-            let added = self
-                .store
-                .add_identity(caller.user.id, method.name(), subject, self.clock.now());
-            let added = added.await.map_err(store_failed("Database error adding a way in"))?;
+            let added = add.await.map_err(store_failed("Database error adding a way in"))?;
             added.ok_or_else(|| AuthError::new(409, "identity_taken", "This way in is a user's already"))
         };
         let added = added.await;
