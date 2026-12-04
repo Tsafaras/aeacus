@@ -109,9 +109,16 @@ fn show_once(api: &crate::server::Api, answer: &serde_json::Value) {
     crate::server::set_cookie(&api.cookie(RECOVERY_COOKIE, &codes.join("."), 600));
 }
 
-/// E-mails the user signed in a code, to prove itself again.
+/// The page a fresh proof was asked from, to go back to: one of the pages that ask, never another URL.
+#[cfg(feature = "ssr")]
+fn back_to(page: &str) -> &'static str {
+    if page == "/passkeys" { "/passkeys" } else { "/totp" }
+}
+
+/// E-mails the user signed in a code, to prove itself again, and goes back to the page `back` (this
+/// one if none).
 #[server]
-pub async fn send_code() -> Result<(), ServerFnError> {
+pub async fn send_code(back: Option<String>) -> Result<(), ServerFnError> {
     use crate::server;
     let email = signed_in_email().ok_or_else(|| ServerFnError::new("Not signed in."))?;
     let body = serde_json::json!({ "email": email });
@@ -119,14 +126,14 @@ pub async fn send_code() -> Result<(), ServerFnError> {
         .post_json("/email-code", &body)
         .await
         .map_err(ServerFnError::new)?;
-    leptos_axum::redirect("/totp?sent=1");
+    leptos_axum::redirect(&format!("{}?sent=1", back_to(back.as_deref().unwrap_or_default())));
     Ok(())
 }
 
 /// The e-mailed code, sent with the access token: a step added to the session (`{"auth_time"}`), or,
-/// for a user with a second step, a ticket for it.
+/// for a user with a second step, a ticket for it, which this page trades.
 #[server]
-pub async fn prove_again(code: String) -> Result<(), ServerFnError> {
+pub async fn prove_again(code: String, back: Option<String>) -> Result<(), ServerFnError> {
     use crate::server;
     let api = server::api()?;
     let email = signed_in_email().ok_or_else(|| ServerFnError::new("Not signed in."))?;
@@ -140,8 +147,10 @@ pub async fn prove_again(code: String) -> Result<(), ServerFnError> {
         for cookie in cookies {
             server::set_cookie(&cookie);
         }
+        leptos_axum::redirect("/totp");
+    } else {
+        leptos_axum::redirect(back_to(back.as_deref().unwrap_or_default()));
     }
-    leptos_axum::redirect("/totp");
     Ok(())
 }
 

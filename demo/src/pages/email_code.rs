@@ -1,4 +1,5 @@
-//! Signing in with a code e-mailed and typed: `POST /email-code`, then `POST /email-code/verify`.
+//! Signing in with a code e-mailed and typed: `POST /email-code`, then `POST /email-code/verify`; or
+//! with a passkey, which asks for no address.
 
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
@@ -61,5 +62,7 @@ pub fn Page() -> impl IntoView {
             <button>"Sign in"</button>
         </ActionForm>
         <p role="alert">{refused(verify)}</p>
+        <h2>"Or with a passkey you added"</h2>
+        <super::passkeys::SignIn />
     }
 }

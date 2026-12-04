@@ -11,8 +11,8 @@ use aeacus::methods::{email_code, magic_link};
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgStore};
 use aeacus::{
-    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Secret, Totp,
-    TotpKeys, TotpSettings,
+    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, PasskeySettings,
+    Passkeys, Secret, Totp, TotpKeys, TotpSettings,
 };
 use axum::Router;
 use axum::body::Body;
@@ -262,15 +262,23 @@ pub async fn run() -> Result<(), String> {
     axum::serve(listener, app).await.map_err(|error| error.to_string())
 }
 
-/// Both of aeacus's ways to sign in, and the second step offered, on PostgreSQL, e-mailing through
-/// SMTP (Mailpit, locally).
+/// aeacus's ways to sign in (a code, a link, a passkey), and the second step offered, on PostgreSQL,
+/// e-mailing through SMTP (Mailpit, locally).
 async fn auth_service(site: &str) -> Result<AuthService, String> {
     let pool = postgres::connect(&setting("DATABASE_URL")?, 5)
         .await
         .map_err(|error| format!("PostgreSQL: {error}"))?;
-    postgres::migrate(&pool, &[postgres::EMAIL_CODE, postgres::MAGIC_LINK, postgres::TOTP])
-        .await
-        .map_err(|error| format!("migrations: {error}"))?;
+    postgres::migrate(
+        &pool,
+        &[
+            postgres::EMAIL_CODE,
+            postgres::MAGIC_LINK,
+            postgres::TOTP,
+            postgres::PASSKEYS,
+        ],
+    )
+    .await
+    .map_err(|error| format!("migrations: {error}"))?;
     let store = Arc::new(PgStore::new(pool));
     let mailer: Arc<dyn Mailer> = Arc::new(SmtpMailer::new(&setting("SMTP_URL")?, &setting("MAIL_FROM")?)?);
     let code = EmailCode::new(
@@ -286,6 +294,11 @@ async fn auth_service(site: &str) -> Result<AuthService, String> {
         EmailTemplate::new("Confirm your address", CONFIRM_EMAIL, magic_link::VARIABLES)?,
         MagicLinkSettings::default(),
     )?;
+    // WebAuthn Level 3 section 4 (RP ID): an origin "whose host is localhost and its scheme is http"
+    // is allowed, so the RP ID `localhost` works without TLS.
+    let mut passkey_settings = PasskeySettings::new("localhost", &[site]);
+    passkey_settings.rp_name = "aeacus demo".to_owned();
+    let passkeys = Passkeys::new(store.clone(), passkey_settings)?;
     let keys = TotpKeys::new(vec![("demo".to_owned(), totp_key()?)])?;
     let totp = Totp::new(store.clone(), keys, TotpSettings::new("aeacus demo"))?;
     let config = AuthConfig::new(&format!("{site}{API}"), site, &format!("{site}/resources"));
@@ -294,6 +307,7 @@ async fn auth_service(site: &str) -> Result<AuthService, String> {
         .store(store)
         .method(Arc::new(code))
         .method(Arc::new(link))
+        .method(Arc::new(passkeys))
         .keys(Arc::new(JwkKeys::from_json(&new_signing_key()?, None)?))
         .background(Arc::new(Tasks))
         .notice(Notice {

@@ -46,6 +46,7 @@ dependencies = [
  "aeacus",
  "axum",
  "base64 0.23.1",
+ "js-sys",
  "leptos",
  "leptos_axum",
  "leptos_router",
@@ -59,6 +60,8 @@ dependencies = [
  "tower",
  "url",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

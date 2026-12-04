@@ -31,14 +31,14 @@ ssr = [
 ]
 # The pages hydrated in the browser, as wasm: the forms submit without a reload. cargo-leptos builds
 # the library with it.
-hydrate = ["dep:wasm-bindgen", "leptos/hydrate"]
+hydrate = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "leptos/hydrate"]
 
 [dependencies]
 leptos = "0.8.23"
 leptos_router = "0.8.17"
 serde = { version = "1.0.229", features = ["derive"] }
 
-aeacus = { path = "..", features = ["axum", "postgres", "smtp", "totp"], optional = true }
+aeacus = { path = "..", features = ["axum", "passkeys", "postgres", "smtp", "totp"], optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"], optional = true }
 base64 = { version = "0.23.1", optional = true }
 leptos_axum = { version = "0.8.10", optional = true }
@@ -52,7 +52,19 @@ tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread"], o
 tower = { version = "0.5.3", features = ["util"], optional = true }
 url = { version = "2.5.9", optional = true }
 
+# The browser's passkey prompt (`navigator.credentials`), from the hydrated pages.
+js-sys = { version = "0.3.107", optional = true }
 wasm-bindgen = { version = "0.2.130", optional = true }
+wasm-bindgen-futures = { version = "0.4.80", optional = true }
+web-sys = { version = "0.3.107", optional = true, features = [
+    "CredentialCreationOptions",
+    "CredentialRequestOptions",
+    "CredentialsContainer",
+    "Navigator",
+    "PublicKeyCredentialCreationOptions",
+    "PublicKeyCredentialRequestOptions",
+    "Window",
+] }
 
 [lints.rust]
 unsafe_code = "forbid"

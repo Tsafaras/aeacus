@@ -6,6 +6,7 @@ use leptos::prelude::*;
 
 pub mod email_code;
 pub mod magic_link;
+pub mod passkeys;
 pub mod session;
 pub mod totp;
 

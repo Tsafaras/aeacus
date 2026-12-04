@@ -904,9 +904,9 @@ method of the host's own.
 `demo/` is a host to try the ways to sign in by hand, on this machine only: a Leptos site rendered
 by an axum server that also serves the API under `/auth/v1` (one origin, `http://localhost:3000`),
 and a desktop app (Tauri 2, `demo/src-tauri/`) that opens the same pages. The pages are HTML forms
-posted to the server, which calls the API and keeps the session in `HttpOnly` cookies: they work
-without JavaScript, and hydrated (wasm) they submit without a reload. The signing key is made at
-each start, so an access token of an earlier run is refused.
+posted to the server, which calls the API and keeps the session in `HttpOnly` cookies: but for a
+passkey's prompt, they work without JavaScript, and hydrated (wasm) they submit without a reload.
+The signing key is made at each start, so an access token of an earlier run is refused.
 
 ```sh
 cd demo
@@ -927,6 +927,19 @@ server) or type the secret into an authenticator app, and type its first code: t
 are shown once. Signing in then asks for a code or a recovery code after the e-mail. The page also
 makes new recovery codes and turns it off. Its secrets are encrypted under a key made at the first
 start and kept in `demo/target/totp.key`, so an app's entry outlives a restart.
+
+Passkeys are on, with the site's id `localhost` and the origin `http://localhost:3000` (WebAuthn Level
+3 section 4 allows `http` for the host `localhost`): open the site as `localhost`, not `127.0.0.1`. On
+the passkeys page, signed in, prove yourself again with an e-mailed code, name the passkey and add it:
+the browser's prompt makes it on the device (Touch ID or iCloud Keychain on macOS, or a phone). Sign
+out, then "Sign in with a passkey" on the e-mailed code page: no address is asked, and the token has
+`amr` `pop` and `acr`. The passkeys page also names one again and removes one (after a fresh proof,
+never your last way in). The prompt is asked by the hydrated wasm, through `web-sys` and
+`PublicKeyCredential.parseCreationOptionsFromJSON`, `parseRequestOptionsFromJSON` and `toJSON`
+(Chrome 129, Firefox 119, Safari 18.4); the options come from, and the device's answer goes to, the
+demo's server functions, which call the API with the session's cookies. Without JavaScript the page
+says passkeys need it, and the rest works. The desktop app offers none: on macOS a passkey needs a
+real domain and the app's associated domains, so its web view refuses and the page says so.
 
 ## Working on it
 
