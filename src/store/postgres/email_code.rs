@@ -24,44 +24,67 @@ impl EmailCodeStore for PgStore {
         user: &User,
         confirmation: bool,
         code_hash: &Secret<String>,
+        again: bool,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         // The user's row first (`lock_user`); a user deleted meanwhile fails the insert's foreign key.
         lock_user(&mut tx, user.id).await.map_err(failed)?;
-        // One code of a kind to a user: the one before is gone, and its tries with it.
+        // One code of a kind to a user: the one before is gone, and its tries with it. The user's tries
+        // at codes that prove it again are kept: a new code is no way round them.
         sqlx::query(
-            "INSERT INTO email_codes (user_id, confirmation, code_hash, created_at) VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (user_id, confirmation) DO UPDATE SET code_hash = $3, attempts = 0, created_at = $4",
+            "INSERT INTO email_codes (user_id, confirmation, code_hash, again, created_at) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (user_id, confirmation) DO UPDATE SET code_hash = $3, attempts = 0, again = $4, created_at = $5",
         )
         .bind(user.id)
         .bind(confirmation)
         .bind(code_hash.expose())
+        .bind(again)
         .bind(now)
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
+        // A code to prove the user again is outside the address's interval: it neither claims nor moves it.
+        if !again {
+            stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
+        }
         tx.commit().await.map_err(failed)
     }
 
-    async fn code_attempt(&self, user_id: Uuid, confirmation: bool) -> Result<Option<CodeAttempt>, StoreError> {
-        // One statement: the try is counted as the hash is read, and two at once are counted as two.
+    async fn code_attempt(
+        &self,
+        user_id: Uuid,
+        confirmation: bool,
+        now: DateTime<Utc>,
+        quiet_before: DateTime<Utc>,
+    ) -> Result<Option<CodeAttempt>, StoreError> {
+        // One statement: the try is counted as the hash is read, and two at once are counted as two; for
+        // a code that proves the user again, counted for the user as well, across codes (RFC 4226 section
+        // 7.3: "across login sessions to prevent attacks based on multiple parallel guessing").
         let row = sqlx::query(
-            "UPDATE email_codes SET attempts = LEAST(attempts + 1, 32767) WHERE user_id = $1 AND confirmation = $2 \
-             RETURNING code_hash, attempts, created_at",
+            "WITH code AS (UPDATE email_codes SET attempts = LEAST(attempts + 1, 32767) \
+             WHERE user_id = $1 AND confirmation = $2 RETURNING code_hash, attempts, created_at, again), \
+             tried AS (INSERT INTO email_code_tries AS tries (user_id, attempts, attempted_at) \
+             SELECT $1, 1, $3 FROM code WHERE code.again ON CONFLICT (user_id) DO UPDATE SET attempted_at = $3, \
+             attempts = CASE WHEN tries.attempted_at <= $4 THEN 1 ELSE LEAST(tries.attempts + 1, 32767) END \
+             RETURNING attempts) \
+             SELECT code_hash, attempts, created_at, (SELECT attempts FROM tried) AS again_attempts FROM code",
         )
         .bind(user_id)
         .bind(confirmation)
+        .bind(now)
+        .bind(quiet_before)
         .fetch_optional(&self.pool)
         .await
         .map_err(failed)?;
         let Some(row) = row else { return Ok(None) };
         let attempts: i16 = row.try_get("attempts").map_err(failed)?;
+        let again: Option<i16> = row.try_get("again_attempts").map_err(failed)?;
         Ok(Some(CodeAttempt {
             code_hash: Secret::new(row.try_get("code_hash").map_err(failed)?),
             attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
             saved_at: row.try_get("created_at").map_err(failed)?,
+            again_attempts: again.map(|again| u32::try_from(again).unwrap_or(u32::MAX)),
         }))
     }
 
@@ -96,11 +119,17 @@ impl EmailCodeStore for PgStore {
             return Ok(Err(NotUsed::Gone));
         }
         // The user's other code, of the other kind, goes too: a code signed in with ends what was asked.
-        sqlx::query("DELETE FROM email_codes WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
+        // And its tries at codes that prove it again: the right one was typed.
+        for statement in [
+            "DELETE FROM email_codes WHERE user_id = $1",
+            "DELETE FROM email_code_tries WHERE user_id = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+        }
         if confirm_address {
             confirm(&mut tx, user_id, now).await.map_err(failed)?;
         }
@@ -113,8 +142,13 @@ impl EmailCodeStore for PgStore {
         Ok(signed_in.ok_or(NotUsed::Gone))
     }
 
-    async fn delete_expired_codes(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
-        let deleted = sqlx::query(
+    async fn delete_expired_codes(
+        &self,
+        saved_before: DateTime<Utc>,
+        tried_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        let codes = sqlx::query(
             "DELETE FROM email_codes WHERE (user_id, confirmation) IN (SELECT user_id, confirmation FROM email_codes \
              WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
@@ -122,6 +156,15 @@ impl EmailCodeStore for PgStore {
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await;
-        Ok(deleted.map_err(failed)?.rows_affected())
+        let codes = codes.map_err(failed)?.rows_affected();
+        let tries = sqlx::query(
+            "DELETE FROM email_code_tries WHERE user_id IN (SELECT user_id FROM email_code_tries \
+             WHERE attempted_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(tried_before)
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await;
+        Ok(codes + tries.map_err(failed)?.rows_affected())
     }
 }

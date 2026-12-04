@@ -40,6 +40,7 @@ impl MagicLinkStore for PgStore {
         confirmation: bool,
         token_hash: &Secret<String>,
         flow: Option<NewFlow>,
+        again: bool,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
@@ -73,7 +74,10 @@ impl MagicLinkStore for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
+        // A link to prove the user again is outside the address's interval: it neither claims nor moves it.
+        if !again {
+            stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
+        }
         tx.commit().await.map_err(failed)
     }
 

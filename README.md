@@ -149,10 +149,10 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `PATCH /me` | `{"user_metadata"}`: the caller's metadata, over the keys held |
 | `GET /me/identities` | the caller's ways in: `{"identities": [{"id", "kind", "subject", "created_at"}]}`, oldest first |
 | `DELETE /me/identities/{id}` | one of them removed, after a fresh proof, never the last (204) |
-| `POST /email-code` | `{"email"}`: a code e-mailed; answers the code's terms |
+| `POST /email-code` | `{"email"}`: a code e-mailed; answers the code's terms; with the caller's token and its own address, a code to prove it again, at once (below) |
 | `POST /email-code/resend` | `{"email"}`: the confirmation's code again |
 | `POST /email-code/verify` | `{"email", "code", "confirmation"?, "account_role"?}`: a session; with the caller's token, the caller proved again (below) |
-| `POST /magic-link` | `{"email", "code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: a link e-mailed; answers the link's terms |
+| `POST /magic-link` | `{"email", "code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: a link e-mailed; answers the link's terms; with the caller's token and its own address, a link to prove it again, at once (below) |
 | `POST /magic-link/resend` | the same: the confirmation's link again |
 | `GET /magic-link/open?token&confirmation?&redirect_to` | the link opened: a 303 to the landing page, with a code or why not |
 | `POST /magic-link/session` | `{"code", "code_verifier", "account_role"?}`: an opened link's code, for a session, or the caller proved again |
@@ -217,7 +217,7 @@ one is its `detail`:
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
 `passkey_invalid`, `link_invalid`, `link_without_flow`, `provider_not_found`, `provider_unavailable`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`,
-`identity_taken`, `last_identity`, `hook_refused`, `server_error`. A refusal that must not tell its causes apart is the
+`identity_taken`, `last_identity`, `hook_refused`, `too_many_emails`, `server_error`. A refusal that must not tell its causes apart is the
 same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
 that is not the JSON asked for is told where and of what kind, not with the parser's words, which
 would quote it. A database's own refusal is told under `database` (`{"code", "message", "detail"?,
@@ -383,7 +383,12 @@ one would never expire.
   query, a write or an SMTP exchange. The limits hold all the same, silently, and the audit log records
   what truly became of each request: that is where to look when someone says no e-mail came. A send
   that fails is logged as an error too. The hour's allowance is never an answer either: it is consulted
-  only when an e-mail would be sent, so a refusal would say the address has a user.
+  only when an e-mail would be sent, so a refusal would say the address has a user. A request with a
+  bearer token is held to all this unless the token is a good one of a user signed in and the address
+  that user's own way in, which asks to prove the user again (below): a token missing, malformed,
+  expired, of a session ended or a user banned, or with another address, makes the request anyone's,
+  answered as above. Another address is never looked up for it, and the bearer check depends on the
+  token alone.
 - **One way to a session.** A method checks its proof and hands it to `Core::sign_in`, which refuses a
   banned user, signs the token (the hook having its say), has the proof used up as the session is made,
   and writes the audit entry. A method has no other way to a session; its proof is its own type, taken
@@ -424,6 +429,16 @@ one would never expire.
   have the user prove itself and retry. `max_age` there is "the allowable elapsed time in seconds
   since the last active authentication event"; ours is counted from a proof made while signed in. An
   admin needs none: the admin key is the proof, and the audit log says who.
+- **Proving oneself again by e-mail is never kept waiting.** A user signed in asks for a code or a link
+  with its token and its own address (`EmailCode::request_again`, `MagicLink::request_again`), and it is
+  sent at once, whatever was sent before: a user who has just signed up adds a passkey or turns its
+  second step on in the same minute. The address's interval is for requests anyone can make, to keep
+  strangers' inboxes quiet and say nothing of who has a user; this one is the user's own, who has proved
+  who it is, so it neither waits for the interval, nor claims it, nor moves it (`email_sent_at` is left as
+  it was): it can't send an anonymous request sooner, nor hold one back. Its answer is made once the
+  e-mail is sent, or refused (below). A code sent so is marked as one (`email_codes.again`), and its
+  guessing is held by the user's own count of tries instead of the interval (the odds, below). The
+  hour's allowance holds it too.
 - **The last way in is never removed.** The store counts and removes under the user's lock: of two
   removals at once, the second counts what the first left.
 - **Linking is the core's, once** (`Core::sign_in_vouched`, for a method that vouches for an address, a
@@ -505,12 +520,29 @@ one would never expire.
   anyone types. A client is told the tries a code allows when it asks for one, and counts. The hash of a
   code is no link's token: posted to `/magic-link/verify` or opened at `/magic-link/open`, where tries
   are not counted, it is refused (`link_invalid`), since links are looked for among links alone.
-  **The odds**: a code is guessed in its five tries one time in 200 000. A new code can be asked for an
-  address once in `email_interval` (a minute), so whoever keeps asking and guessing gets five tries a
-  minute: 0.03 % an hour, 0.7 % in a day of it, each minute an e-mail in the user's inbox; all addresses
-  together are held to `emails_per_hour` e-mails in any hour (a sliding window, not a bucket that
-  refills, which would allow twice as many in some hours), which at 30 is 150 tries an hour, for each
-  instance of the server: the count is in memory, starts over at a restart, and is not shared.
+  **The odds**, a code by a code: one guess is right one time in a million, and a code's five tries one
+  time in 200 000. Two paths give new codes, and each is held by its own bound:
+  - *Asked for by anyone* (no token): a new code for an address once in `email_interval` (a minute), so
+    whoever keeps asking and guessing gets five tries a minute, 300 an hour: 0.03 % an hour, 0.7 % in a
+    day of it, each minute an e-mail in the user's inbox. All addresses together are held to
+    `emails_per_hour` e-mails in any hour (a sliding window, not a bucket that refills, which would allow
+    twice as many in some hours), which at 30 is 150 tries an hour, for each instance of the server (the
+    count is in memory, starts over at a restart, and is not shared).
+  - *Asked for to prove oneself again* (the user's token): no interval, so a new code at any time; but
+    every try at such a code is also counted for the user, by the store before the code is compared,
+    whichever code it is at and whatever token comes with it, or none (`auth.email_code_tries`; RFC 4226
+    section 7.3 counts "across login sessions to prevent attacks based on multiple parallel
+    guessing"). After `EmailCodeSettings::attempts` (five) every such code is refused, the right one
+    too, until no try was made for `EmailCodeSettings::again_quiet` (five minutes; one to sixty): five
+    tries in five minutes at best, 60 an hour: 0.006 % an hour, 0.14 % in a day of it. At the shortest
+    quiet spell allowed, a minute, it is the anonymous path's 300 an hour, no more. And each new code
+    needs the user's live session, and goes to the user's inbox. The right code starts the count over.
+    Whoever has the session and asks anonymously too adds the two: 360 an hour, 0.036 %.
+
+  The count is not kept for links: a link's token is 224 random bits, its code 256, each tried once
+  (a wrong verifier uses the code up), so a guess is right one time in 2^224 at best and nothing is
+  gained by counting. The interval never held a link's guessing; it keeps strangers from filling an
+  inbox, and a user asking for its own link is no stranger.
 - **A second step is a code from an authenticator app** (`methods/totp/`, the `totp` feature), after any
   first step and never a way in by itself. The codes are RFC 6238's as the apps make them: HMAC-SHA-1
   (RFC 4226 section 5.3), six digits, a time step of thirty seconds. They are computed here, in a few
@@ -745,10 +777,20 @@ one would never expire.
   in `auth.refresh_tokens`, with its parent's hash: whoever reads the table holds no session. A token is
   looked for by its hash.
 - **E-mail is limited**: one e-mail to an address in an interval, whichever method sends it, and
-  `emails_per_hour` in any hour in all. Past either, nothing is sent and nothing is said. The allowance
-  is shared: whoever names enough users can spend it and keep the others' e-mails from going out until
+  `emails_per_hour` in any hour in all. Past either, nothing is sent and nothing is said, but to a user
+  signed in proving itself again, which no interval holds (above) and which the hour's allowance refuses
+  with a 429 `too_many_emails` and `Retry-After`, the seconds until the hour has room for one (RFC 6585
+  section 4: a 429 "MAY include a Retry-After header indicating how long to wait before making a new
+  request"; RFC 9110 section 10.2.3's delay-seconds). That caller has proved who it is and learns of
+  nobody else. The allowance is shared: whoever names enough users can spend it and keep the others' e-mails from going out until
   the hour is out (the audit log says `hourly_limit`). Limiting each client is the host's, in front of
-  the server: the crate knows a client's address only from a header the host trusts. The interval is claimed by one
+  the server: the crate knows a client's address only from a header the host trusts.
+  **`emails_per_hour` is each instance's**, counted in its memory from its start: a host running *n*
+  instances behind a balancer allows up to *n* times it in all, and a restart starts the count over.
+  It has no upper bound: a host sizes it to what its mail provider allows each hour, divided by the
+  instances, and to its users' sign-ins and sign-ups in its busiest hour, since past it they get
+  nothing (anonymously) or a 429 (proving themselves again). The anonymous odds above grow with it:
+  at 30, 150 tries an hour across all addresses. The interval is claimed by one
   statement on the user's `email_sent_at` (`Users::claim_email`), before what is sent is saved: of
   requests for one address at once, one claims it and the others find it too soon. The hour's allowance
   is asked under that row's lock, and only once the interval is claimed: a request refused by one limit
@@ -773,16 +815,16 @@ a provider's sign-in its provider as `provider`.
 
 | `action` | Written when | `reason`, details |
 |---|---|---|
-| `sign_in_requested` | a sign-in or confirmation e-mail was sent | `method`; `sent: confirmation` for a confirmation |
+| `sign_in_requested` | a sign-in or confirmation e-mail was sent | `method`; `sent: confirmation` for a confirmation; `again: true` for one asked for by the user signed in, to prove itself again |
 | `signed_up` | an address no user had asked for an e-mail, and a user was made for it | `method` |
-| `sign_in_request_refused` | one was asked for and not sent (the answer was the same) | `no_user` (sign-up off, or the address no longer a way in), `not_confirmed` (sign-up off), `too_soon` (the address's interval), `hourly_limit` (about the address when no user was made), `send_failed`, `nothing_to_confirm` |
+| `sign_in_request_refused` | one was asked for and not sent (the answer was the same, but a 429 for `again: true`) | `no_user` (sign-up off, or the address no longer a way in), `not_confirmed` (sign-up off), `too_soon` (the address's interval), `hourly_limit` (about the address when no user was made), `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
 | `provider_answered` | a provider's answer was taken, and the browser landed with its code: it names nobody yet | `method`, `provider` |
 | `signed_in` | a session was made | `session_id`, `method` (the second step's, when one was made); `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended |
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `code_reused` (traded again: `sessions_ended` says if the session it made was ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `too_many_attempts_again` (the user's tries at codes to prove itself again are spent), `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `code_reused` (traded again: `sessions_ended` says if the session it made was ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
@@ -881,7 +923,8 @@ a provider's sign-in its provider as `provider`.
   sent is refused as malformed (400); anything else that is not a token of ours is one nobody has
   (`refresh_token_invalid`), whatever its shape.
 - An address's interval is claimed, then a link's token or a code saved, then its e-mail sent: if
-  sending fails, the address waits out its interval.
+  sending fails, the address waits out its interval. An e-mail to prove the user again claims none; if
+  sending it fails, the audit log says `send_failed` and the answer is the same 200.
 - A host that stops should let `Background`'s work end first, or an e-mail it answered for is lost.
 - No user agent or address is kept on a session.
 - Each method declares its template variables, and a template using any other is refused when it is
@@ -904,7 +947,8 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | core | `second_step_tickets` | `token_hash`, `user_id`, `session_id` (when the first step was made while signed in), `step` (the first), `account_role`, `created_at`: what a first step leaves for the second |
 | core | `refresh_tokens` | `id`, `token_hash`, `session_id`, `parent_hash`, `created_at`, `revoked_at`: hashes only (SHA-256) |
 | core | `audit_log_entries` | `id`, `payload`, `ip_address`, `created_at` |
-| `email_code` | `email_codes` | `user_id`, `confirmation`, `code_hash`, `attempts`, `created_at`: a sign-in's code and a confirmation's, a user's one of each |
+| `email_code` | `email_codes` | `user_id`, `confirmation`, `code_hash`, `attempts`, `again` (asked for to prove the user again), `created_at`: a sign-in's code and a confirmation's, a user's one of each |
+| `email_code` | `email_code_tries` | `user_id`, `attempts`, `attempted_at`: a user's tries at codes to prove itself again, since the last quiet spell, whichever codes; deleted with the right code, or by `delete_expired` once a quiet spell is past |
 | `magic_link` | `magic_link_tokens` | `user_id`, `confirmation`, `token_hash`, `flow_id`, `created_at`: likewise, for links |
 | `magic_link` | `magic_link_flows` | `id`, `user_id`, `code_challenge`, `created_at`, `auth_code_hash`, `code_issued_at`, `code_used_at`, `session_id` (the session its code made): the PKCE flows |
 
@@ -959,9 +1003,12 @@ documentation when there is one.
   library sends it), then forget both tokens. The answer is 200 whatever the token was; a 500 means
   it may still be good: try again later, as RFC 7009 section 2.2.1 says of a 503.
 - **Before a change to the user's ways in, have the user prove itself again**: a 401
-  `insufficient_user_authentication` asks for it. Send the proof (a code, a link's code) to the route
-  that takes it, with the access token; the answer is `{"auth_time"}`, and the change may be sent again
-  with the token already held. Renew the session if the host's services read `auth_time`.
+  `insufficient_user_authentication` asks for it. Ask for the code or the link with the access token
+  too (`POST /email-code`, `POST /magic-link`), so it is sent at once; send the proof (a code, a link's
+  code) to the route that takes it, with the access token; the answer is `{"auth_time"}`, and the change
+  may be sent again with the token already held. Renew the session if the host's services read
+  `auth_time`. A 429 `too_many_emails` there means the server's e-mails for the hour are spent: show
+  the wait its `Retry-After` gives, in seconds.
 - **An answer with a `ticket` is not a session.** Ask the user for the code of its authenticator app
   and trade both at `POST /totp/verify`; with `"enroll": true`, show the secret of `POST /totp/enroll`
   first. Show the recovery codes when they are answered: they are not answered again. `GET /totp` says
@@ -977,7 +1024,8 @@ documentation when there is one.
   `?code=` it lands with at `POST /oidc/session` with the verifier, then take it out of the address bar.
   One sign-in at a provider at a time in a browser: a second started in another tab takes the cookie.
 - **Count the tries**: `GET /settings` says how many a user has. After them the right code is refused
-  too, for five minutes after the last try.
+  too, for five minutes after the last try; for codes asked for to prove the user again, the tries are
+  the user's across those codes, so a new code does not bring them back.
 - **After removing a way in that was compromised**, offer to sign the other sessions out
   (`DELETE /session` with the scope `others`): removing a way in ends no session it made.
 - **A refusal is switched on by its `code`**, never by its `title` or `detail`.
@@ -1048,7 +1096,8 @@ is traded where it was asked for, with the PKCE verifier kept in that browser's 
 paste the link into the magic link page rather than opening it from Mailpit in a browser.
 
 The second step is offered: on the authenticator app page, signed in, prove yourself again with a
-code e-mailed to you (sent with your access token), turn it on, scan the QR code (drawn as SVG in the
+code e-mailed to you (asked for and sent with your access token, so it comes at once, even just after
+signing up; past the hour's e-mails the page says how long to wait), turn it on, scan the QR code (drawn as SVG in the
 server) or type the secret into an authenticator app, and type its first code: the recovery codes
 are shown once. Signing in then asks for a code or a recovery code after the e-mail. The page also
 makes new recovery codes and turns it off. Its secrets are encrypted under a key made at the first

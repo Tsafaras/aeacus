@@ -116,14 +116,15 @@ fn back_to(page: &str) -> &'static str {
 }
 
 /// E-mails the user signed in a code, to prove itself again, and goes back to the page `back` (this
-/// one if none).
+/// one if none). Asked with the access token, it is sent at once, without the address's interval; a
+/// refusal past the hour's e-mails says how long to wait.
 #[server]
 pub async fn send_code(back: Option<String>) -> Result<(), ServerFnError> {
     use crate::server;
     let email = signed_in_email().ok_or_else(|| ServerFnError::new("Not signed in."))?;
     let body = serde_json::json!({ "email": email });
     server::api()?
-        .post_json("/email-code", &body)
+        .as_user("POST", "/email-code", &body)
         .await
         .map_err(ServerFnError::new)?;
     leptos_axum::redirect(&format!("{}?sent=1", back_to(back.as_deref().unwrap_or_default())));
@@ -307,7 +308,7 @@ pub fn Page() -> impl IntoView {
             view! {
                 <p>"Off."</p>
                 <p>
-                    "Turning it on needs a fresh proof: e-mail yourself a code (one e-mail a minute) and type it "
+                    "Turning it on needs a fresh proof: e-mail yourself a code and type it "
                     "here, then turn it on within five minutes."
                 </p>
                 <ActionForm action=send>

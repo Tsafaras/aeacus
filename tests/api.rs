@@ -59,7 +59,7 @@ async fn migrate_makes_the_schema_once() {
     let oidc = i64::from(cfg!(feature = "oidc"));
     assert_eq!(
         all,
-        10 + 2 * optional.into_iter().filter(|on| *on).count() as i64 + oidc
+        11 + 2 * optional.into_iter().filter(|on| *on).count() as i64 + oidc
     );
 }
 

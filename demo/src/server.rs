@@ -16,7 +16,7 @@ use aeacus::{
 };
 use axum::Router;
 use axum::body::Body;
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, RETRY_AFTER, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Request};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -87,6 +87,13 @@ impl Api {
         let request = request.body(Body::from(body)).map_err(|error| error.to_string())?;
         let Ok(response) = self.router.clone().oneshot(request).await;
         let ok = response.status().is_success();
+        // A 429's wait (RFC 9110 section 10.2.3: seconds here), for the page to show.
+        let wait = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(|seconds| format!("; try again in {seconds} seconds"))
+            .unwrap_or_default();
         let body = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .map_err(|error| error.to_string())?;
@@ -100,7 +107,7 @@ impl Api {
         } else {
             // A refusal is an RFC 9457 problem; a client switches on its `code`.
             let field = |name: &str| answer[name].as_str().unwrap_or_default().to_owned();
-            Err(format!("{} ({})", field("detail"), field("code")))
+            Err(format!("{} ({}){wait}", field("detail"), field("code")))
         }
     }
 

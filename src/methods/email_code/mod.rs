@@ -24,7 +24,7 @@ use sha2::{Digest, Sha224};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{NotUsed, Proof, SignInMethod, fits, recipient};
+use super::{NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
@@ -53,8 +53,13 @@ pub const CODE_DIGITS: u32 = 6;
 #[derive(Debug, Clone, Copy)]
 pub struct EmailCodeSettings {
     pub lifetime: Duration,
-    /// After this many tries, right or wrong, the code is dead.
+    /// After this many tries, right or wrong, the code is dead; and after as many at codes asked for
+    /// while signed in, whichever codes, every such code is refused until `again_quiet` passes.
     pub attempts: u32,
+    /// How long no try at a code asked for while signed in must be made before such codes are tried
+    /// again, once the user's tries are spent. Those codes are sent without the address's interval,
+    /// so this, not the interval, is what holds their guessing.
+    pub again_quiet: Duration,
 }
 
 impl EmailCodeSettings {
@@ -67,7 +72,14 @@ impl EmailCodeSettings {
         if !(1..=10).contains(&self.attempts) {
             return Err("the tries an e-mailed code allows must be between 1 and 10".to_owned());
         }
-        Ok(())
+        // A minute at least, the address's interval by default, so proving oneself again is guessed no
+        // faster than asking anonymously; an hour at most, which already keeps a user from its changes.
+        within(
+            "quiet spell after the tries at codes to prove oneself again",
+            self.again_quiet,
+            60,
+            3600,
+        )
     }
 }
 
@@ -76,6 +88,7 @@ impl Default for EmailCodeSettings {
         Self {
             lifetime: Duration::seconds(600),
             attempts: 5,
+            again_quiet: Duration::seconds(300),
         }
     }
 }
@@ -165,7 +178,34 @@ impl EmailCode {
         origin: Origin,
         request: CodeRequest,
     ) -> Result<Value, AuthError> {
-        self.ask(core, origin, request, false)
+        let email = input::email(&text(request.email))?;
+        Ok(self.ask(core, origin, email, false))
+    }
+
+    /// `POST /email-code` with a bearer: when it is the token of a user signed in and the address its
+    /// own, a code to prove the user again ([`Core::sign_in`]), sent at once, without the address's
+    /// interval, and answered once sent; past the hour's allowance, a 429 that says how long to wait.
+    /// Any other bearer is no bearer: the request is [`EmailCode::request`].
+    #[tracing::instrument(skip_all)]
+    pub async fn request_again(
+        self: &Arc<Self>,
+        core: &Arc<Core>,
+        origin: Origin,
+        request: CodeRequest,
+        bearer: &Secret<String>,
+    ) -> Result<Value, AuthError> {
+        let email = input::email(&text(request.email))?;
+        let Some(user) = caller(core, bearer, &email).await else {
+            return Ok(self.ask(core, origin, email, false));
+        };
+        let mut trail = Trail::of(user.id).with("method", NAME).with("again", true);
+        let sent = match again(core, user, &mut trail) {
+            Ok(to) => self.send(core, to, false, &mut trail).await,
+            Err(refused) => Err(refused),
+        };
+        let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
+        core.outcome(origin, done, refused, trail, &sent).await;
+        sent.map(|()| self.settings(&core.config))
     }
 
     /// `POST /email-code/resend`: the confirmation's code again, to a user whose address is not confirmed
@@ -177,49 +217,37 @@ impl EmailCode {
         origin: Origin,
         request: CodeRequest,
     ) -> Result<Value, AuthError> {
-        self.ask(core, origin, request, true)
+        let email = input::email(&text(request.email))?;
+        Ok(self.ask(core, origin, email, true))
     }
 
     /// Answers a well-formed request for an e-mail, and leaves the rest to the background: finding the
     /// user, the limits, the e-mail and the audit entry, which records what truly happened. The answer is
     /// made before the address is looked at, so it is the same, and as quick, for every address.
-    fn ask(
-        self: &Arc<Self>,
-        core: &Arc<Core>,
-        origin: Origin,
-        request: CodeRequest,
-        confirmation: bool,
-    ) -> Result<Value, AuthError> {
-        let email = input::email(&text(request.email))?;
+    fn ask(self: &Arc<Self>, core: &Arc<Core>, origin: Origin, email: String, confirmation: bool) -> Value {
         let mut trail = Trail::default().with("method", NAME);
         if confirmation {
             trail.set("sent", "confirmation");
         }
         let (method, work_core) = (self.clone(), core.clone());
         core.after_answer(async move {
-            let asked = method.send(&work_core, origin, &email, confirmation, &mut trail).await;
+            let asked = match recipient(&work_core, origin, &email, confirmation, &mut trail).await {
+                Ok(Some(to)) => method.send(&work_core, to, confirmation, &mut trail).await,
+                Ok(None) => Ok(()),
+                Err(failed) => Err(failed),
+            };
             let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
             work_core.outcome(origin, done, refused, trail, &asked).await;
         });
-        Ok(self.settings(&core.config))
+        self.settings(&core.config)
     }
 
-    /// E-mails a code: the trail is told who asked and why nothing was sent; an error is the store's.
-    async fn send(
-        &self,
-        core: &Core,
-        origin: Origin,
-        email: &str,
-        confirmation: bool,
-        trail: &mut Trail,
-    ) -> Result<(), AuthError> {
-        let Some(to) = recipient(core, origin, email, confirmation, trail).await? else {
-            return Ok(());
-        };
+    /// E-mails a code to its recipient: the trail is told why it was not sent; an error is the store's.
+    async fn send(&self, core: &Core, to: Recipient, confirmation: bool, trail: &mut Trail) -> Result<(), AuthError> {
         let code = new_code()?;
         // The code before, if any, is replaced: one code to a user.
         self.store
-            .save_code(&to.user, confirmation, &stored(&to.user.email, &code), to.now)
+            .save_code(&to.user, confirmation, &stored(&to.user.email, &code), to.again, to.now)
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending email code"))?;
         let minutes = self.settings.lifetime.num_minutes().to_string();
@@ -291,7 +319,9 @@ impl EmailCode {
         // The try is counted first, whatever the code: no more than the allowed number are ever compared.
         // An address without a user runs the same statement, for an id no user has.
         let user_id = found.as_ref().map_or(Uuid::nil(), |user| user.id);
-        let attempt = self.store.code_attempt(user_id, confirmation).await.map_err(failed)?;
+        let quiet_before = now - self.settings.again_quiet;
+        let attempt = self.store.code_attempt(user_id, confirmation, now, quiet_before);
+        let attempt = attempt.await.map_err(failed)?;
         // The code is hashed and compared whatever the cause of a refusal (with no code waiting, against
         // its own hash), so no address without a user or a code is refused with less work.
         let given = stored(found.as_ref().map_or(email, |user| user.email.as_str()), code);
@@ -305,6 +335,14 @@ impl EmailCode {
         };
         if attempt.attempts > self.settings.attempts {
             return Err(trail.refuse("too_many_attempts", refused()));
+        }
+        // A code to prove the user again had no interval before it: the user's tries at such codes hold
+        // its guessing, whichever code they were at, until a quiet spell.
+        if attempt
+            .again_attempts
+            .is_some_and(|tries| tries > self.settings.attempts)
+        {
+            return Err(trail.refuse("too_many_attempts_again", refused()));
         }
         if now > attempt.saved_at + self.settings.lifetime {
             return Err(trail.refuse("expired", refused()));
@@ -389,7 +427,9 @@ impl SignInMethod for EmailCode {
     /// A code goes `kept` after it ran out; a used one went as it was used.
     async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
         let saved_before = now - self.settings.lifetime - kept;
-        in_batches(|limit| self.store.delete_expired_codes(saved_before, limit)).await
+        // A user's tries at codes to prove it again count from one after a quiet spell anyway.
+        let tried_before = now - self.settings.again_quiet - kept;
+        in_batches(|limit| self.store.delete_expired_codes(saved_before, tried_before, limit)).await
     }
 
     #[cfg(feature = "axum")]

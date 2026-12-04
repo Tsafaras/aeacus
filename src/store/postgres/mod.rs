@@ -80,9 +80,10 @@ pub const CORE: Migrations = Migrations {
 /// The tables of e-mailed codes ([`crate::methods::email_code`]).
 pub const EMAIL_CODE: Migrations = Migrations {
     owner: crate::methods::email_code::NAME,
-    steps: &[include_str!(
-        "../../../migrations/postgres/email_code/0001_email_codes.sql"
-    )],
+    steps: &[
+        include_str!("../../../migrations/postgres/email_code/0001_email_codes.sql"),
+        include_str!("../../../migrations/postgres/email_code/0002_again_tries.sql"),
+    ],
 };
 
 /// The tables of magic links ([`crate::methods::magic_link`]).

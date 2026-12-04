@@ -47,6 +47,7 @@ use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
 use crate::core::model::{EMAIL, Factor, Json, Ticket, User};
+use crate::core::secret::Secret;
 use crate::core::service::Core;
 use crate::store::{EmailClaim, Grant, NewUser};
 use uuid::Uuid;
@@ -163,6 +164,42 @@ impl NotUsed {
 pub(crate) struct Recipient {
     pub user: User,
     pub now: DateTime<Utc>,
+    /// Asked for by the user signed in, to prove itself again: sent without the address's interval,
+    /// which it neither claims nor stamps.
+    pub again: bool,
+}
+
+/// The caller of a request for an e-mail, when it is signed in and asks for one to its own address as
+/// a way in, to prove itself again: the user of a valid bearer. None for any other request, which is
+/// anyone's: a bearer missing, invalid, expired, of a session ended or a user banned, or another address.
+pub(crate) async fn caller(core: &Core, bearer: &Secret<String>, email: &str) -> Option<User> {
+    let caller = core.authenticate(Some(bearer)).await.ok()?;
+    // Another address is not looked up: the answer to it is anyone's, made before the store is asked
+    // about it.
+    if caller.user.email != email {
+        return None;
+    }
+    // By the address as a way in: a code to an address that is none would not prove the user.
+    let found = core.store.user_by_identity(EMAIL, email).await.ok()??;
+    (found.id == caller.user.id).then_some(found)
+}
+
+/// An e-mail to the caller signed in, to prove itself again: no interval, which is for strangers'
+/// requests, but the hour's allowance, which is the server's. Past it, a 429 that says how long to wait
+/// (RFC 6585 section 4): the caller proved who it is, and is told of nobody else.
+pub(crate) fn again(core: &Core, user: User, trail: &mut Trail) -> Result<Recipient, AuthError> {
+    let now = core.clock.now();
+    match core.email_limiter.take(now) {
+        Ok(()) => Ok(Recipient { user, now, again: true }),
+        Err(wait) => {
+            tracing::warn!("the hourly e-mail limit is reached");
+            // Whole seconds, rounded up, and one at least: a client that waits that long finds room.
+            let seconds = u64::try_from((wait.num_milliseconds() + 999) / 1000).map_or(1, |seconds| seconds.max(1));
+            let refusal =
+                AuthError::too_many_requests("too_many_emails", "Too many e-mails were sent: try later", seconds);
+            Err(trail.refuse("hourly_limit", refusal))
+        }
+    }
 }
 
 /// What every way to sign in by e-mail does before it sends one: finds the user, or makes one when
@@ -262,7 +299,11 @@ async fn claimed(
         .await
         .map_err(|error| AuthError::from_store(error, "Database error stamping the e-mail"))?;
     match claim {
-        EmailClaim::Claimed => Ok(Some(Recipient { user, now })),
+        EmailClaim::Claimed => Ok(Some(Recipient {
+            user,
+            now,
+            again: false,
+        })),
         EmailClaim::TooSoon => trail.refuse("too_soon", Ok(None)),
         EmailClaim::OverAllowance => {
             tracing::warn!("the hourly e-mail limit is reached");

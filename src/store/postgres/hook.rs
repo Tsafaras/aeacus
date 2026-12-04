@@ -83,6 +83,7 @@ impl ClaimsHook for PgFunctionHook {
                 code: Some("hook_refused"),
                 message: message.to_owned(),
                 database: None,
+                retry_after: None,
             });
         }
         match answer.get_mut("claims").map(Value::take) {

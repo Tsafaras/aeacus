@@ -52,6 +52,15 @@ fn unsafe_settings_are_refused() {
         let settings = EmailCodeSettings { attempts, ..good };
         assert!(settings.validate().unwrap_err().contains("tries"));
     }
+    let quiet = |seconds| EmailCodeSettings {
+        again_quiet: Duration::seconds(seconds),
+        ..good
+    };
+    assert_eq!(quiet(60).validate(), Ok(()));
+    assert_eq!(quiet(3600).validate(), Ok(()));
+    for seconds in [59, 3601] {
+        assert!(quiet(seconds).validate().unwrap_err().contains("quiet spell"));
+    }
     // A template made for another e-mail.
     let template = EmailTemplate::new("Your code", "{{ link }}", &["link"]).unwrap();
     assert!(

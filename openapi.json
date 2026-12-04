@@ -24,6 +24,26 @@
             }
           }
         }
+      },
+      "TooManyEmails": {
+        "description": "The hour's e-mails are spent (`too_many_emails`), told only to a user signed in asking to prove itself again: RFC 6585 section 4's 429. Anyone else is answered 200 and sent nothing.",
+        "headers": {
+          "Retry-After": {
+            "description": "The seconds until the hour has room for an e-mail (RFC 9110 section 10.2.3, delay-seconds).",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -73,6 +93,7 @@
               "identity_taken",
               "last_identity",
               "hook_refused",
+              "too_many_emails",
               "server_error"
             ]
           },
@@ -1462,7 +1483,7 @@
     },
     "/email-code": {
       "post": {
-        "summary": "E-mails a code to sign in with; with sign-up on, makes an unconfirmed user for an address no user has, which the code confirms. The same answer for every well-formed request, made before the address is looked at.",
+        "summary": "E-mails a code to sign in with; with sign-up on, makes an unconfirmed user for an address no user has, which the code confirms. The same answer for every well-formed request, made before the address is looked at. With the token of a user signed in and its own address, a code to prove the user again (for `/email-code/verify` with the token): sent at once, without the address's interval, and answered once sent; a 429 when the hour's e-mails are spent. Any other token is no token.",
         "tags": [
           "email_code"
         ],
@@ -1489,8 +1510,20 @@
           },
           "400": {
             "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyEmails"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/email-code/resend": {
@@ -1576,7 +1609,7 @@
     },
     "/magic-link": {
       "post": {
-        "summary": "E-mails a link to sign in with; with sign-up on, makes an unconfirmed user for an address no user has, which the link confirms. The same answer for every well-formed request, made before the address is looked at.",
+        "summary": "E-mails a link to sign in with; with sign-up on, makes an unconfirmed user for an address no user has, which the link confirms. The same answer for every well-formed request, made before the address is looked at. With the token of a user signed in and its own address, a link to prove the user again (its code for `/magic-link/session` with the token): sent at once, without the address's interval, and answered once sent; a 429 when the hour's e-mails are spent. Any other token is no token.",
         "tags": [
           "magic_link"
         ],
@@ -1603,8 +1636,20 @@
           },
           "400": {
             "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyEmails"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/magic-link/resend": {

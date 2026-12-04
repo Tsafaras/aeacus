@@ -35,3 +35,16 @@ fn an_e_mail_given_back_can_be_taken_again() {
     limiter.give_back(start + Duration::minutes(1));
     assert!(!limiter.allow(start));
 }
+
+#[test]
+fn a_refusal_says_when_the_window_has_room() {
+    let limiter = EmailLimiter::new(2);
+    let start = Utc::now();
+    let at = |minutes| start + Duration::minutes(minutes);
+    assert_eq!(limiter.take(at(0)), Ok(()));
+    assert_eq!(limiter.take(at(20)), Ok(()));
+    assert_eq!(limiter.take(at(45)), Err(Duration::minutes(15)));
+    assert_eq!(limiter.take(at(60)), Ok(()));
+    assert_eq!(limiter.take(at(61)), Err(Duration::minutes(19)));
+    assert_eq!(EmailLimiter::new(0).take(start), Err(Duration::hours(1)));
+}

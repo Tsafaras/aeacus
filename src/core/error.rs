@@ -41,6 +41,8 @@ pub struct AuthError {
     pub message: String,
     /// The database's own error, when it is the caller's to read.
     pub database: Option<Box<DatabaseError>>,
+    /// For a limit reached: the seconds to wait, which the HTTP API answers as `Retry-After`.
+    pub retry_after: Option<u64>,
 }
 
 impl AuthError {
@@ -50,6 +52,16 @@ impl AuthError {
             code: Some(code),
             message: message.into(),
             database: None,
+            retry_after: None,
+        }
+    }
+
+    /// A limit reached, and how long until it allows another: RFC 6585 section 4's 429, which "MAY
+    /// include a Retry-After header indicating how long to wait before making a new request".
+    pub fn too_many_requests(code: &'static str, message: impl Into<String>, retry_after: u64) -> Self {
+        Self {
+            retry_after: Some(retry_after),
+            ..Self::new(429, code, message)
         }
     }
 

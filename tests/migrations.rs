@@ -45,11 +45,12 @@ fn steps(owners: &[(&str, i32)]) -> Vec<(String, i32)> {
 #[tokio::test]
 async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_does_nothing() {
     let pool = empty!();
-    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 4);
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 5);
     assert_eq!(
         tables(&pool).await,
         [
             "audit_log_entries",
+            "email_code_tries",
             "email_codes",
             "identities",
             "magic_link_flows",
@@ -61,7 +62,13 @@ async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_
             "users"
         ]
     );
-    let all = steps(&[("core", 1), ("core", 2), ("email_code", 1), ("magic_link", 1)]);
+    let all = steps(&[
+        ("core", 1),
+        ("core", 2),
+        ("email_code", 1),
+        ("email_code", 2),
+        ("magic_link", 1),
+    ]);
     assert_eq!(recorded(&pool).await, all);
     // Again: nothing to do, nothing done.
     assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 0);
@@ -75,7 +82,7 @@ async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_ow
     assert_eq!(migrate(&pool, &[]).await.unwrap(), 2);
     assert!(!tables(&pool).await.contains(&"email_codes".to_owned()));
     // Codes later, then links beside them.
-    assert_eq!(migrate(&pool, &[EMAIL_CODE]).await.unwrap(), 1);
+    assert_eq!(migrate(&pool, &[EMAIL_CODE]).await.unwrap(), 2);
     assert!(tables(&pool).await.contains(&"email_codes".to_owned()));
     assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 1);
     // A method of the host's own brings its steps, and a step added later is applied alone.
@@ -104,6 +111,7 @@ async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_ow
             ("core", 1),
             ("core", 2),
             ("email_code", 1),
+            ("email_code", 2),
             ("fake", 1),
             ("fake", 2),
             ("magic_link", 1)
@@ -117,7 +125,7 @@ async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_ow
 async fn a_step_newer_than_the_build_knows_is_refused_and_nothing_changes() {
     let pool = empty!();
     migrate(&pool, &[EMAIL_CODE]).await.unwrap();
-    sqlx::query("INSERT INTO auth.migrations (owner, step) VALUES ('email_code', 2)")
+    sqlx::query("INSERT INTO auth.migrations (owner, step) VALUES ('email_code', 99)")
         .execute(&pool)
         .await
         .unwrap();
@@ -158,10 +166,16 @@ async fn two_migrations_at_once_apply_each_step_once() {
     let pool = empty!();
     let (one, other) = tokio::join!(migrate(&pool, &BOTH), migrate(&pool, &BOTH));
     let (one, other) = (one.unwrap(), other.unwrap());
-    assert_eq!((one + other, one.min(other)), (4, 0));
+    assert_eq!((one + other, one.min(other)), (5, 0));
     assert_eq!(
         recorded(&pool).await,
-        steps(&[("core", 1), ("core", 2), ("email_code", 1), ("magic_link", 1)])
+        steps(&[
+            ("core", 1),
+            ("core", 2),
+            ("email_code", 1),
+            ("email_code", 2),
+            ("magic_link", 1),
+        ])
     );
 }
 
@@ -186,5 +200,5 @@ async fn a_migrate_dropped_midway_leaves_the_lock_to_the_next() {
         .await
         .unwrap();
     let applied = tokio::time::timeout(std::time::Duration::from_secs(20), migrate(&other, &BOTH)).await;
-    assert_eq!(applied.expect("the lock is still held").unwrap(), 2);
+    assert_eq!(applied.expect("the lock is still held").unwrap(), 3);
 }

@@ -35,9 +35,14 @@ pub(super) fn routes(method: Arc<MagicLink>, core: Arc<Core>) -> Vec<(&'static s
 }
 
 async fn request(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
-    // Nothing is awaited: the answer is made before the address is looked at.
-    let from = origin(&core.config, &headers);
-    respond(parse(&body).and_then(|request| method.request(&core, from, request, referer(&headers))))
+    let (from, page) = (origin(&core.config, &headers), referer(&headers));
+    let asked = match (parse(&body), bearer(&headers)) {
+        // Signed in, maybe: a link to prove the caller again.
+        (Ok(request), Some(bearer)) => method.request_again(&core, from, request, page, &bearer).await,
+        // Nothing is awaited: the answer is made before the address is looked at.
+        (parsed, _) => parsed.and_then(|request| method.request(&core, from, request, page)),
+    };
+    respond(asked)
 }
 
 async fn resend(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {

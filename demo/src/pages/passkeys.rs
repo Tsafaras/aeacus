@@ -281,8 +281,8 @@ pub fn Page() -> impl IntoView {
                 <p role="alert">{refused(remove)}</p>
                 <h2>"Prove it is you"</h2>
                 <p>
-                    "Adding or removing a passkey needs a fresh proof: e-mail yourself a code (one e-mail a "
-                    "minute) and type it here, then add or remove within five minutes."
+                    "Adding or removing a passkey needs a fresh proof: e-mail yourself a code and type it "
+                    "here, then add or remove within five minutes."
                 </p>
                 <ActionForm action=send>
                     <input type="hidden" name="back" value="/passkeys" />

@@ -23,18 +23,28 @@ impl EmailLimiter {
 
     /// Takes one e-mail from the allowance, or says there is none left.
     pub fn allow(&self, now: DateTime<Utc>) -> bool {
+        self.take(now).is_ok()
+    }
+
+    /// Takes one e-mail from the allowance, or says how long until the window has room for one.
+    pub fn take(&self, now: DateTime<Utc>) -> Result<(), Duration> {
+        let hour = Duration::hours(1);
         // A poisoned lock means a panic elsewhere while counting: refuse rather than send unlimited.
-        let Ok(mut sent) = self.sent.lock() else { return false };
+        let Ok(mut sent) = self.sent.lock() else {
+            return Err(hour);
+        };
         // A window, not a bucket that refills: a bucket allows up to twice the setting in some hours,
         // and the README's odds of guessing a code are worked out from the setting.
-        while sent.front().is_some_and(|&at| now - at >= Duration::hours(1)) {
+        while sent.front().is_some_and(|&at| now - at >= hour) {
             sent.pop_front();
         }
-        let allowed = sent.len() < self.per_hour;
-        if allowed {
+        if sent.len() < self.per_hour {
             sent.push_back(now);
+            return Ok(());
         }
-        allowed
+        // The oldest e-mail in the window leaves it an hour after it was sent; with none allowed at all,
+        // an hour.
+        Err(sent.front().map_or(hour, |&oldest| oldest + hour - now))
     }
 
     /// Gives back an e-mail taken at `at` and not sent.

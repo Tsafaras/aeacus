@@ -10,7 +10,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, PRAGMA, REFERER, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, PRAGMA, REFERER, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, post};
@@ -96,12 +96,17 @@ pub fn refuse(error: AuthError) -> Response {
         }
         body["database"] = told;
     }
-    (
+    let mut response = (
         status,
         [(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"))],
         body.to_string(),
     )
-        .into_response()
+        .into_response();
+    // RFC 9110 section 10.2.3: `Retry-After = HTTP-date / delay-seconds`; the seconds, here.
+    if let Some(seconds) = error.retry_after {
+        response.headers_mut().insert(RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
 }
 
 /// The answer with `Cache-Control: no-store` and `Pragma: no-cache`, as RFC 6749 section 5.1 asks of

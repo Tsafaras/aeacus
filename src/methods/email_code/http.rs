@@ -24,8 +24,14 @@ pub(super) fn routes(method: Arc<EmailCode>, core: Arc<Core>) -> Vec<(&'static s
 }
 
 async fn request(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
-    // Nothing is awaited: the answer is made before the address is looked at.
-    respond(parse(&body).and_then(|request| method.request(&core, origin(&core.config, &headers), request)))
+    let from = origin(&core.config, &headers);
+    let asked = match (parse(&body), bearer(&headers)) {
+        // Signed in, maybe: a code to prove the caller again.
+        (Ok(request), Some(bearer)) => method.request_again(&core, from, request, &bearer).await,
+        // Nothing is awaited: the answer is made before the address is looked at.
+        (parsed, _) => parsed.and_then(|request| method.request(&core, from, request)),
+    };
+    respond(asked)
 }
 
 async fn resend(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {

@@ -67,13 +67,15 @@ pub enum Redeemed {
 #[async_trait]
 pub trait MagicLinkStore: Send + Sync {
     /// Replaces the user's link of this kind with the new token's hash and its flow if any, and stamps
-    /// the user's last e-mail.
+    /// the user's last e-mail, but for a link asked for to prove the user again (`again`), which is
+    /// outside the address's interval.
     async fn save_link_token(
         &self,
         user: &User,
         confirmation: bool,
         token_hash: &Secret<String>,
         flow: Option<NewFlow>,
+        again: bool,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
     async fn link_token(

@@ -244,9 +244,15 @@ recorded! {
             user: &Account,
             confirmation: bool,
             code_hash: &Secret<String>,
+            again: bool,
             now: DateTime<Utc>
         ) -> Result<(), StoreError>;
-        fn code_attempt(user_id: Uuid, confirmation: bool) -> Result<Option<CodeAttempt>, StoreError>;
+        fn code_attempt(
+            user_id: Uuid,
+            confirmation: bool,
+            now: DateTime<Utc>,
+            quiet_before: DateTime<Utc>
+        ) -> Result<Option<CodeAttempt>, StoreError>;
         fn redeem_code(
             confirmation: bool,
             code_hash: &Secret<String>,
@@ -254,7 +260,11 @@ recorded! {
             grant: Grant,
             now: DateTime<Utc>
         ) -> Result<Result<Account, NotUsed>, StoreError>;
-        fn delete_expired_codes(saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+        fn delete_expired_codes(
+            saved_before: DateTime<Utc>,
+            tried_before: DateTime<Utc>,
+            limit: u32
+        ) -> Result<u64, StoreError>;
     }
     MagicLinkStore {
         fn save_link_token(
@@ -262,6 +272,7 @@ recorded! {
             confirmation: bool,
             token_hash: &Secret<String>,
             flow: Option<NewFlow>,
+            again: bool,
             now: DateTime<Utc>
         ) -> Result<(), StoreError>;
         fn link_token(confirmation: bool, token_hash: &Secret<String>) -> Result<Option<LinkToken>, StoreError>;
@@ -583,10 +594,11 @@ impl Part for EmailCodePart {
     async fn prepare(&self, situation: Situation, user: Option<&Account>, store: &PgStore) {
         let Some(user) = user else { return };
         let hash = Secret::new("0".repeat(56));
-        store.save_code(user, false, &hash, Utc::now()).await.unwrap();
+        let now = Utc::now();
+        store.save_code(user, false, &hash, false, now).await.unwrap();
         if situation == Situation::OutOfTries {
             for _ in 0..EmailCodeSettings::default().attempts {
-                store.code_attempt(user.id, false).await.unwrap();
+                store.code_attempt(user.id, false, now, now).await.unwrap();
             }
         }
     }

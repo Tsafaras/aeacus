@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{NotUsed, Proof, SignInMethod, fits, recipient};
+use super::{NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
@@ -101,6 +101,13 @@ pub struct LinkRequest {
     pub code_challenge_method: Option<String>,
     /// Where the link lands, if it is allowed; else the page the request came from, else the site.
     pub redirect_to: Option<String>,
+}
+
+/// A request for a link, checked: the address, the PKCE challenge, and where the link lands.
+struct Asked {
+    email: String,
+    challenge: Secret<String>,
+    page: String,
 }
 
 /// `POST /magic-link/session`.
@@ -223,7 +230,35 @@ impl MagicLink {
         request: LinkRequest,
         referer: Option<&str>,
     ) -> Result<Value, AuthError> {
-        self.ask(core, origin, request, referer, false)
+        let asked = self.asked(core, request, referer)?;
+        Ok(self.ask(core, origin, asked, false))
+    }
+
+    /// `POST /magic-link` with a bearer: when it is the token of a user signed in and the address its
+    /// own, a link to prove the user again ([`Core::sign_in`]), sent at once, without the address's
+    /// interval, and answered once sent; past the hour's allowance, a 429 that says how long to wait.
+    /// Any other bearer is no bearer: the request is [`MagicLink::request`].
+    #[tracing::instrument(skip_all)]
+    pub async fn request_again(
+        self: &Arc<Self>,
+        core: &Arc<Core>,
+        origin: Origin,
+        request: LinkRequest,
+        referer: Option<&str>,
+        bearer: &Secret<String>,
+    ) -> Result<Value, AuthError> {
+        let asked = self.asked(core, request, referer)?;
+        let Some(user) = caller(core, bearer, &asked.email).await else {
+            return Ok(self.ask(core, origin, asked, false));
+        };
+        let mut trail = Trail::of(user.id).with("method", NAME).with("again", true);
+        let sent = match again(core, user, &mut trail) {
+            Ok(to) => self.send(core, to, asked, false, &mut trail).await,
+            Err(refused) => Err(refused),
+        };
+        let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
+        core.outcome(origin, done, refused, trail, &sent).await;
+        sent.map(|()| self.settings(&core.config))
     }
 
     /// `POST /magic-link/resend`: the confirmation's link again, to a user whose address is not confirmed
@@ -236,68 +271,64 @@ impl MagicLink {
         request: LinkRequest,
         referer: Option<&str>,
     ) -> Result<Value, AuthError> {
-        self.ask(core, origin, request, referer, true)
+        let asked = self.asked(core, request, referer)?;
+        Ok(self.ask(core, origin, asked, true))
+    }
+
+    /// A request for a link checked: refused when it is malformed, or when users ask for none here.
+    fn asked(&self, core: &Core, request: LinkRequest, referer: Option<&str>) -> Result<Asked, AuthError> {
+        if !self.is_public() {
+            return Err(AuthError::not_found("not_public", "Links are not asked for here"));
+        }
+        Ok(Asked {
+            email: input::email(&text(request.email))?,
+            challenge: input::pkce(request.code_challenge, request.code_challenge_method)?,
+            page: core.landing_page(request.redirect_to.as_deref(), referer),
+        })
     }
 
     /// Answers a well-formed request for an e-mail, and leaves the rest to the background: finding the
     /// user, the limits, the e-mail and the audit entry, which records what truly happened. The answer is
     /// made before the address is looked at, so it is the same, and as quick, for every address.
-    fn ask(
-        self: &Arc<Self>,
-        core: &Arc<Core>,
-        origin: Origin,
-        request: LinkRequest,
-        referer: Option<&str>,
-        confirmation: bool,
-    ) -> Result<Value, AuthError> {
-        if !self.is_public() {
-            return Err(AuthError::not_found("not_public", "Links are not asked for here"));
-        }
-        let email = input::email(&text(request.email))?;
-        let challenge = input::pkce(request.code_challenge, request.code_challenge_method)?;
-        let page = core.landing_page(request.redirect_to.as_deref(), referer);
+    fn ask(self: &Arc<Self>, core: &Arc<Core>, origin: Origin, asked: Asked, confirmation: bool) -> Value {
         let mut trail = Trail::default().with("method", NAME);
         if confirmation {
             trail.set("sent", "confirmation");
         }
         let (method, work_core) = (self.clone(), core.clone());
         core.after_answer(async move {
-            let asked = method
-                .send(&work_core, origin, &email, challenge, page, confirmation, &mut trail)
-                .await;
+            let sent = match recipient(&work_core, origin, &asked.email, confirmation, &mut trail).await {
+                Ok(Some(to)) => method.send(&work_core, to, asked, confirmation, &mut trail).await,
+                Ok(None) => Ok(()),
+                Err(failed) => Err(failed),
+            };
             let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
-            work_core.outcome(origin, done, refused, trail, &asked).await;
+            work_core.outcome(origin, done, refused, trail, &sent).await;
         });
-        Ok(self.settings(&core.config))
+        self.settings(&core.config)
     }
 
-    /// E-mails a link: the trail is told who asked and why nothing was sent; an error is the store's.
-    // Each argument is the request's own; a struct for them would be used here alone.
-    #[allow(clippy::too_many_arguments)]
+    /// E-mails a link to its recipient: the trail is told why it was not sent; an error is the store's.
     async fn send(
         &self,
         core: &Core,
-        origin: Origin,
-        email: &str,
-        challenge: Secret<String>,
-        page: String,
+        to: Recipient,
+        asked: Asked,
         confirmation: bool,
         trail: &mut Trail,
     ) -> Result<(), AuthError> {
-        // Refused by `ask` before this; checked first, so nothing is claimed for an e-mail never sent.
+        // Refused by `asked` before this.
         let Some(emails) = &self.emails else {
             return Ok(());
         };
-        let Some(to) = recipient(core, origin, email, confirmation, trail).await? else {
-            return Ok(());
-        };
+        let Asked { challenge, page, .. } = asked;
         let flow = Some(NewFlow {
             id: Uuid::new_v4(),
             code_challenge: challenge,
         });
         let token = Secret::new(format!("{PKCE_PREFIX}{}", new_token()?.expose()));
         self.store
-            .save_link_token(&to.user, confirmation, &sha256_hex(&token), flow, to.now)
+            .save_link_token(&to.user, confirmation, &sha256_hex(&token), flow, to.again, to.now)
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending magic link email"))?;
         let link = action_link(&core.config.issuer, token.expose(), confirmation, &page);
@@ -556,7 +587,7 @@ impl MagicLink {
         let redirect_to = core.landing_page(request.redirect_to.as_deref(), None);
         let token = new_token()?;
         self.store
-            .save_link_token(&user, false, &sha256_hex(&token), None, core.clock.now())
+            .save_link_token(&user, false, &sha256_hex(&token), None, false, core.clock.now())
             .await
             .map_err(|error| AuthError::from_store(error, "Database error updating user for recovery"))?;
         let user = core
