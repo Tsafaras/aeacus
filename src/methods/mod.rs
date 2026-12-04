@@ -224,13 +224,24 @@ async fn claimed(
     }
 }
 
-/// Checks a template's variables against those its method's e-mail has: a template made for another
-/// e-mail is refused when the method is made.
-pub(crate) fn fits(template: &crate::core::template::EmailTemplate, variables: &[&str]) -> Result<(), String> {
-    match template.variables().find(|used| !variables.contains(used)) {
-        Some(other) => Err(format!(
+/// Checks a template's variables against those its e-mail has, and that it uses each of `needed` (a
+/// method's proof): a template made for another e-mail, or one that sends nothing to sign in with, is
+/// refused when the method is made.
+pub(crate) fn fits(
+    template: &crate::core::template::EmailTemplate,
+    variables: &[&str],
+    needed: &[&str],
+) -> Result<(), String> {
+    if let Some(other) = template.variables().find(|used| !variables.contains(used)) {
+        return Err(format!(
             "the e-mail template uses {{{{ {other} }}}}, which this e-mail does not have"
-        )),
+        ));
+    }
+    match needed
+        .iter()
+        .find(|name| !template.variables().any(|used| used == **name))
+    {
+        Some(missing) => Err(format!("the e-mail template does not use {{{{ {missing} }}}}")),
         None => Ok(()),
     }
 }

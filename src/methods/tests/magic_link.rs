@@ -36,5 +36,15 @@ fn unsafe_settings_are_refused() {
     assert_eq!(check(link(600)), Ok(()));
     assert!(check(link(601)).unwrap_err().contains("link lifetime"));
     let template = EmailTemplate::new("Sign in", "{{ code }}", &["code"]).unwrap();
-    assert!(fits(&template, VARIABLES).unwrap_err().contains("{{ code }}"));
+    assert!(
+        fits(&template, VARIABLES, &["link"])
+            .unwrap_err()
+            .contains("{{ code }}")
+    );
+    let template = EmailTemplate::new("Sign in", "{{ email }}", VARIABLES).unwrap();
+    assert!(
+        fits(&template, VARIABLES, &["link"])
+            .unwrap_err()
+            .contains("{{ link }}")
+    );
 }

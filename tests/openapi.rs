@@ -48,19 +48,19 @@ async fn the_description_and_the_router_have_the_same_routes() {
     let pool = options.connect_lazy("postgresql://nobody@127.0.0.1:1/none").unwrap();
     let store = Arc::new(PgStore::new(pool));
     let mailer: Arc<dyn Mailer> = Arc::new(Outbox::default());
-    let template = |variables| EmailTemplate::new("E-mail", "", variables).unwrap();
+    let template = |body, variables| EmailTemplate::new("E-mail", body, variables).unwrap();
     let code = EmailCode::new(
         store.clone(),
         mailer.clone(),
-        template(email_code::VARIABLES),
+        template("{{ code }}", email_code::VARIABLES),
         EmailCodeSettings::default(),
     )
     .unwrap();
     let link = MagicLink::new(
         store.clone(),
         mailer.clone(),
-        template(magic_link::VARIABLES),
-        template(magic_link::VARIABLES),
+        template("{{ link }}", magic_link::VARIABLES),
+        template("{{ link }}", magic_link::VARIABLES),
         MagicLinkSettings::default(),
     )
     .unwrap();

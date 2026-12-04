@@ -177,8 +177,8 @@ impl MagicLink {
         settings: MagicLinkSettings,
     ) -> Result<Self, String> {
         settings.validate()?;
-        fits(&sign_in, VARIABLES)?;
-        fits(&confirmation, VARIABLES)?;
+        fits(&sign_in, VARIABLES, &["link"])?;
+        fits(&confirmation, VARIABLES, &["link"])?;
         Ok(Self {
             store,
             mailer,

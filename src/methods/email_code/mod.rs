@@ -147,7 +147,7 @@ impl EmailCode {
         settings: EmailCodeSettings,
     ) -> Result<Self, String> {
         settings.validate()?;
-        fits(&template, VARIABLES)?;
+        fits(&template, VARIABLES, &["code"])?;
         Ok(Self {
             store,
             mailer,

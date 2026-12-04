@@ -422,7 +422,8 @@ one would never expire.
 - **An unsafe configuration is refused** (`AuthConfig::validate`, each method's settings when it is
   made, `JwkKeys::from_json`): no ES256 signing key, a short shared secret, an issuer over plain HTTP
   that isn't local, lifetimes and tries out of range, no method named, two methods of one name, a
-  method named `email`, a notice's template with a variable the notice does not have.
+  method named `email`, a template with a variable its e-mail does not have, a method's template without
+  its `{{ code }}` or `{{ link }}`.
 
 ## The audit log
 

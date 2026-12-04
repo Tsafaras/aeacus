@@ -129,7 +129,7 @@ impl AuthServiceBuilder {
         let background = background.ok_or("name what runs the work left after an answer")?;
         let notice = notice.ok_or("name the notice of a way in added or removed")?;
         config.validate()?;
-        fits(&notice.template, NOTICE_VARIABLES)?;
+        fits(&notice.template, NOTICE_VARIABLES, &[])?;
         if methods.is_empty() {
             return Err("name at least one way to sign in".to_owned());
         }

@@ -54,7 +54,18 @@ fn unsafe_settings_are_refused() {
     }
     // A template made for another e-mail.
     let template = EmailTemplate::new("Your code", "{{ link }}", &["link"]).unwrap();
-    assert!(fits(&template, VARIABLES).unwrap_err().contains("{{ link }}"));
+    assert!(
+        fits(&template, VARIABLES, &["code"])
+            .unwrap_err()
+            .contains("{{ link }}")
+    );
+    // One that sends no code.
+    let template = EmailTemplate::new("Your code", "{{ email }}", VARIABLES).unwrap();
+    assert!(
+        fits(&template, VARIABLES, &["code"])
+            .unwrap_err()
+            .contains("{{ code }}")
+    );
 }
 
 /// Codes from the operating system's generator: every digit in every place about a tenth of the time.
