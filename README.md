@@ -383,7 +383,9 @@ one would never expire.
   **The odds**: a code is guessed in its five tries one time in 200 000. A new code can be asked for an
   address once in `email_interval` (a minute), so whoever keeps asking and guessing gets five tries a
   minute: 0.03 % an hour, 0.7 % in a day of it, each minute an e-mail in the user's inbox; all addresses
-  together are held to `emails_per_hour` e-mails, which at 30 is 150 tries an hour.
+  together are held to `emails_per_hour` e-mails in any hour (a sliding window, not a bucket that
+  refills, which would allow twice as many in some hours), which at 30 is 150 tries an hour, for each
+  instance of the server: the count is in memory, starts over at a restart, and is not shared.
 - **A link's token is 224 random bits**, from the same generator: nothing of it follows from the address.
   Only its hash (SHA-256) is stored, in `auth.magic_link_tokens`: whoever reads the table holds no link.
   It is good for `MagicLinkSettings::lifetime` (ten minutes, and no more, as a code: OWASP ASVS 5.0
@@ -391,8 +393,11 @@ one would never expire.
 - **A refresh token is 256 random bits**, from the same generator, and likewise only its hash is stored,
   in `auth.refresh_tokens`, with its parent's hash: whoever reads the table holds no session. A token is
   looked for by its hash.
-- **E-mail is limited**: one e-mail to an address in an interval, whichever method sends it, and so many
-  an hour in all. Past either, nothing is sent and nothing is said. The interval is claimed by one
+- **E-mail is limited**: one e-mail to an address in an interval, whichever method sends it, and
+  `emails_per_hour` in any hour in all. Past either, nothing is sent and nothing is said. The allowance
+  is shared: whoever names enough users can spend it and keep the others' e-mails from going out until
+  the hour is out (the audit log says `hourly_limit`). Limiting each client is the host's, in front of
+  the server: the crate knows a client's address only from a header the host trusts. The interval is claimed by one
   statement on the user's `email_sent_at` (`Users::claim_email`), before what is sent is saved: of
   requests for one address at once, one claims it and the others find it too soon. The hour's allowance
   is asked under that row's lock, and only once the interval is claimed: a request refused by one limit

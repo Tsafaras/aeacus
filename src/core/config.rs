@@ -32,7 +32,7 @@ pub struct AuthConfig {
     /// How recent a session's newest proof must be for its user to add or remove a way in
     /// ([`crate::core::service::Core::require_fresh_proof`]); a renewal is no proof.
     pub fresh_proof: Duration,
-    /// E-mails in an hour, all addresses together: a burst of this many, refilled one an hour.
+    /// E-mails in any hour, all addresses together, counted by each instance from its start.
     pub emails_per_hour: u32,
     /// How long a revoked refresh token is kept, and so how long its reuse is still detected.
     pub revoked_refresh_token_retention: Duration,

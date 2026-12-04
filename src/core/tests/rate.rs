@@ -1,0 +1,24 @@
+use super::*;
+
+#[test]
+fn at_most_the_setting_in_any_hour() {
+    let limiter = EmailLimiter::new(3);
+    let start = Utc::now();
+    let at = |minutes| start + Duration::minutes(minutes);
+    assert!(limiter.allow(at(0)));
+    assert!(limiter.allow(at(0)));
+    assert!(limiter.allow(at(30)));
+    assert!(!limiter.allow(at(59)));
+    // An hour after the first two, both come back; the third, an hour after its own.
+    assert!(limiter.allow(at(60)));
+    assert!(limiter.allow(at(60)));
+    assert!(!limiter.allow(at(61)));
+    assert!(limiter.allow(at(90)));
+    assert!(!limiter.allow(at(90)));
+    // Idle for hours: the whole setting again, never more.
+    for _ in 0..3 {
+        assert!(limiter.allow(at(600)));
+    }
+    assert!(!limiter.allow(at(600)));
+    assert!(!EmailLimiter::new(0).allow(start));
+}

@@ -1,54 +1,43 @@
-//! The limit on e-mails sent, all addresses together: a bucket of `burst` e-mails that
-//! refills by one an hour. Kept in memory: a restart starts with all of it.
+//! The limit on e-mails sent, all addresses together: at most `per_hour` in any hour, a sliding window
+//! of the times of those sent. Kept in memory: a restart, or another instance, starts with none sent.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use chrono::{DateTime, Utc};
-
-const REFILL_SECONDS: f64 = 3600.0;
+use chrono::{DateTime, Duration, Utc};
 
 #[derive(Debug)]
 pub struct EmailLimiter {
-    burst: f64,
-    state: Mutex<(f64, Option<DateTime<Utc>>)>,
+    per_hour: usize,
+    sent: Mutex<VecDeque<DateTime<Utc>>>,
 }
 
 impl EmailLimiter {
-    pub fn new(burst: u32) -> Self {
+    pub fn new(per_hour: u32) -> Self {
+        let per_hour = usize::try_from(per_hour).unwrap_or(usize::MAX);
         Self {
-            burst: f64::from(burst),
-            state: Mutex::new((f64::from(burst), None)),
+            per_hour,
+            sent: Mutex::new(VecDeque::new()),
         }
     }
 
     /// Takes one e-mail from the allowance, or says there is none left.
     pub fn allow(&self, now: DateTime<Utc>) -> bool {
         // A poisoned lock means a panic elsewhere while counting: refuse rather than send unlimited.
-        let Ok(mut state) = self.state.lock() else { return false };
-        let (tokens, last) = *state;
-        let elapsed = last.map_or(0.0, |last| (now - last).as_seconds_f64().max(0.0));
-        let tokens = (tokens + elapsed / REFILL_SECONDS).min(self.burst);
-        let allowed = tokens >= 1.0;
-        *state = (if allowed { tokens - 1.0 } else { tokens }, Some(now));
+        let Ok(mut sent) = self.sent.lock() else { return false };
+        // A window, not a bucket that refills: a bucket allows up to twice the setting in some hours,
+        // and the README's odds of guessing a code are worked out from the setting.
+        while sent.front().is_some_and(|&at| now - at >= Duration::hours(1)) {
+            sent.pop_front();
+        }
+        let allowed = sent.len() < self.per_hour;
+        if allowed {
+            sent.push_back(now);
+        }
         allowed
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use chrono::Duration;
-
-    use super::*;
-
-    #[test]
-    fn a_burst_then_one_an_hour() {
-        let limiter = EmailLimiter::new(2);
-        let start = Utc::now();
-        assert!(limiter.allow(start));
-        assert!(limiter.allow(start));
-        assert!(!limiter.allow(start + Duration::minutes(59)));
-        assert!(limiter.allow(start + Duration::minutes(61)));
-        assert!(!limiter.allow(start + Duration::minutes(62)));
-        assert!(!EmailLimiter::new(0).allow(start));
-    }
-}
+#[path = "tests/rate.rs"]
+mod tests;

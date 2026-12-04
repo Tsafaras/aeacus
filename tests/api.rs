@@ -465,18 +465,22 @@ async fn e_mail_is_limited_by_address_and_by_the_hour() {
     h.ask_link(&other.email, &challenge).await.ok();
     assert_eq!(h.emails_to(&other.email), 0);
 
-    // Three e-mails an hour, all addresses together; the allowance comes back one an hour.
+    // Three e-mails in any hour, all addresses together; an hour on, three again and no more.
     h.ask_link(&h.user(json!({})).await.email, &challenge).await.ok();
     let fourth = h.user(json!({})).await;
     assert_eq!(h.ask_link(&fourth.email, &challenge).await.ok(), &link_terms());
     assert_eq!(h.emails_to(&fourth.email), 0);
     h.advance(3601);
-    h.ask_link(&fourth.email, &challenge).await.ok();
-    assert_eq!(h.emails_to(&fourth.email), 1);
-    let fifth = h.user(json!({})).await;
-    h.ask_link(&fifth.email, &challenge).await.ok();
-    assert_eq!(h.emails_to(&fifth.email), 0);
-    assert_eq!(h.told(&fifth.id).await[..], ["sign_in_request_refused:hourly_limit"]);
+    let mut later = vec![fourth];
+    for _ in 0..3 {
+        later.push(h.user(json!({})).await);
+    }
+    for user in &later {
+        h.ask_link(&user.email, &challenge).await.ok();
+    }
+    let sent: Vec<_> = later.iter().map(|user| h.emails_to(&user.email)).collect();
+    assert_eq!(sent, [1, 1, 1, 0]);
+    assert_eq!(h.told(&later[3].id).await[..], ["sign_in_request_refused:hourly_limit"]);
 }
 
 #[tokio::test]
