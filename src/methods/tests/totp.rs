@@ -49,7 +49,7 @@ impl TotpStore for NoStore {
     async fn delete_unconfirmed(&self, _: DateTime<Utc>, _: u32) -> Result<u64, StoreError> {
         Ok(0)
     }
-    async fn count_by_key(&self) -> Result<Vec<(Option<String>, u64)>, StoreError> {
+    async fn count_by_key(&self) -> Result<Vec<(String, u64)>, StoreError> {
         Ok(Vec::new())
     }
 }
@@ -148,17 +148,15 @@ fn a_secret_opens_only_under_its_key_and_for_its_user() {
     let secret = [9u8; SECRET_BYTES];
     let Sealed { key_id, secret: sealed } = method.seal(user, &secret).unwrap();
     assert_eq!(key_id, "k7");
-    let id = Some(key_id.as_str());
+    let id = key_id.as_str();
     // A nonce, the secret encrypted, a tag: and nowhere the secret itself.
     assert_eq!(sealed.len(), 24 + SECRET_BYTES + 16);
     assert!(!sealed.windows(4).any(|window| window == [9u8; 4]));
     assert_ne!(sealed, method.seal(user, &secret).unwrap().secret);
     assert_eq!(method.open(user, id, &sealed).unwrap().expose(), &secret);
-    // Kept before keys had ids: opened by whichever key opens it.
-    assert_eq!(method.open(user, None, &sealed).unwrap().expose(), &secret);
-    assert!(method.open(user, Some("k8"), &sealed).is_none());
+    assert!(method.open(user, "k8", &sealed).is_none());
     assert!(method.open(Uuid::new_v4(), id, &sealed).is_none());
-    assert!(totp(8, "App").open(user, None, &sealed).is_none());
+    assert!(totp(8, "App").open(user, id, &sealed).is_none());
     let mut changed = sealed.clone();
     changed[30] ^= 1;
     assert!(method.open(user, id, &changed).is_none());
@@ -180,10 +178,9 @@ fn the_newest_key_seals_and_each_opens_its_own() {
     let under_old = old.seal(user, &[1; SECRET_BYTES]).unwrap();
     let under_new = both.seal(user, &[1; SECRET_BYTES]).unwrap();
     assert_eq!((under_old.key_id.as_str(), under_new.key_id.as_str()), ("a", "bb"));
-    assert!(both.open(user, Some("a"), &under_old.secret).is_some());
-    assert!(both.open(user, None, &under_old.secret).is_some());
-    assert!(both.open(user, Some("bb"), &under_old.secret).is_none());
-    assert!(old.open(user, Some("bb"), &under_new.secret).is_none());
+    assert!(both.open(user, "a", &under_old.secret).is_some());
+    assert!(both.open(user, "bb", &under_old.secret).is_none());
+    assert!(old.open(user, "bb", &under_new.secret).is_none());
     // No key, an id twice, an id that is not one: refused.
     assert!(keys(&[]).is_err());
     assert!(keys(&["a", "a"]).is_err());

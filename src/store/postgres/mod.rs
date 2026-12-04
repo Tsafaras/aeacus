@@ -99,10 +99,7 @@ pub const MAGIC_LINK: Migrations = Migrations {
 #[cfg(feature = "totp")]
 pub const TOTP: Migrations = Migrations {
     owner: crate::methods::totp::NAME,
-    steps: &[
-        include_str!("../../../migrations/postgres/totp/0001_totp.sql"),
-        include_str!("../../../migrations/postgres/totp/0002_key_ids.sql"),
-    ],
+    steps: &[include_str!("../../../migrations/postgres/totp/0001_totp.sql")],
 };
 
 /// The tables of passkeys ([`crate::methods::passkeys`]).

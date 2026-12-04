@@ -301,10 +301,9 @@ impl Totp {
         Ok(Self { store, keys, settings })
     }
 
-    /// How many secrets are under each key id, None for those kept before keys had ids: a key can be
-    /// dropped once none is under it. Those of users who never sign in again stay under their key; an
+    /// How many secrets are under each key id: a key can be dropped once none is under it. Those of users who never sign in again stay under their key; an
     /// admin removes their second step to be done with it.
-    pub async fn secrets_by_key(&self) -> Result<Vec<(Option<String>, u64)>, StoreError> {
+    pub async fn secrets_by_key(&self) -> Result<Vec<(String, u64)>, StoreError> {
         self.store.count_by_key().await
     }
 
@@ -330,13 +329,12 @@ impl Totp {
         })
     }
 
-    /// The secret of a row, if it opens for this user under the key of its id; a row kept before keys
-    /// had ids, under whichever key opens it (the AEAD's tag refuses every other).
-    fn open(&self, user_id: Uuid, key_id: Option<&str>, sealed: &[u8]) -> Option<Secret<Vec<u8>>> {
+    /// The secret of a row, if it opens for this user under the key of its id.
+    fn open(&self, user_id: Uuid, key_id: &str, sealed: &[u8]) -> Option<Secret<Vec<u8>>> {
         let (nonce, sealed) = sealed.split_at_checked(24)?;
         let nonce: [u8; 24] = nonce.try_into().ok()?;
         let keys = self.keys.0.iter();
-        let mut keys = keys.filter(|(id, _)| key_id.is_none_or(|key_id| key_id == id));
+        let mut keys = keys.filter(|(id, _)| key_id == id);
         keys.find_map(|(_, key)| {
             let payload = Payload {
                 msg: sealed,
@@ -450,7 +448,7 @@ impl Totp {
         let attempt = attempt.map_err(store_failed)?;
         let secret = attempt
             .as_ref()
-            .and_then(|attempt| self.open(user_id, attempt.key_id.as_deref(), &attempt.sealed));
+            .and_then(|attempt| self.open(user_id, &attempt.key_id, &attempt.sealed));
         let opened = secret.is_some();
         if attempt.is_some() && !opened {
             // Its key was dropped too soon, or is not given: no code of it is right until it is again.
@@ -489,11 +487,10 @@ impl Totp {
         };
         // The first code typed of a secret turns it on, and its recovery codes are made.
         let recovery_codes = if confirmed { None } else { Some(new_recovery_codes()?) };
-        // Under an older key, or one kept before keys had ids: sealed again under the newest, to be kept
-        // in the step that uses the code up. A secret that opened under no key (a recovery code is right
+        // Under an older key: sealed again under the newest, to be kept in the step that uses the code up. A secret that opened under no key (a recovery code is right
         // without it) is left as it is.
         let newest = self.keys.newest().map(|(id, _)| id);
-        let reseal = match opened && key_id.as_ref() != newest {
+        let reseal = match opened && Some(&key_id) != newest {
             true => Some(self.seal(user_id, &key)?),
             false => None,
         };

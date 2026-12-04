@@ -23,8 +23,8 @@ pub struct Sealed {
 pub struct Attempt {
     /// The secret as it is kept: encrypted.
     pub sealed: Vec<u8>,
-    /// The id of the key it is encrypted under; None for a secret kept before keys had ids.
-    pub key_id: Option<String>,
+    /// The id of the key it is encrypted under.
+    pub key_id: String,
     /// Whether a code made from the secret was ever typed: until then it is not the user's second step.
     pub confirmed: bool,
     /// The time step of the last code accepted.
@@ -101,7 +101,7 @@ pub trait TotpStore: Send + Sync {
     /// Deletes secrets never confirmed made before `made_before`, `limit` at most, in one short step
     /// that waits for no row another request holds: how many it deleted.
     async fn delete_unconfirmed(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
-    /// How many secrets, confirmed or not, are under each key id; None for those kept before keys had
-    /// ids. A key is no longer needed once none is under it.
-    async fn count_by_key(&self) -> Result<Vec<(Option<String>, u64)>, StoreError>;
+    /// How many secrets, confirmed or not, are under each key id. A key is no longer needed once none
+    /// is under it.
+    async fn count_by_key(&self) -> Result<Vec<(String, u64)>, StoreError>;
 }

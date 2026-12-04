@@ -725,16 +725,16 @@ async fn keyed(after: Option<&Harness>, keys: fn(&Arc<PgStore>) -> Option<Arc<dy
     Some(h)
 }
 
-/// The counts by key of this test's keys, and of secrets kept before keys had ids.
-async fn by_key(h: &Harness) -> Vec<(Option<String>, u64)> {
+/// The counts by key of this test's keys.
+async fn by_key(h: &Harness) -> Vec<(String, u64)> {
     let method = totp_with(Arc::new(PgStore::new(h.pool.clone())), false, &[OLD, NEW]);
     let mut counts = method.secrets_by_key().await.unwrap();
-    counts.retain(|(id, _)| id.as_deref().is_none_or(|id| id.starts_with("turn-")));
+    counts.retain(|(id, _)| id.starts_with("turn-"));
     counts
 }
 
-/// A key turned over: secrets made under the old, one of them kept before keys had ids, are sealed again
-/// under the new as a code from each is accepted, and from then on the old key is not needed.
+/// A key turned over: secrets made under the old are sealed again under the new as a code from each is
+/// accepted, and from then on the old key is not needed.
 #[tokio::test]
 async fn a_key_is_turned_over() {
     let Some(old) = keyed(None, |store| Some(totp_with(store.clone(), false, &[OLD]))).await else {
@@ -743,18 +743,12 @@ async fn a_key_is_turned_over() {
     let (one, two) = (old.user(json!({})).await, old.user(json!({})).await);
     let (on_one, on_two) = (turn_on(&old, &one).await, turn_on(&old, &two).await);
     let key_of = |user: &User| {
-        let query = sqlx::query_scalar::<_, Option<String>>("SELECT key_id FROM totp_secrets WHERE user_id = $1::uuid");
+        let query = sqlx::query_scalar::<_, String>("SELECT key_id FROM totp_secrets WHERE user_id = $1::uuid");
         let (pool, id) = (old.pool.clone(), user.id.clone());
         async move { query.bind(id).fetch_one(&pool).await.unwrap() }
     };
-    assert_eq!(key_of(&one).await, Some(OLD.0.to_owned()));
-    // The first user's as a row of before keys had ids (migration 0002) is: none.
-    sqlx::query("UPDATE totp_secrets SET key_id = NULL WHERE user_id = $1::uuid")
-        .bind(&one.id)
-        .execute(&old.pool)
-        .await
-        .unwrap();
-    assert_eq!(by_key(&old).await, [(None, 1), (Some(OLD.0.to_owned()), 1)]);
+    assert_eq!(key_of(&one).await, OLD.0);
+    assert_eq!(by_key(&old).await, [(OLD.0.to_owned(), 2)]);
 
     // The new key given, newest: each secret is read with its key and sealed again as it is used.
     let both = keyed(Some(&old), |store| Some(totp_with(store.clone(), false, &[OLD, NEW])))
@@ -763,13 +757,13 @@ async fn a_key_is_turned_over() {
     for (user, on) in [(&one, &on_one), (&two, &on_two)] {
         let held = ticket(&both, user).await;
         trade(&both, &held, &code(&both, &on.secret, 0)).await.ok();
-        assert_eq!(key_of(user).await, Some(NEW.0.to_owned()));
+        assert_eq!(key_of(user).await, NEW.0.to_owned());
     }
-    assert_eq!(by_key(&both).await, [(Some(NEW.0.to_owned()), 2)]);
+    assert_eq!(by_key(&both).await, [(NEW.0.to_owned(), 2)]);
     // A secret made now is under the newest.
     let three = both.user(json!({})).await;
     turn_on(&both, &three).await;
-    assert_eq!(key_of(&three).await, Some(NEW.0.to_owned()));
+    assert_eq!(key_of(&three).await, NEW.0.to_owned());
 
     // The old key dropped: the same apps' codes still work. Given alone, it opens none of them.
     let new = keyed(Some(&both), |store| Some(totp_with(store.clone(), false, &[NEW])))
@@ -931,7 +925,7 @@ impl TotpStore for Recording {
         self.inner.delete_unconfirmed(made_before, limit).await
     }
 
-    async fn count_by_key(&self) -> Result<Vec<(Option<String>, u64)>, StoreError> {
+    async fn count_by_key(&self) -> Result<Vec<(String, u64)>, StoreError> {
         self.note("count_by_key");
         self.inner.count_by_key().await
     }

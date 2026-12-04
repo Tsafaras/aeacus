@@ -4,6 +4,10 @@ CREATE TABLE auth.totp_secrets (
     -- The secret, encrypted under the host's key and bound to the user's id (XChaCha20-Poly1305): the
     -- nonce, then the ciphertext. Whoever reads the table makes no code.
     secret bytea NOT NULL,
+    -- The id of the host's key it is encrypted under, so that the key can change: new secrets are sealed
+    -- under the newest, and one under an older key is sealed again under the newest when a code from it
+    -- is next accepted.
+    key_id text NOT NULL,
     -- When a code made from it was first typed: it counts only from then.
     confirmed_at timestamptz,
     -- The time step of the last code accepted: a code of that step or an earlier one is refused

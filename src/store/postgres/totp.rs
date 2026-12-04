@@ -254,9 +254,9 @@ impl TotpStore for PgStore {
         Ok(deleted.map_err(failed)?.rows_affected())
     }
 
-    async fn count_by_key(&self) -> Result<Vec<(Option<String>, u64)>, StoreError> {
-        let counts: Vec<(Option<String>, i64)> =
-            sqlx::query_as("SELECT key_id, count(*) FROM totp_secrets GROUP BY key_id ORDER BY key_id NULLS FIRST")
+    async fn count_by_key(&self) -> Result<Vec<(String, u64)>, StoreError> {
+        let counts: Vec<(String, i64)> =
+            sqlx::query_as("SELECT key_id, count(*) FROM totp_secrets GROUP BY key_id ORDER BY key_id")
                 .fetch_all(&self.pool)
                 .await
                 .map_err(failed)?;

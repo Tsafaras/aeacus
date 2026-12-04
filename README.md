@@ -591,10 +591,6 @@ one would never expire.
     key; an admin removes that second step to be done with the key. A secret whose key is not given
     opens under none, every code of it is refused as any wrong code is, and the server logs an error
     naming the user.
-  - **Secrets kept before keys had ids** (TOTP's migration `0002`, from 0.3.0) have none (`key_id`
-    null). Such a secret is opened by whichever key given opens it (the AEAD's tag refuses every other
-    key), counted under no id, and given the newest key's id when it is sealed again. A host upgrading
-    gives the one key it had, under any id, and adds new ones after it.
   - **A code is accepted once.** The store keeps the time step of the last code accepted and takes only
     a later one, in the statement that uses the code up: the same code sent again is refused, even
     inside its thirty seconds, and of two requests at once one wins (RFC 6238 section 5.2: the verifier
@@ -1003,7 +999,7 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | `magic_link` | `magic_link_tokens` | `user_id`, `confirmation`, `again`, `token_hash`, `flow_id`, `created_at`: likewise, for links |
 | `magic_link` | `magic_link_flows` | `id`, `user_id`, `code_challenge`, `created_at`, `auth_code_hash`, `code_issued_at`, `code_used_at`, `session_id` (the session its code made), `asked_by` (the session that asked, for a link to prove the user again): the PKCE flows |
 
-| `totp` | `totp_secrets` | `user_id`, `secret` (encrypted: the nonce, then the ciphertext), `key_id` (the id of the host's key it is under; null if kept before keys had ids), `confirmed_at`, `last_step` (the time step of the last code accepted), `attempts`, `attempted_at`, `created_at`: a user's one |
+| `totp` | `totp_secrets` | `user_id`, `secret` (encrypted: the nonce, then the ciphertext), `key_id` (the id of the host's key it is under), `confirmed_at`, `last_step` (the time step of the last code accepted), `attempts`, `attempted_at`, `created_at`: a user's one |
 | `totp` | `totp_recovery_codes` | `user_id`, `code_hash`: hashes only (SHA-256), a row deleted as its code is used |
 | `passkeys` | `passkeys` | `identity_id` (its way in, which it goes with), `credential` (the credential record, as webauthn-rs keeps it: the public key, the flags, the counter), `sign_count`, `name`, `created_at` |
 | `passkeys` | `passkey_challenges` | `id`, `user_id` (a registration's; none for a sign-in's), `state` (the ceremony's, the challenge in it), `created_at`: a row deleted as its challenge is used |
