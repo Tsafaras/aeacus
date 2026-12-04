@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use aeacus::core::ports::Mailer;
 use aeacus::core::template::EmailTemplate;
-use aeacus::methods::totp::{Totp, TotpSettings};
+use aeacus::methods::totp::{Totp, TotpKeys, TotpSettings};
 use aeacus::methods::{email_code, magic_link};
 use aeacus::store::postgres::PgStore;
 use aeacus::{
@@ -69,7 +69,8 @@ async fn the_description_and_the_router_have_the_same_routes() {
     let passkeys = Passkeys::new(store.clone(), PasskeySettings::new("localhost", &[SITE])).unwrap();
     let methods: Vec<Arc<dyn SignInMethod>> = vec![Arc::new(code), Arc::new(link), Arc::new(passkeys)];
     let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
-    let totp = Totp::new(store.clone(), Secret::new([0; 32]), TotpSettings::new("Test")).unwrap();
+    let totp_keys = TotpKeys::new(vec![("test".to_owned(), Secret::new([0; 32]))]).unwrap();
+    let totp = Totp::new(store.clone(), totp_keys, TotpSettings::new("Test")).unwrap();
     let service = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE))
         .second_step(Arc::new(totp))
         .store(store)

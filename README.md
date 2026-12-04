@@ -70,7 +70,7 @@ use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
 use aeacus::{
     AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, PasskeySettings,
-    Passkeys, Totp, TotpSettings,
+    Passkeys, Totp, TotpKeys, TotpSettings,
 };
 
 let pool = postgres::connect(&database_url, 10).await?;
@@ -106,9 +106,13 @@ let service = AuthService::builder(config)
         template: EmailTemplate::new("Your ways in", &std::fs::read_to_string("notice.html")?, NOTICE_VARIABLES)?,
     })
     // Optional: a second step, offered to users (`required: true` asks it of everyone). Its secrets are
-    // encrypted under a key of the host's: 32 random bytes, kept where its other keys are. Its tables:
-    // `postgres::TOTP`, passed to `migrate` with the methods'.
-    .second_step(Arc::new(Totp::new(store.clone(), totp_key, TotpSettings::new("Example"))?))
+    // encrypted under keys of the host's, each 32 random bytes with an id, kept where its other keys are,
+    // oldest first: the last seals. Its tables: `postgres::TOTP`, passed to `migrate` with the methods'.
+    .second_step(Arc::new(Totp::new(
+        store.clone(),
+        TotpKeys::new(vec![("2026-12".to_owned(), totp_key)])?,
+        TotpSettings::new("Example"),
+    )?))
     // Optional, the `passkeys` feature: a way in of its own, with the site's id and its origins. Its
     // tables: `postgres::PASSKEYS`.
     .method(Arc::new(Passkeys::new(store.clone(), PasskeySettings::new("example.com", &["https://example.com"]))?))
@@ -141,8 +145,10 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET /magic-link/open?token&confirmation?&redirect_to` | the link opened: a 303 to the landing page, with a code or why not |
 | `POST /magic-link/session` | `{"code", "code_verifier", "account_role"?}`: an opened link's code, for a session, or the caller proved again |
 | `POST /magic-link/verify` | `{"token", "confirmation"?, "account_role"?}`: an admin's link's token, for a session, or the caller proved again |
+| `GET /totp` | whether the caller has a second step, and its recovery codes left: `{"on", "recovery_codes"}` |
 | `POST /totp/enroll` | `{"ticket"?}`: a secret for an authenticator app, shown once: `{"secret", "uri"}` |
 | `POST /totp/verify` | `{"ticket"?, "code"}` or `{"ticket"?, "recovery_code"}`: the second step, for the session, or as a step of the caller's; the first code of a secret turns it on and answers `recovery_codes` too |
+| `POST /totp/recovery-codes` | `{"code"}` or `{"recovery_code"}`: ten new recovery codes for the caller, shown once, the old ones stopped: `{"recovery_codes"}` |
 | `POST /totp/disable` | `{"code"}` or `{"recovery_code"}`: the caller's second step turned off (204) |
 | `DELETE /admin/users/{id}/totp` | a user's second step removed (204) |
 | `POST /passkeys/challenge` | a sign-in's challenge, for anyone: `{"challenge_id", "options"}`, `options` WebAuthn's `{"publicKey"}` in JSON |
@@ -206,8 +212,8 @@ met, a user's id among them, and is not told.
 
 Every answer of a route that can carry a token or a code (`/session/refresh`, `/session/revoke`,
 `/email-code/verify`, `/magic-link/open`, `/magic-link/session`, `/magic-link/verify`,
-`/admin/magic-links`, `/totp/enroll`, `/totp/verify`, `/totp/disable`, and a passkey's challenges and
-sign-in, `/passkeys/challenge`, `/passkeys/register`, `/passkeys/verify`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
+`/admin/magic-links`, `/totp/enroll`, `/totp/verify`, `/totp/recovery-codes`, `/totp/disable`, and a passkey's
+challenges and sign-in, `/passkeys/challenge`, `/passkeys/register`, `/passkeys/verify`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
 section 5.1: "in any response containing tokens, credentials, or other sensitive information"), so its
 headers say nothing of which it was. A list of ways in carries no secret (an address, a credential's id, an account at a provider)
 and is not marked: it answers only a request with `Authorization`, and a shared cache "MUST NOT use a
@@ -503,6 +509,21 @@ one would never expire.
     a key the host gives (section 5.1: "storing the keys securely in the validation system"):
     XChaCha20-Poly1305 with a random nonce, bound to the user's id, so that a row copied to another
     user opens nothing. Whoever reads `auth.totp_secrets` makes no code.
+  - **The key can change** (`TotpKeys`; OWASP ASVS 5.0 requirement 11.2.2: "possible to replace keys
+    ... and re-encrypt data"). The host gives its keys, each with an id (letters, digits, `.`, `_`, `-`),
+    oldest first; the last, the newest, seals new secrets. A secret is stored with its key's id and read
+    with that key. When a code or a recovery code from it is accepted and its key is not the newest, it
+    is sealed again under the newest, and the statement that uses the code up puts it in place of the
+    one checked: one row, replaced in one step, never left readable by neither key.
+    `Totp::secrets_by_key` counts the secrets under each key id: once an old key's count is zero, it is
+    never needed again and the host drops it. A user who never signs in keeps its secret under its old
+    key; an admin removes that second step to be done with the key. A secret whose key is not given
+    opens under none, every code of it is refused as any wrong code is, and the server logs an error
+    naming the user.
+  - **Secrets kept before keys had ids** (TOTP's migration `0002`, from 0.3.0) have none (`key_id`
+    null). Such a secret is opened by whichever key given opens it (the AEAD's tag refuses every other
+    key), counted under no id, and given the newest key's id when it is sealed again. A host upgrading
+    gives the one key it had, under any id, and adds new ones after it.
   - **A code is accepted once.** The store keeps the time step of the last code accepted and takes only
     a later one, in the statement that uses the code up: the same code sent again is refused, even
     inside its thirty seconds, and of two requests at once one wins (RFC 6238 section 5.2: the verifier
@@ -526,6 +547,13 @@ one would never expire.
   - **A recovery code** is 120 random bits, shown as six groups of four letters and digits, and stored
     as its SHA-256 alone (OWASP ASVS 5.0 requirement 6.5.2 takes a plain hash to be enough from 112
     bits). It works once, in place of a code, and is used up by the statement that deletes its row.
+  - **Knowing and keeping it.** `GET /totp` tells a user signed in whether it has a second step and how
+    many recovery codes it has left, so a client knows whether to offer turning it on or off. It is the
+    user's own: the bearer of a session, which has passed every step the user has, never a ticket, and
+    without a token the route is refused before the store is asked. `POST /totp/recovery-codes` makes
+    ten new recovery codes, shown once, with a code or a recovery code (OWASP ASVS 5.0 requirement
+    7.5.1), not just a session: the code is used up, the old recovery codes deleted and the new stored in
+    one step. Its refusals are the step's one. It is an audit entry (`recovery_codes_renewed`).
   - **Turning it off needs a code or a recovery code** (`POST /totp/disable`), not just a session, used
     up in the step that removes the secret and its recovery codes. An admin removes a user's second
     step (`DELETE /admin/users/{id}/totp`: a phone lost; OWASP ASVS 5.0 requirement 6.5.6). Either is
@@ -611,8 +639,8 @@ one would never expire.
   uses up neither. An admin's link, e-mailed to nobody, holds the address to its interval too.
 - **Links land only where allowed**: on the site, or a page of the allow list.
 - **Nothing secret is logged.** Tokens, codes, links, hashes, e-mails' bodies and keys are `Secret`s,
-  which print as `[redacted]`; spans record ids and outcomes. `tests/logs.rs` listens to a whole run and
-  looks for them.
+  which print as `[redacted]`; spans record ids and outcomes. `tests/logs.rs` listens to a whole run,
+  the second step's routes included, and looks for them.
 - **An unsafe configuration is refused** (`AuthConfig::validate`, each method's settings when it is
   made, `JwkKeys::from_json`): no ES256 signing key, a short shared secret, an issuer over plain HTTP
   that isn't local, lifetimes and tries out of range, no method named, two methods of one name, a
@@ -645,6 +673,7 @@ entry names its method (`email_code`, `magic_link`, `passkeys`, or the host's ow
 | `second_step_added` | a user turned its second step on: the first code of a secret was right | `by: user` |
 | `second_step_add_refused` | a secret was asked for and not made | `no_ticket`, or the error code: `insufficient_user_authentication`, `second_step_on`, `second_step_invalid` (a ticket's user has one on) |
 | `second_step_removed`, `second_step_remove_refused` | a second step was turned off by its user, or removed by an admin; or was not | `by`: `user`, `admin`; a refusal's reason as a second step's below, or `second_step_not_found` |
+| `recovery_codes_renewed`, `recovery_codes_renew_refused` | a user got new recovery codes; or did not | `by: user`; `with: recovery_code` when one was tried; a refusal's reason as a second step's |
 | `identity_added`, `identity_removed` | a way in was added to a user or removed | `kind`, `identity_id`, `by`: `user`, `admin`, `sign_in` (a vouched address linked it), `address_confirmed` (removed as a vouched address confirmed the user's) |
 | `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_not_found`, `last_identity`; a passkey's answer refused, as a passkey's sign-in (`no_challenge`, `wrong_origin`, ...) |
 | `passkey_renamed`, `passkey_rename_refused` | a user named one of its passkeys again; or did not | `identity_id`; `identity_not_found` |
@@ -672,10 +701,8 @@ entry names its method (`email_code`, `magic_link`, `passkeys`, or the host's ow
 
 ## Behaviour to know
 
-- The second step keeps no way to see whether it is on but a sign-in's answer: there is no route that
-  lists it, and no way to make new recovery codes but turning it off and on.
-- The key the secrets are encrypted under is one, for good: there is no rotation yet. Without it no
-  code is right, and an admin removes each user's second step.
+- The second step has one backend, PostgreSQL, and its part of a store suite every backend runs waits
+  for the suite (#16); the no-leak harness holds its routes on PostgreSQL.
 - The host names the ways to sign in (`AuthService::builder`), one or both e-mail methods; with none the
   service is refused. Asking for an e-mail answers the method's terms, in seconds, as `GET /settings`
   does: `{"lifetime", "max_attempts", "interval"}` for a code (how long it is good for, the tries it
@@ -762,7 +789,7 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | `magic_link` | `magic_link_tokens` | `user_id`, `confirmation`, `token_hash`, `flow_id`, `created_at`: likewise, for links |
 | `magic_link` | `magic_link_flows` | `id`, `user_id`, `code_challenge`, `created_at`, `auth_code_hash`, `code_issued_at`, `code_used_at`, `session_id` (the session its code made): the PKCE flows |
 
-| `totp` | `totp_secrets` | `user_id`, `secret` (encrypted: the nonce, then the ciphertext), `confirmed_at`, `last_step` (the time step of the last code accepted), `attempts`, `attempted_at`, `created_at`: a user's one |
+| `totp` | `totp_secrets` | `user_id`, `secret` (encrypted: the nonce, then the ciphertext), `key_id` (the id of the host's key it is under; null if kept before keys had ids), `confirmed_at`, `last_step` (the time step of the last code accepted), `attempts`, `attempted_at`, `created_at`: a user's one |
 | `totp` | `totp_recovery_codes` | `user_id`, `code_hash`: hashes only (SHA-256), a row deleted as its code is used |
 | `passkeys` | `passkeys` | `identity_id` (its way in, which it goes with), `credential` (the credential record, as webauthn-rs keeps it: the public key, the flags, the counter), `sign_count`, `name`, `created_at` |
 | `passkeys` | `passkey_challenges` | `id`, `user_id` (a registration's; none for a sign-in's), `state` (the ceremony's, the challenge in it), `created_at`: a row deleted as its challenge is used |
@@ -817,7 +844,8 @@ documentation when there is one.
   with the token already held. Renew the session if the host's services read `auth_time`.
 - **An answer with a `ticket` is not a session.** Ask the user for the code of its authenticator app
   and trade both at `POST /totp/verify`; with `"enroll": true`, show the secret of `POST /totp/enroll`
-  first. Show the recovery codes when they are answered: they are not answered again.
+  first. Show the recovery codes when they are answered: they are not answered again. `GET /totp` says
+  whether to offer turning it on or off, and when the recovery codes run low.
 - **Hand the device what the server answers, and the server what the device gives.** With a
   passkey's challenge, `PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey)` (or
   `parseCreationOptionsFromJSON` to add one) makes the options, and `credential.toJSON()` the answer

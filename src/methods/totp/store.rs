@@ -1,5 +1,6 @@
 //! What only the second step by an authenticator app keeps, in tables of its own: a user's secret,
-//! encrypted, the time step of the last code accepted, the tries, and the hashes of its recovery codes.
+//! encrypted, the id of the key it is encrypted under, the time step of the last code accepted, the
+//! tries, and the hashes of its recovery codes.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -10,11 +11,20 @@ use crate::core::model::User;
 use crate::core::secret::Secret;
 use crate::store::Grant;
 
+/// A secret as it is kept: encrypted under the host's key of this id.
+#[derive(Debug, Clone)]
+pub struct Sealed {
+    pub key_id: String,
+    pub secret: Vec<u8>,
+}
+
 /// One try at a user's second step, counted: what the code is compared against.
 #[derive(Debug, Clone)]
 pub struct Attempt {
     /// The secret as it is kept: encrypted.
     pub sealed: Vec<u8>,
+    /// The id of the key it is encrypted under; None for a secret kept before keys had ids.
+    pub key_id: Option<String>,
     /// Whether a code made from the secret was ever typed: until then it is not the user's second step.
     pub confirmed: bool,
     /// The time step of the last code accepted.
@@ -47,15 +57,20 @@ pub struct Use {
     /// The first code typed of a secret: it turns the second step on, with these recovery codes, as
     /// their hashes.
     pub confirm: Option<Vec<Secret<String>>>,
+    /// The secret encrypted again under the newest key, kept in place of `sealed` in the same step,
+    /// when it is under another.
+    pub reseal: Option<Sealed>,
 }
 
 #[async_trait]
 pub trait TotpStore: Send + Sync {
     /// Whether the user has a second step: a secret, confirmed.
     async fn is_on(&self, user_id: Uuid) -> Result<bool, StoreError>;
+    /// How many recovery codes the user has left when it has a second step; None when it has none.
+    async fn recovery_codes_left(&self, user_id: Uuid) -> Result<Option<u32>, StoreError>;
     /// Saves a secret not yet confirmed, in place of one never confirmed: false when the user has one
     /// confirmed, which is kept, or is gone.
-    async fn save_secret(&self, user_id: Uuid, sealed: &[u8], now: DateTime<Utc>) -> Result<bool, StoreError>;
+    async fn save_secret(&self, user_id: Uuid, sealed: &Sealed, now: DateTime<Utc>) -> Result<bool, StoreError>;
     /// Counts one try at the user's second step, in the same step as it reads the secret, so that tries
     /// made at once are each counted, whatever ticket or session they come with (RFC 4226 section 7.3:
     /// "across login sessions"). The count starts over when the last try was at or before `quiet_before`.
@@ -71,6 +86,14 @@ pub trait TotpStore: Send + Sync {
     /// user's lock: None when the code's time step is no longer after the last accepted, the recovery
     /// code or the ticket is gone, the secret is no longer the one checked, or nothing could be made.
     async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+    /// Uses a right try up and puts these recovery codes, as their hashes, in place of all the user's,
+    /// in one step under the user's lock: false when the try is no longer good, and nothing changed.
+    async fn replace_recovery_codes(
+        &self,
+        used: Use,
+        hashes: Vec<Secret<String>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
     /// Removes the user's second step, its secret and its recovery codes: with `used`, only if that try
     /// is used up in the same step (the user's own removal); without, an admin's. False when nothing was
     /// removed.
@@ -78,4 +101,7 @@ pub trait TotpStore: Send + Sync {
     /// Deletes secrets never confirmed made before `made_before`, `limit` at most, in one short step
     /// that waits for no row another request holds: how many it deleted.
     async fn delete_unconfirmed(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+    /// How many secrets, confirmed or not, are under each key id; None for those kept before keys had
+    /// ids. A key is no longer needed once none is under it.
+    async fn count_by_key(&self) -> Result<Vec<(Option<String>, u64)>, StoreError>;
 }

@@ -1,12 +1,13 @@
 //! A second step: a code from an authenticator app, asked after any first step of a user who turned
 //! it on, never a way in by itself. The codes are RFC 6238's as the apps make them: HMAC-SHA-1, six
-//! digits, thirty seconds. Its routes: `POST /totp/enroll` (a secret, shown once), `POST /totp/verify`
-//! (a code, for the session, or to turn the secret on), `POST /totp/disable` and
+//! digits, thirty seconds. Its routes: `GET /totp` (whether the caller has it, and its recovery codes
+//! left), `POST /totp/enroll` (a secret, shown once), `POST /totp/verify` (a code, for the session, or to
+//! turn the secret on), `POST /totp/recovery-codes` (ten new ones), `POST /totp/disable` and
 //! `DELETE /admin/users/{id}/totp`.
 //!
 //! What keeps six digits safe:
 //! - the secret is 160 random bits (RFC 4226 section 4, R6), stored encrypted under a key the host
-//!   gives (RFC 6238 section 5.1), and a [`Secret`] in memory;
+//!   gives (RFC 6238 section 5.1), with the key's id, and a [`Secret`] in memory;
 //! - a try needs the ticket of a first step, or a session;
 //! - tries are counted by the store before the code is compared, for the user, whatever ticket or
 //!   session they come with (RFC 4226 section 7.3); after the last, every code is refused, the right one
@@ -19,6 +20,10 @@
 //!
 //! With the secret come ten recovery codes, shown once and stored as hashes; each works once, in place
 //! of a code.
+//!
+//! The key can change ([`TotpKeys`]): the newest seals new secrets, and a secret under an older one is
+//! sealed again under the newest when a code from it is next accepted, in the statement that uses the
+//! code up (OWASP ASVS 5.0 requirement 11.2.2: "possible to replace keys ... and re-encrypt data").
 
 use std::sync::Arc;
 
@@ -49,7 +54,7 @@ use crate::store::Grant;
 mod http;
 pub mod store;
 
-use store::{Attempt, Code, TotpStore, Use};
+use store::{Attempt, Code, Sealed, TotpStore, Use};
 
 /// Its name: in a session's steps, the audit log and `GET /settings`.
 pub const NAME: &str = "totp";
@@ -105,10 +110,45 @@ impl TotpSettings {
     }
 }
 
-/// The second step: its store, the key its secrets are encrypted under, and its settings.
+/// The keys the secrets are encrypted under, each with its id, oldest first: the last, the newest,
+/// seals new secrets and those sealed again. Each is 32 bytes of the host's, from the operating
+/// system's generator, kept where its other keys are.
+pub struct TotpKeys(Vec<(String, Secret<[u8; 32]>)>);
+
+impl TotpKeys {
+    /// The keys, oldest first; refused if there are none, or an id is empty, longer than 64 bytes, not
+    /// letters, digits, `.`, `_` or `-`, or given twice.
+    pub fn new(keys: Vec<(String, Secret<[u8; 32]>)>) -> Result<Self, String> {
+        let fits = |id: &str| {
+            (1..=64).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        };
+        if keys.is_empty() {
+            return Err("a second step needs a key to encrypt its secrets under".to_owned());
+        }
+        for (at, (id, _)) in keys.iter().enumerate() {
+            if !fits(id) {
+                return Err(format!("the id of a second step's key is not one: {id:?}"));
+            }
+            if keys.iter().skip(at + 1).any(|(other, _)| other == id) {
+                return Err(format!("two of a second step's keys are {id:?}"));
+            }
+        }
+        Ok(Self(keys))
+    }
+
+    /// The newest key, which seals: there is one, `new` saw to it.
+    fn newest(&self) -> Option<&(String, Secret<[u8; 32]>)> {
+        self.0.last()
+    }
+}
+
+/// The second step: its store, the keys its secrets are encrypted under, and its settings.
 pub struct Totp {
     store: Arc<dyn TotpStore>,
-    key: Secret<[u8; 32]>,
+    keys: TotpKeys,
     settings: TotpSettings,
 }
 
@@ -209,6 +249,10 @@ fn new_recovery_code() -> Result<Secret<String>, AuthError> {
     Ok(Secret::new(groups.join("-")))
 }
 
+fn new_recovery_codes() -> Result<Vec<Secret<String>>, AuthError> {
+    (0..RECOVERY_CODES).map(|_| new_recovery_code()).collect()
+}
+
 /// What is stored of a recovery code: the SHA-256 of its letters and digits, however it was typed.
 fn recovery_hash(code: &Secret<String>) -> Secret<String> {
     let typed = code.expose().chars().filter(char::is_ascii_alphanumeric);
@@ -250,43 +294,57 @@ struct Checked {
 }
 
 impl Totp {
-    /// The second step, with its store, the key the secrets are encrypted under (32 bytes of the host's,
-    /// from the operating system's generator, kept where its other keys are), and its settings, which
-    /// are refused if they aren't safe.
-    pub fn new(store: Arc<dyn TotpStore>, key: Secret<[u8; 32]>, settings: TotpSettings) -> Result<Self, String> {
+    /// The second step, with its store, the keys the secrets are encrypted under, and its settings,
+    /// which are refused if they aren't safe.
+    pub fn new(store: Arc<dyn TotpStore>, keys: TotpKeys, settings: TotpSettings) -> Result<Self, String> {
         settings.validate()?;
-        Ok(Self { store, key, settings })
+        Ok(Self { store, keys, settings })
     }
 
-    fn cipher(&self) -> XChaCha20Poly1305 {
-        XChaCha20Poly1305::new(&Key::from(*self.key.expose()))
+    /// How many secrets are under each key id, None for those kept before keys had ids: a key can be
+    /// dropped once none is under it. Those of users who never sign in again stay under their key; an
+    /// admin removes their second step to be done with it.
+    pub async fn secrets_by_key(&self) -> Result<Vec<(Option<String>, u64)>, StoreError> {
+        self.store.count_by_key().await
     }
 
-    /// The secret as it is stored: a random nonce, then the secret encrypted and authenticated with the
-    /// user's id, so that one user's row put in another's place opens nothing.
-    fn seal(&self, user_id: Uuid, secret: &Secret<[u8; SECRET_BYTES]>) -> Result<Vec<u8>, AuthError> {
+    fn cipher(key: &Secret<[u8; 32]>) -> XChaCha20Poly1305 {
+        XChaCha20Poly1305::new(&Key::from(*key.expose()))
+    }
+
+    /// The secret as it is stored, under the newest key: a random nonce, then the secret encrypted and
+    /// authenticated with the user's id, so that one user's row put in another's place opens nothing.
+    fn seal(&self, user_id: Uuid, secret: &[u8]) -> Result<Sealed, AuthError> {
+        let failed = || AuthError::internal("Error encrypting a secret");
+        let (key_id, key) = self.keys.newest().ok_or_else(failed)?;
         let nonce = random::<24>()?;
         let payload = Payload {
-            msg: secret.expose(),
+            msg: secret,
             aad: user_id.as_bytes(),
         };
-        let sealed = self.cipher().encrypt(&XNonce::from(nonce), payload);
-        let sealed = sealed.map_err(|_| AuthError::internal("Error encrypting a secret"))?;
-        Ok([nonce.as_slice(), &sealed].concat())
+        let sealed = Self::cipher(key).encrypt(&XNonce::from(nonce), payload);
+        let sealed = sealed.map_err(|_| failed())?;
+        Ok(Sealed {
+            key_id: key_id.clone(),
+            secret: [nonce.as_slice(), &sealed].concat(),
+        })
     }
 
-    /// The secret of a row, if it opens under the key for this user.
-    fn open(&self, user_id: Uuid, sealed: &[u8]) -> Option<Secret<Vec<u8>>> {
+    /// The secret of a row, if it opens for this user under the key of its id; a row kept before keys
+    /// had ids, under whichever key opens it (the AEAD's tag refuses every other).
+    fn open(&self, user_id: Uuid, key_id: Option<&str>, sealed: &[u8]) -> Option<Secret<Vec<u8>>> {
         let (nonce, sealed) = sealed.split_at_checked(24)?;
         let nonce: [u8; 24] = nonce.try_into().ok()?;
-        let payload = Payload {
-            msg: sealed,
-            aad: user_id.as_bytes(),
-        };
-        self.cipher()
-            .decrypt(&XNonce::from(nonce), payload)
-            .ok()
-            .map(Secret::new)
+        let keys = self.keys.0.iter();
+        let mut keys = keys.filter(|(id, _)| key_id.is_none_or(|key_id| key_id == id));
+        keys.find_map(|(_, key)| {
+            let payload = Payload {
+                msg: sealed,
+                aad: user_id.as_bytes(),
+            };
+            Self::cipher(key).decrypt(&XNonce::from(nonce), payload).ok()
+        })
+        .map(Secret::new)
     }
 
     /// The URI an authenticator app reads from a QR code: the Key URI format the apps share, which is
@@ -357,7 +415,7 @@ impl Totp {
 
     async fn start(&self, core: &Core, user: &User, by_ticket: bool) -> Result<Value, AuthError> {
         let secret = Secret::new(random::<SECRET_BYTES>()?);
-        let sealed = self.seal(user.id, &secret)?;
+        let sealed = self.seal(user.id, secret.expose())?;
         let saved = self.store.save_secret(user.id, &sealed, core.clock.now()).await;
         if !saved.map_err(store_failed)? {
             // With a ticket, as any refusal of it; signed in, the user is told what it has.
@@ -390,7 +448,14 @@ impl Totp {
         };
         let attempt = self.store.attempt(user_id, recovery.as_ref(), now, now - quiet).await;
         let attempt = attempt.map_err(store_failed)?;
-        let secret = attempt.as_ref().and_then(|attempt| self.open(user_id, &attempt.sealed));
+        let secret = attempt
+            .as_ref()
+            .and_then(|attempt| self.open(user_id, attempt.key_id.as_deref(), &attempt.sealed));
+        let opened = secret.is_some();
+        if attempt.is_some() && !opened {
+            // Its key was dropped too soon, or is not given: no code of it is right until it is again.
+            tracing::error!(user_id = %user_id, "a second step's secret opens under none of the keys given");
+        }
         // With no secret to compare against, one nobody has: the same work.
         let key = secret.map_or_else(|| vec![0; SECRET_BYTES], Secret::into_inner);
         let last = attempt.as_ref().map_or(0, |attempt| attempt.last_step);
@@ -404,6 +469,7 @@ impl Totp {
         }
         let Some(Attempt {
             sealed,
+            key_id,
             confirmed,
             attempts,
             recovery: known,
@@ -422,13 +488,17 @@ impl Totp {
             (None, Err(why)) => return Err(trail.refuse(why, refused())),
         };
         // The first code typed of a secret turns it on, and its recovery codes are made.
-        let recovery_codes = if confirmed {
-            None
-        } else {
-            let codes: Result<Vec<_>, _> = (0..RECOVERY_CODES).map(|_| new_recovery_code()).collect();
-            Some(codes?)
+        let recovery_codes = if confirmed { None } else { Some(new_recovery_codes()?) };
+        // Under an older key, or one kept before keys had ids: sealed again under the newest, to be kept
+        // in the step that uses the code up. A secret that opened under no key (a recovery code is right
+        // without it) is left as it is.
+        let newest = self.keys.newest().map(|(id, _)| id);
+        let reseal = match opened && key_id.as_ref() != newest {
+            true => Some(self.seal(user_id, &key)?),
+            false => None,
         };
         let used = Use {
+            reseal,
             user_id,
             sealed,
             code,
@@ -525,6 +595,54 @@ impl Totp {
             core.notify(&user, "removed", NAME);
         }
         removed
+    }
+
+    /// `GET /totp`: whether the caller has a second step, and how many recovery codes it has left, so a
+    /// client knows whether to offer turning it on or off. Told only to a user signed in, who passed its
+    /// first step and, having one, its second: the ticket of a first step is no token here.
+    #[tracing::instrument(skip_all)]
+    pub async fn status(&self, core: &Core, bearer: Option<&Secret<String>>) -> Result<Value, AuthError> {
+        let user = core.authenticate(bearer).await?.user;
+        let left = self.store.recovery_codes_left(user.id).await.map_err(store_failed)?;
+        Ok(json!({ "on": left.is_some(), "recovery_codes": left.unwrap_or(0) }))
+    }
+
+    /// `POST /totp/recovery-codes`: ten new recovery codes for the caller, shown once, with a code or a
+    /// recovery code, as for turning it off: a session alone gets none (OWASP ASVS 5.0 requirement 7.5.1
+    /// names "MFA configuration"). The old ones stop in the step that keeps the new.
+    #[tracing::instrument(skip_all)]
+    pub async fn renew_recovery_codes(
+        &self,
+        core: &Core,
+        origin: Origin,
+        request: CodeRequest,
+        bearer: Option<&Secret<String>>,
+    ) -> Result<Value, AuthError> {
+        let user = core.authenticate(bearer).await?.user;
+        let given = Given::of(&request)?;
+        let mut trail = Trail::of(user.id).with("by", "user");
+        if matches!(given, Given::Recovery(_)) {
+            trail.set("with", "recovery_code");
+        }
+        let (now, quiet) = (core.clock.now(), core.config.second_step_lifetime);
+        let renewed = async {
+            let checked = self.check(Some(&user), None, &given, now, quiet, &mut trail).await?;
+            if checked.recovery_codes.is_some() {
+                return Err(trail.refuse("no_second_step", refused()));
+            }
+            let codes = new_recovery_codes()?;
+            let hashes = codes.iter().map(recovery_hash).collect();
+            let replaced = self.store.replace_recovery_codes(checked.used, hashes, now).await;
+            match replaced.map_err(store_failed)? {
+                true => Ok(codes),
+                false => Err(trail.refuse("unknown_or_used", refused())),
+            }
+        };
+        let renewed = renewed.await;
+        let (done, refused) = ("recovery_codes_renewed", "recovery_codes_renew_refused");
+        core.outcome(origin, done, refused, trail, &renewed).await;
+        let codes = renewed?;
+        Ok(json!({ "recovery_codes": codes.iter().map(|code| code.expose().as_str()).collect::<Vec<_>>() }))
     }
 
     /// `DELETE /admin/users/{id}/totp`: a user's second step removed by an admin (a phone lost), which

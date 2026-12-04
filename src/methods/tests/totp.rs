@@ -17,7 +17,10 @@ impl TotpStore for NoStore {
     async fn is_on(&self, _: Uuid) -> Result<bool, StoreError> {
         Ok(false)
     }
-    async fn save_secret(&self, _: Uuid, _: &[u8], _: DateTime<Utc>) -> Result<bool, StoreError> {
+    async fn recovery_codes_left(&self, _: Uuid) -> Result<Option<u32>, StoreError> {
+        Ok(None)
+    }
+    async fn save_secret(&self, _: Uuid, _: &Sealed, _: DateTime<Utc>) -> Result<bool, StoreError> {
         Ok(false)
     }
     async fn attempt(
@@ -32,16 +35,29 @@ impl TotpStore for NoStore {
     async fn redeem(&self, _: Use, _: Grant, _: DateTime<Utc>) -> Result<Option<User>, StoreError> {
         Ok(None)
     }
+    async fn replace_recovery_codes(
+        &self,
+        _: Use,
+        _: Vec<Secret<String>>,
+        _: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     async fn remove(&self, _: Uuid, _: Option<Use>, _: DateTime<Utc>) -> Result<bool, StoreError> {
         Ok(false)
     }
     async fn delete_unconfirmed(&self, _: DateTime<Utc>, _: u32) -> Result<u64, StoreError> {
         Ok(0)
     }
+    async fn count_by_key(&self) -> Result<Vec<(Option<String>, u64)>, StoreError> {
+        Ok(Vec::new())
+    }
 }
 
+/// A method whose one key, `k{key}`, is `key` 32 times.
 fn totp(key: u8, issuer: &str) -> Totp {
-    Totp::new(Arc::new(NoStore), Secret::new([key; 32]), TotpSettings::new(issuer)).unwrap()
+    let keys = TotpKeys::new(vec![(format!("k{key}"), Secret::new([key; 32]))]).unwrap();
+    Totp::new(Arc::new(NoStore), keys, TotpSettings::new(issuer)).unwrap()
 }
 
 /// RFC 4226 Appendix D: the ten HOTP values of its test secret, six digits.
@@ -129,19 +145,52 @@ fn base32_is_rfc_4648_s_without_padding() {
 #[test]
 fn a_secret_opens_only_under_its_key_and_for_its_user() {
     let (method, user) = (totp(7, "App"), Uuid::new_v4());
-    let secret = Secret::new([9u8; SECRET_BYTES]);
-    let sealed = method.seal(user, &secret).unwrap();
+    let secret = [9u8; SECRET_BYTES];
+    let Sealed { key_id, secret: sealed } = method.seal(user, &secret).unwrap();
+    assert_eq!(key_id, "k7");
+    let id = Some(key_id.as_str());
     // A nonce, the secret encrypted, a tag: and nowhere the secret itself.
     assert_eq!(sealed.len(), 24 + SECRET_BYTES + 16);
     assert!(!sealed.windows(4).any(|window| window == [9u8; 4]));
-    assert_ne!(sealed, method.seal(user, &secret).unwrap());
-    assert_eq!(method.open(user, &sealed).unwrap().expose(), secret.expose());
-    assert!(method.open(Uuid::new_v4(), &sealed).is_none());
-    assert!(totp(8, "App").open(user, &sealed).is_none());
+    assert_ne!(sealed, method.seal(user, &secret).unwrap().secret);
+    assert_eq!(method.open(user, id, &sealed).unwrap().expose(), &secret);
+    // Kept before keys had ids: opened by whichever key opens it.
+    assert_eq!(method.open(user, None, &sealed).unwrap().expose(), &secret);
+    assert!(method.open(user, Some("k8"), &sealed).is_none());
+    assert!(method.open(Uuid::new_v4(), id, &sealed).is_none());
+    assert!(totp(8, "App").open(user, None, &sealed).is_none());
     let mut changed = sealed.clone();
     changed[30] ^= 1;
-    assert!(method.open(user, &changed).is_none());
-    assert!(method.open(user, &sealed[..10]).is_none());
+    assert!(method.open(user, id, &changed).is_none());
+    assert!(method.open(user, id, &sealed[..10]).is_none());
+}
+
+/// The newest key, the last given, seals; each opens what is under its own id.
+#[test]
+fn the_newest_key_seals_and_each_opens_its_own() {
+    let user = Uuid::new_v4();
+    let keys = |ids: &[&str]| {
+        let keys = ids
+            .iter()
+            .map(|id| ((*id).to_owned(), Secret::new([id.len() as u8; 32])));
+        TotpKeys::new(keys.collect())
+    };
+    let old = Totp::new(Arc::new(NoStore), keys(&["a"]).unwrap(), TotpSettings::new("App")).unwrap();
+    let both = Totp::new(Arc::new(NoStore), keys(&["a", "bb"]).unwrap(), TotpSettings::new("App")).unwrap();
+    let under_old = old.seal(user, &[1; SECRET_BYTES]).unwrap();
+    let under_new = both.seal(user, &[1; SECRET_BYTES]).unwrap();
+    assert_eq!((under_old.key_id.as_str(), under_new.key_id.as_str()), ("a", "bb"));
+    assert!(both.open(user, Some("a"), &under_old.secret).is_some());
+    assert!(both.open(user, None, &under_old.secret).is_some());
+    assert!(both.open(user, Some("bb"), &under_old.secret).is_none());
+    assert!(old.open(user, Some("bb"), &under_new.secret).is_none());
+    // No key, an id twice, an id that is not one: refused.
+    assert!(keys(&[]).is_err());
+    assert!(keys(&["a", "a"]).is_err());
+    for id in ["", "a b", "a:b", &"x".repeat(65)] {
+        assert!(keys(&[id]).is_err(), "{id:?}");
+    }
+    assert!(keys(&["2026-12_01.k"]).is_ok());
 }
 
 #[test]

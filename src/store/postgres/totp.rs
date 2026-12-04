@@ -11,17 +11,39 @@ use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::core::secret::Secret;
-use crate::methods::totp::store::{Attempt, Code, TotpStore, Use};
+use crate::methods::totp::store::{Attempt, Code, Sealed, TotpStore, Use};
 use crate::store::Grant;
 
-/// Uses a right try up, the user's row locked: false when it is no longer good.
+/// A user's recovery codes added, as their hashes.
+async fn add_recovery_codes(
+    connection: &mut PgConnection,
+    user_id: Uuid,
+    hashes: &[Secret<String>],
+) -> Result<(), sqlx::Error> {
+    let hashes: Vec<&str> = hashes.iter().map(|hash| hash.expose().as_str()).collect();
+    sqlx::query("INSERT INTO totp_recovery_codes (user_id, code_hash) SELECT $1, unnest($2::text[])")
+        .bind(user_id)
+        .bind(hashes)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Uses a right try up, the user's row locked: false when it is no longer good. A secret sealed again
+/// under the newest key replaces the one checked in the same statement, so it is never readable by
+/// neither key.
 async fn use_code(connection: &mut PgConnection, used: &Use, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    let (resealed, key_id) = match &used.reseal {
+        Some(sealed) => (Some(&sealed.secret), Some(&sealed.key_id)),
+        None => (None, None),
+    };
     let done = match &used.code {
         // The single use: of two requests with one code, the second finds the step no longer ahead.
         // Confirmed by this code, or already: never the other way round.
         Code::Step(step) => {
             sqlx::query(
-                "UPDATE totp_secrets SET last_step = $3, attempts = 0, confirmed_at = COALESCE(confirmed_at, $4) \
+                "UPDATE totp_secrets SET last_step = $3, attempts = 0, confirmed_at = COALESCE(confirmed_at, $4), \
+                 secret = COALESCE($6, secret), key_id = COALESCE($7, key_id) \
                  WHERE user_id = $1 AND secret = $2 AND last_step < $3 AND (confirmed_at IS NULL) = $5",
             )
             .bind(used.user_id)
@@ -29,6 +51,8 @@ async fn use_code(connection: &mut PgConnection, used: &Use, now: DateTime<Utc>)
             .bind(i64::try_from(*step).unwrap_or(i64::MAX))
             .bind(now)
             .bind(used.confirm.is_some())
+            .bind(resealed)
+            .bind(key_id)
             .execute(&mut *connection)
             .await?
         }
@@ -43,10 +67,15 @@ async fn use_code(connection: &mut PgConnection, used: &Use, now: DateTime<Utc>)
             .bind(&used.sealed)
             .execute(&mut *connection)
             .await?;
-            sqlx::query("UPDATE totp_secrets SET attempts = 0 WHERE user_id = $1")
-                .bind(used.user_id)
-                .execute(&mut *connection)
-                .await?;
+            sqlx::query(
+                "UPDATE totp_secrets SET attempts = 0, secret = COALESCE($2, secret), key_id = COALESCE($3, key_id) \
+                 WHERE user_id = $1",
+            )
+            .bind(used.user_id)
+            .bind(resealed)
+            .bind(key_id)
+            .execute(&mut *connection)
+            .await?;
             deleted
         }
     };
@@ -63,7 +92,19 @@ impl TotpStore for PgStore {
             .map_err(failed)
     }
 
-    async fn save_secret(&self, user_id: Uuid, sealed: &[u8], now: DateTime<Utc>) -> Result<bool, StoreError> {
+    async fn recovery_codes_left(&self, user_id: Uuid) -> Result<Option<u32>, StoreError> {
+        let left: Option<i64> = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM totp_recovery_codes WHERE user_id = $1) FROM totp_secrets \
+             WHERE user_id = $1 AND confirmed_at IS NOT NULL",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(left.map(|left| u32::try_from(left).unwrap_or(u32::MAX)))
+    }
+
+    async fn save_secret(&self, user_id: Uuid, sealed: &Sealed, now: DateTime<Utc>) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         // The user's row first (`lock_user`): a user deleted meanwhile has no secret saved.
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
@@ -71,11 +112,13 @@ impl TotpStore for PgStore {
         }
         // The tries are kept: a new secret is no way round them.
         let saved = sqlx::query(
-            "INSERT INTO totp_secrets (user_id, secret, created_at) VALUES ($1, $2, $3) ON CONFLICT (user_id) \
-             DO UPDATE SET secret = $2, created_at = $3, last_step = 0 WHERE totp_secrets.confirmed_at IS NULL",
+            "INSERT INTO totp_secrets (user_id, secret, key_id, created_at) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (user_id) DO UPDATE SET secret = $2, key_id = $3, created_at = $4, last_step = 0 \
+             WHERE totp_secrets.confirmed_at IS NULL",
         )
         .bind(user_id)
-        .bind(sealed)
+        .bind(&sealed.secret)
+        .bind(&sealed.key_id)
         .bind(now)
         .execute(&mut *tx)
         .await
@@ -95,7 +138,7 @@ impl TotpStore for PgStore {
         let row = sqlx::query(
             "UPDATE totp_secrets SET attempted_at = $2, attempts = CASE \
              WHEN attempted_at IS NULL OR attempted_at <= $3 THEN 1 ELSE LEAST(attempts + 1, 32767) END \
-             WHERE user_id = $1 RETURNING secret, confirmed_at IS NOT NULL AS confirmed, last_step, attempts, \
+             WHERE user_id = $1 RETURNING secret, key_id, confirmed_at IS NOT NULL AS confirmed, last_step, attempts, \
              EXISTS (SELECT 1 FROM totp_recovery_codes WHERE user_id = $1 AND code_hash = $4) AS recovery",
         )
         .bind(user_id)
@@ -112,6 +155,7 @@ impl TotpStore for PgStore {
         );
         Ok(Some(Attempt {
             sealed: row.try_get("secret").map_err(failed)?,
+            key_id: row.try_get("key_id").map_err(failed)?,
             confirmed: row.try_get("confirmed").map_err(failed)?,
             last_step: u64::try_from(last_step).unwrap_or(u64::MAX),
             attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
@@ -141,11 +185,7 @@ impl TotpStore for PgStore {
             }
         }
         if let Some(recovery) = &used.confirm {
-            let hashes: Vec<&str> = recovery.iter().map(|hash| hash.expose().as_str()).collect();
-            sqlx::query("INSERT INTO totp_recovery_codes (user_id, code_hash) SELECT $1, unnest($2::text[])")
-                .bind(used.user_id)
-                .bind(hashes)
-                .execute(&mut *tx)
+            add_recovery_codes(&mut tx, used.user_id, recovery)
                 .await
                 .map_err(failed)?;
         }
@@ -155,6 +195,31 @@ impl TotpStore for PgStore {
         let signed_in = user(&mut tx, used.user_id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(signed_in)
+    }
+
+    async fn replace_recovery_codes(
+        &self,
+        used: Use,
+        hashes: Vec<Secret<String>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // The old codes stop in the step that makes the new: whatever is found gone, nothing changes.
+        if !lock_user(&mut tx, used.user_id).await.map_err(failed)?
+            || !use_code(&mut tx, &used, now).await.map_err(failed)?
+        {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM totp_recovery_codes WHERE user_id = $1")
+            .bind(used.user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        add_recovery_codes(&mut tx, used.user_id, &hashes)
+            .await
+            .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
     }
 
     async fn remove(&self, user_id: Uuid, used: Option<Use>, now: DateTime<Utc>) -> Result<bool, StoreError> {
@@ -187,5 +252,15 @@ impl TotpStore for PgStore {
         .execute(&self.pool)
         .await;
         Ok(deleted.map_err(failed)?.rows_affected())
+    }
+
+    async fn count_by_key(&self) -> Result<Vec<(Option<String>, u64)>, StoreError> {
+        let counts: Vec<(Option<String>, i64)> =
+            sqlx::query_as("SELECT key_id, count(*) FROM totp_secrets GROUP BY key_id ORDER BY key_id NULLS FIRST")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(failed)?;
+        let count = |count: i64| u64::try_from(count).unwrap_or(0);
+        Ok(counts.into_iter().map(|(id, n)| (id, count(n))).collect())
     }
 }

@@ -33,5 +33,5 @@ pub use crate::methods::magic_link::{MagicLink, MagicLinkSettings};
 #[cfg(feature = "passkeys")]
 pub use crate::methods::passkeys::{PasskeySettings, Passkeys};
 #[cfg(feature = "totp")]
-pub use crate::methods::totp::{Totp, TotpSettings};
+pub use crate::methods::totp::{Totp, TotpKeys, TotpSettings};
 pub use crate::methods::{Proof, SecondStep, SignInMethod};

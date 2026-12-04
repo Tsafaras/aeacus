@@ -6,7 +6,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, delete, post};
+use axum::routing::{MethodRouter, delete, get, post};
 
 use super::Totp;
 use crate::core::service::Core;
@@ -17,8 +17,10 @@ type Of = State<(Arc<Totp>, Arc<Core>)>;
 pub(super) fn routes(method: Arc<Totp>, core: Arc<Core>) -> Vec<(&'static str, MethodRouter)> {
     let state = (method, core);
     vec![
+        ("/totp", get(status).with_state(state.clone())),
         ("/totp/enroll", post(enroll).with_state(state.clone())),
         ("/totp/verify", post(verify).with_state(state.clone())),
+        ("/totp/recovery-codes", post(recovery_codes).with_state(state.clone())),
         ("/totp/disable", post(disable).with_state(state.clone())),
         ("/admin/users/{id}/totp", delete(admin_remove).with_state(state)),
     ]
@@ -50,6 +52,20 @@ async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> R
         method.verify(&core, from, parse(&body)?, bearer.as_ref()).await
     };
     no_store(respond(verified.await))
+}
+
+async fn status(State((method, core)): Of, headers: HeaderMap) -> Response {
+    respond(method.status(&core, bearer(&headers).as_ref()).await)
+}
+
+async fn recovery_codes(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
+    let renewed = async {
+        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        method
+            .renew_recovery_codes(&core, from, parse(&body)?, bearer.as_ref())
+            .await
+    };
+    no_store(respond(renewed.await))
 }
 
 async fn disable(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {

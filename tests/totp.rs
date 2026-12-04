@@ -11,29 +11,19 @@ use std::sync::Arc;
 use aeacus::core::error::StoreError;
 use aeacus::core::model::{AmrEntry, User as Account};
 use aeacus::core::ports::{Clock, Mailer};
-use aeacus::methods::totp::store::{Attempt, Code, TotpStore, Use};
-use aeacus::methods::totp::{Totp, TotpSettings};
+use aeacus::methods::totp::store::{Attempt, Code, Sealed, TotpStore, Use};
 use aeacus::store::postgres::PgStore;
 use aeacus::store::{Grant, NewTicket};
 use aeacus::{SecondStep, Secret, SignInMethod};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use common::leaks::{EmailCodePart, Part, Probe, Recording, Rule, Situation, check};
+use common::totp::{KEY, code_at, totp, totp_with, unbase32};
 use common::*;
-use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
-use sha1::Sha1;
 use uuid::Uuid;
 
 // --- a server with the second step ------------------------------------------------------------------------
-
-fn totp(store: Arc<dyn TotpStore>, required: bool) -> Arc<Totp> {
-    let settings = TotpSettings {
-        required,
-        ..TotpSettings::new("Test App")
-    };
-    Arc::new(Totp::new(store, Secret::new([7; 32]), settings).unwrap())
-}
 
 const OFFERED: Methods = Methods {
     second: |store| Some(totp(store.clone(), false)),
@@ -49,40 +39,6 @@ const REQUIRED: Methods = Methods {
 const REFUSED: &str = "second_step_invalid";
 
 // --- an authenticator app -----------------------------------------------------------------------------------
-
-/// A secret as an app reads it: RFC 4648's base 32.
-fn unbase32(text: &str) -> Vec<u8> {
-    let (mut bytes, mut buffer, mut held) = (Vec::new(), 0u32, 0);
-    for letter in text.bytes() {
-        let value = match letter {
-            b'A'..=b'Z' => letter - b'A',
-            b'2'..=b'7' => letter - b'2' + 26,
-            other => panic!("{other} is no base 32"),
-        };
-        buffer = (buffer << 5) | u32::from(value);
-        held += 5;
-        if held >= 8 {
-            held -= 8;
-            bytes.push((buffer >> held) as u8);
-        }
-    }
-    bytes
-}
-
-/// The code an app shows at a time: RFC 6238 with its defaults, written here apart from the crate's.
-fn code_at(secret: &[u8], seconds: i64) -> String {
-    let mut mac = Hmac::<Sha1>::new_from_slice(secret).unwrap();
-    mac.update(&((seconds / 30) as u64).to_be_bytes());
-    let hash = mac.finalize().into_bytes();
-    let offset = (hash[19] & 0xf) as usize;
-    let number = u32::from_be_bytes([
-        hash[offset] & 0x7f,
-        hash[offset + 1],
-        hash[offset + 2],
-        hash[offset + 3],
-    ]);
-    format!("{:06}", number % 1_000_000)
-}
 
 /// The code the user's app shows now, or so many time steps from now.
 fn code(h: &Harness, secret: &[u8], steps: i64) -> String {
@@ -640,6 +596,196 @@ async fn an_admin_removes_a_user_s_second_step_and_the_audit_log_says_so() {
     assert_ne!(again.secret, on.secret);
 }
 
+// --- knowing and keeping it -----------------------------------------------------------------------------------
+
+/// Whether a user has a second step, and its recovery codes left, are told to the user signed in alone:
+/// not to a ticket, which is no token, nor to anyone without one (`no_route_tells_who_has_a_second_step`).
+#[tokio::test]
+async fn a_user_signed_in_is_told_whether_it_has_a_second_step_and_its_codes_left() {
+    let h = harness!(|_| {}, None, OFFERED);
+    let user = h.user(json!({})).await;
+    let status = |token: &str| {
+        let token = token.to_owned();
+        let h = &h;
+        async move { h.as_user(&token, "GET", "/totp", json!(null)).await }
+    };
+    let session = first(&h, &user).await;
+    let token = session["access_token"].as_str().unwrap().to_owned();
+    let off = json!({"on": false, "recovery_codes": 0});
+    assert_eq!(status(&token).await.ok(), &off);
+    // A secret made and never confirmed is no second step yet.
+    again(&h, &user, &token).await.ok();
+    h.as_user(&token, "POST", "/totp/enroll", json!({})).await.ok();
+    assert_eq!(status(&token).await.ok(), &off);
+    h.send("GET", "/totp", &[], None).await.refused(401, "token_missing");
+
+    let on = turn_on(&h, &user).await;
+    assert_eq!(status(&on.token).await.ok(), &json!({"on": true, "recovery_codes": 10}));
+    let held = ticket(&h, &user).await;
+    status(held.as_str().unwrap()).await.refused(401, "token_invalid");
+    let body = json!({"ticket": held, "recovery_code": on.recovery_codes[0]});
+    let session = h.call("POST", "/totp/verify", body).await.ok().clone();
+    let token = session["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(status(&token).await.ok(), &json!({"on": true, "recovery_codes": 9}));
+}
+
+/// Ten new recovery codes need a code or a recovery code, as turning it off does, and the old ones stop
+/// in the same step.
+#[tokio::test]
+async fn new_recovery_codes_need_a_code_and_the_old_ones_stop() {
+    let h = harness!(|_| {}, None, OFFERED);
+    let user = h.user(json!({})).await;
+    let on = turn_on(&h, &user).await;
+    let renew = |body: Value| h.as_user(&on.token, "POST", "/totp/recovery-codes", body);
+
+    renew(json!({})).await.refused(400, "invalid_request");
+    h.call("POST", "/totp/recovery-codes", json!({"code": "000000"}))
+        .await
+        .refused(401, "token_missing");
+    renew(json!({"code": wrong(&h, &on.secret)}))
+        .await
+        .refused(401, REFUSED);
+    // The code that turned it on, sent again.
+    let replayed = renew(json!({"code": code(&h, &on.secret, 0)})).await;
+    assert_eq!(replayed.text, renew(json!({"recovery_code": "AAAA"})).await.text);
+    assert_eq!(count(&h, "totp_recovery_codes", &user).await, 10);
+
+    h.advance(30);
+    let renewed = renew(json!({"code": code(&h, &on.secret, 0)})).await;
+    assert!(renewed.not_stored());
+    let fresh: Vec<String> = renewed.ok()["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|code| code.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(fresh.len(), 10);
+    assert!(fresh.iter().all(|code| !on.recovery_codes.contains(code)));
+    assert_eq!(count(&h, "totp_recovery_codes", &user).await, 10);
+    // The old ones are refused at sign-in, the new work.
+    let held = ticket(&h, &user).await;
+    let recover =
+        |ticket: &Value, code: &str| h.call("POST", "/totp/verify", json!({"ticket": ticket, "recovery_code": code}));
+    recover(&held, &on.recovery_codes[1]).await.refused(401, REFUSED);
+    recover(&held, &fresh[0]).await.ok();
+
+    // With a recovery code, which is used up with the rest.
+    let next = renew(json!({"recovery_code": fresh[1]})).await.ok().clone();
+    assert_eq!(next["recovery_codes"].as_array().unwrap().len(), 10);
+    assert_eq!(count(&h, "totp_recovery_codes", &user).await, 10);
+    renew(json!({"recovery_code": fresh[2]})).await.refused(401, REFUSED);
+
+    // A user without a second step gets none, as for a wrong code; nor does one never confirmed.
+    let other = h.user(json!({})).await;
+    let session = first(&h, &other).await;
+    let token = session["access_token"].as_str().unwrap();
+    let none = h
+        .as_user(token, "POST", "/totp/recovery-codes", json!({"code": "123456"}))
+        .await;
+    assert_eq!(none.text, replayed.text);
+    again(&h, &other, token).await.ok();
+    let enrolled = h.as_user(token, "POST", "/totp/enroll", json!({})).await.ok().clone();
+    let secret = unbase32(enrolled["secret"].as_str().unwrap());
+    let body = json!({"code": code(&h, &secret, 0)});
+    let pending = h.as_user(token, "POST", "/totp/recovery-codes", body).await;
+    assert_eq!(pending.text, replayed.text);
+
+    let told = h.told(&user.id).await;
+    for said in [
+        "recovery_codes_renewed",
+        "recovery_codes_renew_refused:wrong_code",
+        "recovery_codes_renew_refused:code_reused",
+    ] {
+        assert!(told.contains(&said.to_owned()), "{said} in {told:?}");
+    }
+    let told = h.told(&other.id).await;
+    assert!(
+        told.contains(&"recovery_codes_renew_refused:no_second_step".to_owned()),
+        "{told:?}"
+    );
+}
+
+// --- the key changes ------------------------------------------------------------------------------------------
+
+/// Keys of this test alone, so that the counts by key are its own.
+const OLD: (&str, [u8; 32]) = ("turn-old", [1; 32]);
+const NEW: (&str, [u8; 32]) = ("turn-new", [2; 32]);
+
+/// A server on these keys, its clock where `after`'s is: the tests share a database, and a code of a
+/// step already accepted would be refused.
+async fn keyed(after: Option<&Harness>, keys: fn(&Arc<PgStore>) -> Option<Arc<dyn SecondStep>>) -> Option<Harness> {
+    let methods = Methods {
+        second: keys,
+        ..Methods::BOTH
+    };
+    let h = Harness::with_methods(|_| {}, None, methods).await?;
+    if let Some(after) = after {
+        *h.clock.0.lock().unwrap() = after.clock.now();
+    }
+    Some(h)
+}
+
+/// The counts by key of this test's keys, and of secrets kept before keys had ids.
+async fn by_key(h: &Harness) -> Vec<(Option<String>, u64)> {
+    let method = totp_with(Arc::new(PgStore::new(h.pool.clone())), false, &[OLD, NEW]);
+    let mut counts = method.secrets_by_key().await.unwrap();
+    counts.retain(|(id, _)| id.as_deref().is_none_or(|id| id.starts_with("turn-")));
+    counts
+}
+
+/// A key turned over: secrets made under the old, one of them kept before keys had ids, are sealed again
+/// under the new as a code from each is accepted, and from then on the old key is not needed.
+#[tokio::test]
+async fn a_key_is_turned_over() {
+    let Some(old) = keyed(None, |store| Some(totp_with(store.clone(), false, &[OLD]))).await else {
+        return;
+    };
+    let (one, two) = (old.user(json!({})).await, old.user(json!({})).await);
+    let (on_one, on_two) = (turn_on(&old, &one).await, turn_on(&old, &two).await);
+    let key_of = |user: &User| {
+        let query = sqlx::query_scalar::<_, Option<String>>("SELECT key_id FROM totp_secrets WHERE user_id = $1::uuid");
+        let (pool, id) = (old.pool.clone(), user.id.clone());
+        async move { query.bind(id).fetch_one(&pool).await.unwrap() }
+    };
+    assert_eq!(key_of(&one).await, Some(OLD.0.to_owned()));
+    // The first user's as a row of before keys had ids (migration 0002) is: none.
+    sqlx::query("UPDATE totp_secrets SET key_id = NULL WHERE user_id = $1::uuid")
+        .bind(&one.id)
+        .execute(&old.pool)
+        .await
+        .unwrap();
+    assert_eq!(by_key(&old).await, [(None, 1), (Some(OLD.0.to_owned()), 1)]);
+
+    // The new key given, newest: each secret is read with its key and sealed again as it is used.
+    let both = keyed(Some(&old), |store| Some(totp_with(store.clone(), false, &[OLD, NEW])))
+        .await
+        .unwrap();
+    for (user, on) in [(&one, &on_one), (&two, &on_two)] {
+        let held = ticket(&both, user).await;
+        trade(&both, &held, &code(&both, &on.secret, 0)).await.ok();
+        assert_eq!(key_of(user).await, Some(NEW.0.to_owned()));
+    }
+    assert_eq!(by_key(&both).await, [(Some(NEW.0.to_owned()), 2)]);
+    // A secret made now is under the newest.
+    let three = both.user(json!({})).await;
+    turn_on(&both, &three).await;
+    assert_eq!(key_of(&three).await, Some(NEW.0.to_owned()));
+
+    // The old key dropped: the same apps' codes still work. Given alone, it opens none of them.
+    let new = keyed(Some(&both), |store| Some(totp_with(store.clone(), false, &[NEW])))
+        .await
+        .unwrap();
+    let held = ticket(&new, &one).await;
+    trade(&new, &held, &code(&new, &on_one.secret, 0)).await.ok();
+    let gone = keyed(Some(&new), |store| Some(totp_with(store.clone(), false, &[OLD])))
+        .await
+        .unwrap();
+    let held = ticket(&gone, &two).await;
+    trade(&gone, &held, &code(&gone, &on_two.secret, 0))
+        .await
+        .refused(401, REFUSED);
+}
+
 // --- proving oneself again ------------------------------------------------------------------------------------
 
 /// A user with a second step proves itself again as it signs in: by both steps, added to its session
@@ -739,7 +885,12 @@ impl TotpStore for Recording {
         self.inner.is_on(user_id).await
     }
 
-    async fn save_secret(&self, user_id: Uuid, sealed: &[u8], now: DateTime<Utc>) -> Result<bool, StoreError> {
+    async fn recovery_codes_left(&self, user_id: Uuid) -> Result<Option<u32>, StoreError> {
+        self.note("recovery_codes_left");
+        self.inner.recovery_codes_left(user_id).await
+    }
+
+    async fn save_secret(&self, user_id: Uuid, sealed: &Sealed, now: DateTime<Utc>) -> Result<bool, StoreError> {
         self.note("save_secret");
         self.inner.save_secret(user_id, sealed, now).await
     }
@@ -760,6 +911,16 @@ impl TotpStore for Recording {
         TotpStore::redeem(&self.inner, used, grant, now).await
     }
 
+    async fn replace_recovery_codes(
+        &self,
+        used: Use,
+        hashes: Vec<Secret<String>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.note("replace_recovery_codes");
+        self.inner.replace_recovery_codes(used, hashes, now).await
+    }
+
     async fn remove(&self, user_id: Uuid, used: Option<Use>, now: DateTime<Utc>) -> Result<bool, StoreError> {
         self.note("remove");
         self.inner.remove(user_id, used, now).await
@@ -768,6 +929,11 @@ impl TotpStore for Recording {
     async fn delete_unconfirmed(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
         self.note("delete_unconfirmed");
         self.inner.delete_unconfirmed(made_before, limit).await
+    }
+
+    async fn count_by_key(&self) -> Result<Vec<(Option<String>, u64)>, StoreError> {
+        self.note("count_by_key");
+        self.inner.count_by_key().await
     }
 }
 
@@ -791,6 +957,13 @@ impl Part for TotpPart {
         let user = "/admin/users/00000000-0000-4000-8000-000000000000/totp";
         let mut probes = EmailCodePart.probes(email);
         probes.extend([
+            Probe::new(Rule::Bearer, "GET", "/totp", None),
+            Probe::new(
+                Rule::Bearer,
+                "POST",
+                "/totp/recovery-codes",
+                Some(json!({"code": "000000"})),
+            ),
             Probe::new(Rule::Bearer, "POST", "/totp/enroll", Some(json!({}))),
             Probe::new(Rule::Proof, "POST", "/totp/enroll", Some(json!({"ticket": ticket}))),
             Probe::new(Rule::Bearer, "POST", "/totp/verify", Some(json!({"code": "000000"}))),
@@ -819,14 +992,19 @@ impl Part for TotpPart {
             return;
         }
         // Turned on, through the store: a secret, confirmed by a first code, with a ticket waiting.
-        let (now, sealed) = (Utc::now(), vec![0; 60]);
+        let now = Utc::now();
+        let sealed = Sealed {
+            key_id: KEY.0.to_owned(),
+            secret: vec![0; 60],
+        };
         assert!(store.save_secret(user.id, &sealed, now).await.unwrap());
         let used = Use {
             user_id: user.id,
-            sealed,
+            sealed: sealed.secret,
             code: Code::Step(1),
             ticket_hash: None,
             confirm: Some(vec![Secret::new("0".repeat(64))]),
+            reseal: None,
         };
         let waiting = Grant::Ticket(NewTicket {
             token_hash: Secret::new(Uuid::new_v4().simple().to_string()),

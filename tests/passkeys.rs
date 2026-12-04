@@ -16,7 +16,7 @@ use aeacus::methods::passkeys::store::{Challenge, Found, Listed, NewPasskey, Pas
 use aeacus::methods::totp::{Totp, TotpSettings};
 use aeacus::store::Grant;
 use aeacus::store::postgres::PgStore;
-use aeacus::{PasskeySettings, Passkeys, Secret, SignInMethod};
+use aeacus::{PasskeySettings, Passkeys, Secret, SignInMethod, TotpKeys};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -56,7 +56,12 @@ const REQUIRED: Methods = Methods {
             ..TotpSettings::new("Test App")
         };
         Some(Arc::new(
-            Totp::new(store.clone(), Secret::new([7; 32]), settings).unwrap(),
+            Totp::new(
+                store.clone(),
+                TotpKeys::new(vec![("test".to_owned(), Secret::new([7; 32]))]).unwrap(),
+                settings,
+            )
+            .unwrap(),
         ))
     },
     ..Methods::BOTH

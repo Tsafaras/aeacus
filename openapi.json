@@ -610,6 +610,42 @@
           }
         }
       },
+      "TotpStatus": {
+        "type": "object",
+        "required": [
+          "on",
+          "recovery_codes"
+        ],
+        "properties": {
+          "on": {
+            "type": "boolean",
+            "description": "Whether the caller has a second step: a secret confirmed by a first code."
+          },
+          "recovery_codes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10,
+            "description": "The recovery codes it has left; 0 when it has no second step."
+          }
+        }
+      },
+      "TotpRecoveryCodes": {
+        "type": "object",
+        "required": [
+          "recovery_codes"
+        ],
+        "properties": {
+          "recovery_codes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 10,
+            "maxItems": 10,
+            "description": "Shown once: only their hashes are kept. The ones before no longer work."
+          }
+        }
+      },
       "TotpEnrollRequest": {
         "type": "object",
         "properties": {
@@ -1776,6 +1812,87 @@
             "$ref": "#/components/responses/Problem"
           },
           "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/totp": {
+      "get": {
+        "summary": "Whether the caller has a second step, and how many recovery codes it has left: for a client to know whether to offer turning it on or off. Told to a user signed in alone; the ticket of a first step is no token here.",
+        "tags": [
+          "totp"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TotpStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/totp/recovery-codes": {
+      "post": {
+        "summary": "Ten new recovery codes for the caller, shown once, with a code or a recovery code: a session alone gets none. The old ones stop in the same step. Every refusal of the code is the same `second_step_invalid`, to the byte, a user without a second step's too.",
+        "tags": [
+          "totp"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TotpCodeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TotpRecoveryCodes"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
             "$ref": "#/components/responses/Problem"
           },
           "500": {

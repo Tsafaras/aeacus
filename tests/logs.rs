@@ -160,6 +160,9 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         ]);
     }
 
+    #[cfg(feature = "totp")]
+    second_step(&mut secrets).await;
+
     // The audit log is held to the same: it says what happened, with no secret of the run in it.
     let audited: Vec<String> = sqlx::query_scalar("SELECT payload::text || ' ' || ip_address FROM audit_log_entries")
         .fetch_all(&h.pool)
@@ -201,4 +204,93 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         }
     }
     assert!(!logged.contains("eyJ"), "a token is in the log");
+}
+
+/// The second step, through each of its routes: turned on, asked at sign-in, a code refused, a code and
+/// a recovery code taken, new recovery codes, turned off. Its secret, codes and recovery codes, its key
+/// and the tickets are secrets of the run.
+#[cfg(feature = "totp")]
+async fn second_step(secrets: &mut Vec<String>) {
+    use aeacus::core::ports::Clock;
+    use common::totp::{KEY, code_at, totp, unbase32};
+    let methods = Methods {
+        second: |store| Some(totp(store.clone(), false)),
+        ..Methods::BOTH
+    };
+    let Some(h) = Harness::with_methods(|_| {}, None, methods).await else {
+        return;
+    };
+    let strings = |codes: &Value| -> Vec<String> {
+        let codes = codes.as_array().unwrap().iter();
+        codes.map(|code| code.as_str().unwrap().to_owned()).collect()
+    };
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
+    let token = session["access_token"].as_str().unwrap().to_owned();
+    h.advance(61);
+    let link = h.generate(&user).await;
+    let again = json!({"token": link["token"]});
+    h.as_user(&token, "POST", "/magic-link/verify", again).await.ok();
+    let enrolled = h.as_user(&token, "POST", "/totp/enroll", json!({})).await.ok().clone();
+    let text = enrolled["secret"].as_str().unwrap().to_owned();
+    let secret = unbase32(&text);
+    let code = || code_at(&secret, h.clock.now().timestamp());
+    let first = code();
+    let on = h.as_user(&token, "POST", "/totp/verify", json!({"code": first})).await;
+    let mut recovery = strings(&on.ok()["recovery_codes"]);
+    let bearer = format!("Bearer {token}");
+    h.send("GET", "/totp", &[("authorization", &bearer)], None).await.ok();
+
+    // Signed in again: a ticket, a wrong code, the right one.
+    h.advance(61);
+    let asked = h.sign_in(&user).await;
+    let wrong = format!("{:06}", (first.parse::<u32>().unwrap() + 1) % 1_000_000);
+    let trade = |ticket: &Value, field: &str, code: &str| {
+        let mut body = json!({"ticket": ticket});
+        body[field] = json!(code);
+        h.call("POST", "/totp/verify", body)
+    };
+    trade(&asked["ticket"], "code", &wrong)
+        .await
+        .refused(401, "second_step_invalid");
+    let second = code();
+    let by_code = trade(&asked["ticket"], "code", &second).await.ok().clone();
+    // A recovery code at the next sign-in, then new ones by a code, and turned off by one of them.
+    h.advance(61);
+    let recovered = h.sign_in(&user).await;
+    let by_recovery = trade(&recovered["ticket"], "recovery_code", &recovery[0])
+        .await
+        .ok()
+        .clone();
+    h.advance(30);
+    let third = code();
+    let renewed = h
+        .as_user(&token, "POST", "/totp/recovery-codes", json!({"code": third}))
+        .await;
+    let renewed = strings(&renewed.ok()["recovery_codes"]);
+    let off = json!({"recovery_code": renewed[0]});
+    let done = h.as_user(&token, "POST", "/totp/disable", off).await;
+    assert_eq!(done.status.as_u16(), 204);
+
+    recovery.extend(renewed);
+    for code in recovery {
+        secrets.extend([code.replace('-', ""), code]);
+    }
+    for code in [first, wrong, second, third] {
+        secrets.extend([
+            format!("\"{code}\""),
+            format!("={code}"),
+            format!(" {code} "),
+            format!(": {code}"),
+        ]);
+    }
+    for answer in [&session, &by_code, &by_recovery] {
+        secrets.extend(["access_token", "refresh_token"].map(|name| answer[name].as_str().unwrap().to_owned()));
+    }
+    for ticket in [&asked["ticket"], &recovered["ticket"]] {
+        secrets.push(ticket.as_str().unwrap().to_owned());
+    }
+    let key: String = KEY.1.iter().map(|byte| format!("{byte:02x}")).collect();
+    let uri = enrolled["uri"].as_str().unwrap().to_owned();
+    secrets.extend([text, uri, key, "7, 7, 7, 7".to_owned()]);
 }

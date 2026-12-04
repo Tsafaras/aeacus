@@ -33,6 +33,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 pub mod leaks;
+#[cfg(feature = "totp")]
+pub mod totp;
 
 // Keys made for these tests alone.
 pub const JWKS: &str = r#"[{"kty":"EC","crv":"P-256","alg":"ES256","use":"sig","ext":true,
