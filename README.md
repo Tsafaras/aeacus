@@ -171,6 +171,9 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET /oidc/{provider}/authorize?code_challenge&code_challenge_method=S256&redirect_to?` | a sign-in at the provider: a 303 there, and the browser's cookie |
 | `GET /oidc/{provider}/callback` | the provider's answer: a 303 to the landing page with a code, or the one refusal |
 | `POST /oidc/session` | `{"code", "code_verifier", "account_role"?}`: the code traded for a session, or the caller proved again |
+| `POST /oidc/{provider}/link` | `{"code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: the caller starts linking an account at the provider, after a fresh proof: `{"url", "expires_in"}`, where to send the browser |
+| `GET /oidc/{provider}/link?start` | the browser sent with a link's start: a 303 to the provider, and the browser's cookie, or the callback's one refusal |
+| `POST /oidc/link` | `{"code", "code_verifier"}`: a link's code, with the token that started it, for the account added as a way in: the identity, after a fresh proof |
 | `GET`, `POST /admin/users` | a page of users (`?page&per_page`); a user made |
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed; deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
@@ -217,7 +220,7 @@ one is its `detail`:
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
 `passkey_invalid`, `link_invalid`, `link_without_flow`, `provider_not_found`, `provider_unavailable`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`,
-`identity_taken`, `last_identity`, `hook_refused`, `too_many_emails`, `server_error`. A refusal that must not tell its causes apart is the
+`identity_taken`, `identity_linked`, `last_identity`, `hook_refused`, `too_many_emails`, `server_error`. A refusal that must not tell its causes apart is the
 same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
 that is not the JSON asked for is told where and of what kind, not with the parser's words, which
 would quote it. A database's own refusal is told under `database` (`{"code", "message", "detail"?,
@@ -229,7 +232,7 @@ Every answer of a route that can carry a token or a code (`/session/refresh`, `/
 `/email-code/verify`, `/magic-link/open`, `/magic-link/session`, `/magic-link/verify`,
 `/admin/magic-links`, `/totp/enroll`, `/totp/verify`, `/totp/recovery-codes`, `/totp/disable`, and a passkey's
 challenges and sign-in, `/passkeys/challenge`, `/passkeys/register`, `/passkeys/verify`, and a provider's
-routes, `/oidc/{provider}/authorize`, `/oidc/{provider}/callback`, `/oidc/session`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
+routes, `/oidc/{provider}/authorize`, `/oidc/{provider}/callback`, `/oidc/session`, `/oidc/{provider}/link`, `/oidc/link`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
 section 5.1: "in any response containing tokens, credentials, or other sensitive information"), so its
 headers say nothing of which it was. A list of ways in carries no secret (an address, a credential's id, an account at a provider)
 and is not marked: it answers only a request with `Authorization`, and a shared cache "MUST NOT use a
@@ -756,6 +759,40 @@ one would never expire.
     counts only if the provider says it is verified (`email_verified`), and a verified address no user
     has makes none. Then as any first step: the ban check, the second step if the user has one, the
     tokens. With the token of a user signed in, the account proves the user again.
+  - **A user signed in links an account to itself**, whatever address the account has: the user has
+    proved itself, so the provider's address is not looked at, verified or not. A browser's redirect
+    carries no bearer, so the flow is started by the app and taken to the browser by a token:
+    1. `POST /oidc/{provider}/link` with the user's token and a fresh proof (refused as RFC 9470 section
+       3 says, `insufficient_user_authentication`; OWASP ASVS 5.0 requirement 7.5.1), the app's PKCE
+       challenge and the page to land on. The flow is kept **bound to the user and to the caller's
+       session** (it goes with either), and answered is `{"url", "expires_in"}`: `GET
+       /oidc/{provider}/link?start=...`, a start token of 256 random bits, its hash kept, good once and
+       for `lifetime`.
+    2. The app sends the browser there by a navigation. The start is used up in the statement that
+       keeps the state's and the browser key's hashes in its place, and the browser is **bound by the
+       cookie** and sent to the provider exactly as a sign-in's: the same `state`, PKCE and `nonce`
+       (RFC 9700 section 4.7.1: a CSRF token "that links the request to the redirection URI to the user
+       agent session"). A start unknown, used, run out or of another provider lands the browser where the
+       callback's refusal does, the same to the byte.
+    3. The provider answers at the same `/oidc/{provider}/callback`, with every check of a sign-in's
+       (the state, the browser, `iss`, the ID token and its nonce, UserInfo's `sub`); the browser lands
+       on the link's page with a code, or the one refusal, the same to the byte as a sign-in's.
+    4. `POST /oidc/link` with the code, the app's verifier and the token of **the same user and
+       session**: the account is added to the user as a way in (`Core::add_identity_with`: a fresh proof
+       still, `identity_added` with `by: user`, the notice e-mailed), the code used up in the one step
+       of the store that adds it (`OidcStore::add_linked`, under the user's lock). Every refusal of the
+       code is `invalid_grant`, as a sign-in's: unknown, a sign-in's, another session's or user's, run
+       out, used, or a wrong verifier. An account that is another user's way in is refused,
+       `identity_taken` (409); one that is the caller's already is told so, `identity_linked` (409),
+       rather than answered as if added: nothing was, and no notice goes. Neither, nor a stale proof,
+       uses the code up.
+
+    **A link's flow and a sign-in's are two kinds** (`oidc_flows.kind`), and every statement about a
+    code reads its own kind alone: a link's code traded at `/oidc/session`, or a sign-in's posted to
+    `/oidc/link`, finds nothing. The state is the one thing they share, at the one redirection URI
+    each provider has, and the code it issues keeps the flow's kind. The account a link's code carries
+    is forgotten as it is used. Removing it is removing any way in (`DELETE /me/identities/{id}`, after
+    a fresh proof, never the last).
   - **Calls to a provider** go over HTTPS only, follow no redirect (openidconnect's documentation:
     following one "opens the client up to SSRF"), have the timeout, and each goes only to the URL it is
     for, the discovery document's: the document itself, its `jwks_uri`, its `token_endpoint` and its
@@ -819,7 +856,7 @@ a provider's sign-in its provider as `provider`.
 | `signed_up` | an address no user had asked for an e-mail, and a user was made for it | `method` |
 | `sign_in_request_refused` | one was asked for and not sent (the answer was the same, but a 429 for `again: true`) | `no_user` (sign-up off, or the address no longer a way in), `not_confirmed` (sign-up off), `too_soon` (the address's interval), `hourly_limit` (about the address when no user was made), `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
-| `provider_answered` | a provider's answer was taken, and the browser landed with its code: it names nobody yet | `method`, `provider` |
+| `provider_answered` | a provider's answer was taken, and the browser landed with its code: a sign-in's names nobody yet, a link's its user | `method`, `provider`; a link's `by: user`, `kind` |
 | `signed_in` | a session was made | `session_id`, `method` (the second step's, when one was made); `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended |
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
@@ -835,7 +872,7 @@ a provider's sign-in its provider as `provider`.
 | `second_step_removed`, `second_step_remove_refused` | a second step was turned off by its user, or removed by an admin; or was not | `by`: `user`, `admin`; a refusal's reason as a second step's below, or `second_step_not_found` |
 | `recovery_codes_renewed`, `recovery_codes_renew_refused` | a user got new recovery codes; or did not | `by: user`; `with: recovery_code` when one was tried; a refusal's reason as a second step's |
 | `identity_added`, `identity_removed` | a way in was added to a user or removed | `kind`, `identity_id`, `by`: `user`, `admin`, `sign_in` (a vouched address linked it), `address_confirmed` (removed as a vouched address confirmed the user's) |
-| `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_not_found`, `last_identity`; a passkey's answer refused, as a passkey's sign-in (`no_challenge`, `wrong_origin`, ...) |
+| `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_linked`, `identity_not_found`, `last_identity`; a passkey's answer refused, as a passkey's sign-in (`no_challenge`, `wrong_origin`, ...); a provider's link (`provider`): its start (`no_start`, `no_flow`: unknown, used, run out or another provider's, naming nobody; `provider_unavailable`), its answer as a sign-in's (`other_browser`, `wrong_nonce`, ...), its code (`no_flow`, `other_session`, `wrong_verifier`, `flow_expired`, `code_reused`) |
 | `passkey_renamed`, `passkey_rename_refused` | a user named one of its passkeys again; or did not | `identity_id`; `identity_not_found` |
 | `admin_refused` | the admin API was called without an admin key | the error code; the user, if the bearer was a user's token |
 | `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name |
@@ -956,7 +993,7 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | `totp` | `totp_recovery_codes` | `user_id`, `code_hash`: hashes only (SHA-256), a row deleted as its code is used |
 | `passkeys` | `passkeys` | `identity_id` (its way in, which it goes with), `credential` (the credential record, as webauthn-rs keeps it: the public key, the flags, the counter), `sign_count`, `name`, `created_at` |
 | `passkeys` | `passkey_challenges` | `id`, `user_id` (a registration's; none for a sign-in's), `state` (the ceremony's, the challenge in it), `created_at`: a row deleted as its challenge is used |
-| `oidc` | `oidc_flows` | `id`, `state_hash` (null once answered), `browser_hash`, `provider`, `code_challenge` (the app's), `redirect_to`, `created_at`, `code_hash`, `code_issued_at`, `subject`, `email`, `email_verified` (the account the provider vouched for, until the code is traded), `code_used_at`, `session_id` (the session its code made): hashes only (SHA-256), a row kept until its code would have run out; the provider's tokens never |
+| `oidc` | `oidc_flows` | `id`, `kind` (`sign_in` or `link`), `start_hash` (a link's, until its browser is sent), `state_hash` (null once answered), `browser_hash`, `provider`, `code_challenge` (the app's), `redirect_to`, `created_at`, `code_hash`, `code_issued_at`, `subject`, `email`, `email_verified` (the account the provider vouched for, until the code is traded), `code_used_at`, `session_id` (the session a sign-in's code made), `user_id`, `link_session_id` (a link's user and session, the row going with either): hashes only (SHA-256), a row kept until its code would have run out; the provider's tokens never |
 
 A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
 are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`),
@@ -1023,6 +1060,10 @@ documentation when there is one.
   `/oidc/{provider}/authorize` with a PKCE challenge kept in the app and the page to land on; trade the
   `?code=` it lands with at `POST /oidc/session` with the verifier, then take it out of the address bar.
   One sign-in at a provider at a time in a browser: a second started in another tab takes the cookie.
+- **Link an account at a provider to a user signed in** in three steps: once it has proved itself
+  again, `POST /oidc/{provider}/link` with its token and a PKCE challenge kept in the app; send the
+  browser to the `url` answered by a navigation; post the `?code=` it lands with to `POST /oidc/link`
+  with the verifier and the same token, within the fresh proof's window (five minutes by default).
 - **Count the tries**: `GET /settings` says how many a user has. After them the right code is refused
   too, for five minutes after the last try; for codes asked for to prove the user again, the tries are
   the user's across those codes, so a new code does not bring them back.

@@ -885,6 +885,56 @@
             "description": "Seconds a sign-in at a provider is good for."
           }
         }
+      },
+      "LinkRequest": {
+        "type": "object",
+        "required": [
+          "code_challenge",
+          "code_challenge_method"
+        ],
+        "properties": {
+          "code_challenge": {
+            "type": "string"
+          },
+          "code_challenge_method": {
+            "const": "S256"
+          },
+          "redirect_to": {
+            "type": "string"
+          }
+        }
+      },
+      "LinkStarted": {
+        "type": "object",
+        "required": [
+          "url",
+          "expires_in"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "`{issuer}/oidc/{provider}/link?start=...`: where to send the browser, by a navigation."
+          },
+          "expires_in": {
+            "type": "integer",
+            "description": "Seconds the link is good for, from its start to the provider's answer."
+          }
+        }
+      },
+      "LinkCodeRequest": {
+        "type": "object",
+        "required": [
+          "code",
+          "code_verifier"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "code_verifier": {
+            "type": "string"
+          }
+        }
       }
     }
   },
@@ -2589,6 +2639,169 @@
             "bearer": []
           }
         ]
+      }
+    },
+    "/oidc/{provider}/link": {
+      "post": {
+        "summary": "A user signed in starts linking an account at the provider to itself, whatever address the account has. From a user who has just proved itself again (else a 401 `insufficient_user_authentication` with `WWW-Authenticate`, RFC 9470 section 3). The flow is kept bound to the user and to the caller's session; the app gives its own PKCE challenge, which the code it lands with is traded against, and the page to land on (`redirect_to`, held to the allow list). Answered is where to send the browser, good once and for `expires_in`.",
+        "tags": [
+          "oidc"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The provider's name, as the host set it up."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkStarted"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "get": {
+        "summary": "The browser sent with a link's start: bound to the link by a cookie, `aeacus_oidc`, as a sign-in's browser is, and redirected to the provider as a sign-in's is. The start is used up. Whatever went wrong (a start unknown, used, run out or of another provider; the provider unreachable), the callback's one refusal, the same to the byte. The provider answers at `/oidc/{provider}/callback`, which lands the browser on the link's page with a code for `POST /oidc/link`.",
+        "tags": [
+          "oidc"
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The provider's name, as the host set it up."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "To the provider, or to the site with the refusal.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-store"
+                }
+              },
+              "Pragma": {
+                "schema": {
+                  "const": "no-cache"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/oidc/link": {
+      "post": {
+        "summary": "The code a link landed with, and the app's PKCE verifier, with the token of the user and the session that started it: the account added to the user as a way in, whatever its address, and the user e-mailed. A fresh proof still (else a 401 `insufficient_user_authentication` with `WWW-Authenticate`, the code left as it was). Every refusal of the code is `invalid_grant` (400): unknown, a sign-in's, another session's, expired, used, or a wrong verifier. An account that is another user's way in is `identity_taken` (409), one that is the caller's already `identity_linked` (409); neither uses the code up.",
+        "tags": [
+          "oidc"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkCodeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
       }
     }
   }

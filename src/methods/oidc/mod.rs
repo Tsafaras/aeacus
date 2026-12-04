@@ -24,6 +24,13 @@
 //!   the session it made ends (RFC 6749 section 4.1.2);
 //! - an ID token without the address has it asked of UserInfo, whose `sub` must be the ID token's
 //!   (Core sections 5.4 and 5.3.2).
+//!
+//! A user signed in links an account to itself, whatever its address, by three more routes: `POST
+//! /oidc/{provider}/link` (with its bearer and a fresh proof: a flow bound to the user and the session,
+//! and a start token for the browser), `GET /oidc/{provider}/link?start=` (the browser bound by the
+//! cookie, as a sign-in's, and sent to the provider), and `POST /oidc/link` (the code the callback
+//! landed with, the app's verifier and the same bearer: the account added, [`Core::add_identity_with`]).
+//! A link's flow is of its own kind in the store: its code is never a sign-in's, nor the other way round.
 
 use std::sync::Arc;
 
@@ -39,15 +46,15 @@ use url::Url;
 use uuid::Uuid;
 
 use super::SignInMethod;
-use crate::core::audit::{Origin, Trail};
+use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, secret_text};
-use crate::core::model::SignedIn;
+use crate::core::model::{Identity, SignedIn};
 use crate::core::redirect::landing;
 use crate::core::secret::{Secret, random_hex, sha256_hex};
-use crate::core::service::{Core, Vouched};
+use crate::core::service::{Authenticated, Core, Vouched};
 
 mod client;
 #[cfg(feature = "axum")]
@@ -55,7 +62,7 @@ mod http;
 pub mod store;
 
 use client::Http;
-use store::{Account, NewFlow, OidcStore};
+use store::{Account, Answered, NewFlow, NewLink, OidcStore};
 
 /// Its name: in a session's steps, the audit log, `GET /settings`, and the kind of its ways in.
 pub const NAME: &str = "oidc";
@@ -215,6 +222,24 @@ pub struct SessionRequest {
     pub account_role: Option<String>,
 }
 
+/// `POST /oidc/{provider}/link`: the app's PKCE challenge and the page to land on, as a sign-in's.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LinkRequest {
+    pub code_challenge: Option<Secret<String>>,
+    pub code_challenge_method: Option<String>,
+    pub redirect_to: Option<String>,
+}
+
+/// `POST /oidc/link`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LinkCodeRequest {
+    /// The code the browser landed with.
+    pub code: Option<Secret<String>>,
+    pub code_verifier: Option<Secret<String>>,
+}
+
 /// `GET /oidc/{provider}/authorize`'s query.
 #[derive(Debug, Default)]
 pub struct AuthorizeRequest {
@@ -242,6 +267,20 @@ pub struct Started {
 /// Every refusal of a code and its verifier, whatever the cause: RFC 6749 section 5.2's `invalid_grant`.
 fn invalid_grant() -> AuthError {
     AuthError::bad_request("invalid_grant", "The code is wrong, used or has run out")
+}
+
+/// Where a browser lands, whatever went wrong on its way to the provider or back: the site, with one
+/// refusal. RFC 6749 section 4.1.2.1: `error` is one of its values; the crate's own code beside it.
+fn refused_landing(core: &Core) -> String {
+    let said = [
+        ("error", "access_denied"),
+        ("error_code", "provider_invalid"),
+        (
+            "error_description",
+            "The provider's answer is wrong, used or has run out",
+        ),
+    ];
+    landing(&core.config.site_url, &said)
 }
 
 /// The nonce of a browser's key: a hash of it (OpenID Connect Core section 15.5.2: "use a cryptographic
@@ -353,29 +392,26 @@ impl Oidc {
         key: Option<Secret<String>>,
     ) -> Secret<String> {
         let mut trail = Trail::default().with("provider", provider);
-        let issued = self.answered(core, provider, answer, key, &mut trail).await;
-        trail.set("method", NAME);
-        core.outcome(origin, "provider_answered", "sign_in_refused", trail, &issued)
+        let mut linking = false;
+        let issued = self
+            .answered(core, provider, answer, key, &mut trail, &mut linking)
             .await;
+        trail.set("method", NAME);
+        // A link's flow is a way in being added, by its user: refused as one.
+        let refused = if linking {
+            "identity_add_refused"
+        } else {
+            "sign_in_refused"
+        };
+        core.outcome(origin, "provider_answered", refused, trail, &issued).await;
         Secret::new(match issued {
             Ok((page, code)) => landing(&page, &[("code", code.expose())]),
-            Err(_) => {
-                // RFC 6749 section 4.1.2.1: `error` is one of its values; the crate's own code beside it.
-                let said = [
-                    ("error", "access_denied"),
-                    ("error_code", "provider_invalid"),
-                    (
-                        "error_description",
-                        "The provider's answer is wrong, used or has run out",
-                    ),
-                ];
-                landing(&core.config.site_url, &said)
-            }
+            Err(_) => refused_landing(core),
         })
     }
 
     /// The answer checked, and the account the provider vouches for kept with a new code as the state is
-    /// used up: the page to land on, and the code.
+    /// used up: the page to land on, and the code. `linking` is set for a link's flow.
     async fn answered(
         &self,
         core: &Core,
@@ -383,6 +419,7 @@ impl Oidc {
         answer: Answer,
         key: Option<Secret<String>>,
         trail: &mut Trail,
+        linking: &mut bool,
     ) -> Result<(String, Secret<String>), AuthError> {
         let refused = || AuthError::new(401, "provider_invalid", "The provider's answer is wrong");
         let provider = self.provider(provider)?;
@@ -396,6 +433,12 @@ impl Oidc {
         let Some(flow) = found else {
             return Err(trail.refuse("no_flow", refused()));
         };
+        if let Some(user_id) = flow.link {
+            *linking = true;
+            trail.who = Who::User(user_id);
+            trail.set("by", "user");
+            trail.set("kind", NAME);
+        }
         let now = core.clock.now();
         if flow.provider != provider.name {
             // An answer at another provider's redirection URI: a mix-up (RFC 9700 section 4.4).
@@ -497,14 +540,7 @@ impl Oidc {
             trail.set("sessions_ended", ended);
             return Err(trail.refuse("code_reused", invalid_grant()));
         }
-        // RFC 7636 section 4.6: BASE64URL-ENCODE(SHA256(ASCII(code_verifier))) == code_challenge.
-        let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
-        if !bool::from(digest.as_bytes().ct_eq(answered.code_challenge.expose().as_bytes())) {
-            return Err(trail.refuse("wrong_verifier", invalid_grant()));
-        }
-        if core.clock.now() > answered.code_issued_at + self.settings.code_lifetime {
-            return Err(trail.refuse("flow_expired", invalid_grant()));
-        }
+        self.good_code(core, &answered, verifier, trail)?;
         let Account {
             subject,
             email,
@@ -516,6 +552,229 @@ impl Oidc {
             email_verified,
             amr: Some(format!("{NAME}:{}", answered.provider)),
         })
+    }
+
+    /// Whether a code not used yet is good: the verifier fits its flow's challenge, and it has not run
+    /// out.
+    fn good_code(
+        &self,
+        core: &Core,
+        answered: &Answered,
+        verifier: &Secret<String>,
+        trail: &mut Trail,
+    ) -> Result<(), AuthError> {
+        // RFC 7636 section 4.6: BASE64URL-ENCODE(SHA256(ASCII(code_verifier))) == code_challenge.
+        let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
+        if !bool::from(digest.as_bytes().ct_eq(answered.code_challenge.expose().as_bytes())) {
+            return Err(trail.refuse("wrong_verifier", invalid_grant()));
+        }
+        if core.clock.now() > answered.code_issued_at + self.settings.code_lifetime {
+            return Err(trail.refuse("flow_expired", invalid_grant()));
+        }
+        Ok(())
+    }
+
+    /// `POST /oidc/{provider}/link`: a user signed in, who has just proved itself again
+    /// ([`Core::require_fresh_proof`]; OWASP ASVS 5.0 requirement 7.5.1), starts linking an account at the
+    /// provider to itself. The flow is kept bound to the user and to the caller's session, and answered
+    /// is where to send the browser: `GET /oidc/{provider}/link` with a start token, good once and for
+    /// [`OidcSettings::lifetime`]. A browser's redirect carries no bearer, so the token is what takes the
+    /// flow to the browser, which is bound there by its cookie as a sign-in's is.
+    #[tracing::instrument(skip_all)]
+    pub async fn start_link(
+        &self,
+        core: &Core,
+        origin: Origin,
+        provider: &str,
+        request: LinkRequest,
+        bearer: Option<&Secret<String>>,
+    ) -> Result<Value, AuthError> {
+        let caller = core.authenticate(bearer).await?;
+        let started = self.link_started(core, &caller, provider, request).await;
+        if started.is_err() {
+            let trail = Trail::of(caller.user.id)
+                .with("by", "user")
+                .with("kind", NAME)
+                .with("provider", provider);
+            core.outcome(origin, "identity_added", "identity_add_refused", trail, &started)
+                .await;
+        }
+        started
+    }
+
+    async fn link_started(
+        &self,
+        core: &Core,
+        caller: &Authenticated,
+        provider: &str,
+        request: LinkRequest,
+    ) -> Result<Value, AuthError> {
+        let provider = self.provider(provider)?;
+        let challenge = input::pkce(request.code_challenge, request.code_challenge_method)?;
+        core.require_fresh_proof(caller)?;
+        let page = core.landing_page(request.redirect_to.as_deref(), None);
+        let start = random_hex::<32>().ok_or_else(|| AuthError::internal("Error starting a link"))?;
+        let new = NewLink {
+            id: Uuid::new_v4(),
+            start_hash: sha256_hex(&start),
+            user_id: caller.user.id,
+            session_id: caller.session_id,
+            provider: provider.name.clone(),
+            code_challenge: challenge,
+            redirect_to: page,
+        };
+        let saved = self.store.save_link(&new, core.clock.now()).await;
+        saved.map_err(|error| AuthError::from_store(error, "Database error starting a link"))?;
+        let mut url = Url::parse(&format!("{}/oidc/{}/link", core.config.issuer, provider.name))
+            .map_err(|_| AuthError::internal("The issuer is not a URL"))?;
+        url.query_pairs_mut().append_pair("start", start.expose());
+        Ok(json!({"url": url.as_str(), "expires_in": self.settings.lifetime.num_seconds()}))
+    }
+
+    /// `GET /oidc/{provider}/link?start=`: the browser the app sent with a link's start, bound to the
+    /// flow by the key it keeps in its cookie, and sent to the provider as a sign-in's is. The start is
+    /// used up. Whatever went wrong, the browser lands where the callback's refusal sends it, the same to
+    /// the byte; the audit log says why.
+    #[tracing::instrument(skip_all)]
+    pub async fn open_link(
+        &self,
+        core: &Core,
+        origin: Origin,
+        provider: &str,
+        start: Option<Secret<String>>,
+    ) -> Result<Started, Secret<String>> {
+        let mut trail = Trail::default()
+            .with("by", "user")
+            .with("kind", NAME)
+            .with("provider", provider);
+        let opened = self.opened(core, provider, start, &mut trail).await;
+        if opened.is_err() {
+            core.outcome(origin, "identity_added", "identity_add_refused", trail, &opened)
+                .await;
+        }
+        opened.map_err(|_| Secret::new(refused_landing(core)))
+    }
+
+    async fn opened(
+        &self,
+        core: &Core,
+        provider: &str,
+        start: Option<Secret<String>>,
+        trail: &mut Trail,
+    ) -> Result<Started, AuthError> {
+        let refused = || AuthError::new(401, "provider_invalid", "The link's start is wrong");
+        let provider = self.provider(provider)?;
+        let start = secret_text(start);
+        if start.expose().is_empty() {
+            return Err(trail.refuse("no_start", refused()));
+        }
+        let failed = || AuthError::internal("Error starting a link");
+        let key = random_hex::<32>().ok_or_else(failed)?;
+        let state = random_hex::<32>().ok_or_else(failed)?;
+        let now = core.clock.now();
+        let made_after = now - self.settings.lifetime;
+        let (start_hash, state_hash, browser_hash) = (sha256_hex(&start), sha256_hex(&state), sha256_hex(&key));
+        let started = self
+            .store
+            .start_link(&start_hash, &provider.name, &state_hash, &browser_hash, made_after)
+            .await;
+        let started = started.map_err(|error| AuthError::from_store(error, "Database error starting a link"))?;
+        // Unknown, used, run out, or another provider's.
+        let Some(user_id) = started else {
+            return Err(trail.refuse("no_flow", refused()));
+        };
+        trail.who = Who::User(user_id);
+        let callback = Self::callback_url(&core.config, &provider.name);
+        let start = client::Start {
+            state: &state,
+            nonce: &nonce_of(&key),
+            verifier: &key,
+            callback: &callback,
+            now,
+        };
+        let url = self.http.authorization_url(provider, start).await;
+        let url = url.map_err(|_| trail.refuse("provider_unavailable", refused()))?;
+        Ok(Started {
+            location: Secret::new(url.to_string()),
+            key,
+        })
+    }
+
+    /// `POST /oidc/link`: the code a link's flow landed with, the app's verifier, and the bearer of the
+    /// user and the session that started it, for the account added to the user as a way in
+    /// ([`Core::add_identity_with`]: a fresh proof still, the audit entry and the notice). The address the
+    /// provider gave is not looked at: the user has proved itself. The code is used up in the store's
+    /// step that adds the account. Every refusal of the code is `invalid_grant`, as a sign-in's; an
+    /// account that is another user's is `identity_taken`, and one that is the caller's already
+    /// `identity_linked`, neither using the code up.
+    #[tracing::instrument(skip_all)]
+    pub async fn finish_link(
+        &self,
+        core: &Core,
+        origin: Origin,
+        request: LinkCodeRequest,
+        bearer: Option<&Secret<String>>,
+    ) -> Result<Identity, AuthError> {
+        let caller = core.authenticate(bearer).await?;
+        let (code, verifier) = (secret_text(request.code), secret_text(request.code_verifier));
+        if code.expose().is_empty() || verifier.expose().is_empty() {
+            return Err(AuthError::validation("code and code_verifier are required"));
+        }
+        let code_hash = sha256_hex(&code);
+        let mut trail = Trail::of(caller.user.id).with("by", "user").with("kind", NAME);
+        let subject = match self.linkable(core, &caller, &code_hash, &verifier, &mut trail).await {
+            Ok(subject) => subject,
+            Err(refusal) => {
+                let refused = Err(refusal);
+                core.outcome(origin, "identity_added", "identity_add_refused", trail, &refused)
+                    .await;
+                return refused;
+            }
+        };
+        let add = self.store.add_linked(
+            &code_hash,
+            caller.user.id,
+            caller.session_id,
+            &subject,
+            core.clock.now(),
+        );
+        core.add_identity_with(origin, &caller, self, &subject, add).await
+    }
+
+    /// The account of a link's code that is the caller's, from the session that started it, with the
+    /// verifier of its challenge, while it is good and the account no way in of the caller's yet.
+    async fn linkable(
+        &self,
+        core: &Core,
+        caller: &Authenticated,
+        code_hash: &Secret<String>,
+        verifier: &Secret<String>,
+        trail: &mut Trail,
+    ) -> Result<String, AuthError> {
+        // Before anything: a stale proof leaves the code for after the user proves itself again.
+        core.require_fresh_proof(caller)?;
+        let found = self.store.answered_link(code_hash).await;
+        let found = found.map_err(|error| AuthError::from_store(error, "Database error finding the link"))?;
+        let Some(found) = found else {
+            return Err(trail.refuse("no_flow", invalid_grant()));
+        };
+        trail.set("provider", found.answered.provider.as_str());
+        if found.user_id != caller.user.id || found.session_id != caller.session_id {
+            return Err(trail.refuse("other_session", invalid_grant()));
+        }
+        if found.answered.used {
+            // It made no token: there is nothing to end.
+            return Err(trail.refuse("code_reused", invalid_grant()));
+        }
+        self.good_code(core, &found.answered, verifier, trail)?;
+        let subject = found.answered.account.subject;
+        let owner = core.store.user_by_identity(NAME, &subject).await;
+        let owner = owner.map_err(|error| AuthError::from_store(error, "Database error finding the account"))?;
+        if owner.is_some_and(|owner| owner.id == caller.user.id) {
+            let linked = AuthError::new(409, "identity_linked", "This account is a way in of the user's already");
+            return Err(trail.refuse("identity_linked", linked));
+        }
+        Ok(subject)
     }
 }
 

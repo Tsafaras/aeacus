@@ -1,6 +1,6 @@
 use super::*;
 use crate::core::error::StoreError;
-use crate::methods::oidc::store::{Answered, Flow};
+use crate::methods::oidc::store::{Answered, Flow, LinkAnswered};
 use crate::store::{Grant, Link, Linked};
 
 /// A store never reached: the settings are checked before anything is kept.
@@ -37,6 +37,32 @@ impl OidcStore for Nowhere {
     }
     async fn end_reused(&self, _: &Secret<String>) -> Result<u64, StoreError> {
         Ok(0)
+    }
+    async fn save_link(&self, _: &NewLink, _: DateTime<Utc>) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn start_link(
+        &self,
+        _: &Secret<String>,
+        _: &str,
+        _: &Secret<String>,
+        _: &Secret<String>,
+        _: DateTime<Utc>,
+    ) -> Result<Option<Uuid>, StoreError> {
+        Ok(None)
+    }
+    async fn answered_link(&self, _: &Secret<String>) -> Result<Option<LinkAnswered>, StoreError> {
+        Ok(None)
+    }
+    async fn add_linked(
+        &self,
+        _: &Secret<String>,
+        _: Uuid,
+        _: Uuid,
+        _: &str,
+        _: DateTime<Utc>,
+    ) -> Result<Option<Identity>, StoreError> {
+        Ok(None)
     }
     async fn delete_expired_flows(&self, _: DateTime<Utc>, _: DateTime<Utc>, _: u32) -> Result<u64, StoreError> {
         Ok(0)

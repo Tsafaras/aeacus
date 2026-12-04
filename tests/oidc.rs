@@ -3,8 +3,10 @@
 //! the address at UserInfo when the ID token has none; GitHub's primary address; every refusal of the
 //! callback the same to the byte (a replayed state, a wrong nonce, another key, another issuer, an expired
 //! token, another audience, a UserInfo of another `sub`, another browser, another provider's answer); the
-//! code traded once with the app's verifier, and its second trade ending the session it made; and what
-//! none of it tells.
+//! code traded once with the app's verifier, and its second trade ending the session it made; a user
+//! signed in linking an account of another address after a fresh proof, an account of another user's
+//! refused, a link's code and a sign-in's never each other's, a link's refusals the sign-in's to the
+//! byte, and the account unlinked; and what none of it tells.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -13,8 +15,9 @@ mod common;
 use std::sync::Arc;
 
 use aeacus::core::error::StoreError;
+use aeacus::core::model::Identity;
 use aeacus::core::ports::Mailer;
-use aeacus::methods::oidc::store::{Account, Answered, Flow, NewFlow, OidcStore};
+use aeacus::methods::oidc::store::{Account, Answered, Flow, LinkAnswered, NewFlow, NewLink, OidcStore};
 use aeacus::store::{Grant, Link, Linked};
 use aeacus::{Oidc, Secret, SignInMethod};
 use async_trait::async_trait;
@@ -405,6 +408,288 @@ async fn the_settings_name_the_providers() {
     h.send("GET", &uri, &[], None).await.refused(400, "invalid_request");
 }
 
+// --- a user signed in links an account -------------------------------------------------------------------
+
+/// The ways in of a user: kind and subject, oldest first, and their ids.
+async fn ways_in(h: &Harness, token: &str) -> Vec<(String, String, String)> {
+    let listed = h.as_user(token, "GET", "/me/identities", json!(null)).await;
+    let listed = listed.ok()["identities"].as_array().unwrap().clone();
+    let field = |identity: &Value, name: &str| identity[name].as_str().unwrap().to_owned();
+    listed
+        .iter()
+        .map(|identity| {
+            (
+                field(identity, "kind"),
+                field(identity, "subject"),
+                field(identity, "id"),
+            )
+        })
+        .collect()
+}
+
+/// The subjects of the notices e-mailed to an address: `oidc added`, as the test template has it.
+fn notices(h: &Harness, email: &str) -> Vec<String> {
+    let sent = h.outbox.sent.lock().unwrap();
+    let notices = sent.iter().filter(|e| e.to == email && e.subject == NOTICE_SUBJECT);
+    notices.map(|e| e.html.expose().clone()).collect()
+}
+
+#[tokio::test]
+async fn a_user_links_an_account_of_another_address_signs_in_by_it_and_unlinks_it() {
+    let h = harness!(|_| {}, None, PROVIDERS);
+    let user = h.user(json!({})).await;
+    let token = proved(&h, &user).await;
+    let sub = Uuid::new_v4().to_string();
+    // Another address, which the provider does not even say is verified: the user has proved itself.
+    let added = link(&h, &token, &sub, "elsewhere@example.test").await;
+    assert!(added.not_stored());
+    let added = added.ok().clone();
+    assert_eq!(
+        (&added["kind"], &added["subject"]),
+        (&json!("oidc"), &json!(account(&sub)))
+    );
+    let ways = ways_in(&h, &token).await;
+    assert_eq!(
+        ways.iter()
+            .map(|(kind, subject, _)| (kind.as_str(), subject.clone()))
+            .collect::<Vec<_>>(),
+        [("email", user.email.clone()), ("oidc", account(&sub))]
+    );
+    let entries = h.audit(&user.id).await;
+    let entry = entries.iter().find(|e| e["action"] == "identity_added").unwrap();
+    assert_eq!((&entry["by"], &entry["kind"]), (&json!("user"), &json!("oidc")));
+    assert_eq!(entry["identity_id"], added["id"]);
+    // The provider's answer names the user it links to.
+    assert!(entries.iter().any(|e| e["action"] == "provider_answered"));
+    assert_eq!(notices(&h, &user.email), ["oidc added"]);
+    // Nothing of the account is kept once its code is used.
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM oidc_flows WHERE subject = $1")
+        .bind(account(&sub))
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+
+    // The account signs in by itself, to the user, whatever address it says.
+    let session = sign_in(&h, &sub, "elsewhere@example.test", false).await;
+    assert_eq!(session.ok()["user"]["id"], user.id.as_str());
+
+    // Unlinked: a way in removed as any, after a fresh proof; the account then signs in nobody.
+    let remove = async |id: &str| {
+        h.as_user(&token, "DELETE", &format!("/me/identities/{id}"), json!(null))
+            .await
+    };
+    assert_eq!(remove(&ways[1].2).await.status, 204);
+    sign_in(&h, &sub, "elsewhere@example.test", false)
+        .await
+        .refused(403, "no_user");
+    assert_eq!(notices(&h, &user.email), ["oidc added", "oidc removed"]);
+
+    // Linked again, the address removed: the account is the last way in, and is kept.
+    link(&h, &token, &sub, "elsewhere@example.test").await.ok();
+    assert_eq!(remove(&ways[0].2).await.status, 204);
+    let ways = ways_in(&h, &token).await;
+    assert_eq!(ways.len(), 1);
+    let last = remove(&ways[0].2).await;
+    assert_eq!(last.refused(409, "last_identity"), "A user keeps one way in at least");
+    let told = h.told(&user.id).await;
+    assert!(
+        told.contains(&"identity_remove_refused:last_identity".to_owned()),
+        "{told:?}"
+    );
+}
+
+#[tokio::test]
+async fn linking_needs_a_user_signed_in_who_has_just_proved_itself_again() {
+    let h = harness!(|_| {}, None, PROVIDERS);
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
+    let token = session["access_token"].as_str().unwrap();
+    // The sign-in that opened the session is no such proof (RFC 9470 section 3).
+    let (asked, _) = ask_link(&h, token, "good").await;
+    asked.refused(401, "insufficient_user_authentication");
+    assert!(asked.not_stored());
+    let challenge = asked.headers["www-authenticate"].to_str().unwrap();
+    assert!(
+        challenge.starts_with(r#"Bearer error="insufficient_user_authentication""#),
+        "{challenge}"
+    );
+    // Nobody signed in: refused before anything is kept.
+    let (verifier, challenge) = pkce();
+    let body = json!({"code_challenge": challenge, "code_challenge_method": "S256"});
+    h.call("POST", "/oidc/good/link", body)
+        .await
+        .refused(401, "token_missing");
+    let body = json!({"code": "0".repeat(64), "code_verifier": verifier});
+    h.call("POST", "/oidc/link", body).await.refused(401, "token_missing");
+    // A proof that has gone stale by the finish: refused, and the code left for after a new one.
+    let token = proved(&h, &user).await;
+    h.advance(100);
+    let sub = Uuid::new_v4().to_string();
+    let (code, verifier) = link_answered(&h, &token, &sub, "stale@example.test").await;
+    // The proof is five minutes old; the code, not yet.
+    h.advance(201);
+    let refused = finish_link(&h, &token, &code, &verifier).await;
+    refused.refused(401, "insufficient_user_authentication");
+    assert!(refused.headers.contains_key("www-authenticate"));
+    let link = h.generate(&user).await;
+    let again = json!({"token": link["token"]});
+    h.as_user(&token, "POST", "/magic-link/verify", again).await.ok();
+    finish_link(&h, &token, &code, &verifier).await.ok();
+    let told = h.told(&user.id).await;
+    let stale = told
+        .iter()
+        .filter(|said| *said == "identity_add_refused:insufficient_user_authentication")
+        .count();
+    assert_eq!(stale, 2, "{told:?}");
+}
+
+#[tokio::test]
+async fn an_account_linked_to_another_user_is_refused_and_one_of_the_user_s_is_told() {
+    let h = harness!(|_| {}, None, PROVIDERS);
+    let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
+    let sub = Uuid::new_v4().to_string();
+    // The other user's by its verified address.
+    sign_in(&h, &sub, &other.email, true).await.ok();
+    let token = proved(&h, &user).await;
+    let (code, verifier) = link_answered(&h, &token, &sub, &other.email).await;
+    let taken = finish_link(&h, &token, &code, &verifier).await;
+    taken.refused(409, "identity_taken");
+    assert!(
+        h.told(&user.id)
+            .await
+            .contains(&"identity_add_refused:identity_taken".to_owned())
+    );
+    assert!(notices(&h, &user.email).is_empty());
+    let owner: String = sqlx::query_scalar("SELECT user_id::text FROM identities WHERE subject = $1")
+        .bind(account(&sub))
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(owner, other.id);
+
+    // An account that is the user's already: a clear answer, and nothing added.
+    let mine = Uuid::new_v4().to_string();
+    link(&h, &token, &mine, "mine@example.test").await.ok();
+    let again = link(&h, &token, &mine, "mine@example.test").await;
+    again.refused(409, "identity_linked");
+    assert!(
+        h.told(&user.id)
+            .await
+            .contains(&"identity_add_refused:identity_linked".to_owned())
+    );
+    assert_eq!(ways_in(&h, &token).await.len(), 2);
+    assert_eq!(notices(&h, &user.email), ["oidc added"]);
+}
+
+#[tokio::test]
+async fn a_link_s_code_is_never_a_sign_in_s_nor_the_other_way_round() {
+    let h = harness!(|_| {}, None, PROVIDERS);
+    let user = h.user(json!({})).await;
+    let token = proved(&h, &user).await;
+    let sub = Uuid::new_v4().to_string();
+    // A link's code traded for a session: no such code, and it is not used up.
+    let (code, verifier) = link_answered(&h, &token, &sub, &user.email).await;
+    let refused = trade(&h, &code, &verifier).await;
+    refused.refused(400, "invalid_grant");
+    // Nor finished from another session of the same user.
+    let elsewhere = proved(&h, &user).await;
+    let other_session = finish_link(&h, &elsewhere, &code, &verifier).await;
+    other_session.refused(400, "invalid_grant");
+    assert_eq!(other_session.text, refused.text);
+    // A wrong verifier.
+    let (wrong, _) = pkce();
+    assert_eq!(finish_link(&h, &token, &code, &wrong).await.text, refused.text);
+    finish_link(&h, &token, &code, &verifier).await.ok();
+    // Used once: refused, as any used code.
+    assert_eq!(finish_link(&h, &token, &code, &verifier).await.text, refused.text);
+
+    // A sign-in's code posted to the link's finish: no such code, and it still signs in.
+    let started = start(&h, "good").await;
+    let other = Uuid::new_v4().to_string();
+    let at = at_provider(&started, "good", &other, &[(&user.email, true, true)], Twist::None);
+    let landed = callback(&h, "good", &answer(&started, &at, "good"), &started.cookie).await;
+    let (_, query, _) = landed.landing();
+    let linked = finish_link(&h, &token, &query["code"], &started.verifier).await;
+    assert_eq!(linked.text, refused.text);
+    trade(&h, &query["code"], &started.verifier).await.ok();
+
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT payload ->> 'reason' FROM audit_log_entries WHERE payload ->> 'user_id' = $1 \
+         AND payload ->> 'action' = 'identity_add_refused'",
+    )
+    .bind(&user.id)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    for why in ["other_session", "wrong_verifier", "code_reused", "no_flow"] {
+        assert!(reasons.iter().any(|reason| reason == why), "{why} not in {reasons:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_link_s_refusals_at_the_browser_are_the_sign_in_s_to_the_byte() {
+    let h = harness!(|_| {}, None, PROVIDERS);
+    let user = h.user(json!({})).await;
+    let token = proved(&h, &user).await;
+    // A sign-in's refusal, to compare with.
+    let started = start(&h, "good").await;
+    let sign_in_s = callback(&h, "good", "code=x&state=nobody-s", &started.cookie).await;
+    assert_eq!(sign_in_s.headers["location"], refused_landing().as_str());
+    let sign_in_s = seen(&sign_in_s);
+
+    // A replayed state: good once.
+    let started = link_started(&h, &token, "good").await;
+    let code = at_provider(&started, "good", "replayed", &[(&user.email, true, true)], Twist::None);
+    let query = answer(&started, &code, "good");
+    assert_eq!(callback(&h, "good", &query, &started.cookie).await.landing().0, LANDING);
+    assert_eq!(seen(&callback(&h, "good", &query, &started.cookie).await), sign_in_s);
+    // A wrong nonce, and another browser.
+    let started = link_started(&h, &token, "good").await;
+    let code = at_provider(
+        &started,
+        "good",
+        "nonce",
+        &[(&user.email, true, true)],
+        Twist::WrongNonce,
+    );
+    let query = answer(&started, &code, "good");
+    assert_eq!(seen(&callback(&h, "good", &query, &started.cookie).await), sign_in_s);
+    let started = link_started(&h, &token, "good").await;
+    let code = at_provider(&started, "good", "browser", &[(&user.email, true, true)], Twist::None);
+    let query = answer(&started, &code, "good");
+    assert_eq!(seen(&callback(&h, "good", &query, "").await), sign_in_s);
+
+    // A link's start opened twice, at another provider, or not at all: the same landing.
+    let (asked, _) = ask_link(&h, &token, "good").await;
+    let url = asked.ok()["url"].as_str().unwrap().to_owned();
+    open_link(&h, &url.replace("/good/", "/other/")).await;
+    let opened = open_link(&h, &url).await;
+    assert_eq!(opened.landing().0, format!("{}/authorize", issuer("good")));
+    assert_eq!(seen(&open_link(&h, &url).await), sign_in_s);
+    assert_eq!(
+        seen(&open_link(&h, &format!("{ISSUER}/oidc/good/link")).await),
+        sign_in_s
+    );
+
+    // The audit log says why, of the user's link; a state or a start used up names nobody.
+    let told = h.told(&user.id).await;
+    for why in ["wrong_nonce", "other_browser"] {
+        let said = format!("identity_add_refused:{why}");
+        assert!(told.contains(&said), "{said} not in {told:?}");
+    }
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT payload ->> 'reason' FROM audit_log_entries WHERE payload ->> 'action' = 'identity_add_refused' \
+         AND payload ->> 'user_id' IS NULL AND payload ->> 'provider' IN ('good', 'other')",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    for why in ["no_flow", "no_start"] {
+        assert!(reasons.iter().any(|reason| reason == why), "{why} not in {reasons:?}");
+    }
+}
+
 // --- the no-leak harness ---------------------------------------------------------------------------------
 
 #[async_trait]
@@ -445,6 +730,40 @@ impl OidcStore for Recording {
         self.note("end_reused");
         self.inner.end_reused(code_hash).await
     }
+    async fn save_link(&self, new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError> {
+        self.note("save_link");
+        self.inner.save_link(new, now).await
+    }
+    async fn start_link(
+        &self,
+        start_hash: &Secret<String>,
+        provider: &str,
+        state_hash: &Secret<String>,
+        browser_hash: &Secret<String>,
+        made_after: DateTime<Utc>,
+    ) -> Result<Option<Uuid>, StoreError> {
+        self.note("start_link");
+        self.inner
+            .start_link(start_hash, provider, state_hash, browser_hash, made_after)
+            .await
+    }
+    async fn answered_link(&self, code_hash: &Secret<String>) -> Result<Option<LinkAnswered>, StoreError> {
+        self.note("answered_link");
+        self.inner.answered_link(code_hash).await
+    }
+    async fn add_linked(
+        &self,
+        code_hash: &Secret<String>,
+        user_id: Uuid,
+        session_id: Uuid,
+        subject: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Identity>, StoreError> {
+        self.note("add_linked");
+        self.inner
+            .add_linked(code_hash, user_id, session_id, subject, now)
+            .await
+    }
     async fn delete_expired_flows(
         &self,
         unanswered_before: DateTime<Utc>,
@@ -476,7 +795,17 @@ impl Part for OidcPart {
                 .varying_headers(&["location", "set-cookie"]),
             Probe::new(Rule::Proof, "GET", "/oidc/{provider}/callback", None)
                 .at("/oidc/good/callback?code=x&state=nobody-s"),
-            Probe::new(Rule::Proof, "POST", "/oidc/session", Some(session)),
+            Probe::new(Rule::Proof, "POST", "/oidc/session", Some(session.clone())),
+            // A link: only by a user signed in, and its start, which nobody was given, names nobody.
+            Probe::new(
+                Rule::Bearer,
+                "POST",
+                "/oidc/{provider}/link",
+                Some(json!({"code_challenge": challenge, "code_challenge_method": "S256"})),
+            )
+            .at("/oidc/good/link"),
+            Probe::new(Rule::Proof, "GET", "/oidc/{provider}/link", None).at("/oidc/good/link?start=nobody-s"),
+            Probe::new(Rule::Bearer, "POST", "/oidc/link", Some(session)),
         ]
     }
 }

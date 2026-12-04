@@ -348,5 +348,43 @@ async fn provider(secrets: &mut Vec<String>) {
         secrets.push(issued.clone());
         secrets.extend(["access_token", "refresh_token"].map(|name| session[name].as_str().unwrap().to_owned()));
     }
+    // A link by the user signed in: started, its start opened twice, answered, finished twice. The start
+    // token and the user's token are secrets too.
+    let token = proved(&h, &user).await;
+    let (asked, verifier) = ask_link(&h, &token, "good").await;
+    let url = asked.ok()["url"].as_str().unwrap().to_owned();
+    let started = sent_to(&open_link(&h, &url).await, "good", verifier);
+    open_link(&h, &url).await.landing();
+    let sub = uuid::Uuid::new_v4().to_string();
+    let code = at_provider(&started, "good", &sub, &[(&user.email, true, false)], Twist::None);
+    let landed = callback(&h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+    let (_, landed, _) = landed.landing();
+    let issued = landed["code"].clone();
+    finish_link(&h, &token, &issued, &started.verifier).await.ok();
+    finish_link(&h, &token, &issued, &started.verifier)
+        .await
+        .refused(400, "invalid_grant");
+    let start = url::Url::parse(&url).unwrap();
+    let start = start
+        .query_pairs()
+        .find(|(name, _)| name == "start")
+        .unwrap()
+        .1
+        .into_owned();
+    let key = started.cookie.trim_start_matches("aeacus_oidc=").to_owned();
+    secrets.extend([
+        start,
+        token,
+        code,
+        issued,
+        started.cookie.clone(),
+        key,
+        started.verifier.clone(),
+    ]);
+    secrets.extend(
+        ["state", "nonce"]
+            .iter()
+            .filter_map(|name| started.asked.get(*name).cloned()),
+    );
     secrets.extend(server().issued.lock().unwrap().iter().cloned());
 }

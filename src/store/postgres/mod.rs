@@ -115,7 +115,10 @@ pub const PASSKEYS: Migrations = Migrations {
 #[cfg(feature = "oidc")]
 pub const OIDC: Migrations = Migrations {
     owner: crate::methods::oidc::NAME,
-    steps: &[include_str!("../../../migrations/postgres/oidc/0001_oidc_flows.sql")],
+    steps: &[
+        include_str!("../../../migrations/postgres/oidc/0001_oidc_flows.sql"),
+        include_str!("../../../migrations/postgres/oidc/0002_link_flows.sql"),
+    ],
 };
 
 /// Brings the schema up to date: the core's steps ([`CORE`]) and those of each set given (the methods

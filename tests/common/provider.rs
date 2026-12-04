@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Answer, Harness, ISSUER, JWKS, LANDING, Methods, SITE, STRANGER_JWKS, pkce};
+use super::{Answer, Harness, ISSUER, JWKS, LANDING, Methods, SITE, STRANGER_JWKS, User, pkce};
 
 // --- the providers ---------------------------------------------------------------------------------------
 
@@ -407,6 +407,11 @@ pub async fn start(h: &Harness, provider: &str) -> Started {
         "/oidc/{provider}/authorize?code_challenge={challenge}&code_challenge_method=S256&redirect_to={LANDING}"
     );
     let started = h.send("GET", &uri, &[], None).await;
+    sent_to(&started, provider, verifier)
+}
+
+/// The browser sent to the provider, with its cookie: what it was asked.
+pub fn sent_to(started: &Answer, provider: &str, verifier: String) -> Started {
     assert!(started.not_stored());
     let cookie = started.headers["set-cookie"].to_str().unwrap().to_owned();
     assert!(
@@ -504,4 +509,64 @@ pub fn seen(answer: &Answer) -> (StatusCode, Vec<(String, String)>, String) {
 
 pub fn account(sub: &str) -> String {
     format!("{} {sub}", issuer("good"))
+}
+
+// --- a user signed in linking an account ---------------------------------------------------------------
+
+/// A session for the user, proved again in it: its access token, fresh for a change to its ways in.
+pub async fn proved(h: &Harness, user: &User) -> String {
+    let session = h.sign_in(user).await;
+    let token = session["access_token"].as_str().unwrap().to_owned();
+    // An admin's link holds the address to its interval.
+    h.advance(61);
+    let link = h.generate(user).await;
+    let again = json!({"token": link["token"]});
+    h.as_user(&token, "POST", "/magic-link/verify", again).await.ok();
+    token
+}
+
+/// `POST /oidc/{provider}/link` with the user's token, as the app asks: the answer, and the verifier.
+pub async fn ask_link(h: &Harness, token: &str, provider: &str) -> (Answer, String) {
+    let (verifier, challenge) = pkce();
+    let body = json!({"code_challenge": challenge, "code_challenge_method": "S256", "redirect_to": LANDING});
+    let asked = h.as_user(token, "POST", &format!("/oidc/{provider}/link"), body).await;
+    (asked, verifier)
+}
+
+/// The browser sent with a link's start, as the app sends it: a navigation to the URL answered.
+pub async fn open_link(h: &Harness, url: &str) -> Answer {
+    let path = url.strip_prefix(ISSUER).expect("the start is at the issuer");
+    h.send("GET", path, &[], None).await
+}
+
+/// A link started and its browser sent to the provider.
+pub async fn link_started(h: &Harness, token: &str, provider: &str) -> Started {
+    let (asked, verifier) = ask_link(h, token, provider).await;
+    assert!(asked.not_stored());
+    let url = asked.ok()["url"].as_str().unwrap().to_owned();
+    assert_eq!(asked.body["expires_in"], 600);
+    sent_to(&open_link(h, &url).await, provider, verifier)
+}
+
+/// A link's code posted with the user's token.
+pub async fn finish_link(h: &Harness, token: &str, code: &str, verifier: &str) -> Answer {
+    let body = json!({"code": code, "code_verifier": verifier});
+    h.as_user(token, "POST", "/oidc/link", body).await
+}
+
+/// A link at the provider `good` of the account `sub`, whose address there is not verified, to its
+/// callback: the code it landed with, and the verifier.
+pub async fn link_answered(h: &Harness, token: &str, sub: &str, email: &str) -> (String, String) {
+    let started = link_started(h, token, "good").await;
+    let code = at_provider(&started, "good", sub, &[(email, true, false)], Twist::None);
+    let landed = callback(h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+    let (page, query, _) = landed.landing();
+    assert_eq!(page, LANDING, "{query:?}");
+    (query["code"].clone(), started.verifier)
+}
+
+/// A whole link of the account `sub`: the finish's answer.
+pub async fn link(h: &Harness, token: &str, sub: &str, email: &str) -> Answer {
+    let (code, verifier) = link_answered(h, token, sub, email).await;
+    finish_link(h, token, &code, &verifier).await
 }

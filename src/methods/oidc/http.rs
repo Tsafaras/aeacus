@@ -9,10 +9,10 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 
-use super::{Answer, AuthorizeRequest, COOKIE as NAME, Oidc};
+use super::{Answer, AuthorizeRequest, COOKIE as NAME, Oidc, Started};
 use crate::core::secret::Secret;
 use crate::core::service::Core;
-use crate::http::{bearer, no_store, origin, parameter, parse, referer, refuse, respond, see_other};
+use crate::http::{bearer, no_store, origin, parameter, parse, referer, refuse, refuse_stale, respond, see_other};
 
 type Of = State<(Arc<Oidc>, Arc<Core>)>;
 
@@ -21,8 +21,23 @@ pub(super) fn routes(method: Arc<Oidc>, core: Arc<Core>) -> Vec<(&'static str, M
     vec![
         ("/oidc/{provider}/authorize", get(authorize).with_state(state.clone())),
         ("/oidc/{provider}/callback", get(callback).with_state(state.clone())),
-        ("/oidc/session", post(session).with_state(state)),
+        ("/oidc/session", post(session).with_state(state.clone())),
+        (
+            "/oidc/{provider}/link",
+            post(start_link).get(open_link).with_state(state.clone()),
+        ),
+        ("/oidc/link", post(finish_link).with_state(state)),
     ]
+}
+
+/// The 303 to the provider, with the cookie that holds the browser's key.
+fn to_provider(method: &Oidc, core: &Core, started: Started) -> Response {
+    let mut response = see_other(started.location.expose());
+    let max_age = method.settings.lifetime.num_seconds();
+    if let Some(cookie) = cookie(core, started.key.expose(), max_age) {
+        response.headers_mut().insert(SET_COOKIE, cookie);
+    }
+    response
 }
 
 /// The cookie that ties the flow to the browser: sent back only to the providers' routes, only over
@@ -48,15 +63,61 @@ async fn authorize(
     };
     let started = method.authorize(&core, &provider, request, referer(&headers)).await;
     no_store(match started {
-        Ok(started) => {
-            let mut response = see_other(started.location.expose());
-            let max_age = method.settings.lifetime.num_seconds();
-            if let Some(cookie) = cookie(&core, started.key.expose(), max_age) {
-                response.headers_mut().insert(SET_COOKIE, cookie);
-            }
-            response
-        }
+        Ok(started) => to_provider(&method, &core, started),
         Err(error) => refuse(error),
+    })
+}
+
+/// The start token answered is good once: never cached.
+async fn start_link(
+    State((method, core)): Of,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let started = async {
+        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        method
+            .start_link(&core, from, &provider, parse(&body)?, bearer.as_ref())
+            .await
+    };
+    no_store(match started.await {
+        Ok(started) => respond(Ok(started)),
+        Err(error) => refuse_stale(&core.config, error),
+    })
+}
+
+/// As `authorize`: a 303 to the provider with the cookie, or to the site with the callback's refusal.
+async fn open_link(
+    State((method, core)): Of,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let start = parameter(&query, "start").map(Secret::new);
+    let from = origin(&core.config, &headers);
+    no_store(match method.open_link(&core, from, &provider, start).await {
+        Ok(started) => to_provider(&method, &core, started),
+        Err(refused) => cleared(&core, see_other(refused.expose())),
+    })
+}
+
+/// The answer with the cookie cleared.
+fn cleared(core: &Core, mut response: Response) -> Response {
+    if let Some(cookie) = cookie(core, "", 0) {
+        response.headers_mut().insert(SET_COOKIE, cookie);
+    }
+    response
+}
+
+async fn finish_link(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
+    let added = async {
+        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        method.finish_link(&core, from, parse(&body)?, bearer.as_ref()).await
+    };
+    no_store(match added.await {
+        Ok(identity) => respond(Ok(serde_json::to_value(identity).unwrap_or_default())),
+        Err(error) => refuse_stale(&core.config, error),
     })
 }
 
@@ -86,11 +147,7 @@ async fn callback(
     };
     let from = origin(&core.config, &headers);
     let location = method.callback(&core, from, &provider, answer, key(&headers)).await;
-    let mut response = see_other(location.expose());
-    if let Some(cookie) = cookie(&core, "", 0) {
-        response.headers_mut().insert(SET_COOKIE, cookie);
-    }
-    no_store(response)
+    no_store(cleared(&core, see_other(location.expose())))
 }
 
 async fn session(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
