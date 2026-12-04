@@ -12,48 +12,57 @@ impl Expiry for PgStore {
     /// request is never kept waiting by it.
     async fn delete_expired(&self, expired: Expired, limit: u32) -> Result<u64, StoreError> {
         let limit = i64::from(limit);
-        let deleted = match expired {
-            Expired::RevokedRefreshTokens { revoked_before } => {
-                sqlx::query(
-                    "DELETE FROM refresh_tokens WHERE id IN (SELECT id FROM refresh_tokens WHERE revoked_at < $1 \
+        let deleted =
+            match expired {
+                Expired::RevokedRefreshTokens { revoked_before } => {
+                    sqlx::query(
+                        "DELETE FROM refresh_tokens WHERE id IN (SELECT id FROM refresh_tokens WHERE revoked_at < $1 \
                      ORDER BY revoked_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
-                )
-                .bind(revoked_before)
-                .bind(limit)
-                .execute(&self.pool)
-                .await
-            }
-            Expired::SessionsWithoutRefreshToken => {
-                sqlx::query(
-                    "DELETE FROM sessions WHERE id IN (SELECT s.id FROM sessions s WHERE NOT EXISTS \
+                    )
+                    .bind(revoked_before)
+                    .bind(limit)
+                    .execute(&self.pool)
+                    .await
+                }
+                Expired::SessionsWithoutRefreshToken => {
+                    sqlx::query(
+                        "DELETE FROM sessions WHERE id IN (SELECT s.id FROM sessions s WHERE NOT EXISTS \
                      (SELECT 1 FROM refresh_tokens r WHERE r.session_id = s.id) LIMIT $1 FOR UPDATE OF s SKIP LOCKED)",
-                )
-                .bind(limit)
-                .execute(&self.pool)
-                .await
-            }
-            Expired::AuditEntries { written_before } => {
-                sqlx::query(
-                    "DELETE FROM audit_log_entries WHERE id IN (SELECT id FROM audit_log_entries WHERE \
+                    )
+                    .bind(limit)
+                    .execute(&self.pool)
+                    .await
+                }
+                Expired::AuditEntries { written_before } => {
+                    sqlx::query(
+                        "DELETE FROM audit_log_entries WHERE id IN (SELECT id FROM audit_log_entries WHERE \
                      created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
-                )
-                .bind(written_before)
-                .bind(limit)
-                .execute(&self.pool)
-                .await
-            }
-            // With its rows, by `ON DELETE CASCADE`: its way in, a code or a link it was never sent.
-            Expired::UnconfirmedSignUps { emailed_before } => {
-                sqlx::query(
-                    "DELETE FROM users WHERE id IN (SELECT id FROM users WHERE signed_up AND confirmed_at IS NULL \
+                    )
+                    .bind(written_before)
+                    .bind(limit)
+                    .execute(&self.pool)
+                    .await
+                }
+                // With its rows, by `ON DELETE CASCADE`: its way in, a code or a link it was never sent.
+                Expired::UnconfirmedSignUps { emailed_before } => {
+                    sqlx::query(
+                        "DELETE FROM users WHERE id IN (SELECT id FROM users WHERE signed_up AND confirmed_at IS NULL \
                      AND COALESCE(email_sent_at, created_at) < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
+                    )
+                    .bind(emailed_before)
+                    .bind(limit)
+                    .execute(&self.pool)
+                    .await
+                }
+                Expired::Tickets { made_before } => sqlx::query(
+                    "DELETE FROM second_step_tickets WHERE token_hash IN (SELECT token_hash FROM second_step_tickets \
+                     WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
                 )
-                .bind(emailed_before)
+                .bind(made_before)
                 .bind(limit)
                 .execute(&self.pool)
-                .await
-            }
-        };
+                .await,
+            };
         Ok(deleted.map_err(failed)?.rows_affected())
     }
 }

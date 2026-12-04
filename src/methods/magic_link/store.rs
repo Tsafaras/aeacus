@@ -10,7 +10,7 @@ use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::core::secret::Secret;
 use crate::methods::NotUsed;
-use crate::store::NewSession;
+use crate::store::Grant;
 
 /// The PKCE half of a link: the challenge the code will be traded against.
 #[derive(Debug, Clone)]
@@ -48,7 +48,8 @@ pub struct LinkToken {
 /// What follows a link's token being used up, in the same transaction.
 #[derive(Debug, Clone)]
 pub enum AfterLink {
-    Session(NewSession),
+    /// What the core grants: a session, or what stands for one.
+    Session(Grant),
     /// The auth code of the link's flow is issued: only its hash is kept.
     AuthCode(Secret<String>),
 }
@@ -101,13 +102,13 @@ pub trait MagicLinkStore: Send + Sync {
         verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
         now: DateTime<Utc>,
     ) -> Result<Option<CodeTry>, StoreError>;
-    /// Uses the code up, once, and makes the session: `Gone` when the code is no longer there or was
+    /// Uses the code up, once, and makes what is granted (a session, mostly): `Gone` when the code is no longer there or was
     /// used, and then the session it made is ended (RFC 6749 section 4.1.2); `WayInRemoved`, using
     /// nothing up, when the user no longer has its address as a way in, decided under the user's lock.
     async fn redeem_auth_code(
         &self,
         auth_code_hash: &Secret<String>,
-        session: NewSession,
+        grant: Grant,
         now: DateTime<Utc>,
     ) -> Result<Result<User, NotUsed>, StoreError>;
     /// Deletes link tokens saved before `saved_before`, `limit` at most, in one short step that waits

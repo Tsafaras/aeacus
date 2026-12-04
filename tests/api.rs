@@ -54,7 +54,7 @@ async fn migrate_makes_the_schema_once() {
         .fetch_one(&h.pool)
         .await
         .unwrap();
-    assert_eq!(all, 9);
+    assert_eq!(all, 10);
 }
 
 // --- signing in --------------------------------------------------------------------------------------

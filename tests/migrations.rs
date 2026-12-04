@@ -45,7 +45,7 @@ fn steps(owners: &[(&str, i32)]) -> Vec<(String, i32)> {
 #[tokio::test]
 async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_does_nothing() {
     let pool = empty!();
-    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 3);
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 4);
     assert_eq!(
         tables(&pool).await,
         [
@@ -56,11 +56,12 @@ async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_
             "magic_link_tokens",
             "migrations",
             "refresh_tokens",
+            "second_step_tickets",
             "sessions",
             "users"
         ]
     );
-    let all = steps(&[("core", 1), ("email_code", 1), ("magic_link", 1)]);
+    let all = steps(&[("core", 1), ("core", 2), ("email_code", 1), ("magic_link", 1)]);
     assert_eq!(recorded(&pool).await, all);
     // Again: nothing to do, nothing done.
     assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 0);
@@ -71,7 +72,7 @@ async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_
 async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_own_too() {
     let pool = empty!();
     // The core's alone: no method's table.
-    assert_eq!(migrate(&pool, &[]).await.unwrap(), 1);
+    assert_eq!(migrate(&pool, &[]).await.unwrap(), 2);
     assert!(!tables(&pool).await.contains(&"email_codes".to_owned()));
     // Codes later, then links beside them.
     assert_eq!(migrate(&pool, &[EMAIL_CODE]).await.unwrap(), 1);
@@ -101,6 +102,7 @@ async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_ow
         recorded(&pool).await,
         steps(&[
             ("core", 1),
+            ("core", 2),
             ("email_code", 1),
             ("fake", 1),
             ("fake", 2),
@@ -123,7 +125,7 @@ async fn a_step_newer_than_the_build_knows_is_refused_and_nothing_changes() {
     assert!(refused.contains("newer") && refused.contains("email_code"), "{refused}");
     assert!(!tables(&pool).await.contains(&"magic_link_tokens".to_owned()));
     // The core's own too.
-    sqlx::query("INSERT INTO auth.migrations (owner, step) VALUES ('core', 2)")
+    sqlx::query("INSERT INTO auth.migrations (owner, step) VALUES ('core', 99)")
         .execute(&pool)
         .await
         .unwrap();
@@ -156,10 +158,10 @@ async fn two_migrations_at_once_apply_each_step_once() {
     let pool = empty!();
     let (one, other) = tokio::join!(migrate(&pool, &BOTH), migrate(&pool, &BOTH));
     let (one, other) = (one.unwrap(), other.unwrap());
-    assert_eq!((one + other, one.min(other)), (3, 0));
+    assert_eq!((one + other, one.min(other)), (4, 0));
     assert_eq!(
         recorded(&pool).await,
-        steps(&[("core", 1), ("email_code", 1), ("magic_link", 1)])
+        steps(&[("core", 1), ("core", 2), ("email_code", 1), ("magic_link", 1)])
     );
 }
 

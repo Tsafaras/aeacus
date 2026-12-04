@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
-use crate::core::model::{AmrEntry, Identity, Json, User};
+use crate::core::model::{AmrEntry, Identity, Json, Ticket, User};
 use crate::core::secret::Secret;
 
 #[cfg(feature = "postgres")]
@@ -32,10 +32,55 @@ pub struct NewSession {
     pub user_id: Uuid,
     /// The hash of its first refresh token: the store never sees the token.
     pub refresh_token_hash: Secret<String>,
-    /// How it was authenticated: its first step.
-    pub step: AmrEntry,
+    /// How it was authenticated, newest first: its first step, and before it the second if one was made.
+    pub steps: Vec<AmrEntry>,
     /// The role its client named: kept with the session, and told to the hook at every token of it.
     pub account_role: Option<String>,
+}
+
+/// A ticket to make: what a first step leaves for the second ([`crate::core::model::Ticket`]).
+#[derive(Debug, Clone)]
+pub struct NewTicket {
+    /// The hash of its token: the store never sees the token.
+    pub token_hash: Secret<String>,
+    pub user_id: Uuid,
+    pub session_id: Option<Uuid>,
+    pub step: AmrEntry,
+    pub account_role: Option<String>,
+}
+
+/// What a proof's use makes, in the step that uses it up. A method's store passes it on as it is
+/// given: the core decides which.
+#[derive(Debug, Clone)]
+pub enum Grant {
+    Session(NewSession),
+    /// No session: the user has a second step to make first.
+    Ticket(NewTicket),
+    /// Steps added to a session that exists, newest first, each in place of its method's step before.
+    /// Nothing is made, and the proof is not used up, if the session is no longer there.
+    Steps {
+        user_id: Uuid,
+        session_id: Uuid,
+        steps: Vec<AmrEntry>,
+    },
+}
+
+impl Grant {
+    pub fn user_id(&self) -> Uuid {
+        match self {
+            Self::Session(session) => session.user_id,
+            Self::Ticket(ticket) => ticket.user_id,
+            Self::Steps { user_id, .. } => *user_id,
+        }
+    }
+
+    /// The session it makes, if it makes one.
+    pub fn new_session(&self) -> Option<Uuid> {
+        match self {
+            Self::Session(session) => Some(session.id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +143,8 @@ pub enum Expired {
     AuditEntries { written_before: DateTime<Utc> },
     /// Users made by signing up, never confirmed, last e-mailed before this time.
     UnconfirmedSignUps { emailed_before: DateTime<Utc> },
+    /// Tickets for a second step made before this time.
+    Tickets { made_before: DateTime<Utc> },
 }
 
 /// The users.
@@ -140,12 +187,15 @@ pub enum EmailClaim {
     OverAllowance,
 }
 
-/// Sessions and their refresh tokens. A session is made by the method whose proof it uses up, in the
-/// same step: see each method's store.
+/// Sessions and their refresh tokens. A session is made, or given a step, by the method whose proof it
+/// uses up, in the same step ([`Grant`]): see each method's store.
 #[async_trait]
 pub trait Sessions: Send + Sync {
     /// How a session was authenticated, newest first: None when there is no such session.
     async fn session_amr(&self, session_id: Uuid) -> Result<Option<Vec<AmrEntry>>, StoreError>;
+    /// The ticket a first step left, found by its token's hash. The second step's store uses it up, in
+    /// the step that makes the session.
+    async fn ticket(&self, token_hash: &Secret<String>) -> Result<Option<Ticket>, StoreError>;
     /// Whose refresh token this is, found by the token's hash.
     async fn refresh_token_owner(&self, token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError>;
     /// Swaps a refresh token for `replacement`, or detects its reuse (the rules: see the Postgres store),
@@ -216,16 +266,11 @@ pub trait Identities: Send + Sync {
     /// Removes a way in of a user's, under the user's lock, never its last.
     async fn remove_identity(&self, user_id: Uuid, id: Uuid) -> Result<Removal, StoreError>;
     /// The linking step of a method that vouches for an address, one atomic step under the user's lock,
-    /// decided by what holds under it: the account is the user's way in already, and only the session is
+    /// decided by what holds under it: the account is the user's way in already, and only the grant is
     /// made; or the user's address is `link.email`, and the account is added, after, if the address was
     /// never confirmed, confirming it and removing every session and every other way in the user had.
     /// None when neither holds any longer, or the account is another user's.
-    async fn link_identity(
-        &self,
-        link: Link,
-        session: NewSession,
-        now: DateTime<Utc>,
-    ) -> Result<Option<Linked>, StoreError>;
+    async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
 }
 
 /// The audit log.

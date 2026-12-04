@@ -23,6 +23,7 @@ pub struct Deleted {
     pub sessions: u64,
     pub audit_entries: u64,
     pub unconfirmed_users: u64,
+    pub tickets: u64,
     pub methods: BTreeMap<&'static str, u64>,
 }
 
@@ -64,6 +65,9 @@ where
 ///   allows, OWASP ASVS 5.0 requirement 6.5.5): nothing can confirm it then, and its owner can sign up
 ///   again. A user an admin made is kept, confirmed or not.
 ///
+/// - **A ticket for a second step** goes as it runs out: its refusal is the same whether it ran out
+///   or never was, so there is nothing to keep it for.
+///
 /// What ran out is kept for `expired_retention` so that a client late with it is still told it has
 /// expired, not that it never was.
 pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> Vec<Expired> {
@@ -85,6 +89,9 @@ pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> 
         Expired::AuditEntries { written_before },
         Expired::UnconfirmedSignUps {
             emailed_before: now - LONGEST_EMAILED_PROOF - config.expired_retention,
+        },
+        Expired::Tickets {
+            made_before: now - config.second_step_lifetime,
         },
     ]
 }

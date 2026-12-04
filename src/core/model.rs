@@ -85,9 +85,10 @@ impl Serialize for Identity {
     }
 }
 
-/// A step of a session's authentication, as the store keeps it: a second factor adds one, with its own
-/// time. A token's `amr` lists the steps' `amr` values, its `auth_time` the newest step's `at`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// A step of a session's authentication, as the store keeps it, each method's newest: a second step,
+/// and a proof made again while signed in, add one, with its own time. A token's `amr` lists the steps'
+/// `amr` values, oldest first, and its `auth_time` is the newest step's `at`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AmrEntry {
     /// The method's name ([`crate::methods::SignInMethod::name`]).
     pub method: String,
@@ -95,6 +96,98 @@ pub struct AmrEntry {
     pub amr: String,
     /// When it was taken, in seconds since the epoch.
     pub at: i64,
+    /// Made while signed in, added to a session that existed: the user proving itself again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+    /// What it counts for.
+    #[serde(default, skip_serializing_if = "Factor::is_first")]
+    pub factor: Factor,
+}
+
+/// What a step of a session counts for.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Factor {
+    /// A way in, one factor: asked for a second step if the user has one.
+    #[default]
+    First,
+    /// A second step, after a first: never a way in by itself.
+    Second,
+    /// A way in that is two factors by itself (a passkey that verified its user): no second step is
+    /// asked after it.
+    Both,
+}
+
+impl Factor {
+    fn is_first(&self) -> bool {
+        *self == Self::First
+    }
+}
+
+/// What a first step left for the second, as the store keeps it under its token's hash: whose it is,
+/// the first step, and what the session will be for. No session: nothing a host could take for one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ticket {
+    pub user_id: Uuid,
+    /// The session both steps are added to, when the first was made while signed in: else a session
+    /// is made.
+    pub session_id: Option<Uuid>,
+    /// The first step.
+    pub step: AmrEntry,
+    /// The role the first step's client named.
+    pub account_role: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// What a proof got its user ([`crate::core::service::Core::sign_in`]).
+#[derive(Debug, Clone)]
+pub enum SignedIn {
+    Session(Box<Session>),
+    /// A first step by a user with a second: no session yet, but a ticket to trade for it with the
+    /// second step, good for that one thing and for a few minutes.
+    SecondStep {
+        ticket: Secret<String>,
+        expires_in: i64,
+        /// The second step's name.
+        method: &'static str,
+        /// The user has none yet and must have one: the ticket is good for turning it on.
+        enroll: bool,
+    },
+    /// A proof made while signed in: a step added to the caller's session, whose tokens say so from
+    /// the next renewal.
+    Step {
+        auth_time: i64,
+    },
+}
+
+impl SignedIn {
+    /// The same, of the user as the store's step left it.
+    pub(crate) fn of(mut self, user: User) -> Self {
+        if let Self::Session(session) = &mut self {
+            session.user = user;
+        }
+        self
+    }
+
+    /// The JSON a client is answered with: a session, or `{"second_step", "ticket", "expires_in",
+    /// "enroll"}`, or `{"auth_time"}`.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Session(session) => session.to_json(),
+            Self::SecondStep {
+                ticket,
+                expires_in,
+                method,
+                enroll,
+            } => serde_json::json!({
+                "second_step": method,
+                "ticket": ticket.expose(),
+                "expires_in": expires_in,
+                "enroll": enroll,
+            }),
+            Self::Step { auth_time } => serde_json::json!({ "auth_time": auth_time }),
+        }
+    }
 }
 
 /// A session as a client receives it. Not `Debug`-printable in full: the tokens are secrets.

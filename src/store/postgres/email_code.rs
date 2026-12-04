@@ -7,7 +7,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::identities::has_identity;
-use super::sessions::create_session;
+use super::sessions::grant as make;
 use super::users::{confirm, lock_user, stamp_email, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
@@ -15,7 +15,7 @@ use crate::core::model::{EMAIL, User};
 use crate::core::secret::Secret;
 use crate::methods::NotUsed;
 use crate::methods::email_code::store::{CodeAttempt, EmailCodeStore};
-use crate::store::NewSession;
+use crate::store::Grant;
 
 #[async_trait]
 impl EmailCodeStore for PgStore {
@@ -70,22 +70,23 @@ impl EmailCodeStore for PgStore {
         confirmation: bool,
         code_hash: &Secret<String>,
         confirm_address: bool,
-        session: NewSession,
+        grant: Grant,
         now: DateTime<Utc>,
     ) -> Result<Result<User, NotUsed>, StoreError> {
+        let user_id = grant.user_id();
         let mut tx = self.pool.begin().await.map_err(failed)?;
         // The user's row first (`lock_user`), so this and the user's deletion wait for each other.
-        if !lock_user(&mut tx, session.user_id).await.map_err(failed)? {
+        if !lock_user(&mut tx, user_id).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
         }
         // A code proves the address: once it is no longer a way in, no code e-mailed to it works.
-        if !has_identity(&mut tx, session.user_id, EMAIL).await.map_err(failed)? {
+        if !has_identity(&mut tx, user_id, EMAIL).await.map_err(failed)? {
             return Ok(Err(NotUsed::WayInRemoved));
         }
         // The single use: of two requests with one code, the second finds no row to delete.
         let deleted =
             sqlx::query("DELETE FROM email_codes WHERE user_id = $1 AND confirmation = $2 AND code_hash = $3")
-                .bind(session.user_id)
+                .bind(user_id)
                 .bind(confirmation)
                 .bind(code_hash.expose())
                 .execute(&mut *tx)
@@ -96,15 +97,18 @@ impl EmailCodeStore for PgStore {
         }
         // The user's other code, of the other kind, goes too: a code signed in with ends what was asked.
         sqlx::query("DELETE FROM email_codes WHERE user_id = $1")
-            .bind(session.user_id)
+            .bind(user_id)
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
         if confirm_address {
-            confirm(&mut tx, session.user_id, now).await.map_err(failed)?;
+            confirm(&mut tx, user_id, now).await.map_err(failed)?;
         }
-        create_session(&mut tx, &session, now).await.map_err(failed)?;
-        let signed_in = user(&mut tx, session.user_id).await.map_err(failed)?;
+        // The session it was to be added to has ended: dropped here, the code is not used up.
+        if !make(&mut tx, &grant, now).await.map_err(failed)? {
+            return Ok(Err(NotUsed::Gone));
+        }
+        let signed_in = user(&mut tx, user_id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(signed_in.ok_or(NotUsed::Gone))
     }

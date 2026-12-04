@@ -22,6 +22,7 @@ use crate::core::config::AuthConfig;
 use crate::core::error::AuthError;
 use crate::core::secret::Secret;
 use crate::core::service::{AuthService, STALE_PROOF};
+use crate::methods::SignInMethod;
 
 type Service = State<Arc<AuthService>>;
 
@@ -48,8 +49,11 @@ pub fn routes(service: Arc<AuthService>) -> Vec<(&'static str, MethodRouter)> {
     .into_iter()
     .map(|(path, route)| (path, route.with_state(service.clone())))
     .collect::<Vec<_>>();
-    for method in service.methods() {
-        routes.extend(method.clone().routes(service.core().clone()));
+    let second = service
+        .second_step()
+        .map(|second| second.clone() as Arc<dyn SignInMethod>);
+    for method in service.methods().iter().cloned().chain(second) {
+        routes.extend(method.routes(service.core().clone()));
     }
     routes
 }

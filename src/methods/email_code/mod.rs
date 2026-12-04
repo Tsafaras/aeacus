@@ -30,12 +30,12 @@ use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, text};
-use crate::core::model::{EMAIL, Session, User};
+use crate::core::model::{EMAIL, SignedIn, User};
 use crate::core::ports::{Email, Mailer};
 use crate::core::secret::Secret;
 use crate::core::service::Core;
 use crate::core::template::EmailTemplate;
-use crate::store::NewSession;
+use crate::store::Grant;
 
 #[cfg(feature = "axum")]
 mod http;
@@ -243,8 +243,15 @@ impl EmailCode {
     }
 
     /// `POST /email-code/verify`: a session for the code of an e-mail, with the address it went to. Once.
+    /// With `bearer`, the token of a user signed in, the code proves the user again ([`Core::sign_in`]).
     #[tracing::instrument(skip_all)]
-    pub async fn verify(&self, core: &Core, origin: Origin, request: VerifyCodeRequest) -> Result<Session, AuthError> {
+    pub async fn verify(
+        &self,
+        core: &Core,
+        origin: Origin,
+        request: VerifyCodeRequest,
+        bearer: Option<&Secret<String>>,
+    ) -> Result<SignedIn, AuthError> {
         let mut trail = Trail::default();
         let (proof, account_role) = match input::role(request.account_role) {
             Ok(role) => {
@@ -262,7 +269,7 @@ impl EmailCode {
             }
             Err(refused) => (Err(refused), None),
         };
-        core.sign_in(origin, self, proof, account_role, trail).await
+        core.sign_in(origin, self, proof, account_role, bearer, trail).await
     }
 
     /// Checks a code without using it up: [`Core::sign_in`] does that as the session is made.
@@ -340,10 +347,10 @@ impl Proof for CodeProof {
         self.confirms
     }
 
-    async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
         let redeemed = self
             .store
-            .redeem_code(self.confirmation, &self.code_hash, self.confirms, session, now)
+            .redeem_code(self.confirmation, &self.code_hash, self.confirms, grant, now)
             .await?;
         Ok(redeemed.map_err(|why| self.not_used.set(why)).ok())
     }

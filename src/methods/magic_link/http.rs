@@ -95,7 +95,10 @@ async fn opened(method: Arc<MagicLink>, core: Arc<Core>, headers: HeaderMap, que
 
 async fn session(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let session = match parse(&body) {
-        Ok(request) => method.trade(&core, origin(&core.config, &headers), request).await,
+        Ok(request) => {
+            let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+            method.trade(&core, from, request, bearer.as_ref()).await
+        }
         Err(error) => Err(error),
     };
     no_store(respond(session.map(|session| session.to_json())))
@@ -103,7 +106,10 @@ async fn session(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> 
 
 async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let session = match parse(&body) {
-        Ok(request) => method.verify(&core, origin(&core.config, &headers), request).await,
+        Ok(request) => {
+            let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+            method.verify(&core, from, request, bearer.as_ref()).await
+        }
         Err(error) => Err(error),
     };
     no_store(respond(session.map(|session| session.to_json())))

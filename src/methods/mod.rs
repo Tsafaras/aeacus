@@ -7,7 +7,8 @@
 //! - [`magic_link`]: a link e-mailed and opened, its code traded for a session with PKCE.
 //!
 //! A new way (a passkey, OAuth, an API key) is a module beside these, implementing [`SignInMethod`]
-//! and [`Proof`]; a second factor would be a step of [`Core::sign_in`]. Its ways in are identities of
+//! and [`Proof`]. A second step ([`SecondStep`]) is asked by [`Core::sign_in`] after any first one, and
+//! is never a way in by itself. A method's ways in are identities of
 //! the kind of its name ([`crate::store::Identities`]), added through [`Core::add_identity`]; one that
 //! vouches for an address (a provider) signs in through [`Core::sign_in_vouched`], which holds the rules
 //! of linking.
@@ -40,9 +41,9 @@ use serde_json::Value;
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
-use crate::core::model::{EMAIL, Json, User};
+use crate::core::model::{EMAIL, Factor, Json, Ticket, User};
 use crate::core::service::Core;
-use crate::store::{EmailClaim, NewSession, NewUser};
+use crate::store::{EmailClaim, Grant, NewUser};
 use uuid::Uuid;
 
 pub mod email_code;
@@ -82,15 +83,49 @@ pub trait Proof: Send + Sync {
     fn confirms(&self) -> bool {
         false
     }
-    /// Uses it up and makes the session, in one step of the method's store: None when another request
-    /// used it up first.
-    async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+    /// What it counts for: a way in, unless the method says otherwise. One that is two factors by itself
+    /// ([`Factor::Both`]) is asked no second step.
+    fn factor(&self) -> Factor {
+        Factor::First
+    }
+    /// For a second step ([`Factor::Second`]) traded with a ticket: the ticket, which holds the first
+    /// step. Without one, a second step is taken only from a user signed in.
+    fn follows(&self) -> Option<&Ticket> {
+        None
+    }
+    /// Uses it up and makes what the core grants (a session, a ticket for the second step, a step of
+    /// a session that exists), in one step of the method's store: None when another request used it up
+    /// first, or nothing could be made.
+    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
     /// How the method refuses a proof that is used up: the same as any other refusal of it.
     fn used_up(&self) -> AuthError;
     /// Why [`Proof::redeem`] answered None, for the audit log only.
     fn not_used(&self) -> NotUsed {
         NotUsed::Gone
     }
+}
+
+/// A second step: asked after any first one of a user who has it, never a way in by itself. A unit as a
+/// way in is (its name, its routes, its settings, its store), which the host names once
+/// ([`crate::core::service::AuthServiceBuilder::second_step`]). Its proof is [`Factor::Second`], and
+/// goes to [`Core::sign_in`] as any proof does: with the ticket the first step left, or from a user
+/// signed in.
+#[async_trait]
+pub trait SecondStep: SignInMethod {
+    /// Whether a user who has just passed a first step is asked for this one. Told only to whoever
+    /// passed the first.
+    async fn asked_of(&self, user: &User) -> Result<Asked, StoreError>;
+}
+
+/// Whether a second step is asked of a user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// The user has none, and need not: the first step is enough.
+    No,
+    /// The user has one.
+    Yes,
+    /// The user has none and must: the ticket is for turning it on.
+    Enroll,
 }
 
 /// Why a store's step that uses a proof up made nothing. The client is refused the same either way.

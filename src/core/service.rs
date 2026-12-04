@@ -16,7 +16,7 @@ use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::{self, Deleted};
 use crate::core::input::{self, text};
-use crate::core::model::{AmrEntry, EMAIL, Identity, Json, Session, User};
+use crate::core::model::{AmrEntry, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User};
 use crate::core::ports::{
     Background, ClaimsHook, Clock, Email, HookInput, Keys, Mailer, NoHook, SystemClock, VerifiedToken,
 };
@@ -24,8 +24,10 @@ use crate::core::rate::EmailLimiter;
 use crate::core::redirect::is_allowed;
 use crate::core::secret::{Secret, random_hex, sha256_hex};
 use crate::core::template::EmailTemplate;
-use crate::methods::{Proof, SignInMethod, fits};
-use crate::store::{Expired, Link, Linked, NewSession, NewUser, Removal, Rotation, SignOutScope, Store, UserChange};
+use crate::methods::{Asked, Proof, SecondStep, SignInMethod, fits};
+use crate::store::{
+    Expired, Grant, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, SignOutScope, Store, UserChange,
+};
 
 /// What the service and its sign-in methods work with.
 pub struct Core {
@@ -35,6 +37,7 @@ pub struct Core {
     pub keys: Arc<dyn Keys>,
     pub hook: Arc<dyn ClaimsHook>,
     pub email_limiter: EmailLimiter,
+    second_step: Option<Arc<dyn SecondStep>>,
     background: Arc<dyn Background>,
     notice: Notice,
 }
@@ -53,6 +56,7 @@ pub struct AuthServiceBuilder {
     config: AuthConfig,
     store: Option<Arc<dyn Store>>,
     methods: Vec<Arc<dyn SignInMethod>>,
+    second_step: Option<Arc<dyn SecondStep>>,
     clock: Arc<dyn Clock>,
     keys: Option<Arc<dyn Keys>>,
     hook: Arc<dyn ClaimsHook>,
@@ -76,6 +80,12 @@ impl AuthServiceBuilder {
     /// Several ways to sign in at once.
     pub fn methods(mut self, methods: impl IntoIterator<Item = Arc<dyn SignInMethod>>) -> Self {
         self.methods.extend(methods);
+        self
+    }
+
+    /// The second step, asked after any first one of a user who has it. Without one, none is asked.
+    pub fn second_step(mut self, second_step: Arc<dyn SecondStep>) -> Self {
+        self.second_step = Some(second_step);
         self
     }
 
@@ -118,6 +128,7 @@ impl AuthServiceBuilder {
             config,
             store,
             methods,
+            second_step,
             clock,
             keys,
             hook,
@@ -133,7 +144,8 @@ impl AuthServiceBuilder {
         if methods.is_empty() {
             return Err("name at least one way to sign in".to_owned());
         }
-        let mut names = HashSet::new();
+        // A second step's name is a step's too: none of a way in's.
+        let mut names: HashSet<&str> = second_step.iter().map(|second| second.name()).collect();
         if let Some(twice) = methods.iter().find(|method| !names.insert(method.name())) {
             return Err(format!("two sign-in methods are named {}", twice.name()));
         }
@@ -143,6 +155,7 @@ impl AuthServiceBuilder {
         }
         let core = Core {
             email_limiter: EmailLimiter::new(config.emails_per_hour),
+            second_step,
             config,
             store,
             clock,
@@ -187,13 +200,38 @@ pub struct Vouched {
     pub email_verified: bool,
 }
 
-/// A session's tokens made and signed, before the store makes it.
-struct Minted {
-    session: NewSession,
-    refresh_token: Secret<String>,
-    access_token: Secret<String>,
-    expires_at: i64,
+/// A proof its method checked, as [`Core::plan`] is told of it.
+struct Step<'a> {
+    method: &'a dyn SignInMethod,
+    user: &'a User,
+    confirms: bool,
+    factor: Factor,
+    follows: Option<&'a Ticket>,
+}
+
+/// What a store's step is to make as it uses a proof up, and the answer once it has: a session's
+/// tokens are signed before.
+struct Planned {
+    grant: Grant,
+    signed_in: SignedIn,
     now: DateTime<Utc>,
+}
+
+/// The audit actions of a proof: what it got, or that it was refused, signing in or signed in already.
+fn actions(signed_in: &Result<SignedIn, AuthError>, again: bool) -> (&'static str, &'static str) {
+    let done = match signed_in {
+        Ok(SignedIn::SecondStep { .. }) => "second_step_asked",
+        Ok(SignedIn::Step { .. }) => "proved_again",
+        _ => "signed_in",
+    };
+    (
+        done,
+        if again {
+            "proof_again_refused"
+        } else {
+            "sign_in_refused"
+        },
+    )
 }
 
 const BANNED: &str = "The user is banned";
@@ -202,6 +240,9 @@ const BANNED: &str = "The user is banned";
 fn no_user() -> AuthError {
     AuthError::forbidden("no_user", "No user has this way in")
 }
+
+/// What a token's `acr` is, after the issuer, when its session has a second step.
+pub const ACR_SECOND_STEP: &str = "/acr/second-step";
 
 /// RFC 9470 section 3's error: "The authentication event associated with the access token presented
 /// with the request does not meet the authentication requirements".
@@ -290,61 +331,82 @@ impl Core {
     /// The one way to a session: a method gives the proof it checked (or its refusal), and the core
     /// refuses a banned user, signs the session's token (so a hook's refusal uses nothing up), has the
     /// proof used up as the session is made in one step of the method's store, and writes the audit
-    /// entry, `signed_in` or `sign_in_refused`, whatever became of it.
+    /// entry, whatever became of it. What the proof gets its user is the core's to say:
+    ///
+    /// - a session (`signed_in`);
+    /// - if the user has a second step ([`SecondStep::asked_of`]) and this is a first one, no session
+    ///   but a ticket to trade for it with the second step (`second_step_asked`). A proof that is two
+    ///   factors by itself ([`Factor::Both`]) is asked none;
+    /// - with `bearer`, the token of a user signed in, a step added to that session, marked as made
+    ///   while signed in (`proved_again`): the user proving itself again, which a change to its ways
+    ///   in needs ([`Core::require_fresh_proof`]). The proof must be the caller's own. If the user has
+    ///   a second step, the ticket comes first here too, and both steps are added together.
+    ///
+    /// A second step's proof ([`Factor::Second`]) is taken with the ticket its first step left
+    /// ([`Proof::follows`]) or from a user signed in, never alone.
     pub async fn sign_in<P: Proof>(
         &self,
         origin: Origin,
         method: &dyn SignInMethod,
         proof: Result<P, AuthError>,
         account_role: Option<String>,
+        bearer: Option<&Secret<String>>,
         mut trail: Trail,
-    ) -> Result<Session, AuthError> {
+    ) -> Result<SignedIn, AuthError> {
         trail.set("method", method.name());
         let signed_in = match proof {
-            Ok(proof) => self.make_session(method, &proof, account_role, &mut trail).await,
+            Ok(proof) => self.grant(method, &proof, account_role, bearer, &mut trail).await,
             Err(refused) => Err(refused),
         };
-        self.outcome(origin, "signed_in", "sign_in_refused", trail, &signed_in)
-            .await;
+        let (done, refused) = actions(&signed_in, bearer.is_some());
+        self.outcome(origin, done, refused, trail, &signed_in).await;
         signed_in
     }
 
-    async fn make_session(
+    async fn grant(
         &self,
         method: &dyn SignInMethod,
         proof: &dyn Proof,
         account_role: Option<String>,
+        bearer: Option<&Secret<String>>,
         trail: &mut Trail,
-    ) -> Result<Session, AuthError> {
-        let minted = self.mint_session(method, proof.user(), proof.confirms(), account_role, trail);
-        let Minted {
-            session,
-            refresh_token,
-            access_token,
-            expires_at,
-            now,
-        } = minted.await?;
-        let redeemed = proof.redeem(session, now).await;
+    ) -> Result<SignedIn, AuthError> {
+        let step = Step {
+            method,
+            user: proof.user(),
+            confirms: proof.confirms(),
+            factor: proof.factor(),
+            follows: proof.follows(),
+        };
+        let Planned { grant, signed_in, now } = self.plan(step, account_role, bearer, trail).await?;
+        let redeemed = proof.redeem(grant, now).await;
         match redeemed.map_err(store_failed("Database error granting user"))? {
             Some(user) => {
-                tracing::info!(user_id = %user.id, method = method.name(), "signed in");
-                Ok(self.session(access_token, expires_at, refresh_token, user, now))
+                tracing::info!(user_id = %user.id, method = method.name(), "proved");
+                Ok(signed_in.of(user))
             }
             // Another request used it up between the check and here.
             None => Err(trail.refuse(proof.not_used().reason(), proof.used_up())),
         }
     }
 
-    /// What every sign-in does before the store makes its session: refuses a banned user, and signs the
-    /// session's token, so that a hook's refusal uses nothing up.
-    async fn mint_session(
+    /// What every proof goes through before a store's step uses it up: a banned user is refused, the
+    /// caller signed in already is checked, and what the step is to make is decided, a session's
+    /// token signed, so that a hook's refusal uses nothing up.
+    async fn plan(
         &self,
-        method: &dyn SignInMethod,
-        user: &User,
-        confirms: bool,
+        step: Step<'_>,
         account_role: Option<String>,
+        bearer: Option<&Secret<String>>,
         trail: &mut Trail,
-    ) -> Result<Minted, AuthError> {
+    ) -> Result<Planned, AuthError> {
+        let Step {
+            method,
+            user,
+            confirms,
+            factor,
+            follows,
+        } = step;
         let mut user = user.clone();
         trail.who = Who::User(user.id);
         self.refuse_banned(&user, trail)?;
@@ -353,6 +415,82 @@ impl Core {
             // As the token will find it once the proof is used up.
             user.confirmed_at = Some(now);
         }
+        // Signed in already: the proof is made again, for the caller's session, and must be its own.
+        let caller = match bearer {
+            Some(bearer) => Some(self.authenticate(Some(bearer)).await?),
+            None => None,
+        };
+        let others = |id: Uuid| id != user.id;
+        if caller.as_ref().is_some_and(|caller| others(caller.user.id)) {
+            let refusal = AuthError::forbidden("other_user", "The proof is not the signed-in user's");
+            return Err(trail.refuse("other_user", refusal));
+        }
+        if follows.is_some_and(|ticket| others(ticket.user_id)) {
+            return Err(AuthError::internal("The ticket is another user's"));
+        }
+        // The session the step is added to, if there is one: the ticket's, else the caller's.
+        let session_id = match (follows, &caller) {
+            (Some(ticket), _) => ticket.session_id,
+            (None, Some(caller)) => Some(caller.session_id),
+            // A second step is never a way in by itself.
+            (None, None) if factor == Factor::Second => {
+                return Err(AuthError::internal("A second step alone is no way in"));
+            }
+            (None, None) => None,
+        };
+        if let Some(id) = session_id {
+            trail.set("session_id", id.to_string());
+        }
+        let made = AmrEntry {
+            method: method.name().to_owned(),
+            amr: method.amr().to_owned(),
+            at: now.timestamp(),
+            again: session_id.is_some(),
+            factor,
+        };
+        // A first step by a user with a second: no session, and no step, before the second.
+        if let (Factor::First, Some(second)) = (factor, &self.second_step) {
+            let asked = second.asked_of(&user).await;
+            let asked = asked.map_err(store_failed("Database error finding the second step"))?;
+            if asked != Asked::No {
+                let ticket = random_hex::<32>().ok_or_else(|| AuthError::internal("Error generating a ticket"))?;
+                let new = NewTicket {
+                    token_hash: sha256_hex(&ticket),
+                    user_id: user.id,
+                    session_id,
+                    step: made,
+                    account_role,
+                };
+                trail.set("second_step", second.name());
+                let signed_in = SignedIn::SecondStep {
+                    ticket,
+                    expires_in: self.config.second_step_lifetime.num_seconds(),
+                    method: second.name(),
+                    enroll: asked == Asked::Enroll,
+                };
+                return Ok(Planned {
+                    grant: Grant::Ticket(new),
+                    signed_in,
+                    now,
+                });
+            }
+        }
+        // Newest first: this step, then the first one, if this is the second.
+        let mut steps = vec![made];
+        steps.extend(follows.map(|ticket| ticket.step.clone()));
+        if let Some(session_id) = session_id {
+            let grant = Grant::Steps {
+                user_id: user.id,
+                session_id,
+                steps,
+            };
+            let signed_in = SignedIn::Step {
+                auth_time: now.timestamp(),
+            };
+            return Ok(Planned { grant, signed_in, now });
+        }
+        // The role the first step's client named, when there was a first step before this one.
+        let account_role = follows.map_or(account_role, |ticket| ticket.account_role.clone());
         if let Some(role) = &account_role {
             trail.set("account_role", role.as_str());
         }
@@ -361,22 +499,17 @@ impl Core {
             id: Uuid::new_v4(),
             user_id: user.id,
             refresh_token_hash: sha256_hex(&refresh_token),
-            step: AmrEntry {
-                method: method.name().to_owned(),
-                amr: method.amr().to_owned(),
-                at: now.timestamp(),
-            },
+            steps,
             account_role,
         };
-        let steps = [session.step.clone()];
         let role = session.account_role.as_deref();
-        let (access_token, expires_at) = self.mint(&user, session.id, &steps, method.name(), role, now).await?;
+        let minted = self.mint(&user, session.id, &session.steps, method.name(), role, now);
+        let (access_token, expires_at) = minted.await?;
         trail.set("session_id", session.id.to_string());
-        Ok(Minted {
-            session,
-            refresh_token,
-            access_token,
-            expires_at,
+        let signed_in = self.session(access_token, expires_at, refresh_token, user, now);
+        Ok(Planned {
+            grant: Grant::Session(session),
+            signed_in: SignedIn::Session(Box::new(signed_in)),
             now,
         })
     }
@@ -395,7 +528,8 @@ impl Core {
     /// - No user: refused, since only an e-mailed proof signs up. The refusal is the same whether or not an unverified address has
     ///   a user, after the same store calls.
     ///
-    /// Then as [`Core::sign_in`]: the ban check, the hook, the tokens, the audit entry; the match, the
+    /// Then as [`Core::sign_in`]: the ban check, the second step, the hook, the tokens, the audit entry,
+    /// and with `bearer` a step added to the caller's session; the match, the
     /// confirmation, the removals and the session are one step of the store ([`crate::store::Identities::link_identity`]).
     /// Each way in added or removed is an audit entry and an e-mail to the user.
     pub async fn sign_in_vouched(
@@ -404,19 +538,20 @@ impl Core {
         method: &dyn SignInMethod,
         vouched: Result<Vouched, AuthError>,
         account_role: Option<String>,
+        bearer: Option<&Secret<String>>,
         mut trail: Trail,
-    ) -> Result<Session, AuthError> {
+    ) -> Result<SignedIn, AuthError> {
         trail.set("method", method.name());
         let linked = match vouched {
-            Ok(vouched) => self.link(method, vouched, account_role, &mut trail).await,
+            Ok(vouched) => self.link(method, vouched, account_role, bearer, &mut trail).await,
             Err(refused) => Err(refused),
         };
         let (signed_in, changes) = match linked {
             Ok((session, linked)) => (Ok(session), Some(linked)),
             Err(refused) => (Err(refused), None),
         };
-        self.outcome(origin, "signed_in", "sign_in_refused", trail, &signed_in)
-            .await;
+        let (done, refused) = actions(&signed_in, bearer.is_some());
+        self.outcome(origin, done, refused, trail, &signed_in).await;
         if let Some(linked) = changes {
             for identity in &linked.removed {
                 let trail = Trail::of(linked.user.id).with("by", "address_confirmed");
@@ -437,8 +572,9 @@ impl Core {
         method: &dyn SignInMethod,
         vouched: Vouched,
         account_role: Option<String>,
+        bearer: Option<&Secret<String>>,
         trail: &mut Trail,
-    ) -> Result<(Session, Linked), AuthError> {
+    ) -> Result<(SignedIn, Linked), AuthError> {
         if vouched.subject.is_empty() {
             return Err(AuthError::internal("The method vouched for no account"));
         }
@@ -461,39 +597,42 @@ impl Core {
             }
         };
         let confirms = email.is_some() && !user.is_confirmed();
-        let Minted {
-            session,
-            refresh_token,
-            access_token,
-            expires_at,
-            now,
-        } = self.mint_session(method, &user, confirms, account_role, trail).await?;
+        let step = Step {
+            method,
+            user: &user,
+            confirms,
+            factor: Factor::First,
+            follows: None,
+        };
+        let Planned { grant, signed_in, now } = self.plan(step, account_role, bearer, trail).await?;
         let link = Link {
             kind: kind.to_owned(),
             subject: vouched.subject,
             email,
         };
-        let linked = self.store.link_identity(link, session, now).await;
+        let linked = self.store.link_identity(link, grant, now).await;
         let linked = linked.map_err(store_failed("Database error granting user"))?;
         // What it matched changed between the look and the lock: the client may try again.
         let linked = linked.ok_or_else(|| trail.refuse("unknown_or_used", no_user()))?;
         if confirms {
             trail.set("sessions_ended", linked.sessions_ended);
         }
-        tracing::info!(user_id = %linked.user.id, method = kind, "signed in");
-        let session = self.session(access_token, expires_at, refresh_token, linked.user.clone(), now);
-        Ok((session, linked))
+        tracing::info!(user_id = %linked.user.id, method = kind, "proved");
+        Ok((signed_in.of(linked.user.clone()), linked))
     }
 
-    /// Whether the caller's session proved itself recently enough to add or remove a way in: its
-    /// newest step within [`AuthConfig::fresh_proof`]. A renewal adds no step, so a session kept alive
-    /// is not a fresh proof. OWASP ASVS 5.0 requirement 7.5.1: "full re-authentication before allowing
-    /// modifications to sensitive account attributes which may affect authentication". Refused as
-    /// RFC 9470 section 3 says (`insufficient_user_authentication`; the HTTP API adds its `max_age`).
+    /// Whether the caller proved itself again recently enough to add or remove a way in: a step of its
+    /// session made while signed in ([`Core::sign_in`] with the caller's token), by a way in, within
+    /// [`AuthConfig::fresh_proof`]. The sign-in that opened the session is not one, however recent, nor
+    /// is a renewal, nor a second step alone; a user with a second step has made it with the first, or
+    /// the first added no step. OWASP ASVS 5.0 requirement 7.5.1 asks for "full re-authentication
+    /// before allowing modifications to sensitive account attributes which may affect authentication
+    /// such as email address, phone number, MFA configuration". Refused as RFC 9470 section 3 says
+    /// (`insufficient_user_authentication`; the HTTP API adds its `max_age`).
     pub fn require_fresh_proof(&self, caller: &Authenticated) -> Result<(), AuthError> {
-        let newest = caller.steps.iter().map(|step| step.at).max();
-        let since = newest.map(|at| self.clock.now().timestamp() - at);
-        if since.is_some_and(|since| since <= self.config.fresh_proof.num_seconds()) {
+        let (now, fresh) = (self.clock.now().timestamp(), self.config.fresh_proof.num_seconds());
+        let again = |step: &AmrEntry| step.again && step.factor != Factor::Second && now - step.at <= fresh;
+        if caller.steps.iter().any(again) {
             return Ok(());
         }
         Err(AuthError::new(
@@ -594,8 +733,9 @@ impl Core {
         self.notify(user, change, &identity.kind);
     }
 
-    /// E-mails the user's address that a way in was added or removed, once the request is answered.
-    fn notify(&self, user: &User, change: &'static str, kind: &str) {
+    /// E-mails the user's address that a way in, or its second step, was added or removed, once the
+    /// request is answered.
+    pub fn notify(&self, user: &User, change: &'static str, kind: &str) {
         let template = &self.notice.template;
         let html = template.render(&[
             ("email", &user.email),
@@ -646,14 +786,10 @@ impl Core {
         now: DateTime<Utc>,
     ) -> Result<(Json, i64), AuthError> {
         let expires_at = (now + self.config.access_token_lifetime).timestamp();
-        // RFC 8176 values, each once: the claim says which methods, the store which steps and when.
-        let mut amr: Vec<&str> = Vec::new();
-        for step in steps {
-            if !amr.contains(&step.amr.as_str()) {
-                amr.push(&step.amr);
-            }
-        }
-        let claims = json!({
+        // Each step's RFC 8176 value, in the order the steps were made: a code e-mailed and a code of an
+        // authenticator app are two `otp`.
+        let amr: Vec<&str> = steps.iter().rev().map(|step| step.amr.as_str()).collect();
+        let mut claims = json!({
             // RFC 9068 section 2.2: what every access token carries.
             "iss": self.config.issuer,
             "exp": expires_at,
@@ -674,6 +810,11 @@ impl Core {
             "app_metadata": user.app_metadata,
             "user_metadata": user.user_metadata,
         });
+        // OpenID Connect Core section 2: `acr` names the class the authentication satisfied, as "an
+        // absolute URI". Ours is the issuer's: a second step was made, or a way in that is two factors.
+        if steps.iter().any(|step| step.factor != Factor::First) {
+            claims["acr"] = format!("{}{ACR_SECOND_STEP}", self.config.issuer).into();
+        }
         let Value::Object(claims) = claims else {
             return Err(AuthError::internal("error generating jwt token"));
         };
@@ -900,6 +1041,7 @@ impl AuthService {
             config,
             store: None,
             methods: Vec::new(),
+            second_step: None,
             clock: Arc::new(SystemClock),
             keys: None,
             hook: Arc::new(NoHook),
@@ -1142,12 +1284,18 @@ impl AuthService {
                 Expired::SessionsWithoutRefreshToken => &mut deleted.sessions,
                 Expired::AuditEntries { .. } => &mut deleted.audit_entries,
                 Expired::UnconfirmedSignUps { .. } => &mut deleted.unconfirmed_users,
+                Expired::Tickets { .. } => &mut deleted.tickets,
             };
             let store = &self.core.store;
             *count += expiry::in_batches(|limit| store.delete_expired(rule, limit)).await?;
         }
         // Each method by its own rules, in its own tables.
-        for method in &self.methods {
+        let second = self
+            .core
+            .second_step
+            .iter()
+            .map(|second| second.as_ref() as &dyn SignInMethod);
+        for method in self.methods.iter().map(AsRef::as_ref).chain(second) {
             let gone = method.delete_expired(now, config.expired_retention).await?;
             if gone > 0 {
                 deleted.methods.insert(method.name(), gone);
@@ -1171,7 +1319,16 @@ impl AuthService {
             .map(|method| (method.name().to_owned(), method.settings(&self.core.config)))
             .filter(|(_, terms)| !terms.is_null())
             .collect();
-        json!({ "methods": methods, "sign_up": self.core.config.sign_up })
+        let mut settings = json!({ "methods": methods, "sign_up": self.core.config.sign_up });
+        if let Some(second) = &self.core.second_step {
+            settings["second_step"] = json!({ second.name(): second.settings(&self.core.config) });
+        }
+        settings
+    }
+
+    /// The second step the host named.
+    pub fn second_step(&self) -> Option<&Arc<dyn SecondStep>> {
+        self.core.second_step.as_ref()
     }
 
     pub fn health(&self) -> Value {

@@ -5,12 +5,12 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::sessions::create_session;
+use super::sessions::grant as make;
 use super::users::{confirm, lock_user, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::{EMAIL, Identity, User};
-use crate::store::{Identities, Link, Linked, NewSession, Removal};
+use crate::store::{Grant, Identities, Link, Linked, Removal};
 
 macro_rules! columns {
     () => {
@@ -154,13 +154,8 @@ impl Identities for PgStore {
         Ok(Removal::Removed(identity, Box::new(owner)))
     }
 
-    async fn link_identity(
-        &self,
-        link: Link,
-        session: NewSession,
-        now: DateTime<Utc>,
-    ) -> Result<Option<Linked>, StoreError> {
-        let user_id = session.user_id;
+    async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError> {
+        let user_id = grant.user_id();
         let mut tx = self.pool.begin().await.map_err(failed)?;
         // One lock order: the user's row, then its ways in, then its sessions and their refresh tokens.
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
@@ -216,7 +211,9 @@ impl Identities for PgStore {
                 }
             }
         }
-        create_session(&mut tx, &session, now).await.map_err(failed)?;
+        if !make(&mut tx, &grant, now).await.map_err(failed)? {
+            return Ok(None);
+        }
         let Some(user) = user(&mut tx, user_id).await.map_err(failed)? else {
             return Ok(None);
         };

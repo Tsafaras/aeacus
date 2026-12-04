@@ -27,13 +27,13 @@ use crate::core::config::{AuthConfig, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, secret_text, text};
-use crate::core::model::{EMAIL, Session, User};
+use crate::core::model::{EMAIL, SignedIn, User};
 use crate::core::ports::{Email, Mailer};
 use crate::core::redirect::{action_link, landing};
 use crate::core::secret::{Secret, random_hex, sha256_hex};
 use crate::core::service::Core;
 use crate::core::template::EmailTemplate;
-use crate::store::NewSession;
+use crate::store::Grant;
 
 #[cfg(feature = "axum")]
 mod http;
@@ -405,7 +405,13 @@ impl MagicLink {
 
     /// `POST /magic-link/session`: a link's code and the verifier of its challenge, for a session.
     #[tracing::instrument(skip_all)]
-    pub async fn trade(&self, core: &Core, origin: Origin, request: SessionRequest) -> Result<Session, AuthError> {
+    pub async fn trade(
+        &self,
+        core: &Core,
+        origin: Origin,
+        request: SessionRequest,
+        bearer: Option<&Secret<String>>,
+    ) -> Result<SignedIn, AuthError> {
         let mut trail = Trail::default();
         let (code, verifier) = (secret_text(request.code), secret_text(request.code_verifier));
         let (proof, account_role) = if code.expose().is_empty() || verifier.expose().is_empty() {
@@ -416,7 +422,7 @@ impl MagicLink {
                 Err(refused) => (Err(refused), None),
             }
         };
-        core.sign_in(origin, self, proof, account_role, trail).await
+        core.sign_in(origin, self, proof, account_role, bearer, trail).await
     }
 
     /// Checks a link's code against its flow and the verifier. The store decides the try first, under
@@ -462,7 +468,13 @@ impl MagicLink {
     /// `POST /magic-link/verify`: a session for a link's token: an admin's link's, never a PKCE link's.
     /// Once.
     #[tracing::instrument(skip_all)]
-    pub async fn verify(&self, core: &Core, origin: Origin, request: VerifyLinkRequest) -> Result<Session, AuthError> {
+    pub async fn verify(
+        &self,
+        core: &Core,
+        origin: Origin,
+        request: VerifyLinkRequest,
+        bearer: Option<&Secret<String>>,
+    ) -> Result<SignedIn, AuthError> {
         let mut trail = Trail::default();
         let token = request.token.filter(|token| !token.expose().is_empty());
         let (proof, account_role) = match (token, input::role(request.account_role)) {
@@ -473,7 +485,7 @@ impl MagicLink {
                 (self.check_posted(core, confirmation, &token, &mut trail).await, role)
             }
         };
-        core.sign_in(origin, self, proof, account_role, trail).await
+        core.sign_in(origin, self, proof, account_role, bearer, trail).await
     }
 
     async fn check_posted(
@@ -586,8 +598,8 @@ impl Proof for LinkProof {
         self.confirms
     }
 
-    async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        let then = AfterLink::Session(session);
+    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+        let then = AfterLink::Session(grant);
         let redeemed = self
             .store
             .redeem_link_token(self.confirmation, &self.token_hash, self.confirms, then, now)
@@ -626,8 +638,8 @@ impl Proof for TradeProof {
         &self.user
     }
 
-    async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        let redeemed = self.store.redeem_auth_code(&self.code_hash, session, now).await?;
+    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+        let redeemed = self.store.redeem_auth_code(&self.code_hash, grant, now).await?;
         Ok(redeemed.map_err(|why| self.not_used.set(why)).ok())
     }
 

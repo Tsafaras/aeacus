@@ -65,7 +65,10 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<PgPool, sqlx::Er
 /// The core's tables: always applied.
 pub const CORE: Migrations = Migrations {
     owner: "core",
-    steps: &[include_str!("../../../migrations/postgres/core/0001_core.sql")],
+    steps: &[
+        include_str!("../../../migrations/postgres/core/0001_core.sql"),
+        include_str!("../../../migrations/postgres/core/0002_second_step.sql"),
+    ],
 };
 
 /// The tables of e-mailed codes ([`crate::methods::email_code`]).

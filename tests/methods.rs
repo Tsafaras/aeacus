@@ -12,10 +12,10 @@ use aeacus::core::error::StoreError;
 use aeacus::core::model::User as Account;
 use aeacus::core::ports::Mailer;
 use aeacus::core::service::Core;
-use aeacus::http::{origin, parse, refuse, respond};
+use aeacus::http::{bearer, origin, parse, refuse, respond};
 use aeacus::methods::magic_link::store::{AfterLink, MagicLinkStore, Redeemed};
 use aeacus::methods::magic_link::{MagicLink, MagicLinkSettings};
-use aeacus::store::NewSession;
+use aeacus::store::Grant;
 use aeacus::store::postgres::PgStore;
 use aeacus::{AuthConfig, AuthError, AuthService, JwkKeys, Proof, Secret, SignInMethod};
 use async_trait::async_trait;
@@ -97,8 +97,8 @@ impl Proof for FakeProof {
         &self.user
     }
 
-    async fn redeem(&self, session: NewSession, now: DateTime<Utc>) -> Result<Option<Account>, StoreError> {
-        let then = AfterLink::Session(session);
+    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<Account>, StoreError> {
+        let then = AfterLink::Session(grant);
         let redeemed = self
             .store
             .redeem_link_token(false, &self.token, false, then, now)
@@ -147,7 +147,14 @@ async fn fake_sign_in(
     let proof = method.check(&core, &email, request.user_id, &mut trail).await;
     let from = origin(&core.config, &headers);
     let session = core
-        .sign_in(from, method.as_ref(), proof, request.account_role, trail)
+        .sign_in(
+            from,
+            method.as_ref(),
+            proof,
+            request.account_role,
+            bearer(&headers).as_ref(),
+            trail,
+        )
         .await;
     respond(session.map(|session| session.to_json()))
 }

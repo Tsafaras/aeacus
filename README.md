@@ -13,10 +13,11 @@ core                              framework-free: what every way to sign in shar
  ├─ AuthService (service.rs)      the methods the host named, and the use cases they share: a session
  │                                renewed and ended, a user's metadata, the admin's calls, the settings
  │   └─ Core                      what a method is given: Core::sign_in, the one way to a session
- │                                (banned check, claims hook, tokens, audit entry); a second factor
- │                                (TOTP) would be a step of it; Core::sign_in_vouched, the same for a
- │                                method that vouches for an address, with the rules of linking;
- │                                Core::add_identity and require_fresh_proof, for a way in added
+ │                                (banned check, second step, claims hook, tokens, audit entry), and
+ │                                the one way to add a proof to a session that exists;
+ │                                Core::sign_in_vouched, the same for a method that vouches for an
+ │                                address, with the rules of linking; Core::add_identity and
+ │                                require_fresh_proof, for a way in added
  ├─ input                         the checks of what clients send (an address, PKCE, an account role)
  ├─ template                      an e-mail's subject and body, its variables checked when it is made
  ├─ expiry                        what has run out, and when it is deleted: the rules
@@ -119,12 +120,12 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `DELETE /me/identities/{id}` | one of them removed, after a fresh proof, never the last (204) |
 | `POST /email-code` | `{"email"}`: a code e-mailed; answers the code's terms |
 | `POST /email-code/resend` | `{"email"}`: the confirmation's code again |
-| `POST /email-code/verify` | `{"email", "code", "confirmation"?, "account_role"?}`: a session |
+| `POST /email-code/verify` | `{"email", "code", "confirmation"?, "account_role"?}`: a session; with the caller's token, the caller proved again (below) |
 | `POST /magic-link` | `{"email", "code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: a link e-mailed; answers the link's terms |
 | `POST /magic-link/resend` | the same: the confirmation's link again |
 | `GET /magic-link/open?token&confirmation?&redirect_to` | the link opened: a 303 to the landing page, with a code or why not |
-| `POST /magic-link/session` | `{"code", "code_verifier", "account_role"?}`: an opened link's code, for a session |
-| `POST /magic-link/verify` | `{"token", "confirmation"?, "account_role"?}`: an admin's link's token, for a session |
+| `POST /magic-link/session` | `{"code", "code_verifier", "account_role"?}`: an opened link's code, for a session, or the caller proved again |
+| `POST /magic-link/verify` | `{"token", "confirmation"?, "account_role"?}`: an admin's link's token, for a session, or the caller proved again |
 | `GET`, `POST /admin/users` | a page of users (`?page&per_page`); a user made |
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed; deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
@@ -144,6 +145,19 @@ A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at
 has no role: a host that wants one in its tokens adds it in its hook (RFC 9068 section 2.2.3.1 names
 the claim `roles`).
 
+A route that takes a proof (`/email-code/verify`, `/magic-link/session`, `/magic-link/verify`, a
+method's own) answers one of three things, each a 200:
+
+- a session, as above;
+- `{"second_step", "ticket", "expires_in", "enroll"}` when the user has a second step to make first
+  (below): no session, and nothing a host could take for one;
+- `{"auth_time"}` when the request carried the token of a user signed in (`Authorization: Bearer`):
+  the proof was added to that session as a step, the user **proving itself again**. Nothing new is
+  issued: the session's next renewal gives a token whose `auth_time` and `amr` say so, and the crate's
+  own check reads the session, so the token already held is good for what needed the proof. A proof
+  that is another user's is refused (`other_user`, 403), and a token that is no good as any bearer's
+  is (`token_invalid` and the rest); neither uses the proof up.
+
 A refusal is an RFC 9457 problem, `Content-Type: application/problem+json`, of type `about:blank`:
 its `title` is the HTTP status phrase, the same at every occurrence (RFC 9457 sections 3.1.3 and
 4.2.1: "the title SHOULD be the same as the recommended HTTP status phrase"), and what is said of this
@@ -156,8 +170,8 @@ one is its `detail`:
 `code` is what a client switches on: `invalid_request`, `invalid_json`, `token_missing`,
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`,
 `link_invalid`, `link_without_flow`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
-`email_taken`, `no_user`, `insufficient_user_authentication`, `identity_not_found`, `identity_taken`,
-`last_identity`, `hook_refused`, `server_error`. A refusal that must not tell its causes apart is the
+`email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`,
+`identity_taken`, `last_identity`, `hook_refused`, `server_error`. A refusal that must not tell its causes apart is the
 same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
 that is not the JSON asked for is told where and of what kind, not with the parser's words, which
 would quote it. A database's own refusal is told under `database` (`{"code", "message", "detail"?,
@@ -220,17 +234,34 @@ A JWT access token as RFC 9068 profiles it, signed with ES256.
 | claim | `client_id` | `AuthConfig::client_id`, the site URL unless named | RFC 9068 section 2.2; RFC 8693 section 4.3 |
 | claim | `iat` | when the token was signed | RFC 9068 section 2.2; RFC 7519 section 4.1.6 |
 | claim | `jti` | a random UUID, new to each token | RFC 9068 section 2.2; RFC 7519 section 4.1.7 |
-| claim | `auth_time` | when the user proved itself: the session's newest step, the same at every renewal | RFC 9068 section 2.2.1; OpenID Connect Core section 2 |
-| claim | `amr` | the RFC 8176 value of each step of the session: `otp` for a code and for a link | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2 |
+| claim | `auth_time` | when the user last proved itself: the session's newest step, the same at every renewal | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 9470 section 6.1 |
+| claim | `amr` | the RFC 8176 value of each step of the session, in the order they were made: `otp` for a code and for a link | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2 |
+| claim | `acr` | only when the session has a second step: the issuer followed by `/acr/second-step` | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 9470 section 6.1 |
 | claim | `sid` | the session's id | OpenID Connect Front-Channel Logout 1.0 section 3 (IANA JWT claims registry) |
 | claim | `email` | the user's address | OpenID Connect Core section 5.1 |
 | claim | `email_verified` | whether the address is confirmed (`confirmed_at` set); never the user's own metadata | OpenID Connect Core section 5.1 |
 | claim | `app_metadata`, `user_metadata` | the user's, as the hook leaves them | RFC 9068 section 2.2.2: the host's own, for its services alone |
 
-There is no `acr`: see the deviations below. A session keeps its steps in `auth.sessions.amr`, each
-`{"method", "amr", "at"}`: the method's name, its RFC 8176 value, its time. A second factor (TOTP) would
-add a step with its own time; the token's `amr` lists each step's value once, and its `auth_time` is the
-newest step's.
+A session keeps its steps in `auth.sessions.amr`, newest first, each `{"method", "amr", "at"}`: the
+method's name, its RFC 8176 value, its time; and `"again": true` when it was made while signed in,
+`"factor": "second"` for a second step (`"both"` for a way in that is two factors by itself). A proof
+made again takes the place of its method's step before, so a session holds each method's newest. The
+token's `amr` lists each step's value, oldest first, and is not made unique: a code e-mailed and a
+code of an authenticator app are two `otp`, since the claim names "authentication methods used in
+the authentication" (OpenID Connect Core section 2) and both were. Its `auth_time` is the newest
+step's. A token is not changed by a step added after it was signed (RFC 9470 section 6.1: the two
+"are established at user-authentication time and will not change in the event of access token
+renewals"; here the authentication is the session's newest, which a renewal reads).
+
+**`acr`** is absent from a session with one step, and for a session with a second step is one
+absolute URI, the issuer's own (`https://example.com/auth/v1/acr/second-step`): OpenID Connect Core
+section 2 asks for "an absolute URI or an RFC 6711 registered name", and leaves the meaning to the
+parties ("will need to agree upon the meanings of the values used"). It means: a way in, then a second
+step by something else, or a way in that is two factors by itself. It claims no level of a
+registry's: an e-mailed proof is the first step, and OWASP ASVS 5.0 requirement 6.3.6 does not count
+e-mail as a factor, so the class is not "multi-factor" and `amr` never says `mfa`. The hook may put
+the host's own name for the class in its place. A resource that needs the second step answers as RFC
+9470 section 3 says, with `acr_values`.
 
 **Checking a token**, as a host's services should (RFC 9068 section 4, RFC 8725), and as the crate's own
 bearer check does: the key is the JWKS's by `kid`, and the algorithm the key's (ES256), never the
@@ -256,11 +287,11 @@ one would never expire.
   authentication information"); a link's token is the same kind of secret, carried in a URL instead of
   typed, so `otp` is the least wrong of the registered values (OpenID Connect Core section 2: values
   "SHOULD be from those registered").
-- **No `acr`.** OpenID Connect Core section 2 asks for a value with an agreed meaning, an absolute URI or
-  an RFC 6711 name; `0` there means "no confidence that the same person is actually there", which is
-  not true either. OWASP ASVS 5.0 requirement 6.3.6 asks "that email is not used as either a
-  single-factor or multi-factor authentication mechanism", so no assurance level (`aal1`, as before) is
-  honest for an e-mailed code or link. It comes when a second factor gives it meaning.
+- **No `acr` for one e-mailed step.** OpenID Connect Core section 2 asks for a value with an agreed
+  meaning, an absolute URI or an RFC 6711 name; `0` there means "no confidence that the same person is
+  actually there", which is not true either. OWASP ASVS 5.0 requirement 6.3.6 asks "that email is not
+  used as either a single-factor or multi-factor authentication mechanism", so no assurance level is
+  honest for an e-mailed code or link alone. A second step gives it the one value above.
 - **`aud` is a setting, not a `resource` parameter** (RFC 9068 section 3): there is no authorization
   request to carry one. The host names its services in `AuthConfig::audience`, which has no default.
 - **A revocation's refusal is a problem**, where RFC 7009 section 2.2.1 says its "error presentation
@@ -299,6 +330,20 @@ one would never expire.
   banned user, signs the token (the hook having its say), has the proof used up as the session is made,
   and writes the audit entry. A method has no other way to a session; its proof is its own type, taken
   only by its own routes, so a proof made for one method is never accepted by another.
+- **A second step is asked there, once, for every way in.** When the host names one
+  (`AuthServiceBuilder::second_step`) and the user has it, a first step makes no session: the store's
+  step that uses the proof up makes a ticket instead (`auth.second_step_tickets`, its token 256 random
+  bits of which only the hash is kept), good for `AuthConfig::second_step_lifetime` (five minutes; one
+  to ten) and for one thing, being traded with the second step for the session. There is no session
+  half made for a host to mistake for a whole one. The session then has both steps, and its role is
+  the one the first step's client named. That a user has a second step is told only to whoever passed
+  the first. A way in that is two factors by itself (`Proof::factor`: a passkey that verified its
+  user) is asked none.
+- **A proof can be added to a session that exists.** Any route that takes a proof takes it from a user
+  signed in too (above), and `Core::sign_in` adds it to the caller's session as a step marked as made
+  while signed in, in the store's step that uses the proof up. If the user has a second step, the
+  first again leaves a ticket, bound to the session, and both steps are added together: proving
+  oneself again is what signing in is.
 - **A user has one or more ways in, its identities** (`auth.identities`, the store's `Identities`): its
   own address (kind `email`, the core's, which both e-mail methods sign in by), and those a method owns
   (kind the method's name: a passkey, an account at a provider), each one user's. A user is made with its
@@ -308,14 +353,19 @@ one would never expire.
   ways in are listed and removed by the user (`/me/identities`) and by an admin (OWASP ASVS 5.0
   requirement 6.5.6: "any authentication factor (including physical devices) can be revoked in case
   of theft or other loss").
-- **Adding or removing a way in needs a fresh proof** (`Core::require_fresh_proof`, for any method to
-  ask): the session's newest step at most `AuthConfig::fresh_proof` old (five minutes; one to fifteen).
-  A renewal adds no step, so a session kept alive is no proof. OWASP ASVS 5.0 requirement 7.5.1: "full
-  re-authentication before allowing modifications to sensitive account attributes which may affect
-  authentication such as email address". Refused as RFC 9470 section 3 says: a 401
-  `insufficient_user_authentication` with `WWW-Authenticate: Bearer
+- **Adding or removing a way in needs the user to prove itself again** (`Core::require_fresh_proof`,
+  for any method to ask): a step of the session made while signed in, by a way in the user has, at
+  most `AuthConfig::fresh_proof` old (five minutes; one to fifteen). The sign-in that opened the
+  session does not count, however recent; nor does a renewal, which adds no step; nor does a second
+  step alone, which is no way in. OWASP ASVS 5.0 requirement 7.5.1 asks for "full re-authentication
+  before allowing modifications to sensitive account attributes which may affect authentication such
+  as email address, phone number, MFA configuration, or other information used in account recovery";
+  it names no window, and the setting is how long the proof is taken to be for the change. Refused as
+  RFC 9470 section 3 says: a 401 `insufficient_user_authentication` with `WWW-Authenticate: Bearer
   error="insufficient_user_authentication", error_description="...", max_age="300"`, for the client to
-  sign in again. An admin needs none: the admin key is the proof, and the audit log says who.
+  have the user prove itself and retry. `max_age` there is "the allowable elapsed time in seconds
+  since the last active authentication event"; ours is counted from a proof made while signed in. An
+  admin needs none: the admin key is the proof, and the audit log says who.
 - **The last way in is never removed.** The store counts and removes under the user's lock: of two
   removals at once, the second counts what the first left.
 - **Linking is the core's, once** (`Core::sign_in_vouched`, for a method that vouches for an address, a
@@ -378,7 +428,8 @@ one would never expire.
   session, and the client of a stolen session may come back only after months away. Once deleted it is a
   token nobody knows, which gets no session either. A token that is not revoked is never deleted, and a
   session goes only when it has no refresh token left (or at once, when reuse ends it). A link's code
-  used is kept until it would have run out, so that its second use is told apart. A user signed up and
+  used is kept until it would have run out, so that its second use is told apart. A ticket for a
+  second step goes as it runs out. A user signed up and
   never confirmed goes `expired_retention` after the last proof e-mailed to it ran out (ten minutes
   after it was sent, the longest either method allows); a user an admin made is never deleted by it.
 - **An e-mailed code is six digits made safe by everything around it** (`methods/email_code/`): it
@@ -441,7 +492,10 @@ entry names its method (`email_code`, `magic_link`, or the host's own) as `metho
 | `signed_up` | an address no user had asked for an e-mail, and a user was made for it | `method` |
 | `sign_in_request_refused` | one was asked for and not sent (the answer was the same) | `no_user` (sign-up off, or the address no longer a way in), `not_confirmed` (sign-up off), `too_soon` (the address's interval), `hourly_limit` (about the address when no user was made), `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
-| `signed_in` | a session was made | `session_id`, `method`; `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended |
+| `signed_in` | a session was made | `session_id`, `method` (the second step's, when one was made); `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended |
+| `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
+| `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
+| `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
 | `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
@@ -552,7 +606,8 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | core | `migrations` | `owner`, `step`, `applied_at`: each step applied |
 | core | `users` | `id`, `email` (one user to an address, kept as the crate normalises it, lower-cased, and looked up by equality, never by PostgreSQL's collation-bound `lower()`), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `signed_up` (made by signing up, not by an admin), `created_at`, `updated_at` |
 | core | `identities` | `id`, `user_id`, `kind` (`email`, or the method's name), `subject` (what that method knows it by), `created_at`: a user's ways in, each one user's (`kind`, `subject` unique) |
-| core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, `{"method", "amr", "at"}`, so a second factor adds one), `account_role`, `created_at`, `refreshed_at` |
+| core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, newest first, `{"method", "amr", "at", "again"?, "factor"?}`), `account_role`, `created_at`, `refreshed_at` |
+| core | `second_step_tickets` | `token_hash`, `user_id`, `session_id` (when the first step was made while signed in), `step` (the first), `account_role`, `created_at`: what a first step leaves for the second |
 | core | `refresh_tokens` | `id`, `token_hash`, `session_id`, `parent_hash`, `created_at`, `revoked_at`: hashes only (SHA-256) |
 | core | `audit_log_entries` | `id`, `payload`, `ip_address`, `created_at` |
 | `email_code` | `email_codes` | `user_id`, `confirmation`, `code_hash`, `attempts`, `created_at`: a sign-in's code and a confirmation's, a user's one of each |
@@ -603,6 +658,11 @@ documentation when there is one.
 - **Sign out by revoking the refresh token** (`POST /session/revoke`, a form with `token`, as any OAuth
   library sends it), then forget both tokens. The answer is 200 whatever the token was; a 500 means
   it may still be good: try again later, as RFC 7009 section 2.2.1 says of a 503.
+- **Before a change to the user's ways in, have the user prove itself again**: a 401
+  `insufficient_user_authentication` asks for it. Send the proof (a code, a link's code) to the route
+  that takes it, with the access token; the answer is `{"auth_time"}`, and the change may be sent again
+  with the token already held. Renew the session if the host's services read `auth_time`.
+- **An answer with a `ticket` is not a session.** Ask for the second step and trade both.
 - **After removing a way in that was compromised**, offer to sign the other sessions out
   (`DELETE /session` with the scope `others`): removing a way in ends no session it made.
 - **A refusal is switched on by its `code`**, never by its `title` or `detail`.
@@ -619,8 +679,10 @@ can be. A method gives:
 - **its routes** (`routes`, with the `axum` feature): pairs of a path and a handler, under a prefix of
   its own. Each must be in `openapi.json`, or `tests/openapi.rs` fails.
 - **its proof**: a type of its own that implements `methods::Proof`: whose it is, and `redeem`, the one
-  store call that uses it up and makes the session. Only the method's own routes can make one, so no
-  other method's proof is taken for it.
+  store call that uses it up and makes what the core grants (`store::Grant`: a session, a ticket for
+  the second step, a step of a session that exists), which the method's store passes on as it is given.
+  Only the method's own routes can make one, so no other method's proof is taken for it. A proof that
+  is two factors by itself says so (`Proof::factor`).
 - **its records**: a store trait of its own, beside the method (`email_code::store::EmailCodeStore`),
   which a backend implements, on tables of its own; what runs out it deletes itself
   (`SignInMethod::delete_expired`, a batch at a time with `core::expiry::in_batches`).
@@ -634,9 +696,10 @@ can be. A method gives:
   the address, whether the provider verified it), never by matching addresses itself. A method may not
   be named `email`, the address's kind.
 
-A handler checks what was sent and hands the proof, or the refusal, to `Core::sign_in`. That is the
-only way to a session: the ban check, the claims hook, the tokens and the audit entry are the core's,
-once, for every method. What a method must hold to is under "What it holds to": one refusal for every
+A handler checks what was sent and hands the proof, or the refusal, to `Core::sign_in`, with the
+request's bearer token if it has one. That is the only way to a session, and to a step of one: the ban
+check, the second step, the claims hook, the tokens and the audit entry are the core's, once, for
+every method. What a method must hold to is under "What it holds to": one refusal for every
 cause, the store deciding what is used once, and no answer that depends on whether an address has a
 user. The rules of that last are written once, in the documentation of `methods` ("What no method
 tells"), and `tests/leaks.rs` holds every route to them: a method supplies its part of the harness

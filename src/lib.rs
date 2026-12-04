@@ -30,4 +30,4 @@ pub use crate::core::secret::Secret;
 pub use crate::core::service::AuthService;
 pub use crate::methods::email_code::{EmailCode, EmailCodeSettings};
 pub use crate::methods::magic_link::{MagicLink, MagicLinkSettings};
-pub use crate::methods::{Proof, SignInMethod};
+pub use crate::methods::{Proof, SecondStep, SignInMethod};

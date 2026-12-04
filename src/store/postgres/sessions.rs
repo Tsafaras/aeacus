@@ -9,12 +9,60 @@ use uuid::Uuid;
 use super::users::{lock_user, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
-use crate::core::model::AmrEntry;
+use crate::core::model::{AmrEntry, Ticket};
 use crate::core::secret::Secret;
-use crate::store::{NewSession, RefreshTokenOwner, Rotation, Sessions, SignOutScope};
+use crate::store::{Grant, NewSession, RefreshTokenOwner, Rotation, Sessions, SignOutScope};
+
+/// What a proof's use makes, in the transaction that uses it up, the user's row locked: a session, a
+/// ticket for the second step, or steps of a session that exists. False when that session is no longer
+/// there, or not the user's: the caller then makes nothing, and its transaction is dropped.
+pub(super) async fn grant(
+    connection: &mut PgConnection,
+    grant: &Grant,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    match grant {
+        Grant::Session(new) => create_session(connection, new, now).await.map(|()| true),
+        Grant::Ticket(new) => {
+            sqlx::query(
+                "INSERT INTO second_step_tickets (token_hash, user_id, session_id, step, account_role, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(new.token_hash.expose())
+            .bind(new.user_id)
+            .bind(new.session_id)
+            .bind(SqlJson(&new.step))
+            .bind(&new.account_role)
+            .bind(now)
+            .execute(&mut *connection)
+            .await?;
+            Ok(true)
+        }
+        Grant::Steps {
+            user_id,
+            session_id,
+            steps,
+        } => {
+            // Each method's newest step is kept: the new ones first, then the others as they were.
+            let methods: Vec<&str> = steps.iter().map(|step| step.method.as_str()).collect();
+            let added = sqlx::query(
+                "UPDATE sessions SET amr = $3 || COALESCE((SELECT jsonb_agg(step ORDER BY place) \
+                 FROM jsonb_array_elements(amr) WITH ORDINALITY AS kept (step, place) \
+                 WHERE NOT (step ->> 'method' = ANY($4))), '[]'::jsonb) WHERE id = $1 AND user_id = $2",
+            )
+            .bind(session_id)
+            .bind(user_id)
+            .bind(SqlJson(steps))
+            .bind(methods)
+            .execute(&mut *connection)
+            .await?;
+            Ok(added.rows_affected() == 1)
+        }
+    }
+}
 
 /// A session with its first refresh token and how it was authenticated.
-pub(super) async fn create_session(
+async fn create_session(
     connection: &mut PgConnection,
     new: &NewSession,
     now: DateTime<Utc>,
@@ -22,7 +70,7 @@ pub(super) async fn create_session(
     sqlx::query("INSERT INTO sessions (id, user_id, amr, account_role, created_at) VALUES ($1, $2, $3, $4, $5)")
         .bind(new.id)
         .bind(new.user_id)
-        .bind(SqlJson([&new.step]))
+        .bind(SqlJson(&new.steps))
         .bind(&new.account_role)
         .bind(now)
         .execute(&mut *connection)
@@ -50,6 +98,25 @@ impl Sessions for PgStore {
             .await
             .map_err(failed)?;
         Ok(amr.map(|amr| amr.0))
+    }
+
+    async fn ticket(&self, token_hash: &Secret<String>) -> Result<Option<Ticket>, StoreError> {
+        let row = sqlx::query(
+            "SELECT user_id, session_id, step, account_role, created_at FROM second_step_tickets WHERE token_hash = $1",
+        )
+        .bind(token_hash.expose())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
+        let Some(row) = row else { return Ok(None) };
+        let step: SqlJson<AmrEntry> = row.try_get("step").map_err(failed)?;
+        Ok(Some(Ticket {
+            user_id: row.try_get("user_id").map_err(failed)?,
+            session_id: row.try_get("session_id").map_err(failed)?,
+            step: step.0,
+            account_role: row.try_get("account_role").map_err(failed)?,
+            created_at: row.try_get("created_at").map_err(failed)?,
+        }))
     }
 
     async fn refresh_token_owner(&self, token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError> {

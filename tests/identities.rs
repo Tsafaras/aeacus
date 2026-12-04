@@ -11,13 +11,13 @@ use std::time::Duration;
 
 use aeacus::core::audit::Trail;
 use aeacus::core::model::AmrEntry;
-use aeacus::core::ports::Mailer;
+use aeacus::core::ports::{Clock, Mailer};
 use aeacus::core::service::{Core, Vouched};
 use aeacus::http::{bearer, no_store, origin, parse, refuse_stale, respond};
 use aeacus::methods::NotUsed;
 use aeacus::methods::email_code::store::EmailCodeStore;
 use aeacus::store::postgres::PgStore;
-use aeacus::store::{Identities, NewSession};
+use aeacus::store::{Grant, Identities, NewSession};
 use aeacus::{AuthConfig, AuthService, JwkKeys, Secret, SignInMethod};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -84,8 +84,9 @@ async fn provider_sign_in(State((method, core)): Of, headers: HeaderMap, body: B
         email_verified: vouch.email_verified,
     });
     let from = origin(&core.config, &headers);
+    let token = bearer(&headers);
     let session = core
-        .sign_in_vouched(from, method.as_ref(), vouched, None, Trail::default())
+        .sign_in_vouched(from, method.as_ref(), vouched, None, token.as_ref(), Trail::default())
         .await;
     no_store(respond(session.map(|session| session.to_json())))
 }
@@ -117,6 +118,13 @@ const WITH_PROVIDER: Methods = Methods {
 async fn vouch(h: &Harness, subject: &str, email: &str, verified: bool) -> Answer {
     let body = json!({"subject": subject, "email": email, "email_verified": verified});
     h.call("POST", "/test-provider/sign-in", body).await
+}
+
+/// The account vouched for again by a user signed in: the proof a change to its ways in needs.
+async fn again(h: &Harness, token: &Value, subject: &str) -> Answer {
+    let token = token.as_str().unwrap();
+    h.as_user(token, "POST", "/test-provider/sign-in", json!({"subject": subject}))
+        .await
 }
 
 async fn link(h: &Harness, token: &Value, subject: &str) -> Answer {
@@ -171,7 +179,7 @@ fn notices(h: &Harness, email: &str) -> Vec<String> {
 }
 
 /// A user made for an address that is not its maker's: unconfirmed, with a way in of the maker's, and
-/// signed in by it, then given another while the proof is fresh. Only an e-mailed proof signs up, so the maker's
+/// signed in by it, then given another once it proved itself again. Only an e-mailed proof signs up, so the maker's
 /// first way in is put in through the store, as a sign-up would; the rest goes through the routes.
 async fn prepared(h: &Harness) -> (User, Value) {
     let user = h.user(json!({"confirmed": false})).await;
@@ -189,6 +197,7 @@ async fn prepared(h: &Harness) -> (User, Value) {
     assert!(session["user"]["confirmed_at"].is_null());
     let token = session["access_token"].as_str().unwrap();
     assert_eq!(common::claims_of(token)["email_verified"], false);
+    again(h, &session["access_token"], &maker).await.ok();
     link(h, &session["access_token"], &named(&user, "maker-2")).await.ok();
     (user, session)
 }
@@ -336,8 +345,10 @@ async fn a_prepared_user_goes_to_the_owner_of_its_address() {
 
 // --- removing a way in -------------------------------------------------------------------------------------
 
+/// OWASP ASVS 5.0 requirement 7.5.1: "full re-authentication before allowing modifications to sensitive
+/// account attributes which may affect authentication". The sign-in that opened the session is not it.
 #[tokio::test]
-async fn adding_or_removing_a_way_in_needs_a_fresh_proof_and_the_last_is_kept() {
+async fn a_change_to_the_ways_in_needs_a_proof_made_while_signed_in_and_the_last_is_kept() {
     let h = harness!(|_| {}, None, WITH_PROVIDER);
     let user = h.user(json!({})).await;
     h.ask_code(&user.email).await.ok();
@@ -352,8 +363,53 @@ async fn adding_or_removing_a_way_in_needs_a_fresh_proof_and_the_last_is_kept() 
                 .await
         }
     };
+    // Refused as RFC 9470 section 3 says, and told how recent the proof must be.
+    let stale = |answer: Answer| {
+        answer.refused(401, "insufficient_user_authentication");
+        let challenge = answer.headers["www-authenticate"].to_str().unwrap();
+        assert!(
+            challenge.starts_with(r#"Bearer error="insufficient_user_authentication""#),
+            "{challenge}"
+        );
+        assert!(challenge.ends_with(r#"max_age="300""#), "{challenge}");
+    };
 
-    // The last way in is kept, fresh proof or not.
+    // The session was opened this very second, and that is no such proof: neither added nor removed.
+    stale(link(&h, &session["access_token"], &named(&user, "mine")).await);
+    stale(remove(token.clone(), address.clone()).await);
+    // Nor two minutes on, well inside the five a proof stays fresh.
+    h.advance(120);
+    stale(remove(token.clone(), address.clone()).await);
+    stale(link(&h, &session["access_token"], &named(&user, "mine")).await);
+
+    // Someone else's proof is not the caller's.
+    let other = h.user(json!({})).await;
+    h.ask_code(&other.email).await.ok();
+    let theirs = json!({"email": other.email, "code": h.code_to(&other.email)});
+    let refused = h.as_user(&token, "POST", "/email-code/verify", theirs).await;
+    refused.refused(403, "other_user");
+    assert_eq!(
+        h.told(&other.id).await,
+        ["proof_again_refused:other_user", "sign_in_requested"]
+    );
+    stale(remove(token.clone(), address.clone()).await);
+
+    // The user proves itself again, signed in, by a way in it has: a code typed with its token. That
+    // is a step of the session it has, not a new one, and the token it holds is good for the change.
+    h.ask_code(&user.email).await.ok();
+    let mine = json!({"email": user.email, "code": h.code_to(&user.email)});
+    let proved = h.as_user(&token, "POST", "/email-code/verify", mine).await;
+    let proved_at = h.clock.now().timestamp();
+    assert_eq!(proved.ok(), &json!({"auth_time": proved_at}));
+    assert!(proved.not_stored());
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1::uuid")
+        .bind(&user.id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 1);
+
+    // The last way in is kept, proof or not.
     let last = remove(token.clone(), address.clone()).await;
     assert_eq!(last.refused(409, "last_identity"), "A user keeps one way in at least");
     let added = link(&h, &session["access_token"], &named(&user, "mine"))
@@ -367,41 +423,48 @@ async fn adding_or_removing_a_way_in_needs_a_fresh_proof_and_the_last_is_kept() 
     let listed = h.as_user(&token, "GET", "/me/identities", json!(null)).await;
     assert_eq!(listed.ok()["identities"].as_array().unwrap().len(), 2);
 
-    // Five minutes on, the proof is stale: neither added nor removed, and told how recent it must be
-    // (RFC 9470 section 3). A renewed session is no fresher.
+    // Five minutes on, the proof is stale. A renewed session is no fresher: its token says when the
+    // user last proved itself, and a renewal is not that.
     h.advance(301);
-    let stale = remove(token.clone(), address.clone()).await;
-    stale.refused(401, "insufficient_user_authentication");
-    let challenge = stale.headers["www-authenticate"].to_str().unwrap();
-    assert!(
-        challenge.starts_with(r#"Bearer error="insufficient_user_authentication""#),
-        "{challenge}"
-    );
-    assert!(challenge.ends_with(r#"max_age="300""#), "{challenge}");
-    let stale = link(&h, &session["access_token"], "mine-2").await;
-    stale.refused(401, "insufficient_user_authentication");
-    assert!(stale.headers.contains_key("www-authenticate"));
+    stale(remove(token.clone(), address.clone()).await);
+    stale(link(&h, &session["access_token"], "mine-2").await);
     let renewed = h.refresh(&session["refresh_token"]).await.ok().clone();
     let renewed = renewed["access_token"].as_str().unwrap().to_owned();
-    remove(renewed, address.clone())
-        .await
-        .refused(401, "insufficient_user_authentication");
+    let claims = claims_of(&renewed);
+    assert_eq!(
+        (&claims["auth_time"], &claims["amr"]),
+        (&json!(proved_at), &json!(["otp"]))
+    );
+    stale(remove(renewed, address.clone()).await);
     assert_eq!(
         ways_in(&h, &user).await.0,
         [email_way(&user), provider_way(&named(&user, "mine"))]
     );
 
-    // Signed in again: the address is removed, and no e-mail method signs in by it any more.
-    let again = vouch(&h, &named(&user, "mine"), "", false).await.ok().clone();
-    let fresh = again["access_token"].as_str().unwrap().to_owned();
-    assert_eq!(remove(fresh.clone(), address).await.status, 204);
+    // Proved again by the other way in: both are steps of the session, each method's newest, and the
+    // address is removed. No e-mail method signs in by it any more.
+    let proved = again(&h, &session["access_token"], &named(&user, "mine")).await;
+    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
+    let steps: Value = sqlx::query_scalar("SELECT amr FROM sessions WHERE user_id = $1::uuid")
+        .bind(&user.id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        steps,
+        json!([
+            {"method": PROVIDER, "amr": "user", "at": h.clock.now().timestamp(), "again": true},
+            {"method": "email_code", "amr": "otp", "at": proved_at, "again": true},
+        ])
+    );
+    assert_eq!(remove(token.clone(), address).await.status, 204);
     assert_eq!(ways_in(&h, &user).await.0, [provider_way(&named(&user, "mine"))]);
     h.advance(61);
     let sent = h.emails_to(&user.email);
     h.ask_code(&user.email).await.ok();
     assert_eq!(h.emails_to(&user.email), sent);
     let mine = ways_in(&h, &user).await.1[0].clone();
-    remove(fresh, mine).await.refused(409, "last_identity");
+    remove(token, mine).await.refused(409, "last_identity");
 
     let told = h.told(&user.id).await;
     for said in [
@@ -410,9 +473,11 @@ async fn adding_or_removing_a_way_in_needs_a_fresh_proof_and_the_last_is_kept() 
         "identity_remove_refused:last_identity",
         "identity_removed",
         "identity_added",
+        "proved_again",
     ] {
         assert!(told.contains(&said.to_owned()), "{said} in {told:?}");
     }
+    assert_eq!(told.iter().filter(|said| *said == "signed_in").count(), 1);
     assert_eq!(h.audited(&user.email).await, ["sign_in_request_refused:no_user"]);
     assert_eq!(
         notices(&h, &user.email),
@@ -538,17 +603,18 @@ async fn a_code_is_not_used_up_once_its_address_is_no_way_in() {
         .fetch_one(&h.pool)
         .await
         .unwrap();
-    let session = NewSession {
+    let session = Grant::Session(NewSession {
         id: Uuid::new_v4(),
         user_id: id,
         refresh_token_hash: Secret::new("0".repeat(64)),
-        step: AmrEntry {
+        steps: vec![AmrEntry {
             method: "email_code".to_owned(),
             amr: "otp".to_owned(),
             at: Utc::now().timestamp(),
-        },
+            ..AmrEntry::default()
+        }],
         account_role: None,
-    };
+    });
     let (store, hash) = (PgStore::new(h.pool.clone()), Secret::new(hash));
     let redeemed = store.redeem_code(false, &hash, false, session, Utc::now());
     assert_eq!(redeemed.await.unwrap().err(), Some(NotUsed::WayInRemoved));
@@ -592,6 +658,7 @@ async fn sign_ins_and_removals_at_once_hold_the_rules() {
     assert_eq!(owner_added, 1);
 
     // Both ways in removed at once: one goes, the other is the last, and stays.
+    again(&h, &one.body["access_token"], &owner).await.ok();
     let token = one.body["access_token"].as_str().unwrap().to_owned();
     let ids = ways_in(&h, &user).await.1;
     let remove = |id: String| {

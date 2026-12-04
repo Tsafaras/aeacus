@@ -32,9 +32,12 @@ pub struct AuthConfig {
     pub email_interval: Duration,
     /// How long a used refresh token still renews (two requests racing).
     pub refresh_reuse_interval: Duration,
-    /// How recent a session's newest proof must be for its user to add or remove a way in
-    /// ([`crate::core::service::Core::require_fresh_proof`]); a renewal is no proof.
+    /// How recent a proof made while signed in must be for its user to add or remove a way in
+    /// ([`crate::core::service::Core::require_fresh_proof`]). Neither the sign-in that opened the
+    /// session nor a renewal is one.
     pub fresh_proof: Duration,
+    /// How long the ticket a first step leaves is good for the second.
+    pub second_step_lifetime: Duration,
     /// E-mails in any hour, all addresses together, counted by each instance from its start.
     pub emails_per_hour: u32,
     /// How long a revoked refresh token is kept, and so how long its reuse is still detected.
@@ -75,6 +78,7 @@ impl AuthConfig {
             email_interval: Duration::seconds(60),
             refresh_reuse_interval: Duration::seconds(10),
             fresh_proof: Duration::seconds(300),
+            second_step_lifetime: Duration::seconds(300),
             emails_per_hour: 30,
             revoked_refresh_token_retention: Duration::days(365),
             expired_retention: Duration::days(1),
@@ -110,6 +114,13 @@ impl AuthConfig {
         within("refresh token reuse interval", self.refresh_reuse_interval, 0, 60)?;
         // Minutes: long enough to sign in again and act, short enough that a session left open is not a proof.
         within("time a proof stays fresh", self.fresh_proof, 60, 900)?;
+        // Long enough to open an authenticator app and type, and no longer: it stands for a first step.
+        within(
+            "time a second step's ticket is good for",
+            self.second_step_lifetime,
+            60,
+            600,
+        )?;
         // A revoked token deleted is a reuse no longer detected: never sooner than a month.
         let revoked = self.revoked_refresh_token_retention;
         within("time a revoked refresh token is kept", revoked, 30 * DAY, 3650 * DAY)?;

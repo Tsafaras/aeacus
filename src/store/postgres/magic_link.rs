@@ -7,7 +7,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::identities::has_identity;
-use super::sessions::create_session;
+use super::sessions::grant as make;
 use super::users::{confirm, lock_user, stamp_email, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
@@ -17,7 +17,7 @@ use crate::methods::NotUsed;
 use crate::methods::magic_link::store::{
     AfterLink, CodeOutcome, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed,
 };
-use crate::store::NewSession;
+use crate::store::Grant;
 
 /// Ends the session a code made, used again: RFC 6749 section 4.1.2, "SHOULD revoke (when possible) all
 /// tokens previously issued based on that authorization code". Its refresh tokens go with it, and its
@@ -162,8 +162,11 @@ impl MagicLinkStore for PgStore {
             confirm(&mut tx, id, now).await.map_err(failed)?;
         }
         let redeemed = match then {
-            AfterLink::Session(session) => {
-                create_session(&mut tx, &session, now).await.map_err(failed)?;
+            AfterLink::Session(grant) => {
+                // The session it was to be added to has ended: dropped here, the link is not used up.
+                if !make(&mut tx, &grant, now).await.map_err(failed)? {
+                    return Ok(None);
+                }
                 user(&mut tx, id)
                     .await
                     .map_err(failed)?
@@ -237,15 +240,16 @@ impl MagicLinkStore for PgStore {
     async fn redeem_auth_code(
         &self,
         auth_code_hash: &Secret<String>,
-        session: NewSession,
+        grant: Grant,
         now: DateTime<Utc>,
     ) -> Result<Result<User, NotUsed>, StoreError> {
+        let user_id = grant.user_id();
         let mut tx = self.pool.begin().await.map_err(failed)?;
-        if !lock_user(&mut tx, session.user_id).await.map_err(failed)? {
+        if !lock_user(&mut tx, user_id).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
         }
         // The code stands for the link, which proves the address: see `redeem_link_token`.
-        if !has_identity(&mut tx, session.user_id, EMAIL).await.map_err(failed)? {
+        if !has_identity(&mut tx, user_id, EMAIL).await.map_err(failed)? {
             return Ok(Err(NotUsed::WayInRemoved));
         }
         let row = sqlx::query(
@@ -253,7 +257,7 @@ impl MagicLinkStore for PgStore {
              FOR UPDATE",
         )
         .bind(auth_code_hash.expose())
-        .bind(session.user_id)
+        .bind(user_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
@@ -269,16 +273,18 @@ impl MagicLinkStore for PgStore {
             tx.commit().await.map_err(failed)?;
             return Ok(Err(NotUsed::Gone));
         }
-        // The row stays, marked with its session, until the code would have run out.
+        // The row stays, marked with the session it made if it made one, until the code would have run out.
         sqlx::query("UPDATE magic_link_flows SET code_used_at = $2, session_id = $3 WHERE id = $1")
             .bind(flow_id)
             .bind(now)
-            .bind(session.id)
+            .bind(grant.new_session())
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        create_session(&mut tx, &session, now).await.map_err(failed)?;
-        let signed_in = user(&mut tx, session.user_id).await.map_err(failed)?;
+        if !make(&mut tx, &grant, now).await.map_err(failed)? {
+            return Ok(Err(NotUsed::Gone));
+        }
+        let signed_in = user(&mut tx, user_id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(signed_in.ok_or(NotUsed::Gone))
     }

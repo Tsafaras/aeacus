@@ -171,7 +171,7 @@
         "properties": {
           "access_token": {
             "type": "string",
-            "description": "An RFC 9068 JWT access token: header `alg` ES256, `kid`, `typ` `at+jwt`; claims `iss`, `exp`, `aud`, `sub`, `client_id`, `iat`, `jti`, `auth_time`, `amr` (RFC 8176 values), `sid`, `email`, `app_metadata`, `user_metadata`, and what the host's hook adds. The README has the table."
+            "description": "An RFC 9068 JWT access token: header `alg` ES256, `kid`, `typ` `at+jwt`; claims `iss`, `exp`, `aud`, `sub`, `client_id`, `iat`, `jti`, `auth_time`, `amr` (RFC 8176 values), `acr` (only with a second step), `sid`, `email`, `app_metadata`, `user_metadata`, and what the host's hook adds. The README has the table."
           },
           "token_type": {
             "const": "bearer"
@@ -250,6 +250,13 @@
                 "$ref": "#/components/schemas/LinkTerms"
               }
             },
+            "additionalProperties": {
+              "type": "object"
+            }
+          },
+          "second_step": {
+            "type": "object",
+            "description": "The second step, by name, with its terms: present when the host named one.",
             "additionalProperties": {
               "type": "object"
             }
@@ -507,6 +514,61 @@
             "type": "string"
           }
         }
+      },
+      "SecondStepAsked": {
+        "type": "object",
+        "description": "A first step passed by a user with a second step: no session, but a ticket to trade for it with the second step.",
+        "required": [
+          "second_step",
+          "ticket",
+          "expires_in",
+          "enroll"
+        ],
+        "properties": {
+          "second_step": {
+            "type": "string",
+            "description": "The second step's name, as `GET /settings` has it."
+          },
+          "ticket": {
+            "type": "string",
+            "description": "Good for one thing, once: the second step."
+          },
+          "expires_in": {
+            "type": "integer",
+            "description": "Seconds."
+          },
+          "enroll": {
+            "type": "boolean",
+            "description": "The user has no second step and must have one: the ticket is good for turning it on."
+          }
+        }
+      },
+      "ProvedAgain": {
+        "type": "object",
+        "description": "A proof sent with the token of a user signed in: a step added to that session. Its tokens say so from the next renewal.",
+        "required": [
+          "auth_time"
+        ],
+        "properties": {
+          "auth_time": {
+            "type": "integer",
+            "description": "Unix time: when the proof was made."
+          }
+        }
+      },
+      "SignedIn": {
+        "description": "What a proof gets its user.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Session"
+          },
+          {
+            "$ref": "#/components/schemas/SecondStepAsked"
+          },
+          {
+            "$ref": "#/components/schemas/ProvedAgain"
+          }
+        ]
       }
     }
   },
@@ -768,7 +830,7 @@
         }
       ],
       "delete": {
-        "summary": "One of the caller's ways in removed, never its last. Needs a fresh proof: the session's newest step within `fresh_proof` (five minutes by default; a renewal is none), else a 401 `insufficient_user_authentication` with `WWW-Authenticate: Bearer error=\"insufficient_user_authentication\", error_description=\"...\", max_age=\"<seconds>\"` (RFC 9470 section 3). The user is e-mailed.",
+        "summary": "One of the caller's ways in removed, never its last. Needs the user to have proved itself again: a step of the session made while signed in, by a way in, within `fresh_proof` (five minutes by default; the sign-in that opened the session is none, nor a renewal), else a 401 `insufficient_user_authentication` with `WWW-Authenticate: Bearer error=\"insufficient_user_authentication\", error_description=\"...\", max_age=\"<seconds>\"` (RFC 9470 section 3). The user is e-mailed.",
         "security": [
           {
             "bearer": []
@@ -1171,7 +1233,7 @@
     },
     "/email-code/verify": {
       "post": {
-        "summary": "A code typed, for a session. Every refusal of a code is the same `code_invalid`.",
+        "summary": "A code typed, for a session. Every refusal of a code is the same `code_invalid`. With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`): the user proving itself again; a proof of another user's is a 403 `other_user`. A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
         "tags": [
           "email_code"
         ],
@@ -1191,7 +1253,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Session"
+                  "$ref": "#/components/schemas/SignedIn"
                 }
               }
             }
@@ -1208,7 +1270,13 @@
           "500": {
             "$ref": "#/components/responses/Problem"
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/magic-link": {
@@ -1339,7 +1407,7 @@
     },
     "/magic-link/session": {
       "post": {
-        "summary": "An opened link's code and the PKCE verifier, for a session. Every refusal of the code is `invalid_grant` (400; RFC 6749 section 5.2, RFC 7636 section 4.6): unknown, expired, used, or a wrong verifier, which uses the code up. A code used a second time also ends the session it made (RFC 6749 section 4.1.2).",
+        "summary": "An opened link's code and the PKCE verifier, for a session. Every refusal of the code is `invalid_grant` (400; RFC 6749 section 5.2, RFC 7636 section 4.6): unknown, expired, used, or a wrong verifier, which uses the code up. A code used a second time also ends the session it made (RFC 6749 section 4.1.2). With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`): the user proving itself again; a proof of another user's is a 403 `other_user`. A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
         "tags": [
           "magic_link"
         ],
@@ -1359,7 +1427,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Session"
+                  "$ref": "#/components/schemas/SignedIn"
                 }
               }
             }
@@ -1373,12 +1441,18 @@
           "500": {
             "$ref": "#/components/responses/Problem"
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/magic-link/verify": {
       "post": {
-        "summary": "An admin's link's token, for a session (never a PKCE link's).",
+        "summary": "An admin's link's token, for a session (never a PKCE link's). With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`): the user proving itself again; a proof of another user's is a 403 `other_user`. A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
         "tags": [
           "magic_link"
         ],
@@ -1398,7 +1472,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Session"
+                  "$ref": "#/components/schemas/SignedIn"
                 }
               }
             }
@@ -1415,7 +1489,13 @@
           "500": {
             "$ref": "#/components/responses/Problem"
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/admin/magic-links": {
