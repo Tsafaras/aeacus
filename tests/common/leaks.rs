@@ -97,6 +97,9 @@ pub struct Probe {
     pub form: Option<String>,
     /// Where the answer's JSON has random values (JSON pointers): blanked before answers are compared.
     pub varies: &'static [&'static str],
+    /// Headers whose values are random (a redirect's `location`, a cookie): blanked before answers are
+    /// compared, and the body with them, a redirect's note that repeats its `location`.
+    pub vary_headers: &'static [&'static str],
 }
 
 impl Probe {
@@ -109,11 +112,16 @@ impl Probe {
             body,
             form: None,
             varies: &[],
+            vary_headers: &[],
         }
     }
 
     pub fn varying(self, varies: &'static [&'static str]) -> Self {
         Self { varies, ..self }
+    }
+
+    pub fn varying_headers(self, vary_headers: &'static [&'static str]) -> Self {
+        Self { vary_headers, ..self }
     }
 
     pub fn form(rule: Rule, method: &'static str, route: &'static str, form: String) -> Self {
@@ -512,11 +520,24 @@ async fn send(
     let mut headers: Vec<(String, HeaderValue)> = response
         .headers()
         .iter()
-        .map(|(name, value)| (name.to_string(), value.clone()))
+        .map(|(name, value)| {
+            let random = probe.vary_headers.contains(&name.as_str());
+            (
+                name.to_string(),
+                if random {
+                    HeaderValue::from_static("")
+                } else {
+                    value.clone()
+                },
+            )
+        })
         .collect();
     headers.sort_by(|one, two| one.0.cmp(&two.0));
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let mut body = String::from_utf8_lossy(&bytes).into_owned();
+    if !probe.vary_headers.is_empty() {
+        body.clear();
+    }
     if let (false, Ok(mut json)) = (probe.varies.is_empty(), serde_json::from_str::<Value>(&body)) {
         for pointer in probe.varies {
             if let Some(value) = json.pointer_mut(pointer) {

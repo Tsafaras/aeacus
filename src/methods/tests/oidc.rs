@@ -1,0 +1,118 @@
+use super::*;
+use crate::core::error::StoreError;
+use crate::methods::oidc::store::{Answered, Flow};
+use crate::store::{Grant, Link, Linked};
+
+/// A store never reached: the settings are checked before anything is kept.
+struct Nowhere;
+
+#[async_trait]
+impl OidcStore for Nowhere {
+    async fn save_flow(&self, _: &NewFlow, _: DateTime<Utc>) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn flow(&self, _: &Secret<String>) -> Result<Option<Flow>, StoreError> {
+        Ok(None)
+    }
+    async fn issue_code(
+        &self,
+        _: &Secret<String>,
+        _: &Secret<String>,
+        _: &Account,
+        _: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+    async fn answered(&self, _: &Secret<String>) -> Result<Option<Answered>, StoreError> {
+        Ok(None)
+    }
+    async fn redeem(
+        &self,
+        _: &Secret<String>,
+        _: Link,
+        _: Grant,
+        _: DateTime<Utc>,
+    ) -> Result<Option<Linked>, StoreError> {
+        Ok(None)
+    }
+    async fn delete_expired_flows(&self, _: DateTime<Utc>, _: DateTime<Utc>, _: u32) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+}
+
+fn secret() -> Secret<String> {
+    Secret::new("a-client-secret".to_owned())
+}
+
+fn made(providers: Vec<Provider>) -> Result<Oidc, String> {
+    Oidc::new(Arc::new(Nowhere), OidcSettings::new(providers))
+}
+
+#[test]
+fn the_presets_are_safe_settings() {
+    let presets = vec![
+        Provider::google("id", secret()),
+        Provider::gitlab("id", secret()),
+        Provider::github("id", secret()),
+    ];
+    assert!(made(presets).is_ok());
+}
+
+#[test]
+fn unsafe_settings_are_refused() {
+    let at = |issuer: &str| Provider::openid_connect("corp", issuer, "id", secret());
+    let refusals = [
+        made(Vec::new()),
+        // Calls go over HTTPS only.
+        made(vec![at("http://idp.example.test")]),
+        made(vec![at("https://idp.example.test?tenant=1")]),
+        made(vec![at("not a URL")]),
+        made(vec![Provider::google("", secret())]),
+        made(vec![Provider::google("id", Secret::new(String::new()))]),
+        made(vec![
+            Provider::google("id", secret()),
+            Provider::google("other", secret()),
+        ]),
+        made(vec![Provider {
+            name: "Has Spaces".to_owned(),
+            ..Provider::google("id", secret())
+        }]),
+        made(vec![Provider {
+            scopes: vec!["email".to_owned()],
+            ..Provider::google("id", secret())
+        }]),
+    ];
+    for refused in refusals {
+        assert!(refused.is_err());
+    }
+    let mut settings = OidcSettings::new(vec![Provider::google("id", secret())]);
+    settings.lifetime = Duration::seconds(3600);
+    assert!(Oidc::new(Arc::new(Nowhere), settings).is_err());
+    let mut settings = OidcSettings::new(vec![Provider::google("id", secret())]);
+    settings.roots = Some("no certificate".to_owned());
+    assert!(Oidc::new(Arc::new(Nowhere), settings).is_err());
+}
+
+#[test]
+fn the_nonce_is_neither_the_key_nor_its_challenge() {
+    let key = Secret::new("ab".repeat(32));
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(key.expose().as_bytes()));
+    let nonce = nonce_of(&key);
+    assert_ne!(&nonce, key.expose());
+    assert_ne!(nonce, challenge);
+    assert_eq!(nonce, nonce_of(&key));
+}
+
+#[test]
+fn each_provider_has_its_own_redirection_uri_and_the_cookie_covers_them() {
+    let config = AuthConfig::new(
+        "https://example.com/auth/v1",
+        "https://example.com",
+        "https://api.example.com",
+    );
+    assert_eq!(
+        Oidc::callback_url(&config, "google"),
+        "https://example.com/auth/v1/oidc/google/callback"
+    );
+    assert_eq!(Oidc::cookie_path(&config), "/auth/v1/oidc");
+}

@@ -19,6 +19,8 @@ mod expiry;
 mod hook;
 mod identities;
 mod magic_link;
+#[cfg(feature = "oidc")]
+mod oidc;
 #[cfg(feature = "passkeys")]
 mod passkeys;
 mod sessions;
@@ -106,6 +108,13 @@ pub const TOTP: Migrations = Migrations {
 pub const PASSKEYS: Migrations = Migrations {
     owner: crate::methods::passkeys::NAME,
     steps: &[include_str!("../../../migrations/postgres/passkeys/0001_passkeys.sql")],
+};
+
+/// The table of signing in with a provider ([`crate::methods::oidc`]).
+#[cfg(feature = "oidc")]
+pub const OIDC: Migrations = Migrations {
+    owner: crate::methods::oidc::NAME,
+    steps: &[include_str!("../../../migrations/postgres/oidc/0001_oidc_flows.sql")],
 };
 
 /// Brings the schema up to date: the core's steps ([`CORE`]) and those of each set given (the methods

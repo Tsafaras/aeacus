@@ -131,6 +131,30 @@ pub fn refuse_stale(config: &AuthConfig, error: AuthError) -> Response {
     response
 }
 
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&#34;")
+        .replace('\'', "&#39;")
+}
+
+/// A 303 to `location`, with a link to it for a client that does not follow: where a browser is sent.
+pub fn see_other(location: &str) -> Response {
+    let Ok(header) = HeaderValue::from_str(location) else {
+        return refuse(AuthError::internal("The landing page is not a URL"));
+    };
+    let body = format!("<a href=\"{}\">See Other</a>.\n", html_escape(location));
+    let content_type = HeaderValue::from_static("text/html; charset=utf-8");
+    (
+        StatusCode::SEE_OTHER,
+        [(axum::http::header::LOCATION, header), (CONTENT_TYPE, content_type)],
+        body,
+    )
+        .into_response()
+}
+
 /// A 204, or the refusal.
 fn done(result: Result<(), AuthError>) -> Response {
     match result {

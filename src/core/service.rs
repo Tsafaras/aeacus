@@ -198,11 +198,16 @@ pub struct Vouched {
     /// `email_verified`, true when the provider "took affirmative steps to ensure that this e-mail
     /// address was controlled by the End-User".
     pub email_verified: bool,
+    /// The step's `amr` value, when the method's own ([`SignInMethod::amr`]) does not say enough: one that
+    /// names the provider.
+    pub amr: Option<String>,
 }
 
 /// A proof its method checked, as [`Core::plan`] is told of it.
 struct Step<'a> {
     method: &'a dyn SignInMethod,
+    /// Its `amr` value: the method's, or what the method says of this proof.
+    amr: &'a str,
     user: &'a User,
     confirms: bool,
     factor: Factor,
@@ -382,6 +387,7 @@ impl Core {
     ) -> Result<SignedIn, AuthError> {
         let step = Step {
             method,
+            amr: method.amr(),
             user: proof.user(),
             confirms: proof.confirms(),
             factor: proof.factor(),
@@ -411,6 +417,7 @@ impl Core {
     ) -> Result<Planned, AuthError> {
         let Step {
             method,
+            amr,
             user,
             confirms,
             factor,
@@ -452,7 +459,7 @@ impl Core {
         }
         let made = AmrEntry {
             method: method.name().to_owned(),
-            amr: method.amr().to_owned(),
+            amr: amr.to_owned(),
             at: now.timestamp(),
             again: session_id.is_some(),
             factor,
@@ -548,11 +555,35 @@ impl Core {
         vouched: Result<Vouched, AuthError>,
         account_role: Option<String>,
         bearer: Option<&Secret<String>>,
-        mut trail: Trail,
+        trail: Trail,
     ) -> Result<SignedIn, AuthError> {
+        let link = |link, grant, now| self.store.link_identity(link, grant, now);
+        self.sign_in_vouched_with(origin, method, vouched, account_role, bearer, trail, link)
+            .await
+    }
+
+    /// The same, for a method that keeps a proof of its own with the account (a provider's code): `link`
+    /// is the method's store's step that uses it up together with the linking step
+    /// ([`crate::store::Identities::link_identity`]'s), in one, run only once the core has decided what to
+    /// grant.
+    // The arguments are `sign_in_vouched`'s, and the store's step.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sign_in_vouched_with<F>(
+        &self,
+        origin: Origin,
+        method: &dyn SignInMethod,
+        vouched: Result<Vouched, AuthError>,
+        account_role: Option<String>,
+        bearer: Option<&Secret<String>>,
+        mut trail: Trail,
+        link: impl FnOnce(Link, Grant, DateTime<Utc>) -> F + Send,
+    ) -> Result<SignedIn, AuthError>
+    where
+        F: Future<Output = Result<Option<Linked>, StoreError>> + Send,
+    {
         trail.set("method", method.name());
         let linked = match vouched {
-            Ok(vouched) => self.link(method, vouched, account_role, bearer, &mut trail).await,
+            Ok(vouched) => self.link(method, vouched, account_role, bearer, &mut trail, link).await,
             Err(refused) => Err(refused),
         };
         let (signed_in, changes) = match linked {
@@ -576,14 +607,18 @@ impl Core {
         signed_in
     }
 
-    async fn link(
+    async fn link<F>(
         &self,
         method: &dyn SignInMethod,
         vouched: Vouched,
         account_role: Option<String>,
         bearer: Option<&Secret<String>>,
         trail: &mut Trail,
-    ) -> Result<(SignedIn, Linked), AuthError> {
+        store_step: impl FnOnce(Link, Grant, DateTime<Utc>) -> F + Send,
+    ) -> Result<(SignedIn, Linked), AuthError>
+    where
+        F: Future<Output = Result<Option<Linked>, StoreError>> + Send,
+    {
         if vouched.subject.is_empty() {
             return Err(AuthError::internal("The method vouched for no account"));
         }
@@ -606,8 +641,10 @@ impl Core {
             }
         };
         let confirms = email.is_some() && !user.is_confirmed();
+        let amr = vouched.amr.as_deref().unwrap_or(method.amr());
         let step = Step {
             method,
+            amr,
             user: &user,
             confirms,
             factor: Factor::First,
@@ -619,7 +656,7 @@ impl Core {
             subject: vouched.subject,
             email,
         };
-        let linked = self.store.link_identity(link, grant, now).await;
+        let linked = store_step(link, grant, now).await;
         let linked = linked.map_err(store_failed("Database error granting user"))?;
         // What it matched changed between the look and the lock: the client may try again.
         let linked = linked.ok_or_else(|| trail.refuse("unknown_or_used", no_user()))?;

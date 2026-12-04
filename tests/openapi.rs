@@ -16,8 +16,8 @@ use aeacus::methods::totp::{Totp, TotpKeys, TotpSettings};
 use aeacus::methods::{email_code, magic_link};
 use aeacus::store::postgres::PgStore;
 use aeacus::{
-    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, PasskeySettings,
-    Passkeys, Secret, SignInMethod,
+    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Oidc, OidcSettings,
+    PasskeySettings, Passkeys, Provider, Secret, SignInMethod,
 };
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -67,7 +67,16 @@ async fn the_description_and_the_router_have_the_same_routes() {
     )
     .unwrap();
     let passkeys = Passkeys::new(store.clone(), PasskeySettings::new("localhost", &[SITE])).unwrap();
-    let methods: Vec<Arc<dyn SignInMethod>> = vec![Arc::new(code), Arc::new(link), Arc::new(passkeys)];
+    let oidc = Oidc::new(
+        store.clone(),
+        OidcSettings::new(vec![Provider::google("id", Secret::new("s".to_owned()))]),
+    );
+    let methods: Vec<Arc<dyn SignInMethod>> = vec![
+        Arc::new(code),
+        Arc::new(link),
+        Arc::new(passkeys),
+        Arc::new(oidc.unwrap()),
+    ];
     let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
     let totp_keys = TotpKeys::new(vec![("test".to_owned(), Secret::new([0; 32]))]).unwrap();
     let totp = Totp::new(store.clone(), totp_keys, TotpSettings::new("Test")).unwrap();
@@ -88,7 +97,8 @@ async fn the_description_and_the_router_have_the_same_routes() {
     for (path, _) in aeacus::http::routes(service) {
         let concrete = path
             .replace("{id}", "00000000-0000-4000-8000-000000000001")
-            .replace("{identity}", "00000000-0000-4000-8000-000000000002");
+            .replace("{identity}", "00000000-0000-4000-8000-000000000002")
+            .replace("{provider}", "google");
         for method in METHODS {
             let request = Request::builder()
                 .method(method)

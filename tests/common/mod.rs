@@ -143,6 +143,8 @@ pub fn database_url() -> Option<&'static str> {
                     postgres::TOTP,
                     #[cfg(feature = "passkeys")]
                     postgres::PASSKEYS,
+                    #[cfg(feature = "oidc")]
+                    postgres::OIDC,
                 ];
                 assert!(postgres::migrate(&pool, &methods).await.unwrap() >= 3);
                 sqlx::raw_sql(HOST_APPLICATION).execute(&pool).await.unwrap();

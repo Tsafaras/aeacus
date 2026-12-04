@@ -49,14 +49,18 @@ async fn migrate_makes_the_schema_once() {
     let h = harness!();
     let methods = [postgres::EMAIL_CODE, postgres::MAGIC_LINK];
     assert_eq!(postgres::migrate(&h.pool, &methods).await.unwrap(), 0);
-    // The core's tables and the two methods', and the second step's two and passkeys' two when the run
-    // has them.
+    // The core's tables and the two methods', and the second step's two, passkeys' two and a provider's
+    // one when the run has them.
     let all: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname = 'auth'")
         .fetch_one(&h.pool)
         .await
         .unwrap();
     let optional = [cfg!(feature = "totp"), cfg!(feature = "passkeys")];
-    assert_eq!(all, 10 + 2 * optional.into_iter().filter(|on| *on).count() as i64);
+    let oidc = i64::from(cfg!(feature = "oidc"));
+    assert_eq!(
+        all,
+        10 + 2 * optional.into_iter().filter(|on| *on).count() as i64 + oidc
+    );
 }
 
 // --- signing in --------------------------------------------------------------------------------------

@@ -4,16 +4,15 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
-use axum::http::header::{CONTENT_TYPE, LOCATION};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::HeaderMap;
+use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 
 use super::MagicLink;
 use crate::core::error::AuthError;
 use crate::core::secret::Secret;
 use crate::core::service::Core;
-use crate::http::{bearer, no_store, origin, parameter, parse, referer, refuse, respond};
+use crate::http::{bearer, no_store, origin, parameter, parse, referer, refuse, respond, see_other};
 
 type Of = State<(Arc<MagicLink>, Arc<Core>)>;
 
@@ -46,15 +45,6 @@ async fn resend(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> R
     respond(parse(&body).and_then(|request| method.resend(&core, from, request, referer(&headers))))
 }
 
-fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&#34;")
-        .replace('\'', "&#39;")
-}
-
 /// The 303 carries a code in its location: never cached, nor its refusals (`no_store`).
 async fn open(State((method, core)): Of, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
     no_store(opened(method, core, headers, query).await)
@@ -80,17 +70,7 @@ async fn opened(method: Arc<MagicLink>, core: Arc<Core>, headers: HeaderMap, que
         Ok(location) => location,
         Err(error) => return refuse(error),
     };
-    let Ok(header) = HeaderValue::from_str(location.expose()) else {
-        return refuse(AuthError::internal("The landing page is not a URL"));
-    };
-    let body = format!("<a href=\"{}\">See Other</a>.\n", html_escape(location.expose()));
-    let content_type = HeaderValue::from_static("text/html; charset=utf-8");
-    (
-        StatusCode::SEE_OTHER,
-        [(LOCATION, header), (CONTENT_TYPE, content_type)],
-        body,
-    )
-        .into_response()
+    see_other(location.expose())
 }
 
 async fn session(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {

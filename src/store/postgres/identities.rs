@@ -155,74 +155,88 @@ impl Identities for PgStore {
     }
 
     async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError> {
-        let user_id = grant.user_id();
         let mut tx = self.pool.begin().await.map_err(failed)?;
-        // One lock order: the user's row, then its ways in, then its sessions and their refresh tokens.
-        if !lock_user(&mut tx, user_id).await.map_err(failed)? {
-            return Ok(None);
+        let linked = linked(&mut tx, &link, &grant, now).await?;
+        if linked.is_some() {
+            tx.commit().await.map_err(failed)?;
         }
-        let owner: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM identities WHERE kind = $1 AND subject = $2")
-            .bind(&link.kind)
-            .bind(&link.subject)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(failed)?;
-        let (mut added, mut removed, mut sessions_ended) = (None, Vec::new(), 0);
-        match owner {
-            // A way in of the user's already, whichever way it was found: a sign-in, nothing linked.
-            Some(owner) if owner == user_id => {}
-            Some(_) => return Ok(None),
-            None => {
-                // Matched by the address: it must still be this user's.
-                let Some(email) = &link.email else { return Ok(None) };
-                let confirmed: Option<Option<DateTime<Utc>>> =
-                    sqlx::query_scalar("SELECT confirmed_at FROM users WHERE id = $1 AND email = $2")
-                        .bind(user_id)
-                        .bind(email)
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .map_err(failed)?;
-                let Some(confirmed) = confirmed else { return Ok(None) };
-                if confirmed.is_none() {
-                    // Whoever made the user for an address that was not theirs is locked out: the
-                    // address is confirmed by its owner's proof, and everything attached before goes
-                    // (the address itself stays, the owner's). Refresh tokens go with their sessions.
-                    confirm(&mut tx, user_id, now).await.map_err(failed)?;
-                    let rows = sqlx::query(concat!(
-                        "DELETE FROM identities WHERE user_id = $1 AND kind <> $2 RETURNING ",
-                        columns!()
-                    ))
+        Ok(linked)
+    }
+}
+
+/// The linking step, in the caller's transaction, which it commits only if this answers Some: for a
+/// method's store that uses its own proof up in the same step.
+pub(super) async fn linked(
+    tx: &mut PgConnection,
+    link: &Link,
+    grant: &Grant,
+    now: DateTime<Utc>,
+) -> Result<Option<Linked>, StoreError> {
+    let user_id = grant.user_id();
+    // One lock order: the user's row, then its ways in, then its sessions and their refresh tokens.
+    if !lock_user(&mut *tx, user_id).await.map_err(failed)? {
+        return Ok(None);
+    }
+    let owner: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM identities WHERE kind = $1 AND subject = $2")
+        .bind(&link.kind)
+        .bind(&link.subject)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+    let (mut added, mut removed, mut sessions_ended) = (None, Vec::new(), 0);
+    match owner {
+        // A way in of the user's already, whichever way it was found: a sign-in, nothing linked.
+        Some(owner) if owner == user_id => {}
+        Some(_) => return Ok(None),
+        None => {
+            // Matched by the address: it must still be this user's.
+            let Some(email) = &link.email else { return Ok(None) };
+            let confirmed: Option<Option<DateTime<Utc>>> =
+                sqlx::query_scalar("SELECT confirmed_at FROM users WHERE id = $1 AND email = $2")
                     .bind(user_id)
-                    .bind(EMAIL)
-                    .fetch_all(&mut *tx)
+                    .bind(email)
+                    .fetch_optional(&mut *tx)
                     .await
                     .map_err(failed)?;
-                    removed = rows.iter().map(identity_of).collect::<Result<_, _>>().map_err(failed)?;
-                    let ended = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-                        .bind(user_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(failed)?;
-                    sessions_ended = ended.rows_affected();
-                }
-                added = insert(&mut tx, user_id, &link.kind, &link.subject, now).await?;
-                if added.is_none() {
-                    return Ok(None);
-                }
+            let Some(confirmed) = confirmed else { return Ok(None) };
+            if confirmed.is_none() {
+                // Whoever made the user for an address that was not theirs is locked out: the
+                // address is confirmed by its owner's proof, and everything attached before goes
+                // (the address itself stays, the owner's). Refresh tokens go with their sessions.
+                confirm(&mut *tx, user_id, now).await.map_err(failed)?;
+                let rows = sqlx::query(concat!(
+                    "DELETE FROM identities WHERE user_id = $1 AND kind <> $2 RETURNING ",
+                    columns!()
+                ))
+                .bind(user_id)
+                .bind(EMAIL)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(failed)?;
+                removed = rows.iter().map(identity_of).collect::<Result<_, _>>().map_err(failed)?;
+                let ended = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+                sessions_ended = ended.rows_affected();
+            }
+            added = insert(&mut *tx, user_id, &link.kind, &link.subject, now).await?;
+            if added.is_none() {
+                return Ok(None);
             }
         }
-        if !make(&mut tx, &grant, now).await.map_err(failed)? {
-            return Ok(None);
-        }
-        let Some(user) = user(&mut tx, user_id).await.map_err(failed)? else {
-            return Ok(None);
-        };
-        tx.commit().await.map_err(failed)?;
-        Ok(Some(Linked {
-            user,
-            added,
-            removed,
-            sessions_ended,
-        }))
     }
+    if !make(&mut *tx, grant, now).await.map_err(failed)? {
+        return Ok(None);
+    }
+    let Some(user) = user(&mut *tx, user_id).await.map_err(failed)? else {
+        return Ok(None);
+    };
+    Ok(Some(Linked {
+        user,
+        added,
+        removed,
+        sessions_ended,
+    }))
 }

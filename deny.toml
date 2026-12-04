@@ -10,6 +10,10 @@ ignore = [
     # chrono is unmaintained (not a vulnerability). The library's timestamps are chrono's: to move
     # to `time` or `jiff` as a step of its own.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability" },
+    # rsa 0.9 (openidconnect 4.1 requires ^0.9): the Marvin attack recovers a private key from the
+    # timing of operations with it. The `oidc` feature holds no RSA private key: it only verifies a
+    # provider's RS256 signatures with public keys. Drop this when openidconnect moves to rsa 0.10.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 via openidconnect: public-key verification only" },
 ]
 
 [licenses]

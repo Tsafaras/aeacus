@@ -3,7 +3,8 @@
 A sign-in server as a library, with its HTTP API and its tables in the `auth` schema: users who sign up
 by e-mail or are made by an admin, who sign in by e-mail (a code sent to the user's address and typed
 into the app, or a link sent there, opened, and its code traded for a session with PKCE: the host names
-which, or both) or with a passkey they added once signed in, a second step by an authenticator app
+which, or both), with a passkey they added once signed in, or with their account at a provider
+(OpenID Connect: Google, GitLab or any other; GitHub), a second step by an authenticator app
 for those who turn it on, or for everyone, sessions renewed with refresh tokens used once, ES256 access tokens whose claims a hook of the host
 application completes.
 
@@ -34,8 +35,10 @@ methods                           the ways to sign in, each one unit (SignInMeth
  ├─ email_code::EmailCode         a code e-mailed and typed                         email_code::store::EmailCodeStore
  ├─ magic_link::MagicLink         a link e-mailed and opened, its code traded       magic_link::store::MagicLinkStore
  ├─ passkeys::Passkeys            a passkey (WebAuthn), two factors by itself     passkeys::store::PasskeyStore
+ ├─ oidc::Oidc                    an account at a provider (OpenID Connect,      oidc::store::OidcStore
+ │                                GitHub's OAuth 2.0), vouching for an address
  ├─ totp::Totp (SecondStep)       a second step: a code of an authenticator app    totp::store::TotpStore
- └─ OAuth/OIDC, API key           planned: a module each, beside these
+ └─ API key                       planned: a module, beside these
 store                             the core's store traits: Users, Identities, Sessions, AuditLog, Expiry (together: Store);
  │                                Migrations, a set of numbered steps of one owner's tables
  ├─ postgres::PgStore             all of them, and each method's, a file to each; migrate, and each owner's
@@ -60,6 +63,7 @@ The core has no feature. What a server is made of is optional:
 | `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`) |
 | `totp` | `methods::totp`: the second step by an authenticator app (`Totp`), with the crates that compute its codes (`hmac`, `sha1`) and encrypt its secrets (`chacha20poly1305`) |
 | `passkeys` | `methods::passkeys`: signing in with a passkey (`Passkeys`), its WebAuthn ceremonies the `webauthn-rs` crate's (below) |
+| `oidc` | `methods::oidc`: signing in with an account at a provider (`Oidc`), by the `openidconnect` and `oauth2` crates over `reqwest` with rustls (below) |
 
 ```rust
 use aeacus::core::ports::{Mailer, SystemClock};
@@ -69,8 +73,8 @@ use aeacus::methods::{email_code, magic_link};
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
 use aeacus::{
-    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, PasskeySettings,
-    Passkeys, Totp, TotpKeys, TotpSettings,
+    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Oidc, OidcSettings,
+    PasskeySettings, Passkeys, Provider, Totp, TotpKeys, TotpSettings,
 };
 
 let pool = postgres::connect(&database_url, 10).await?;
@@ -116,6 +120,14 @@ let service = AuthService::builder(config)
     // Optional, the `passkeys` feature: a way in of its own, with the site's id and its origins. Its
     // tables: `postgres::PASSKEYS`.
     .method(Arc::new(Passkeys::new(store.clone(), PasskeySettings::new("example.com", &["https://example.com"]))?))
+    // Optional, the `oidc` feature: accounts at providers, each registered with the redirection URI
+    // `{issuer}/oidc/{name}/callback`, its client secret kept where the host's other secrets are. Its
+    // table: `postgres::OIDC`.
+    .method(Arc::new(Oidc::new(store.clone(), OidcSettings::new(vec![
+        Provider::google("<client id>", google_secret),
+        Provider::github("<client id>", github_secret),
+        Provider::openid_connect("corp", "https://login.corp.example", "<client id>", corp_secret),
+    ]))?))
     // Optional: without a hook, tokens carry the crate's claims only. The clock is the system's.
     .hook(Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?))
     .build()?;
@@ -156,6 +168,9 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /passkeys/register` | a registration's challenge for the caller, after a fresh proof: `{"challenge_id", "options"}` |
 | `GET`, `POST /passkeys` | the caller's passkeys, `{"passkeys": [{"id", "name", "created_at"}]}`, oldest first; `{"challenge_id", "credential", "name"}`, the device's answer to a registration: the passkey added, after a fresh proof |
 | `PATCH /passkeys/{id}` | `{"name"}`: one of the caller's passkeys named again (204); removed as any way in (`DELETE /me/identities/{id}`) |
+| `GET /oidc/{provider}/authorize?code_challenge&code_challenge_method=S256&redirect_to?` | a sign-in at the provider: a 303 there, and the browser's cookie |
+| `GET /oidc/{provider}/callback` | the provider's answer: a 303 to the landing page with a code, or the one refusal |
+| `POST /oidc/session` | `{"code", "code_verifier", "account_role"?}`: the code traded for a session, or the caller proved again |
 | `GET`, `POST /admin/users` | a page of users (`?page&per_page`); a user made |
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed; deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
@@ -163,12 +178,12 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link's token for a user, answered and e-mailed to nobody, for `/magic-link/verify` |
 
 A method's routes exist only when the host names the method: `/email-code*` with `EmailCode`,
-`/magic-link*` and `/admin/magic-links` with `MagicLink`, `/passkeys*` with `Passkeys`, `/totp/*` and
+`/magic-link*` and `/admin/magic-links` with `MagicLink`, `/passkeys*` with `Passkeys`, `/oidc/*` with `Oidc`, `/totp/*` and
 `/admin/users/{id}/totp` with a second step (`Totp`). A `MagicLink` made by
 `MagicLink::admin_links(store, settings)`, with no mailer or templates, e-mails nothing, has
 `/admin/magic-links` and `/magic-link/verify` alone, and `GET /settings` does not list it: a host that
 signs users in by code alone keeps an admin's way to a session. Any route that does not exist is a 404 with no body: there is no password, anonymous or phone
-sign-in, OAuth or SSO, and no route of sign-up's own (below).
+sign-in, no implicit flow, and no route of sign-up's own (below).
 
 A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at", "refresh_token",
 "user"}`. A user is `{"id", "email", "confirmed_at", "user_metadata", "app_metadata",
@@ -200,7 +215,7 @@ one is its `detail`:
 
 `code` is what a client switches on: `invalid_request`, `invalid_json`, `token_missing`,
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
-`passkey_invalid`, `link_invalid`, `link_without_flow`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
+`passkey_invalid`, `link_invalid`, `link_without_flow`, `provider_not_found`, `provider_unavailable`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`,
 `identity_taken`, `last_identity`, `hook_refused`, `server_error`. A refusal that must not tell its causes apart is the
 same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
@@ -213,7 +228,8 @@ met, a user's id among them, and is not told.
 Every answer of a route that can carry a token or a code (`/session/refresh`, `/session/revoke`,
 `/email-code/verify`, `/magic-link/open`, `/magic-link/session`, `/magic-link/verify`,
 `/admin/magic-links`, `/totp/enroll`, `/totp/verify`, `/totp/recovery-codes`, `/totp/disable`, and a passkey's
-challenges and sign-in, `/passkeys/challenge`, `/passkeys/register`, `/passkeys/verify`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
+challenges and sign-in, `/passkeys/challenge`, `/passkeys/register`, `/passkeys/verify`, and a provider's
+routes, `/oidc/{provider}/authorize`, `/oidc/{provider}/callback`, `/oidc/session`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
 section 5.1: "in any response containing tokens, credentials, or other sensitive information"), so its
 headers say nothing of which it was. A list of ways in carries no secret (an address, a credential's id, an account at a provider)
 and is not marked: it answers only a request with `Authorization`, and a shared cache "MUST NOT use a
@@ -267,7 +283,7 @@ A JWT access token as RFC 9068 profiles it, signed with ES256.
 | claim | `iat` | when the token was signed | RFC 9068 section 2.2; RFC 7519 section 4.1.6 |
 | claim | `jti` | a random UUID, new to each token | RFC 9068 section 2.2; RFC 7519 section 4.1.7 |
 | claim | `auth_time` | when the user last proved itself: the session's newest step, the same at every renewal | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 9470 section 6.1 |
-| claim | `amr` | the RFC 8176 value of each step of the session, in the order they were made: `otp` for a code and for a link, `pop` for a passkey | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2; OpenID Connect EAP ACR Values 1.0 section 3 |
+| claim | `amr` | the RFC 8176 value of each step of the session, in the order they were made: `otp` for a code and for a link, `pop` for a passkey; `oidc:{provider}` for an account at a provider (below) | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2; OpenID Connect EAP ACR Values 1.0 section 3 |
 | claim | `acr` | only when the session has a second step, or a passkey's: the issuer followed by `/acr/second-step` | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 9470 section 6.1 |
 | claim | `sid` | the session's id | OpenID Connect Front-Channel Logout 1.0 section 3 (IANA JWT claims registry) |
 | claim | `email` | the user's address | OpenID Connect Core section 5.1 |
@@ -323,6 +339,12 @@ one would never expire.
   finds it "RECOMMENDED to let the user handle be 64 random bytes": webauthn-rs takes a UUID for it,
   and the user's id is random and names nothing personal, which is what the section asks ("MUST NOT
   include personally identifying information").
+- **`amr` is `oidc:{provider}` for an account at a provider**, a value of no registry. OpenID Connect
+  Core section 2 says the values "SHOULD be from those registered", and IANA's registry (RFC 8176
+  section 6.1, last updated 2024-10-04) has none for a sign-in vouched for by another server: its
+  values say how a user proved itself (`pwd`, `otp`, `hwk`, `pop`, ...), which the provider knows and
+  does not say. Naming the method and the provider is what the server knows; the `:` keeps the value
+  from ever being a registered one, none of which has it.
 - **No `acr` for one e-mailed step.** OpenID Connect Core section 2 asks for a value with an agreed
   meaning, an absolute URI or an RFC 6711 name; `0` there means "no confidence that the same person is
   actually there", which is not true either. OWASP ASVS 5.0 requirement 6.3.6 asks "that email is not
@@ -621,6 +643,85 @@ one would never expire.
   - **What is kept** (`auth.passkeys`): the credential record (section 7.1 step 27: the public key, the
     counter, the flags, as webauthn-rs keeps it), the counter, a name the user gives it, and when it was
     added. It is removed as any way in is (`DELETE /me/identities/{id}`, never the last), and by an admin.
+- **An account at a provider is a way in** (`methods/oidc/`, the `oidc` feature): OpenID Connect Core
+  1.0 (incorporating errata set 2) with any provider set up from its discovery document (OpenID Connect
+  Discovery 1.0, errata set 2), and GitHub by OAuth 2.0 and its API, with the `openidconnect` (4.1) and
+  `oauth2` (5) crates, not by hand. The authorization code flow with PKCE `S256` (RFC 7636 section 4.2)
+  and nothing else: no implicit flow (RFC 9700 section 2.1.2), no password grant.
+  - **The settings** (`OidcSettings`): the providers, each a `Provider` with its name (in the routes and
+    `amr`), its client id, its client secret (a `Secret`) and its scopes; how long a sign-in at the
+    provider is good for (`lifetime`, ten minutes; one to thirty), its code once answered
+    (`code_lifetime`, five minutes; thirty seconds to ten, RFC 6749 section 4.1.2), and a call to a
+    provider (`timeout`, ten seconds; one to sixty); and `roots`, the root certificates (PEM) a
+    provider's certificate is checked against in place of the system's, for a provider under the host's
+    own authority. An issuer or endpoint not `https://`, two providers of one name, a name not of
+    lower-case letters, digits, `-` and `_`, or an OpenID Connect provider not asked for `openid`, is
+    refused when the method is made.
+  - **The presets**: `Provider::google` (the issuer `https://accounts.google.com`, the scopes `openid
+    email`: [Google's OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect)),
+    `Provider::gitlab` (`https://gitlab.com`, `openid email`: [GitLab as an OpenID Connect
+    provider](https://docs.gitlab.com/integration/openid_connect_provider/); a GitLab of the host's own is
+    `Provider::openid_connect` with its URL), and `Provider::github`: GitHub's OAuth apps have no ID
+    token, so the account is its user's id (`GET /user`) and the address the one its emails API marks
+    `primary`, counted as verified only if it is marked `verified` too (`GET /user/emails`, the scope
+    `user:email`; [authorizing OAuth apps](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps),
+    which takes PKCE `S256` since July 2025; [the emails API](https://docs.github.com/en/rest/users/emails)).
+    **Adding a provider** is `Provider::openid_connect(name, issuer, client_id, secret)` for any OpenID
+    Connect provider, or a `Provider` with `Protocol::GitHub` and its URLs for a GitHub Enterprise
+    Server; register `{issuer}/oidc/{name}/callback` with it as the redirection URI.
+  - **The flow.** The app sends the browser to `GET /oidc/{provider}/authorize` with its own PKCE
+    challenge and the page to land on (held to the allow list, as a link is). The server keeps the flow
+    and sends the browser on to the provider with a `state` (256 random bits), a PKCE challenge of its
+    own and, for OpenID Connect, a `nonce`; the browser keeps a random key in a cookie (`aeacus_oidc`:
+    `HttpOnly`, `Secure`, `SameSite=Lax`, its path the provider routes'), which is that PKCE verifier,
+    and whose hash the nonce is (OpenID Connect Core section 15.5.2): only hashes are stored. Asking is,
+    as a passkey's challenge, an answer to anyone that waits on the store (to keep the flow) and on the
+    provider's discovery document, about no user. The provider answers at `GET
+    /oidc/{provider}/callback`; the browser lands on the page with a code (256 random bits, its hash
+    kept), which the app trades with its verifier at `POST /oidc/session`. A page that merely saw a
+    redirect holds neither verifier.
+  - **The answer is checked** before anything is kept: the `state` is one the store has, made for this
+    provider, not run out, for the browser that sent it (its cookie's hash); then the code is traded at
+    the provider's token endpoint with the verifier, and the ID token taken only with a good signature by
+    the provider's published keys, its `iss` exactly the issuer, this client in `aud` and no audience it
+    does not trust, an `exp` not passed and this sign-in's `nonce` (OpenID Connect Core section 3.1.3.7,
+    steps 2, 3, 6, 9 and 11). The provider's tokens are then thrown away, never stored: what they open
+    is not this server's business.
+  - **The answer is taken only from the provider it was asked of** (RFC 9700 section 4.4.2, against
+    mix-up): each provider has its own redirection URI (section 4.4.2.2) and the flow names its
+    provider; the answer's `iss` (RFC 9207 section 2.4) must be the issuer, compared as strings, and is
+    required of a provider whose discovery document says it sends one
+    (`authorization_response_iss_parameter_supported`); and the ID token's `iss` is the issuer's.
+    GitHub, which publishes no issuer and sends no `iss`, is held apart by its redirection URI alone,
+    the defense section 4.4.2.2 leaves for a server without either. A provider's `error` is not taken
+    to be its own (RFC 9207 section 2.4) and is refused as any answer.
+    Discovery's `issuer` must be the one asked for (Discovery section 4.3), so Google's ID tokens are
+    taken with the `iss` its document names, `https://accounts.google.com`, never the bare
+    `accounts.google.com` its documentation also allows.
+  - **A `state` is good once**: the store uses it up in the one statement that issues the code, so of
+    two answers with one state one gets a code; the code is used up in the store's step that links the
+    account and makes the session (`OidcStore::redeem`), of two trades one wins. A state is never a
+    link's token nor the other way round: each method keeps its own in its own table, which no other
+    method's store reads.
+  - **Every refusal of the callback is the same**, to the byte: a 303 to the site with `error=access_denied`,
+    `error_code=provider_invalid` and its `error_description`, the cookie cleared, whatever went wrong
+    (a state unknown, used, run out, of another provider or another browser; the provider's error; a
+    token refused; an ID token of another key, issuer, audience or nonce, or run out; the provider
+    unreachable). The audit log says why. Every refusal of a code is `invalid_grant` (400): unknown,
+    run out, used, or a wrong verifier. Unlike a link's code, a traded code is not remembered: traded
+    again it is unknown, and the session it made is not ended (RFC 6749 section 4.1.2: "SHOULD revoke
+    (when possible)"). Its flow's row goes as it is traded, so nothing of the account is kept after.
+  - **Whose account it is, is the core's** (`Core::sign_in_vouched_with`, the linking rules above): the
+    account is the issuer and `sub` together (GitHub's: its origin and the user's id), an address
+    counts only if the provider says it is verified (`email_verified`), and a verified address no user
+    has makes none. Then as any first step: the ban check, the second step if the user has one, the
+    tokens. With the token of a user signed in, the account proves the user again.
+  - **Calls to a provider** go over HTTPS only, follow no redirect (openidconnect's documentation:
+    following one "opens the client up to SSRF"), have the timeout, and each goes only to the URL it is
+    for, the discovery document's: the document itself, its `jwks_uri` and its `token_endpoint` (for
+    GitHub, its settings' three URLs). The document is read at each sign-in, so a provider's new keys
+    are taken at once. The client authenticates with `client_secret_basic`, Discovery's default, unless
+    the provider lists only `client_secret_post`; to GitHub, in the body.
 - **A link's token is 224 random bits**, from the same generator: nothing of it follows from the address.
   Only its hash (SHA-256) is stored, in `auth.magic_link_tokens`: whoever reads the table holds no link.
   It is good for `MagicLinkSettings::lifetime` (ten minutes, and no more, as a code: OWASP ASVS 5.0
@@ -652,7 +753,8 @@ one would never expire.
 An entry in `auth.audit_log_entries` for each event below: `created_at` is its time, `payload` its JSON
 (`action`, `user_id`, `reason` and the details named here), `ip_address` the client's address or empty.
 They answer whether someone tried to get in, and why someone who should get in can't. Every sign-in
-entry names its method (`email_code`, `magic_link`, `passkeys`, or the host's own) as `method`.
+entry names its method (`email_code`, `magic_link`, `passkeys`, `oidc`, or the host's own) as `method`, and
+a provider's sign-in its provider as `provider`.
 
 | `action` | Written when | `reason`, details |
 |---|---|---|
@@ -660,11 +762,12 @@ entry names its method (`email_code`, `magic_link`, `passkeys`, or the host's ow
 | `signed_up` | an address no user had asked for an e-mail, and a user was made for it | `method` |
 | `sign_in_request_refused` | one was asked for and not sent (the answer was the same) | `no_user` (sign-up off, or the address no longer a way in), `not_confirmed` (sign-up off), `too_soon` (the address's interval), `hourly_limit` (about the address when no user was made), `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
+| `provider_answered` | a provider's answer was taken, and the browser landed with its code: it names nobody yet | `method`, `provider` |
 | `signed_in` | a session was made | `session_id`, `method` (the second step's, when one was made); `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended |
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`; a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
@@ -701,8 +804,9 @@ entry names its method (`email_code`, `magic_link`, `passkeys`, or the host's ow
 
 ## Behaviour to know
 
-- The second step has one backend, PostgreSQL, and its part of a store suite every backend runs waits
-  for the suite (#16); the no-leak harness holds its routes on PostgreSQL.
+- The second step and signing in with a provider have one backend, PostgreSQL, and their parts of a
+  store suite every backend runs wait for the suite (#16); the no-leak harness holds their routes on
+  PostgreSQL.
 - The host names the ways to sign in (`AuthService::builder`), one or both e-mail methods; with none the
   service is refused. Asking for an e-mail answers the method's terms, in seconds, as `GET /settings`
   does: `{"lifetime", "max_attempts", "interval"}` for a code (how long it is good for, the tries it
@@ -793,11 +897,12 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | `totp` | `totp_recovery_codes` | `user_id`, `code_hash`: hashes only (SHA-256), a row deleted as its code is used |
 | `passkeys` | `passkeys` | `identity_id` (its way in, which it goes with), `credential` (the credential record, as webauthn-rs keeps it: the public key, the flags, the counter), `sign_count`, `name`, `created_at` |
 | `passkeys` | `passkey_challenges` | `id`, `user_id` (a registration's; none for a sign-in's), `state` (the ceremony's, the challenge in it), `created_at`: a row deleted as its challenge is used |
+| `oidc` | `oidc_flows` | `id`, `state_hash` (null once answered), `browser_hash`, `provider`, `code_challenge` (the app's), `redirect_to`, `created_at`, `code_hash`, `code_issued_at`, `subject`, `email`, `email_verified` (the account the provider vouched for, until the code is traded): hashes only (SHA-256), a row deleted as its code is traded; the provider's tokens never |
 
 A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
 are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`),
 built into the crate, and each is a `store::Migrations`: `postgres::CORE`, `postgres::EMAIL_CODE`,
-`postgres::MAGIC_LINK`, `postgres::TOTP`, `postgres::PASSKEYS`. A step once released never changes; a change is a step added.
+`postgres::MAGIC_LINK`, `postgres::TOTP`, `postgres::PASSKEYS`, `postgres::OIDC`. A step once released never changes; a change is a step added.
 
 `store::postgres::migrate(&pool, methods)` applies the core's steps, always, and those of each set it is
 given: the methods the host names, and a method of its own with its own steps. It applies what is not
@@ -852,6 +957,10 @@ documentation when there is one.
   to send with the `challenge_id`. A sign-in's challenge names nobody: ask for it as the sign-in page
   opens, with `mediation: "conditional"` for the browser to offer passkeys in an address field's
   autofill, or without for a dialog. A challenge is good for five minutes, and once.
+- **Sign in with a provider by a navigation**, not a fetch: send the browser to
+  `/oidc/{provider}/authorize` with a PKCE challenge kept in the app and the page to land on; trade the
+  `?code=` it lands with at `POST /oidc/session` with the verifier, then take it out of the address bar.
+  One sign-in at a provider at a time in a browser: a second started in another tab takes the cookie.
 - **Count the tries**: `GET /settings` says how many a user has. After them the right code is refused
   too, for five minutes after the last try.
 - **After removing a way in that was compromised**, offer to sign the other sessions out
@@ -885,7 +994,9 @@ can be. A method gives:
   `Core::add_identity` (a fresh proof is asked first), or `Core::add_identity_with` when its store keeps a
   record of its own with the way in, added in the same step (a passkey's credential). The core does not know the kind. A method that
   vouches for an address (a provider) signs in with `Core::sign_in_vouched` and a `Vouched` (the account,
-  the address, whether the provider verified it), never by matching addresses itself. A method may not
+  the address, whether the provider verified it, and the step's `amr` if not the method's), never by
+  matching addresses itself; with `Core::sign_in_vouched_with` when its store uses a proof of its own up
+  in the same step as the linking (a provider's code). A method may not
   be named `email`, the address's kind.
 
 A handler checks what was sent and hands the proof, or the refusal, to `Core::sign_in`, with the

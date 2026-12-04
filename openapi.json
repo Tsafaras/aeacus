@@ -3,7 +3,7 @@
   "info": {
     "title": "aeacus",
     "version": "0.1.0",
-    "description": "Sign-in by an e-mailed code or a magic link, sessions renewed with rotating refresh tokens, ES256 access tokens. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`, `/passkeys`) exist only when the host names that method, and those of the second step (`/totp`, `/admin/users/{id}/totp`) only when it names one; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) of type `about:blank`, its `title` the HTTP status phrase, its `detail` the occurrence's words, and its `code` what a client switches on. Every answer of a route that can carry a token or a code, refusals included, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1)."
+    "description": "Sign-in by an e-mailed code or a magic link, sessions renewed with rotating refresh tokens, ES256 access tokens. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`, `/passkeys`, `/oidc`) exist only when the host names that method, and those of the second step (`/totp`, `/admin/users/{id}/totp`) only when it names one; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) of type `about:blank`, its `title` the HTTP status phrase, its `detail` the occurrence's words, and its `code` what a client switches on. Every answer of a route that can carry a token or a code, refusals included, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1)."
   },
   "components": {
     "securitySchemes": {
@@ -252,6 +252,9 @@
               },
               "passkeys": {
                 "$ref": "#/components/schemas/PasskeyTerms"
+              },
+              "oidc": {
+                "$ref": "#/components/schemas/ProviderTerms"
               }
             },
             "additionalProperties": {
@@ -839,6 +842,26 @@
             "items": {
               "$ref": "#/components/schemas/Passkey"
             }
+          }
+        }
+      },
+      "ProviderTerms": {
+        "type": "object",
+        "required": [
+          "providers",
+          "lifetime"
+        ],
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The providers' names, for `/oidc/{provider}/authorize`."
+          },
+          "lifetime": {
+            "type": "integer",
+            "description": "Seconds a sign-in at a provider is good for."
           }
         }
       }
@@ -2320,6 +2343,207 @@
             "$ref": "#/components/responses/Problem"
           }
         }
+      }
+    },
+    "/oidc/{provider}/authorize": {
+      "get": {
+        "summary": "A sign-in with a provider started by the app: a redirect to the provider's authorization endpoint (the authorization code flow, with `state`, PKCE `S256` and, for OpenID Connect, `nonce`), and a cookie, `aeacus_oidc`, that ties the sign-in to the browser (`HttpOnly`, `Secure`, `SameSite=Lax`). The app gives its own PKCE challenge, which the code it lands with is traded against. The page it lands on is `redirect_to` if the allow list has it, else the site.",
+        "tags": [
+          "oidc"
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The provider's name, as the host set it up."
+          },
+          {
+            "name": "code_challenge",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code_challenge_method",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "const": "S256"
+            }
+          },
+          {
+            "name": "redirect_to",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "To the provider.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-store"
+                }
+              },
+              "Pragma": {
+                "schema": {
+                  "const": "no-cache"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/oidc/{provider}/callback": {
+      "get": {
+        "summary": "The provider's answer (its redirection URI, one for each provider: register `{issuer}/oidc/{provider}/callback` with it). A redirect to the sign-in's landing page with `code` in the query; or, whatever went wrong, the one refusal, the same to the byte: a redirect to the site with `error=access_denied`, `error_code=provider_invalid` and `error_description`. The cookie is cleared either way. The audit log says why.",
+        "tags": [
+          "oidc"
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The provider's name, as the host set it up."
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "iss",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "RFC 9207: the issuer the answer is from."
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Where the browser goes.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-store"
+                }
+              },
+              "Pragma": {
+                "schema": {
+                  "const": "no-cache"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/oidc/session": {
+      "post": {
+        "summary": "The code a provider's sign-in landed with, and the app's PKCE verifier, for a session. Every refusal of the code is `invalid_grant` (400): unknown, expired, used, or a wrong verifier. The account the provider vouched for is matched by the core's rules of linking: by itself, else by a verified address, which links it; a 403 `no_user` when neither has a user. With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`). A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
+        "tags": [
+          "oidc"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedIn"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearer": []
+          }
+        ]
       }
     }
   }

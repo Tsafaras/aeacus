@@ -1,0 +1,92 @@
+//! What only sign-ins with a provider keep, in a table of their own: each flow, from the request that
+//! sends the browser to the provider to the trade of its code for a session. Only hashes of the state,
+//! the browser's key and the code are kept; the provider's tokens are never kept.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use crate::core::error::StoreError;
+use crate::core::secret::Secret;
+use crate::store::{Grant, Link, Linked};
+
+/// A flow to keep as the browser is sent to the provider.
+#[derive(Debug, Clone)]
+pub struct NewFlow {
+    pub id: Uuid,
+    /// The hash of the `state` sent to the provider.
+    pub state_hash: Secret<String>,
+    /// The hash of the key the browser keeps in its cookie: what ties the answer to the browser.
+    pub browser_hash: Secret<String>,
+    /// The provider's name.
+    pub provider: String,
+    /// The app's PKCE challenge (S256), which its code is traded against.
+    pub code_challenge: Secret<String>,
+    /// Where the browser lands with the code.
+    pub redirect_to: String,
+}
+
+/// A flow waiting for its provider's answer.
+#[derive(Debug, Clone)]
+pub struct Flow {
+    pub provider: String,
+    pub browser_hash: Secret<String>,
+    pub redirect_to: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The account the provider vouched for, kept with the code until it is traded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    /// The issuer and the provider's `sub` (or GitHub's user id), together.
+    pub subject: String,
+    pub email: Option<String>,
+    pub email_verified: bool,
+}
+
+/// A flow whose provider answered: its code was issued.
+#[derive(Debug, Clone)]
+pub struct Answered {
+    pub provider: String,
+    pub code_challenge: Secret<String>,
+    pub code_issued_at: DateTime<Utc>,
+    pub account: Account,
+}
+
+#[async_trait]
+pub trait OidcStore: Send + Sync {
+    /// Keeps a flow as its browser is sent to the provider.
+    async fn save_flow(&self, new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError>;
+    /// The flow of a state's hash, while the state is not used: left as it is.
+    async fn flow(&self, state_hash: &Secret<String>) -> Result<Option<Flow>, StoreError>;
+    /// Uses the state up, once, in one statement, and keeps with its flow the code's hash and the account
+    /// the provider vouched for: whether the state was still there.
+    async fn issue_code(
+        &self,
+        state_hash: &Secret<String>,
+        code_hash: &Secret<String>,
+        account: &Account,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
+    /// The flow of a code's hash, while the code is not used: left as it is.
+    async fn answered(&self, code_hash: &Secret<String>) -> Result<Option<Answered>, StoreError>;
+    /// Uses the code up and makes the linking step ([`crate::store::Identities::link_identity`]'s) with
+    /// what is granted, in one step: None, using nothing up, when the code is gone or the link found
+    /// nothing.
+    async fn redeem(
+        &self,
+        code_hash: &Secret<String>,
+        link: Link,
+        grant: Grant,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Linked>, StoreError>;
+    /// Deletes flows never answered, made before `unanswered_before`, and flows whose code was issued
+    /// before `issued_before`, `limit` at most, in one short step that waits for no row another request
+    /// holds: how many it deleted.
+    async fn delete_expired_flows(
+        &self,
+        unanswered_before: DateTime<Utc>,
+        issued_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, StoreError>;
+}
