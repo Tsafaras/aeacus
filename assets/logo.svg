@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="t">
+  <title id="t">aeacus</title>
+  <!-- Aeacus, keeper of the keys of Hades, drawn as a black-figure vase painting. -->
+  <defs>
+    <pattern id="meander" width="40" height="36" patternUnits="userSpaceOnUse" x="56" y="440">
+      <path d="M2 34 V4 H34 V28 H12 V14 H24 V20 M34 34 H40" fill="none" stroke="#1c120c" stroke-width="5"/>
+      <path d="M0 34 H40" fill="none" stroke="#1c120c" stroke-width="5"/>
+    </pattern>
+    <clipPath id="tile"><rect width="512" height="512" rx="104"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="#d06a32"/>
+    <rect y="428" width="512" height="84" fill="#d06a32"/>
+    <rect x="56" y="438" width="400" height="38" fill="url(#meander)"/>
+    <rect x="56" y="430" width="400" height="5" fill="#1c120c"/>
+    <rect x="56" y="476" width="400" height="5" fill="#1c120c"/>
+
+    <g fill="#1c120c">
+      <!-- the key, held upright -->
+      <circle cx="336" cy="118" r="30" fill="none" stroke="#1c120c" stroke-width="14"/>
+      <rect x="329" y="144" width="14" height="262" rx="3"/>
+      <rect x="343" y="352" width="34" height="14"/>
+      <rect x="343" y="380" width="26" height="14"/>
+      <rect x="363" y="352" width="14" height="42"/>
+      <!-- head, beard and hair -->
+      <path d="M196 120 C200 86 238 76 262 96 C270 104 272 118 270 130 L284 150 L272 154 L274 164 L268 168 C276 186 282 206 290 226 C268 222 250 214 240 206 C222 212 206 206 192 196 C184 170 186 140 196 120 Z"/>
+      <!-- body in a himation, arm reaching for the key -->
+      <path d="M200 196 C222 210 252 214 276 212 C294 222 312 236 326 244 L340 236 C346 248 344 262 334 268 C314 266 296 258 282 250 C286 300 300 360 316 420 L164 420 C170 350 178 270 200 196 Z"/>
+      <!-- feet -->
+      <path d="M238 418 L286 418 C300 420 306 428 300 432 L236 432 Z"/>
+      <path d="M190 418 L230 418 C242 420 246 428 240 432 L186 432 Z"/>
+    </g>
+
+    <!-- incised details, scratched through to the clay -->
+    <g fill="none" stroke="#d06a32" stroke-width="3.5" stroke-linecap="round">
+      <path d="M200 112 C222 100 250 100 268 112"/>
+      <path d="M246 132 C252 128 258 128 262 132 C258 136 252 136 246 132 Z"/>
+      <path d="M244 160 C248 180 256 196 270 210"/>
+      <path d="M232 166 C236 186 242 198 252 206"/>
+      <path d="M210 140 C206 160 204 178 208 196"/>
+      <path d="M212 232 C204 290 198 350 194 412"/>
+      <path d="M236 236 C232 300 234 360 240 412"/>
+      <path d="M262 244 C266 300 276 360 292 412"/>
+      <path d="M214 226 C240 238 268 240 300 238"/>
+    </g>
+  </g>
+</svg>

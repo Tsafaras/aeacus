@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" alt="aeacus logo" width="160" height="160"></p>
+
 # aeacus
 
 A sign-in server as a library, with its HTTP API and its tables in the `auth` schema: users who sign up
