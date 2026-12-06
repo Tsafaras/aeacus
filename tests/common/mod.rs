@@ -884,6 +884,14 @@ impl Harness {
     }
 
     /// A session renewed for a role, which it is for from then on.
+    /// The caller proves itself again, by a code e-mailed to it: a fresh proof, for what needs one.
+    pub async fn prove_again(&self, token: &str, user: &User) {
+        let asked = json!({"email": user.email});
+        self.as_user(token, "POST", "/email-code", asked).await.ok();
+        let proof = json!({"email": user.email, "code": self.code_to(&user.email)});
+        self.as_user(token, "POST", "/email-code/verify", proof).await.ok();
+    }
+
     pub async fn refresh_as(&self, refresh_token: &Value, role: &str) -> Answer {
         self.call(
             "POST",

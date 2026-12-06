@@ -312,7 +312,10 @@ async fn sign_out(State(service): Service, headers: HeaderMap, RawQuery(query): 
             .sign_out(from, &caller, parameter(&query, "scope").as_deref())
             .await
     };
-    done(signed_out.await)
+    match signed_out.await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => refuse_stale(service.config(), error),
+    }
 }
 
 async fn my_sessions(State(service): Service, headers: HeaderMap) -> Response {

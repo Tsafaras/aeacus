@@ -1543,8 +1543,12 @@ impl AuthService {
     }
 
     /// `DELETE /session`: ends all the caller's other sessions (`others`), or all the user's (`all`, the
-    /// default). The caller's own session ends by revoking its token ([`AuthService::revoke`]). OWASP
-    /// ASVS 5.0 requirement 7.4.3 asks for "the option to terminate all other active sessions".
+    /// default), after a fresh proof ([`Core::require_fresh_proof`]): OWASP ASVS 5.0, 7.5.2, has users
+    /// "(having authenticated again with at least one factor) terminate any or all currently active
+    /// sessions". It names no window: the proof is fresh for [`AuthConfig::fresh_proof`], as for a
+    /// way in changed, so one proof ends any number of sessions within it. The caller's own session
+    /// ends by revoking its token ([`AuthService::revoke`]), which needs none: whoever holds a token
+    /// may give it up (RFC 7009).
     #[tracing::instrument(skip_all, fields(user_id = %caller.user.id))]
     pub async fn sign_out(&self, origin: Origin, caller: &Authenticated, scope: Option<&str>) -> Result<(), AuthError> {
         let (scope, named) = match scope.unwrap_or_default() {
@@ -1554,14 +1558,20 @@ impl AuthService {
                 return Err(AuthError::validation(format!("scope {other:?} is none of others, all")));
             }
         };
-        let signed_out = self.core.store.sign_out(caller.user.id, caller.session_id, scope).await;
-        signed_out.map_err(store_failed("Error signing out user"))?;
+        let core = &self.core;
         let trail = Trail::of(caller.user.id)
             .with("session_id", caller.session_id.to_string())
             .with("scope", named);
-        self.core.record(origin, "signed_out", trail).await;
-        self.core.tell_ended();
-        Ok(())
+        let signed_out = async {
+            core.require_fresh_proof(caller)?;
+            let signed_out = core.store.sign_out(caller.user.id, caller.session_id, scope).await;
+            signed_out.map_err(store_failed("Error signing out user"))
+        }
+        .await;
+        core.outcome(origin, "signed_out", "sign_out_refused", trail, &signed_out)
+            .await;
+        core.tell_ended();
+        signed_out.map(|_| ())
     }
 
     /// `GET /session`: the caller's sessions, the newest made first, each with when it was made and

@@ -186,7 +186,7 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET /.well-known/jwks.json` | the public keys |
 | `POST /session/refresh` | `{"refresh_token", "account_role"?}`: the session renewed |
 | `POST /session/revoke` | a form, `token=…&token_type_hint=…`: RFC 7009's revocation, the way to sign out (below); 200, no body |
-| `DELETE /session?scope=others\|all` | ends the caller's other sessions, or all the user's (`all` unless named); 204 |
+| `DELETE /session?scope=others\|all` | ends the caller's other sessions, or all the user's (`all` unless named), after a fresh proof; 204 |
 | `GET /session` | the caller's sessions, the newest made first: `{"sessions": [{"id", "created_at", "refreshed_at", "auth_time", "amr", "current"}]}` |
 | `DELETE /session/{id}` | one of the caller's sessions ended, whichever, after a fresh proof; 204 |
 | `PATCH /me` | `{"user_metadata"}`: the caller's metadata, over the keys held |
@@ -321,9 +321,10 @@ token's holder could end its session anyway, by using it twice. A user's client 
 a client, by its user or an admin; its token is no session's, and revoking it ends nothing.
 
 `DELETE /session` keeps what RFC 7009 does not cover: ending the caller's other sessions (`others`)
-or all of them (`all`), with its bearer token. OWASP ASVS 5.0 requirement 7.4.3 asks for "the option
-to terminate all other active sessions after a successful change or removal of any authentication
-factor".
+or all of them (`all`), with its bearer token and after a fresh proof (below). OWASP ASVS 5.0
+requirement 7.4.3 asks for "the option to terminate all other active sessions after a successful
+change or removal of any authentication factor": the user who has just changed one has just proved
+itself, so the option needs no second proof.
 
 ## The access token
 
@@ -662,8 +663,13 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   says, as a way in's removal is): whoever holds a stolen session does not pick off the user's others
   by it. A session of another user's is no session (`session_not_found`), as one that never was. The
   audit entry says which session ended and from which (`signed_out`: `session_id`, `by_session`).
-  `DELETE /session?scope=others|all` asks no fresh proof, as before: it is what OWASP ASVS 5.0, 7.4.3,
-  asks to be offered after a way in is changed, when the user has just proved itself.
+  `DELETE /session?scope=others|all` asks the same fresh proof: 7.5.2 says "any or all", and a proof
+  asked for one session and not for all of them would stop nobody. The requirement names no window,
+  and does not say a proof is spent by its use: a proof is fresh for `AuthConfig::fresh_proof` (five
+  minutes; one to fifteen), as for a way in changed, so a user who has proved itself ends one session
+  after another within it, from the session the proof was made in, and is asked again after. Only
+  `POST /session/revoke` needs none: whoever holds a token may give it up (RFC 7009), and it ends
+  that token's session alone.
 - **An admin ends a user's sessions, or everyone's.** OWASP ASVS 5.0, 7.4.5: "application
   administrators are able to terminate active sessions for an individual user or for all users".
   `DELETE /admin/users/{id}/sessions` ends every session of one user, with their refresh tokens, and
@@ -1163,7 +1169,7 @@ a provider's sign-in its provider as `provider`.
 | `user_metadata_changed` | a user saved metadata | `keys`: the names of the keys, not their values |
 | `session_ended` | a session was ended by the store to make room for a new one | `too_many_sessions`; `session_id`, and `for_session`, the one it gave way to |
 | `signed_out` | a session ended: revoked, or by `DELETE /session`, or by `DELETE /session/{id}`; or an admin ended a user's | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session`, `by_session` (the caller's) for `DELETE /session/{id}`; an admin's: `by: admin`, `scope: all`, `sessions_ended` (how many) |
-| `sign_out_refused` | `DELETE /session/{id}` ended nothing | `by_session`; `insufficient_user_authentication` (no fresh proof), `session_not_found` |
+| `sign_out_refused` | `DELETE /session` or `DELETE /session/{id}` ended nothing | `session_id` and `scope`, or `by_session`; `insufficient_user_authentication` (no fresh proof), `session_not_found` |
 | `all_signed_out` | an admin ended every session of every user | `by: admin`, `users`, `sessions_ended` (how many of each) |
 | `logout_not_told` | a back end of the host's was not told that a session ended | `session_id`; `refused` (it answered so; `receiver` names it), `unreachable` (given up after five tries) |
 | `second_step_added` | a user turned its second step on: the first code of a secret was right | `by: user` |

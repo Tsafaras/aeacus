@@ -970,6 +970,7 @@ async fn renewals_and_sign_ins_racing_sign_outs_and_deletions_never_fail() {
         let user = h.user(json!({})).await;
         let (_, live) = siblings(&user).await;
         let token = live[0]["access_token"].as_str().unwrap().to_owned();
+        h.prove_again(&token, &user).await;
         let renew = |n: usize| h.refresh(&live[n]["refresh_token"]);
         let (a, b, c, d, e, signed_out) = tokio::join!(
             renew(0),
@@ -1537,6 +1538,24 @@ async fn signing_out_ends_this_session_the_others_or_all() {
             .await
             .refused(400, "invalid_request");
     }
+    // The others, or all, only after a fresh proof (OWASP ASVS 5.0, 7.5.2): the sign-in that opened
+    // the session is not one. Refused as RFC 9470 section 3 says, and nothing ends.
+    for path in ["/session?scope=others", "/session"] {
+        let stale = h.as_user(&token(&elsewhere), "DELETE", path, Value::Null).await;
+        stale.refused(401, "insufficient_user_authentication");
+        let challenge = stale.headers["www-authenticate"].to_str().unwrap();
+        assert!(challenge.contains(r#"max_age="300""#), "{challenge}");
+    }
+    h.as_user(&token(&third), "PATCH", "/me", json!({})).await.ok();
+    assert!(
+        h.audited(&user.id)
+            .await
+            .contains(&"sign_out_refused:insufficient_user_authentication".to_owned())
+    );
+    // One proof is good for as long as a proof is fresh, five minutes, for any number of sign-outs
+    // from the session it was made in; then another is asked.
+    h.prove_again(&token(&elsewhere), &user).await;
+    h.advance(300);
     assert_eq!(
         h.as_user(&token(&elsewhere), "DELETE", "/session?scope=others", Value::Null)
             .await
@@ -1548,8 +1567,26 @@ async fn signing_out_ends_this_session_the_others_or_all() {
         .refused(401, "session_ended");
     h.as_user(&token(&elsewhere), "PATCH", "/me", json!({})).await.ok();
     let fourth = h.sign_in(&user).await;
+    // A proof made in one session is not another's.
+    h.as_user(&token(&fourth), "DELETE", "/session", Value::Null)
+        .await
+        .refused(401, "insufficient_user_authentication");
     assert_eq!(
-        h.as_user(&token(&fourth), "DELETE", "/session", Value::Null)
+        h.as_user(&token(&elsewhere), "DELETE", "/session?scope=others", Value::Null)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    h.as_user(&token(&fourth), "PATCH", "/me", json!({}))
+        .await
+        .refused(401, "session_ended");
+    h.advance(1);
+    h.as_user(&token(&elsewhere), "DELETE", "/session", Value::Null)
+        .await
+        .refused(401, "insufficient_user_authentication");
+    h.prove_again(&token(&elsewhere), &user).await;
+    assert_eq!(
+        h.as_user(&token(&elsewhere), "DELETE", "/session", Value::Null)
             .await
             .status,
         StatusCode::NO_CONTENT

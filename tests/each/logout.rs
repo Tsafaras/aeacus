@@ -135,6 +135,7 @@ async fn every_session_that_ends_is_told_of_however_it_ended() {
         .await;
     assert_eq!(told(&h), set([&a]));
     // The caller's others.
+    h.prove_again(&token(&b), &user).await;
     let ended = h
         .as_user(&token(&b), "DELETE", "/session?scope=others", Value::Null)
         .await;

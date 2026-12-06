@@ -1432,7 +1432,7 @@
         }
       },
       "delete": {
-        "summary": "Ends the caller's other sessions (`others`) or all the user's (`all`). To end only the caller's own session, revoke its refresh token at `/session/revoke`.",
+        "summary": "Ends the caller's other sessions (`others`) or all the user's (`all`), after a fresh proof (OWASP ASVS 5.0, 7.5.2). Without one: 401 `insufficient_user_authentication`, with `WWW-Authenticate` naming the `max_age` (RFC 9470 section 3). To end only the caller's own session, revoke its refresh token at `/session/revoke`, which needs none.",
         "security": [
           {
             "bearer": []
