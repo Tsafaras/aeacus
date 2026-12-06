@@ -385,6 +385,10 @@ alone takes it until it runs out (`access_token_lifetime`); a host's route that 
 once asks `Clients::authenticate`, at the cost of a store call, which finds the client still good and its
 user there and not banned, and answers the user, the client and the token's scope.
 
+**A host's service holds a client to its scope.** A client's token has its user's `sub`: a service
+that checks the signature and `sub` alone would let a client do all its user can. A token with `act`
+is a client's, and is allowed only what its `scope` names; one with neither `sid` nor `act` is refused.
+
 **Deviations from the standards**, each for a reason:
 
 - **ES256 only**, where RFC 9068 section 2.1 says servers "MUST include RS256" among their algorithms:
@@ -569,7 +573,7 @@ user there and not banned, and answers the user, the client and the token's scop
     is detected finds no session.
 - **A user's account is the hook's to name.** The hook is told the token's claims (above). It may add
   claims and change the user's own; it may not change `sub`, `iss`, `exp`, `iat`, `jti`, `sid`, `amr`
-  or `auth_time`, nor add a `typ` (the header's); it may name more audiences in `aud` but not drop
+  or `auth_time`, nor add a `typ` (the header's) or an `act`, which marks a client's token; it may name more audiences in `aud` but not drop
   ours, and must leave a `client_id`. Otherwise the token is not signed (`server_error`).
 - **What has run out is deleted, and nothing a session needs.** `AuthService::delete_expired` applies
   the rules of `core/expiry.rs`, then each method deletes from its own tables by its own
