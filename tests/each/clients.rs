@@ -203,6 +203,14 @@ async fn an_assertion_is_good_once_for_this_server_alone_and_not_for_long() {
         change(&mut said);
         signed(STRANGER_JWKS, &said, None)
     };
+    // The client's id is a UUID, in either case, in `sub` and `iss` alike.
+    let upper = id.to_uppercase();
+    by_key(
+        &h,
+        &with(&|said| (said["iss"], said["sub"]) = (json!(upper), json!(upper))),
+    )
+    .await
+    .ok();
     let now = h.clock.now().timestamp();
     let refused = [
         // RFC 10070: the issuer identifier, as the sole audience; never the token endpoint.
@@ -481,6 +489,13 @@ async fn the_token_endpoint_answers_as_oauth_says() {
     ] {
         refused_token(&token(&h, sent).await, code);
     }
+    // A token too long is said to be, not to be missing.
+    let long = format!(
+        "client_assertion_type={JWT_BEARER}&client_assertion={}",
+        "a".repeat(16_385)
+    );
+    let long = token(&h, &format!("grant_type=client_credentials&{long}")).await;
+    assert!(refused_token(&long, "invalid_client").contains("too long"));
     let settings = h.call("GET", "/settings", json!({})).await;
     let terms = &settings.ok()["methods"]["clients"];
     assert_eq!(terms["scopes"], json!(["deploy", "read"]));

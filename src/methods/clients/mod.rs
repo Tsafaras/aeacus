@@ -381,15 +381,18 @@ impl Clients {
                 format!("A client authenticates with client_assertion_type {JWT_BEARER}"),
             ));
         }
-        let assertion = form
-            .get("client_assertion")
-            .filter(|token| token.len() <= LONGEST_TOKEN);
-        let Some(assertion) = assertion else {
+        let Some(assertion) = form.get("client_assertion") else {
             return Err(AuthError::bad_request(
                 "invalid_client",
                 "A client_assertion is required",
             ));
         };
+        if assertion.len() > LONGEST_TOKEN {
+            return Err(AuthError::bad_request(
+                "invalid_client",
+                "The client_assertion is too long",
+            ));
+        }
         let asked = asked_scope(form.get("scope"))?;
         let mut trail = Trail::default().with("grant", CLIENT_CREDENTIALS);
         let checked = self.assertion(core, assertion, form.get("client_id"), &mut trail).await;
@@ -445,9 +448,10 @@ impl Clients {
         }
         let claims = checked.map_err(|why| trail.refuse(why, refused()))?;
         let now = core.clock.now().timestamp();
-        let subject = id.to_string();
         // Item 1: the client issued it; RFC 7521 section 4.2: a `client_id` sent names the same client.
-        if claim(&claims, "iss") != Some(subject.as_str()) || named.is_some_and(|named| named != subject) {
+        // Each is read as `sub` was, a UUID in any case.
+        let same = |named: &str| named.parse() == Ok(id);
+        if !claim(&claims, "iss").is_some_and(same) || !named.is_none_or(same) {
             return Err(trail.refuse("wrong_issuer", refused()));
         }
         // RFC 10070 section 4 (item 3, B): the issuer identifier "as its sole audience value".
@@ -498,10 +502,12 @@ impl Clients {
                 "The grant_type is not one this server takes",
             ));
         };
-        let token = form.get("subject_token").filter(|token| token.len() <= LONGEST_TOKEN);
-        let Some(token) = token else {
+        let Some(token) = form.get("subject_token") else {
             return Err(AuthError::validation("A subject_token is required"));
         };
+        if token.len() > LONGEST_TOKEN {
+            return Err(AuthError::validation("The subject_token is too long"));
+        }
         if !form
             .get("subject_token_type")
             .is_some_and(|kind| SUBJECT_TOKEN_TYPES.contains(&kind))
