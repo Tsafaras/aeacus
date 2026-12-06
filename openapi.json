@@ -3,7 +3,7 @@
   "info": {
     "title": "aeacus",
     "version": "0.1.0",
-    "description": "Sign-in by an e-mailed code or a magic link, sessions renewed with rotating refresh tokens, ES256 access tokens. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`, `/passkeys`, `/oidc`) exist only when the host names that method, and those of the second step (`/totp`, `/admin/users/{id}/totp`) only when it names one; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) of type `about:blank`, its `title` the HTTP status phrase, its `detail` the occurrence's words, and its `code` what a client switches on. Every answer of a route that can carry a token or a code, refusals included, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1)."
+    "description": "Sign-in by an e-mailed code or a magic link, sessions renewed with rotating refresh tokens, ES256 access tokens. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`, `/passkeys`, `/oidc`, `/clients`, `/admin/users/{id}/clients`) exist only when the host names that method, and those of the second step (`/totp`, `/admin/users/{id}/totp`) only when it names one; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) of type `about:blank`, its `title` the HTTP status phrase, its `detail` the occurrence's words, and its `code` what a client switches on. Every answer of a route that can carry a token or a code, refusals included, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1)."
   },
   "components": {
     "securitySchemes": {
@@ -11,7 +11,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "A user's access token (RFC 9068: ES256, typed `at+jwt`, its `iss` this server and its `aud` the configured audience), or for `/admin/*` an admin key: a token signed with the shared secret (HS256) whose `role` is an admin role. Either must have a numeric `exp` that has not passed (RFC 7519 section 4.1.4)."
+        "description": "A user's access token (RFC 9068: ES256, typed `at+jwt`, its `iss` this server and its `aud` the configured audience), or for `/admin/*` an admin key: a token signed with the shared secret (HS256) whose `role` is an admin role. Either must have a numeric `exp` that has not passed (RFC 7519 section 4.1.4). A client's token (`/clients/token`) is refused here: `client_token`, 403."
       }
     },
     "responses": {
@@ -94,12 +94,23 @@
               "last_identity",
               "hook_refused",
               "too_many_emails",
+              "client_token",
+              "client_revoked",
+              "client_not_found",
+              "invalid_client",
+              "invalid_scope",
+              "invalid_target",
+              "unsupported_grant_type",
               "server_error"
             ]
           },
           "detail": {
             "type": "string",
             "description": "What is said of this occurrence (RFC 9457 section 3.1.4): for a refusal that must not tell its causes apart, the same words for every cause."
+          },
+          "error": {
+            "type": "string",
+            "description": "A token endpoint's refusal alone (`/clients/token`): RFC 6749 section 5.2's `error`, the same value as `code`, which an OAuth client's library reads."
           },
           "database": {
             "type": "object",
@@ -276,6 +287,9 @@
               },
               "oidc": {
                 "$ref": "#/components/schemas/ProviderTerms"
+              },
+              "clients": {
+                "$ref": "#/components/schemas/ClientTerms"
               }
             },
             "additionalProperties": {
@@ -933,6 +947,265 @@
           },
           "code_verifier": {
             "type": "string"
+          }
+        }
+      },
+      "ClientTerms": {
+        "type": "object",
+        "required": [
+          "grant_types",
+          "scopes",
+          "issuers"
+        ],
+        "properties": {
+          "grant_types": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "client_credentials",
+                "urn:ietf:params:oauth:grant-type:token-exchange"
+              ]
+            },
+            "description": "The grants `/clients/token` takes."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The scopes a client may be given."
+          },
+          "issuers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The issuers whose tokens a client may trade."
+          }
+        }
+      },
+      "ClientRequest": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "description": "`jwk`, or `issuer` and `subject`.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "scope": {
+            "type": "string",
+            "description": "Space-separated, of the settings' scopes."
+          },
+          "jwk": {
+            "type": "object",
+            "description": "The public half of an EC P-256 key (RFC 7517), for ES256: never its private part `d`.",
+            "required": [
+              "kty",
+              "crv",
+              "x",
+              "y"
+            ],
+            "properties": {
+              "kty": {
+                "const": "EC"
+              },
+              "crv": {
+                "const": "P-256"
+              },
+              "x": {
+                "type": "string"
+              },
+              "y": {
+                "type": "string"
+              }
+            }
+          },
+          "issuer": {
+            "type": "string",
+            "description": "One of the settings' issuers."
+          },
+          "subject": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "The `sub` of the issuer's tokens it trades: GitLab's `project_path:group/project:ref_type:branch:ref:main`."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it runs out, if it does."
+          }
+        }
+      },
+      "Client": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "scope",
+          "created_at",
+          "expires_at",
+          "used_at"
+        ],
+        "description": "A client: its id is its `client_id`.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "jwk": {
+            "type": "object",
+            "description": "The public half of an EC P-256 key (RFC 7517), for ES256: never its private part `d`.",
+            "required": [
+              "kty",
+              "crv",
+              "x",
+              "y"
+            ],
+            "properties": {
+              "kty": {
+                "const": "EC"
+              },
+              "crv": {
+                "const": "P-256"
+              },
+              "x": {
+                "type": "string"
+              },
+              "y": {
+                "type": "string"
+              }
+            }
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it last got a token, to the hour."
+          }
+        }
+      },
+      "ClientList": {
+        "type": "object",
+        "required": [
+          "clients"
+        ],
+        "properties": {
+          "clients": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Client"
+            }
+          }
+        }
+      },
+      "ClientTokenRequest": {
+        "type": "object",
+        "required": [
+          "grant_type"
+        ],
+        "properties": {
+          "grant_type": {
+            "enum": [
+              "client_credentials",
+              "urn:ietf:params:oauth:grant-type:token-exchange"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "description": "Space-separated: of the client's scope, which the token has without one."
+          },
+          "client_assertion_type": {
+            "const": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            "description": "`client_credentials`'s."
+          },
+          "client_assertion": {
+            "type": "string",
+            "description": "`client_credentials`'s: a JWT signed by the client's key with ES256, typed `client-authentication+jwt` or not typed; `iss` and `sub` the client's id, `aud` this server's issuer alone, an `exp` at most an hour ahead, and a `jti`: good once."
+          },
+          "client_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The client's id: the token exchange's, and for `client_credentials`, if sent, its assertion's."
+          },
+          "subject_token": {
+            "type": "string",
+            "description": "The token exchange's: a JWT of a trusted issuer, about the client's subject, its `aud` holding this server's issuer."
+          },
+          "subject_token_type": {
+            "enum": [
+              "urn:ietf:params:oauth:token-type:jwt",
+              "urn:ietf:params:oauth:token-type:id_token"
+            ]
+          },
+          "requested_token_type": {
+            "const": "urn:ietf:params:oauth:token-type:access_token"
+          },
+          "resource": {
+            "type": "string",
+            "description": "If sent, the configured audience."
+          },
+          "audience": {
+            "type": "string",
+            "description": "If sent, the configured audience."
+          }
+        }
+      },
+      "ClientToken": {
+        "type": "object",
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_in"
+        ],
+        "description": "No refresh token (RFC 6749 section 4.4.3).",
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "The user's access token, with the client's `client_id`, `act` and `scope`, and no `sid`, `auth_time`, `amr` or `acr`."
+          },
+          "token_type": {
+            "const": "bearer"
+          },
+          "expires_in": {
+            "type": "integer"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Present when the token has one."
+          },
+          "issued_token_type": {
+            "const": "urn:ietf:params:oauth:token-type:access_token",
+            "description": "For a token exchange (RFC 8693 section 2.2.1)."
           }
         }
       }
@@ -2938,6 +3211,321 @@
             "$ref": "#/components/responses/Problem"
           },
           "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/clients/token": {
+      "post": {
+        "summary": "The token endpoint of a user's clients (RFC 6749 section 3.2): a client's proof traded for a short-lived access token of its user's, never a session nor a refresh token. `client_credentials` (section 4.4) with the client's assertion signed by its own key (RFC 7523 section 2.2, its `aud` this server's issuer as its sole value, RFC 10070 section 4), good once; or `urn:ietf:params:oauth:grant-type:token-exchange` (RFC 8693) with a token of an issuer the host trusts, a CI job's. Every refusal of a proof is the same, to the byte, whatever the cause: `invalid_client` for an assertion (RFC 7523 section 3.2), `invalid_request` for a subject token (RFC 8693 section 2.2.2). A scope asked for beyond the client's is `invalid_scope`, a target other than the host's services `invalid_target`, another grant `unsupported_grant_type`. Each refusal carries RFC 6749 section 5.2's `error`, the same value as its `code`.",
+        "tags": [
+          "clients"
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Form-encoded, as RFC 6749 section 4.4.2 and RFC 8693 section 2.1 define the request: an OAuth client library sends it this way. Each parameter once, but `resource` and `audience`.",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/ClientTokenRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The token (RFC 6749 section 5.1).",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-store"
+                }
+              },
+              "Pragma": {
+                "schema": {
+                  "const": "no-cache"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/clients": {
+      "get": {
+        "summary": "The caller's clients that are not revoked, oldest first.",
+        "tags": [
+          "clients"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "summary": "A client for the caller, which acts for it within the scope it is given: proving itself by its public key (`jwk`), or by tokens of a trusted `issuer` about one `subject`. From a user signed in who has just proved itself again (else a 401 `insufficient_user_authentication` with `WWW-Authenticate`, RFC 9470 section 3); never with a client's token (`client_token`). The user is e-mailed.",
+        "tags": [
+          "clients"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClientRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Client"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/clients/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "delete": {
+        "summary": "One of the caller's clients revoked, at once: it gets no token from then on, and a host that checks its tokens with `Clients::authenticate` refuses them. No fresh proof: revoking takes a way to act for the user away. The user is e-mailed.",
+        "tags": [
+          "clients"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked."
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/admin/users/{id}/clients": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "get": {
+        "summary": "A user's clients, as `GET /clients`.",
+        "tags": [
+          "clients"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "summary": "A client for a user, as `POST /clients`; no fresh proof: the admin key is the proof. The user is e-mailed.",
+        "tags": [
+          "clients"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClientRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Client"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/admin/users/{id}/clients/{client}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "name": "client",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "delete": {
+        "summary": "A user's client revoked, as `DELETE /clients/{id}`.",
+        "tags": [
+          "clients"
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked."
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
             "$ref": "#/components/responses/Problem"
           },
           "500": {

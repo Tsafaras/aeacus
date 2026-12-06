@@ -42,6 +42,8 @@ use sqlx::{AssertSqlSafe, Row, SqlitePool, TypeInfo, ValueRef};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[cfg(feature = "clients")]
+pub mod clients;
 mod hook;
 pub mod leaks;
 #[cfg(feature = "oidc")]
@@ -223,6 +225,27 @@ mod oidc_stored {
     }
 }
 
+#[cfg(feature = "clients")]
+mod clients_stored {
+    use aeacus::methods::clients::store::*;
+    use chrono::{DateTime, Utc};
+    use uuid::Uuid;
+
+    use super::stored_types::*;
+
+    crate::recorded! {
+        ClientStore {
+            fn add_client(user_id: Uuid, new: &NewClient, now: DateTime<Utc>) -> Result<Option<Client>, StoreError>;
+            fn clients(user_id: Uuid) -> Result<Vec<Client>, StoreError>;
+            fn client(id: Uuid) -> Result<Option<Found>, StoreError>;
+            fn revoke_client(user_id: Uuid, id: Uuid, now: DateTime<Utc>) -> Result<Option<Client>, StoreError>;
+            fn use_client(id: Uuid, assertion: Option<&Assertion>, now: DateTime<Utc>, stamp_before: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+            fn delete_expired_clients(before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+            fn delete_expired_assertions(before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+        }
+    }
+}
+
 /// What a host application ties to the auth schema: accounts that go with their user
 /// (cascade) or hold on to it (restrict), a trigger on the names in user metadata, and the hook, which
 /// keeps names out of tokens, names the user's account of the role its session is for, and refuses a
@@ -333,6 +356,8 @@ pub fn sqlite_url() -> &'static str {
                     sqlite::PASSKEYS,
                     #[cfg(feature = "oidc")]
                     sqlite::OIDC,
+                    #[cfg(feature = "clients")]
+                    sqlite::CLIENTS,
                 ];
                 assert!(sqlite::migrate(&pool, &methods).await.unwrap() >= 3);
                 sqlx::raw_sql(SQLITE_HOST_APPLICATION).execute(&pool).await.unwrap();
@@ -392,6 +417,8 @@ pub fn database_url() -> Option<&'static str> {
                     postgres::PASSKEYS,
                     #[cfg(feature = "oidc")]
                     postgres::OIDC,
+                    #[cfg(feature = "clients")]
+                    postgres::CLIENTS,
                 ];
                 assert!(postgres::migrate(&pool, &methods).await.unwrap() >= 3);
                 sqlx::raw_sql(HOST_APPLICATION).execute(&pool).await.unwrap();
@@ -985,6 +1012,7 @@ fn is_json(column: &str) -> bool {
         "step",
         "state",
         "credential",
+        "public_key",
         "user_metadata",
         "app_metadata",
     ]

@@ -14,6 +14,8 @@ use crate::core::error::{DatabaseError, StoreError};
 use crate::store::Migrations;
 
 mod audit;
+#[cfg(feature = "clients")]
+mod clients;
 mod email_code;
 mod expiry;
 mod hook;
@@ -107,6 +109,13 @@ pub const TOTP: Migrations = Migrations {
 pub const PASSKEYS: Migrations = Migrations {
     owner: crate::methods::passkeys::NAME,
     steps: &[include_str!("../../../migrations/postgres/passkeys/0001_passkeys.sql")],
+};
+
+/// The tables of users' clients ([`crate::methods::clients`]).
+#[cfg(feature = "clients")]
+pub const CLIENTS: Migrations = Migrations {
+    owner: crate::methods::clients::NAME,
+    steps: &[include_str!("../../../migrations/postgres/clients/0001_clients.sql")],
 };
 
 /// The table of signing in with a provider ([`crate::methods::oidc`]).

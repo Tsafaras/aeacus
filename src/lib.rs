@@ -30,6 +30,8 @@ pub use crate::core::error::AuthError;
 pub use crate::core::keys::JwkKeys;
 pub use crate::core::secret::Secret;
 pub use crate::core::service::AuthService;
+#[cfg(feature = "clients")]
+pub use crate::methods::clients::{ClientSettings, Clients};
 pub use crate::methods::email_code::{EmailCode, EmailCodeSettings};
 pub use crate::methods::magic_link::{MagicLink, MagicLinkSettings};
 #[cfg(feature = "oidc")]

@@ -50,10 +50,14 @@ const USER_FIELDS: [&str; 9] = [
 async fn migrate_makes_the_schema_once() {
     let h = harness!();
     assert_eq!(h.db.migrate_again().await, 0);
-    // The core's tables and the two methods', and the second step's two, passkeys' two and a provider's
-    // one when the run has them.
+    // The core's tables and the two methods', and the second step's two, passkeys' two, clients' two and
+    // a provider's one when the run has them.
     let all = h.db.tables().await.len() as i64;
-    let optional = [cfg!(feature = "totp"), cfg!(feature = "passkeys")];
+    let optional = [
+        cfg!(feature = "totp"),
+        cfg!(feature = "passkeys"),
+        cfg!(feature = "clients"),
+    ];
     let oidc = i64::from(cfg!(feature = "oidc"));
     assert_eq!(
         all,

@@ -9,7 +9,9 @@ into the app, or a link sent there, opened, and its code traded for a session wi
 which, or both), with a passkey they added once signed in, or with their account at a provider
 (OpenID Connect: Google, GitLab or any other; GitHub), a second step by an authenticator app
 for those who turn it on, or for everyone, sessions renewed with refresh tokens used once, ES256 access tokens whose claims a hook of the host
-application completes.
+application completes; and a user's clients (scripts, services, CI jobs) that act for it, each proving
+itself with a key of its own or a token of an issuer the host trusts, for a short-lived token and no
+session.
 
 ## Shape
 
@@ -22,7 +24,8 @@ core                              framework-free: what every way to sign in shar
  │                                the one way to add a proof to a session that exists;
  │                                Core::sign_in_vouched, the same for a method that vouches for an
  │                                address, with the rules of linking; Core::add_identity and
- │                                require_fresh_proof, for a way in added
+ │                                require_fresh_proof, for a way in added; Core::sign_in_client,
+ │                                the one way to a client's token
  ├─ input                         the checks of what clients send (an address, PKCE, an account role)
  ├─ template                      an e-mail's subject and body, its variables checked when it is made
  ├─ expiry                        what has run out, and when it is deleted: the rules
@@ -42,7 +45,8 @@ methods                           the ways to sign in, each one unit (SignInMeth
  ├─ oidc::Oidc                    an account at a provider (OpenID Connect,      oidc::store::OidcStore
  │                                GitHub's OAuth 2.0), vouching for an address
  ├─ totp::Totp (SecondStep)       a second step: a code of an authenticator app    totp::store::TotpStore
- └─ API key                       planned: a module, beside these
+ └─ clients::Clients              a user's clients: a key of their own (RFC 7523) clients::store::ClientStore
+                                  or an issuer's token (RFC 8693), for a token
 store                             the core's store traits: Users, Identities, Sessions, AuditLog, Expiry (together: Store);
  │                                Migrations, a set of numbered steps of one owner's tables
  ├─ testing::suite                the suite every store must pass, and each method's part
@@ -72,6 +76,7 @@ The core has no feature. What a server is made of is optional:
 | `totp` | `methods::totp`: the second step by an authenticator app (`Totp`), with the crates that compute its codes (`hmac`, `sha1`) and encrypt its secrets (`chacha20poly1305`) |
 | `passkeys` | `methods::passkeys`: signing in with a passkey (`Passkeys`), its WebAuthn ceremonies the `webauthn-rs` crate's (below) |
 | `oidc` | `methods::oidc`: signing in with an account at a provider (`Oidc`), by the `openidconnect` and `oauth2` crates over `reqwest` with rustls (below) |
+| `clients` | `methods::clients`: a user's clients (`Clients`), proving themselves by a key of their own or by a token of an issuer the host trusts, whose keys are fetched over `reqwest` with rustls (below) |
 | `testing` | `store::testing` and each method's `store::testing`: the suite every store must pass ("Writing a store"), for a backend's tests and a host's own store |
 
 ```rust
@@ -82,7 +87,7 @@ use aeacus::methods::{email_code, magic_link};
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
 use aeacus::{
-    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Oidc, OidcSettings,
+    AuthConfig, AuthService, ClientSettings, Clients, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Oidc, OidcSettings,
     PasskeySettings, Passkeys, Provider, Totp, TotpKeys, TotpSettings,
 };
 
@@ -137,6 +142,12 @@ let service = AuthService::builder(config)
         Provider::github("<client id>", github_secret),
         Provider::openid_connect("corp", "https://login.corp.example", "<client id>", corp_secret),
     ]))?))
+    // Optional, the `clients` feature: a user's clients, for scripts and CI, with the scopes there are,
+    // and the issuers whose tokens a client may trade. Its tables: `postgres::CLIENTS`.
+    .method(Arc::new(Clients::new(store.clone(), ClientSettings {
+        issuers: vec!["https://gitlab.com".to_owned()],
+        ..ClientSettings::new(&["deploy", "read"])
+    })?))
     // Optional: without a hook, tokens carry the crate's claims only. The clock is the system's.
     .hook(Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?))
     .build()?;
@@ -202,10 +213,15 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
 | `DELETE /admin/users/{id}/identities/{identity}` | one of them removed, never the last; no fresh proof (204) |
 | `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link's token for a user, answered and e-mailed to nobody, for `/magic-link/verify` |
+| `POST /clients/token` | a form: a client's proof, its key's assertion (`client_credentials`) or an issuer's token (token exchange), for `{"access_token", "token_type": "bearer", "expires_in", "scope"?}` and no refresh token (below) |
+| `GET`, `POST /clients` | the caller's clients, `{"clients": [...]}`, oldest first; `{"name", "scope"?, "jwk"}` or `{"name", "scope"?, "issuer", "subject"}`, and `"expires_at"?`: a client made, after a fresh proof |
+| `DELETE /clients/{id}` | one of the caller's clients revoked, at once (204) |
+| `GET`, `POST /admin/users/{id}/clients`; `DELETE /admin/users/{id}/clients/{client}` | a user's clients; one made, no fresh proof; one revoked |
 
 A method's routes exist only when the host names the method: `/email-code*` with `EmailCode`,
 `/magic-link*` and `/admin/magic-links` with `MagicLink`, `/passkeys*` with `Passkeys`, `/oidc/*` with `Oidc`, `/totp/*` and
-`/admin/users/{id}/totp` with a second step (`Totp`). A `MagicLink` made by
+`/admin/users/{id}/totp` with a second step (`Totp`), `/clients*` and `/admin/users/{id}/clients*` with
+`Clients`. A `MagicLink` made by
 `MagicLink::admin_links(store, settings)`, with no mailer or templates, e-mails nothing, has
 `/admin/magic-links` and `/magic-link/verify` alone, and `GET /settings` does not list it: a host that
 signs users in by code alone keeps an admin's way to a session. Any route that does not exist is a 404 with no body: there is no password, anonymous or phone
@@ -243,7 +259,9 @@ one is its `detail`:
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
 `passkey_invalid`, `link_invalid`, `link_without_flow`, `provider_not_found`, `provider_unavailable`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`,
-`identity_taken`, `identity_linked`, `last_identity`, `hook_refused`, `too_many_emails`, `server_error`. A refusal that must not tell its causes apart is the
+`identity_taken`, `identity_linked`, `last_identity`, `hook_refused`, `too_many_emails`, `client_token`,
+`client_revoked`, `client_not_found`, `invalid_client`, `invalid_scope`, `invalid_target`,
+`unsupported_grant_type`, `server_error`. A refusal that must not tell its causes apart is the
 same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
 that is not the JSON asked for is told where and of what kind, not with the parser's words, which
 would quote it. A database's own refusal is told under `database` (`{"code", "message", "detail"?,
@@ -256,7 +274,7 @@ Every answer of a route that can carry a token or a code (`/session/refresh`, `/
 `/email-code/verify`, `/magic-link/open`, `/magic-link/session`, `/magic-link/verify`,
 `/admin/magic-links`, `/totp/enroll`, `/totp/verify`, `/totp/recovery-codes`, `/totp/disable`, and a passkey's
 challenges and sign-in, `/passkeys/challenge`, `/passkeys/register`, `/passkeys/verify`, and a provider's
-routes, `/oidc/{provider}/authorize`, `/oidc/{provider}/callback`, `/oidc/session`, `/oidc/{provider}/start`, `/oidc/{provider}/landing`, `/oidc/{provider}/link`, `/oidc/link`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
+routes, `/oidc/{provider}/authorize`, `/oidc/{provider}/callback`, `/oidc/session`, `/oidc/{provider}/start`, `/oidc/{provider}/landing`, `/oidc/{provider}/link`, `/oidc/link`, and `/clients/token`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
 section 5.1: "in any response containing tokens, credentials, or other sensitive information"), so its
 headers say nothing of which it was. A list of ways in carries no secret (an address, a credential's id, an account at a provider)
 and is not marked: it answers only a request with `Authorization`, and a shared cache "MUST NOT use a
@@ -283,10 +301,11 @@ parameter").
 
 **There is no client authentication.** Section 2.1 has the server validate "the client credentials
 (in case of a confidential client)" and check that the token "was issued to the client making the
-revocation request". The crate's clients are public, with no registration and no credentials (its one
-`client_id` is a setting, above), so there is nothing to validate, and every token was issued to the
-one client there is: holding the token is what allows revoking it. A refresh token's holder could end
-its session anyway, by using it twice.
+revocation request". The clients of sessions are public, with no registration and no credentials
+(their one `client_id` is a setting, above), so there is nothing to validate, and every session's
+token was issued to the one client there is: holding the token is what allows revoking it. A refresh
+token's holder could end its session anyway, by using it twice. A user's client (below) is revoked as
+a client, by its user or an admin; its token is no session's, and revoking it ends nothing.
 
 `DELETE /session` keeps what RFC 7009 does not cover: ending the caller's other sessions (`others`)
 or all of them (`all`), with its bearer token. OWASP ASVS 5.0 requirement 7.4.3 asks for "the option
@@ -342,11 +361,29 @@ the host's own name for the class in its place. A resource that needs the second
 bearer check does: the key is the JWKS's by `kid`, and the algorithm the key's (ES256), never the
 header's to choose, so `none` and HS256 are refused; `typ` is `at+jwt` or `application/at+jwt`, in any
 case; `iss` is exactly the issuer; `aud` holds the audience; `exp`, `sub` and `sid` are present and `exp`
-not passed. The crate's own check further finds the user and the session still there and the user not
+not passed, or for a client's token (below) `client_id` and `act` in place of `sid`. The crate's own check further finds the user and the session still there and the user not
 banned. An admin key (HS256, the shared secret) is a kind of its own, told apart by its key (RFC 8725
 section 3.12): it is never a user's token, and a user's token is never an admin key, whatever its claims.
 It too must have an `exp`, a number (RFC 7519 section 4.1.4: a NumericDate), not passed: a key without
 one would never expire.
+
+**A client's token** (`POST /clients/token`) is the same kind of token, signed and checked the same way
+and completed by the same hook (told `authentication_method: clients`), with these differences:
+
+| Claim | Value | Standard |
+|---|---|---|
+| `sub` | the user the client acts for: the user arranged the client beforehand, which RFC 6749 section 4.4 allows ("previously arranged with the authorization server"), so a resource owner is involved | RFC 9068 section 2.2 |
+| `client_id` | the client's id | RFC 9068 section 2.2; RFC 8693 section 4.3 |
+| `act` | `{"sub": <the client's id>}`: the client acting for the user | RFC 8693 section 4.1 |
+| `scope` | the words the client was given, or the part of them asked for; absent when none | RFC 9068 section 2.2.3; RFC 8693 section 4.2 |
+| `sid`, `auth_time`, `amr`, `acr` | absent: no user authenticated, and no session is there to end | RFC 9068 section 2.2.1 ("MAY be issued in the context of authorization grants involving the resource owner") |
+
+The hook may change none of `client_id`, `act` or `scope`, nor add `sid`, `auth_time`, `amr` or `acr`.
+The crate's own routes refuse a client's token (`client_token`, 403): a client never makes a client,
+changes a way in or the second step, nor ends a session. A host's service that checks the token
+alone takes it until it runs out (`access_token_lifetime`); a host's route that must see a revocation at
+once asks `Clients::authenticate`, at the cost of a store call, which finds the client still good and its
+user there and not banned, and answers the user, the client and the token's scope.
 
 **Deviations from the standards**, each for a reason:
 
@@ -379,6 +416,11 @@ one would never expire.
   honest for an e-mailed code or link alone. A second step gives it the one value above.
 - **`aud` is a setting, not a `resource` parameter** (RFC 9068 section 3): there is no authorization
   request to carry one. The host names its services in `AuthConfig::audience`, which has no default.
+- **A token endpoint's refusal is a problem** (`/clients/token`), where RFC 6749 section 5.2 says it is
+  a JSON object with `error`: it carries `error` too, the same value as its `code`, which an OAuth
+  client's library reads, and is `application/problem+json`, as every refusal of the API is. Every
+  refusal is a 400: `invalid_client` "MAY" be a 401, which would need a `WWW-Authenticate` for an
+  `Authorization` header no client sends.
 - **A revocation's refusal is a problem**, where RFC 7009 section 2.2.1 says its "error presentation
   conforms to" RFC 6749 section 5.2 (a JSON object with `error`): its `code` is the `error` value
   (`invalid_request`), as every refusal of the API carries it, so a client switches on one field
@@ -878,6 +920,57 @@ one would never expire.
     it was. An ID token whose `kid` the kept keys lack has them fetched again from `jwks_uri` (OpenID
     Connect Core section 10.1.1, a key rotated in), at most once a minute for each issuer, so tokens of
     made-up `kid`s can't have the provider asked at every request.
+- **A user's clients act for it, within a scope** (`methods/clients/`, the `clients` feature): a script,
+  a service or a CI job calls the host's API as the user, with no person at an inbox or a device. No
+  shared secret is ever made: a client proves itself in one of two ways, each traded at
+  `POST /clients/token` for a token (above) and never a session or a refresh token (RFC 6749 section
+  4.4.3: one "SHOULD NOT be included").
+  - **A client is made by its user, after a fresh proof**, as a way in is added (`POST /clients`), or by
+    an admin with none; its user is told by the notice (`kind` `clients`). It has a name, a scope (of
+    `ClientSettings::scopes`, the host's words, which its services read), when it runs out if it does,
+    and what it proves itself by. It is revoked by its user (no fresh proof: revoking takes a way to
+    act for the user away, and a leaked key must stop at once) or by an admin, and stops at once: the
+    store's step that uses it checks it under its row's lock.
+  - **A key of its own** (`grant_type=client_credentials` with `client_assertion_type`
+    `urn:ietf:params:oauth:client-assertion-type:jwt-bearer`: RFC 6749 section 4.4, RFC 7523 section 2.2,
+    as RFC 10070 updates them). The client is made with the public half of an EC P-256 key (a JWK, ES256,
+    the crate's one algorithm); a JWK with its private part is refused and written nowhere. The server
+    keeps no secret of the client's (RFC 9700 section 2.5: "authorization servers do not need to store
+    sensitive symmetric keys"). The client signs an assertion: `iss` and `sub` its id (RFC 7523 section
+    3, items 1 and 2), `aud` this server's issuer as its sole value (RFC 10070 section 4: "the token
+    endpoint URL of the authorization server MUST NOT be used"), an `exp` at most an hour ahead (item 4
+    lets the server refuse one "unreasonably far in the future"), `nbf` if any passed, and a `jti`, which
+    the store remembers until the `exp` (item 7), in the step that issues the token: an assertion is good
+    once, and of two requests with one, one gets a token. Its `typ` is `client-authentication+jwt` (RFC
+    10070), `JWT`, or none, never another kind's (RFC 8725 section 3.11): RFC 10070 finds it "NOT
+    RECOMMENDED for servers to reject JWTs that do not have explicit types".
+  - **A token of an issuer the host trusts** (`grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
+    RFC 8693): a CI job's token signed by its platform. The host names the issuers
+    (`ClientSettings::issuers`: `https://gitlab.com` for GitLab's `id_tokens`,
+    `https://token.actions.githubusercontent.com` for GitHub Actions, a Kubernetes cluster's); a client is
+    made with one of them and the `sub` its tokens have (GitLab's
+    `project_path:group/project:ref_type:branch:ref:main`), and the request names the client by
+    `client_id`. The token (`subject_token_type` `urn:ietf:params:oauth:token-type:jwt` or `id_token`) is
+    taken only with a good signature by a key of the issuer's (its discovery document, OpenID Connect
+    Discovery 1.0 section 4, and its `jwks_uri`, over HTTPS only, kept as a provider's are, above), by
+    that key's algorithm, its `iss` and `sub` exactly the client's, this server's issuer in its `aud`
+    (RFC 7519 section 4.1.3), its `exp` not passed and `nbf` passed. Nothing is stored that could be
+    stolen. It is not used up: the exchange "has no impact on the validity of the subject token" (RFC
+    8693 section 2.1), and a job may trade its token more than once while it is good. `resource` and
+    `audience`, if sent, must be the host's services (`invalid_target`, section 2.2.2); an actor token is
+    not taken. Without client authentication "a compromised token [can] be leveraged ... by anyone
+    possessing" it (section 2.1): a job's token is good for its job's time, and its `aud` must name this
+    server.
+  - **Every refusal of a proof is the same**, to the byte, after the same store calls: a client nobody
+    has, revoked, run out, of a banned or deleted user, of the other kind, a bad signature, a wrong
+    audience or issuer or subject, a token run out, an assertion used: `invalid_client` for an assertion
+    (RFC 7523 section 3.2), `invalid_request` for a subject token (RFC 8693 section 2.2.2: "MUST be the
+    invalid_request error code"). An assertion of a client nobody has is checked against a key nobody
+    holds, so it is checked as fully; a client is asked of the store whatever the proof. The audit log
+    says why. A scope asked for beyond the client's is `invalid_scope`, told only to whoever proved the
+    client.
+  - **When a client was last used** is kept to the hour (`used_at`): the stamp is moved only once it is an
+    hour old, so a client used often is not a write each time.
 - **A link's token is 224 random bits**, from the same generator: nothing of it follows from the address.
   Only its hash (SHA-256) is stored, in `auth.magic_link_tokens`: whoever reads the table holds no link.
   It is good for `MagicLinkSettings::lifetime` (ten minutes, and no more, as a code: OWASP ASVS 5.0
@@ -947,6 +1040,9 @@ a provider's sign-in its provider as `provider`.
 | `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_linked`, `identity_not_found`, `last_identity`; a passkey's answer refused, as a passkey's sign-in (`no_challenge`, `wrong_origin`, ...); a provider's link (`provider`): its start (`no_start`, `no_flow`: unknown, used, run out or another provider's, naming nobody; `provider_unavailable`), its answer as a sign-in's (`other_browser`, `wrong_nonce`, ...), its code (`no_flow`, `other_session`, `wrong_verifier`, `flow_expired`, `code_reused`) |
 | `passkey_renamed`, `passkey_rename_refused` | a user named one of its passkeys again; or did not | `identity_id`; `identity_not_found` |
 | `admin_refused` | the admin API was called without an admin key | the error code; the user, if the bearer was a user's token |
+| `client_added`, `client_add_refused` | a client was made for a user; or was not | `by`: `user`, `admin`; `client_id`, `kind` (`key`, `issuer`); the error code (`insufficient_user_authentication`) |
+| `client_revoked`, `client_revoke_refused` | a client was revoked; or was not | `by`, `client_id`; `client_not_found` |
+| `client_token_issued`, `client_token_refused` | a client got a token; or did not | `method: clients`, `grant`, `client_id`, `issuer` for a token exchange; `no_client`, `wrong_kind`, `revoked`, `expired`, `banned`, `unknown_or_used` (an assertion used, or the client revoked meanwhile), `malformed`, `bad_signature`, `wrong_algorithm`, `wrong_type`, `wrong_issuer`, `wrong_audience`, `no_exp`, `expired_assertion`, `assertion_too_long`, `not_yet`, `no_jti`; a subject token's `unknown_issuer`, `wrong_subject`, `expired_token`, `unknown_key`, `discovery_failed`, `keys_failed`; `invalid_scope` |
 | `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name |
 
 - **Nothing secret is in an entry**: no token, code, link, hash or e-mail text, and no metadata value.
@@ -1081,13 +1177,15 @@ whose numbered steps make it:
 | `totp` | `totp_recovery_codes` | `user_id`, `code_hash`: hashes only (SHA-256), a row deleted as its code is used |
 | `passkeys` | `passkeys` | `identity_id` (its way in, which it goes with), `credential` (the credential record, as webauthn-rs keeps it: the public key, the flags, the counter), `sign_count`, `name`, `created_at` |
 | `passkeys` | `passkey_challenges` | `id`, `user_id` (a registration's; none for a sign-in's), `state` (the ceremony's, the challenge in it), `created_at`: a row deleted as its challenge is used |
+| `clients` | `clients` | `id` (its `client_id`), `user_id`, `name`, `scope` (space-separated), `public_key` (a JWK, its public half) or `issuer` and `subject`, `created_at`, `expires_at`, `revoked_at`, `used_at` (to the hour): a row deleted `expired_retention` after it was revoked or ran out |
+| `clients` | `client_assertions` | `client_id`, `jti_hash`, `expires_at`: the assertions of a client's key used, by the SHA-256 of their `jti`, each deleted as it runs out |
 | `oidc` | `oidc_flows` | `id`, `kind` (`sign_in` or `link`), `start_hash` (a link's, until its browser is sent), `state_hash` (null once answered), `browser_hash`, `provider`, `code_challenge` (the app's), `redirect_to`, `created_at`, `code_hash`, `code_issued_at`, `subject`, `email`, `email_verified` (the account the provider vouched for, until the code is traded), `code_used_at`, `session_id` (the session a sign-in's code made), `user_id`, `link_session_id` (a link's user and session, the row going with either): hashes only (SHA-256), a row kept until its code would have run out; the provider's tokens never |
 
 A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
 are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`,
 SQLite's under `migrations/sqlite/`), built into the crate, and each is a `store::Migrations`:
 `postgres::CORE`, `postgres::EMAIL_CODE`, `postgres::MAGIC_LINK`, `postgres::TOTP`, `postgres::PASSKEYS`,
-`postgres::OIDC`, and the same names in `sqlite`. A step once released never changes; a change is a step
+`postgres::OIDC`, `postgres::CLIENTS`, and the same names in `sqlite`. A step once released never changes; a change is a step
 added. Each backend numbers its own: SQLite's began later, with the tables as they were then, so its
 first steps make what PostgreSQL's first and second do.
 
@@ -1170,6 +1268,12 @@ documentation when there is one.
   `/email-code/verify` and `/magic-link/session`; without it, it is refused as a wrong code.
 - **After removing a way in that was compromised**, offer to sign the other sessions out
   (`DELETE /session` with the scope `others`): removing a way in ends no session it made.
+- **A script, a service or a CI job is a client of its user's.** Make one with its public key (`jwk`)
+  or with its CI's issuer and `sub`; then any OAuth library's client credentials with
+  `private_key_jwt`, `aud` the issuer (not the token endpoint), or a token exchange with the job's
+  token (in GitLab, `id_tokens` with `aud` the issuer), at `POST /clients/token`. Ask for a new token as
+  the last runs out: there is no refresh token. A client's token is for the host's services, not the
+  API's own routes.
 - **A refusal is switched on by its `code`**, never by its `title` or `detail`.
 
 ## Writing a method
@@ -1233,7 +1337,7 @@ written against the traits, with no database, behind the `testing` feature.
   and `delete_expired`, which deletes what has run out, a batch at a time, and nothing a session needs.
 - `methods::<name>::store::testing::suite(store)`: each method's part, beside its store trait. An
   e-mailed code, a link's token, a link's code, a provider's state and code, a link's start, a
-  passkey's challenge, an authenticator's code, a recovery code and a ticket are each used once, by
+  passkey's challenge, an authenticator's code, a recovery code, a client's assertion and a ticket are each used once, by
   one of the requests that come with it at once, in the step that makes the session; a step that makes
   nothing uses nothing up; tries made at once are each counted; a new code or link replaces the one
   before; a proof of one kind is never taken for another's; and what has run out is deleted at its

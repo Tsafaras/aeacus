@@ -13,8 +13,8 @@ use aeacus::core::template::EmailTemplate;
 use aeacus::methods::totp::{Totp, TotpKeys, TotpSettings};
 use aeacus::methods::{email_code, magic_link};
 use aeacus::{
-    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Oidc, OidcSettings,
-    PasskeySettings, Passkeys, Provider, Secret, SignInMethod,
+    AuthConfig, AuthService, ClientSettings, Clients, EmailCode, EmailCodeSettings, JwkKeys, MagicLink,
+    MagicLinkSettings, Oidc, OidcSettings, PasskeySettings, Passkeys, Provider, Secret, SignInMethod,
 };
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -81,6 +81,7 @@ async fn the_description_and_the_router_have_the_same_routes() {
         Arc::new(passkeys),
         // With a host's answer to a landing, for the two routes that hold the verifier for a browser.
         Arc::new(oidc.unwrap().landing(Arc::new(crate::common::provider::Host))),
+        Arc::new(Clients::new(store.clone(), ClientSettings::new(&["read"])).unwrap()),
     ];
     let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
     let totp_keys = TotpKeys::new(vec![("test".to_owned(), Secret::new([0; 32]))]).unwrap();
@@ -103,6 +104,7 @@ async fn the_description_and_the_router_have_the_same_routes() {
         let concrete = path
             .replace("{id}", "00000000-0000-4000-8000-000000000001")
             .replace("{identity}", "00000000-0000-4000-8000-000000000002")
+            .replace("{client}", "00000000-0000-4000-8000-000000000003")
             .replace("{provider}", "google");
         for method in METHODS {
             let request = Request::builder()

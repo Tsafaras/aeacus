@@ -140,6 +140,8 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
     second_step(&mut secrets).await;
     #[cfg(feature = "oidc")]
     provider(&mut secrets).await;
+    #[cfg(feature = "clients")]
+    clients(&mut secrets).await;
 
     // The audit log is held to the same: it says what happened, with no secret of the run in it.
     let audited: Vec<String> = h.db.audit_log().await.iter().map(Value::to_string).collect();
@@ -360,4 +362,58 @@ async fn provider(secrets: &mut Vec<String>) {
             .filter_map(|name| started.asked.get(*name).cloned()),
     );
     secrets.extend(server().issued.lock().unwrap().iter().cloned());
+}
+
+/// Clients: one made with a key, a private key sent by mistake, an assertion traded and traded again, one
+/// of another key; with a provider, a CI job's token traded and one refused. The private keys, the
+/// assertions, the job's tokens and the tokens issued are secrets of the run.
+#[cfg(feature = "clients")]
+async fn clients(secrets: &mut Vec<String>) {
+    use crate::common::clients::*;
+    let Some(h) = Harness::with_methods(BACKEND, |_| {}, None, CLIENTS).await else {
+        return;
+    };
+    let user = h.user(json!({})).await;
+    let path = format!("/admin/users/{}/clients", user.id);
+    let private = serde_json::from_str::<Vec<Value>>(STRANGER_JWKS).unwrap().remove(0);
+    h.admin("POST", &path, json!({"name": "a", "jwk": private}))
+        .await
+        .refused(400, "invalid_request");
+    secrets.push(private["d"].as_str().unwrap().to_owned());
+    let made = h
+        .admin("POST", &path, json!({"name": "a", "jwk": public(STRANGER_JWKS)}))
+        .await;
+    let id = made.ok()["id"].as_str().unwrap().to_owned();
+    let assertion = signed(STRANGER_JWKS, &claims(&h, &id), None);
+    let issued = by_key(&h, &assertion).await.ok().clone();
+    by_key(&h, &assertion).await.refused(400, "invalid_client");
+    let wrong = signed(JWKS, &claims(&h, &id), None);
+    by_key(&h, &wrong).await.refused(400, "invalid_client");
+    secrets.extend([assertion, wrong, issued["access_token"].as_str().unwrap().to_owned()]);
+    #[cfg(feature = "oidc")]
+    {
+        use aeacus::core::ports::Clock;
+        let body = json!({"name": "CI", "issuer": ci(), "subject": "the-job"});
+        let job = h.admin("POST", &path, body).await.ok()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let now = h.clock.now().timestamp();
+        let said = json!({"iss": ci(), "sub": "the-job", "aud": ISSUER, "exp": now + 600});
+        let (good, other) = (signed(JWKS, &said, None), signed(STRANGER_JWKS, &said, None));
+        for (subject_token, code) in [(&good, None), (&other, Some("invalid_request"))] {
+            let pairs = [
+                ("grant_type", aeacus::methods::clients::TOKEN_EXCHANGE),
+                ("client_id", job.as_str()),
+                ("subject_token", subject_token.as_str()),
+                ("subject_token_type", "urn:ietf:params:oauth:token-type:jwt"),
+            ];
+            let answer = token(&h, &form(&pairs)).await;
+            match code {
+                None => secrets.push(answer.ok()["access_token"].as_str().unwrap().to_owned()),
+                Some(code) => _ = answer.refused(400, code),
+            }
+        }
+        secrets.extend([good, other]);
+    }
 }

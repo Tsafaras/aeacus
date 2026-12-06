@@ -203,6 +203,23 @@ pub struct Vouched {
     pub amr: Option<String>,
 }
 
+/// What a client of a user's proved, for [`Core::sign_in_client`]: whose it is, which client, and the
+/// scope its token is for.
+#[derive(Debug, Clone)]
+pub struct Delegated {
+    pub user: User,
+    pub client_id: Uuid,
+    /// Short plain words of the host's, each one the client was given.
+    pub scope: Vec<String>,
+}
+
+/// A client's token, as [`Core::sign_in_client`] issued it: no refresh token, and no session.
+#[derive(Debug, Clone)]
+pub struct ClientToken {
+    pub access_token: Secret<String>,
+    pub expires_in: i64,
+}
+
 /// A proof its method checked, as [`Core::plan`] is told of it.
 struct Step<'a> {
     method: &'a dyn SignInMethod,
@@ -245,6 +262,38 @@ const BANNED: &str = "The user is banned";
 fn no_user() -> AuthError {
     AuthError::forbidden("no_user", "No user has this way in")
 }
+
+/// What the claims hook may not change of a session's token: an absent one stays absent.
+const SESSION_KEPT: &[&str] = &[
+    "sub",
+    "iss",
+    "exp",
+    "iat",
+    "jti",
+    "sid",
+    "amr",
+    "auth_time",
+    "typ",
+    "act",
+];
+
+/// What it may not change of a client's: the same, and who the client is, what it was given, and no
+/// class of an authentication that did not happen.
+const CLIENT_KEPT: &[&str] = &[
+    "sub",
+    "iss",
+    "exp",
+    "iat",
+    "jti",
+    "sid",
+    "amr",
+    "auth_time",
+    "typ",
+    "act",
+    "client_id",
+    "scope",
+    "acr",
+];
 
 /// What a token's `acr` is, after the issuer, when its session has a second step.
 pub const ACR_SECOND_STEP: &str = "/acr/second-step";
@@ -942,6 +991,21 @@ impl Core {
         let Value::Object(claims) = claims else {
             return Err(AuthError::internal("error generating jwt token"));
         };
+        let customized = self.hooked(user, claims, method, account_role, now, SESSION_KEPT);
+        Ok((customized.await?, expires_at))
+    }
+
+    /// The claims after the hook has had its say: refused, and not signed, if it changed one of `kept`
+    /// (an absent one added is a change), dropped our audience, or left no `client_id`.
+    async fn hooked(
+        &self,
+        user: &User,
+        claims: Json,
+        method: &str,
+        account_role: Option<&str>,
+        now: DateTime<Utc>,
+        kept: &[&str],
+    ) -> Result<Json, AuthError> {
         let input = HookInput {
             user_id: user.id,
             claims: claims.clone(),
@@ -950,22 +1014,117 @@ impl Core {
             at: now,
         };
         let customized = self.hook.customize(input).await?;
-        let kept = |name: &str| customized.get(name) == claims.get(name);
-        // `typ` is the header's (RFC 9068 section 2.1): a claim of that name is refused, not signed.
-        let protected = ["sub", "iss", "exp", "iat", "jti", "sid", "amr", "auth_time", "typ"];
+        let same = |name: &&str| customized.get(*name) == claims.get(*name);
         // The hook may name more audiences, but ours stays among them: the bearer check holds to it.
         let audience = customized.get("aud");
         let ours = audience.is_some_and(|aud| Some(aud) == claims.get("aud"))
             || audience
                 .and_then(Value::as_array)
                 .is_some_and(|all| all.iter().any(|aud| aud == &self.config.audience));
-        if !protected.into_iter().all(kept) || !ours || !customized.contains_key("client_id") {
+        if !kept.iter().all(same) || !ours || !customized.contains_key("client_id") {
             tracing::error!(user_id = %user.id, "the claims hook removed or changed a claim it must keep");
             return Err(AuthError::internal(
                 "output claims do not conform to the expected schema",
             ));
         }
-        Ok((customized, expires_at))
+        Ok(customized)
+    }
+
+    /// The one way to a client's token: a client of a user's (`methods::clients`) gives what it proved
+    /// (or its refusal), and the core refuses a banned user with the method's one refusal, signs the
+    /// token (so a hook's refusal uses nothing up), has the store's step `redeem` use the proof up and
+    /// find the client still good, and writes the audit entry, whatever became of it. No session is
+    /// made, and nothing renews the token: a client proves itself again for the next.
+    ///
+    /// The token is the user's, as RFC 9068 section 2.2 asks of "grants where a resource owner is
+    /// involved": the user arranged the client beforehand (RFC 6749 section 4.4: "previously arranged
+    /// with the authorization server"). Its `client_id` is the client's, its `act` names the client
+    /// acting for the user (RFC 8693 section 4.1), and its `scope` is what the client was given (section
+    /// 4.2). It has no `sid`, `auth_time`, `amr` or `acr`: no user authenticated (RFC 9068 section
+    /// 2.2.1), and no session is there to end.
+    // The arguments are the proof, its refusal, the trail and the store's step.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sign_in_client<F>(
+        &self,
+        origin: Origin,
+        method: &dyn SignInMethod,
+        delegated: Result<Delegated, AuthError>,
+        refusal: AuthError,
+        mut trail: Trail,
+        redeem: impl FnOnce(DateTime<Utc>) -> F + Send,
+    ) -> Result<ClientToken, AuthError>
+    where
+        F: Future<Output = Result<Option<User>, StoreError>> + Send,
+    {
+        trail.set("method", method.name());
+        let issued = match delegated {
+            Ok(delegated) => self.client_token(method, delegated, refusal, &mut trail, redeem).await,
+            Err(refused) => Err(refused),
+        };
+        self.outcome(origin, "client_token_issued", "client_token_refused", trail, &issued)
+            .await;
+        issued
+    }
+
+    async fn client_token<F>(
+        &self,
+        method: &dyn SignInMethod,
+        delegated: Delegated,
+        refusal: AuthError,
+        trail: &mut Trail,
+        redeem: impl FnOnce(DateTime<Utc>) -> F,
+    ) -> Result<ClientToken, AuthError>
+    where
+        F: Future<Output = Result<Option<User>, StoreError>>,
+    {
+        let Delegated { user, client_id, scope } = delegated;
+        trail.who = Who::User(user.id);
+        trail.set("client_id", client_id.to_string());
+        let now = self.clock.now();
+        // The same refusal as any other: a client is never told its user is banned.
+        if user.is_banned(now) {
+            return Err(trail.refuse("banned", refusal));
+        }
+        let expires_at = (now + self.config.access_token_lifetime).timestamp();
+        let mut claims = json!({
+            // RFC 9068 section 2.2, the user's token, the client's `client_id`.
+            "iss": self.config.issuer,
+            "exp": expires_at,
+            "aud": self.config.audience,
+            "sub": user.id,
+            "client_id": client_id,
+            "iat": now.timestamp(),
+            "jti": Uuid::new_v4(),
+            // RFC 8693 section 4.1: the client acts for the user.
+            "act": {"sub": client_id},
+            "email": user.email,
+            "email_verified": user.confirmed_at.is_some(),
+            "app_metadata": user.app_metadata,
+            "user_metadata": user.user_metadata,
+        });
+        if !scope.is_empty() {
+            // RFC 8693 section 4.2: space-separated, as RFC 6749 section 3.3 writes a scope.
+            claims["scope"] = scope.join(" ").into();
+        }
+        let Value::Object(claims) = claims else {
+            return Err(AuthError::internal("error generating jwt token"));
+        };
+        let claims = self
+            .hooked(&user, claims, method.name(), None, now, CLIENT_KEPT)
+            .await?;
+        let access_token = self.keys.sign(&claims)?;
+        let redeemed = redeem(now)
+            .await
+            .map_err(store_failed("Database error using a client"))?;
+        if redeemed.is_none() {
+            // The client revoked or run out meanwhile, or its proof used by another request first.
+            return Err(trail.refuse("unknown_or_used", refusal));
+        }
+        tracing::info!(user_id = %user.id, %client_id, "a client's token issued");
+        Ok(ClientToken {
+            access_token,
+            expires_in: expires_at - now.timestamp(),
+        })
     }
 
     async fn mint(
@@ -1013,6 +1172,14 @@ impl Core {
             // A user's token is signed asymmetrically, always: the shared secret makes admins only.
             return Err(token_invalid("signing method HS256 is invalid"));
         }
+        // A client's token is no session's: it acts for its user within its scope, and never changes
+        // the user's ways in, second step or sessions.
+        if verified.claims.contains_key("act") {
+            return Err(AuthError::forbidden(
+                "client_token",
+                "A client's token is not taken here: only the user's own session is",
+            ));
+        }
         let claim = |name: &str| verified.claims.get(name).and_then(Value::as_str).unwrap_or_default();
         if claim("sub").is_empty() {
             return Err(token_invalid("missing sub claim"));
@@ -1045,6 +1212,16 @@ impl Core {
             session_id,
             steps,
         })
+    }
+
+    /// The claims of a client's token (`methods::clients`), checked as the bearer check checks any token
+    /// (its signature, type, issuer, audience, an `exp` not passed), and a client's: one with `act`.
+    pub fn client_claims(&self, bearer: Option<&Secret<String>>) -> Result<Json, AuthError> {
+        let verified = self.bearer_claims(bearer)?;
+        if verified.symmetric || !verified.claims.contains_key("act") {
+            return Err(token_invalid("not a client's token"));
+        }
+        Ok(verified.claims)
     }
 
     /// Whether a bearer is an admin's: an admin key, signed with the shared secret, whose `role` is an

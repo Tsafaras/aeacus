@@ -61,6 +61,15 @@ macro_rules! parts {
             aeacus::methods::oidc::store::testing::suite(store).await;
         }
 
+        #[cfg(feature = "clients")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn clients() {
+            let Some((store, _)) = store(&[$backend::CLIENTS]).await else {
+                return;
+            };
+            aeacus::methods::clients::store::testing::suite(store).await;
+        }
+
         /// The suite must fail a store whose code can be used twice, and say so.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_store_whose_code_can_be_used_twice_fails_the_suite() {

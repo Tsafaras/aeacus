@@ -80,6 +80,16 @@ pub fn answer(status: StatusCode, body: &Value) -> Response {
 /// (section 3.1.3); what is said of this one is `detail` (section 3.1.4). A database's own error that
 /// is the caller's to read (a trigger's) is told under `database`.
 pub fn refuse(error: AuthError) -> Response {
+    problem(error, false)
+}
+
+/// A token endpoint's refusal: the problem, with RFC 6749 section 5.2's `error` beside its `code`, the
+/// same value, which an OAuth client's library reads.
+pub fn refuse_token(error: AuthError) -> Response {
+    problem(error, true)
+}
+
+fn problem(error: AuthError, oauth: bool) -> Response {
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let code = error
         .code
@@ -95,6 +105,9 @@ pub fn refuse(error: AuthError) -> Response {
             }
         }
         body["database"] = told;
+    }
+    if oauth {
+        body["error"] = code.into();
     }
     let mut response = (
         status,

@@ -8,8 +8,11 @@
 //! - `passkeys` (the `passkeys` feature): a passkey, WebAuthn's, two factors by itself.
 //! - `oidc` (the `oidc` feature): an account at a provider, OpenID Connect or GitHub's OAuth 2.0.
 //! - `totp` (the `totp` feature): a second step, codes from an authenticator app.
+//! - `clients` (the `clients` feature): a user's clients, scripts and services that act for it, each
+//!   proving itself with a key of its own or a token of an issuer the host trusts, for an access token
+//!   and no session ([`Core::sign_in_client`]).
 //!
-//! A new way (an API key) is a module beside these, implementing [`SignInMethod`]
+//! A new way is a module beside these, implementing [`SignInMethod`]
 //! and [`Proof`]. A second step ([`SecondStep`]) is asked by [`Core::sign_in`] after any first one, and
 //! is never a way in by itself. A method's ways in are identities of
 //! the kind of its name ([`crate::store::Identities`]), added through [`Core::add_identity`]; one that
@@ -52,8 +55,10 @@ use crate::core::service::Core;
 use crate::store::{EmailClaim, Grant, NewUser};
 use uuid::Uuid;
 
+#[cfg(feature = "clients")]
+pub mod clients;
 pub mod email_code;
-#[cfg(feature = "oidc")]
+#[cfg(any(feature = "oidc", feature = "clients"))]
 pub(crate) mod fetch;
 pub mod magic_link;
 #[cfg(feature = "oidc")]
