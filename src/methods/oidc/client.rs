@@ -16,7 +16,7 @@ use openidconnect::core::{
     CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm, CoreResponseMode, CoreResponseType,
     CoreSubjectIdentifierType, CoreUserInfoClaims,
 };
-use openidconnect::http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, USER_AGENT};
+use openidconnect::http::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
 use openidconnect::url::Url;
 use openidconnect::{
     AdditionalProviderMetadata, AsyncHttpClient, AuthType, AuthUrl, AuthenticationFlow, AuthorizationCode,
@@ -30,6 +30,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::store::Account;
 use super::{Protocol, Provider};
 use crate::core::secret::Secret;
+use crate::methods::fetch::{REFETCH_EVERY, client, kept_for};
 
 /// A call that went wrong, said for the log: never with what the provider answered.
 #[derive(Debug, thiserror::Error)]
@@ -70,13 +71,6 @@ pub(super) struct Http {
 /// A JWK Set, as openidconnect reads it.
 type Keys = JsonWebKeySet<CoreJsonWebKey>;
 
-/// The least, the most and, without a `max-age`, the time a discovery document or a key set is kept.
-const KEPT_LEAST: i64 = 300;
-const KEPT_MOST: i64 = 86_400;
-const KEPT_DEFAULT: i64 = 3_600;
-/// The least time, in seconds, between two fetches of an issuer's keys for a `kid` they lack.
-pub(super) const REFETCH_EVERY: i64 = 60;
-
 /// What is kept of an issuer: its discovery document with its keys, until when each is fresh, and when
 /// its keys were last fetched again for a `kid` they lacked.
 struct Entry {
@@ -84,33 +78,6 @@ struct Entry {
     document_until: DateTime<Utc>,
     keys_until: DateTime<Utc>,
     refetched_at: Option<DateTime<Utc>>,
-}
-
-/// How long an answer is kept: its `Cache-Control: max-age` (RFC 9111 section 5.2.2.1; section 4.2.1:
-/// "If the max-age response directive ... is present, use its value"), held between [`KEPT_LEAST`] and
-/// [`KEPT_MOST`]; [`KEPT_DEFAULT`] without one. `no-store` or `no-cache` (sections 5.2.2.5 and 5.2.2.4)
-/// keep it the least: a parsed document is no HTTP cache's, and not asking at every sign-in is what
-/// keeps the provider from being hammered.
-fn kept_for(headers: &openidconnect::http::HeaderMap) -> Duration {
-    let directives = headers
-        .get_all(CACHE_CONTROL)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(|directive| directive.trim().to_ascii_lowercase());
-    let mut seconds = KEPT_DEFAULT;
-    for directive in directives {
-        if directive == "no-store" || directive == "no-cache" {
-            return Duration::seconds(KEPT_LEAST);
-        }
-        if let Some(age) = directive
-            .strip_prefix("max-age=")
-            .and_then(|age| age.parse::<i64>().ok())
-        {
-            seconds = age;
-        }
-    }
-    Duration::seconds(seconds.clamp(KEPT_LEAST, KEPT_MOST))
 }
 
 /// The client, allowed one URL.
@@ -168,27 +135,8 @@ pub(super) struct Start<'a> {
 
 impl Http {
     pub(super) fn new(timeout: std::time::Duration, roots: Option<&str>) -> Result<Self, String> {
-        let builder = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
-            .connect_timeout(timeout);
-        let builder = match roots {
-            Some(pem) => {
-                let roots = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
-                    .map_err(|_| "the providers' root certificates are not PEM".to_owned())?;
-                if roots.is_empty() {
-                    return Err("the providers' root certificates are none".to_owned());
-                }
-                builder.tls_certs_only(roots)
-            }
-            None => builder,
-        };
-        let client = builder
-            .build()
-            .map_err(|error| format!("the HTTP client for providers: {error}"))?;
         Ok(Self {
-            client,
+            client: client(timeout, roots, "providers'")?,
             cache: Mutex::default(),
         })
     }

@@ -53,6 +53,8 @@ use crate::store::{EmailClaim, Grant, NewUser};
 use uuid::Uuid;
 
 pub mod email_code;
+#[cfg(feature = "oidc")]
+pub(crate) mod fetch;
 pub mod magic_link;
 #[cfg(feature = "oidc")]
 pub mod oidc;
