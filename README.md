@@ -571,6 +571,30 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
     "cannot determine which party submitted the invalid refresh token, but it will revoke the active
     refresh token", which forces the client to sign in again. A thief who renews at once after reuse
     is detected finds no session.
+- **A session ends for being unused, and for being old if the host says so.** Two settings of
+  `AuthConfig`, both counted by the store's own columns (`sessions.refreshed_at`, `created_at`):
+  - `session_inactivity`, a week by default (five minutes to a year, and longer than an access token
+    lasts, since a renewal is the only use of a session the server sees): how long a session may go
+    unrenewed. Each renewal starts it over. RFC 9700 section 4.14.2: "Refresh tokens SHOULD expire if
+    the client has been inactive for some time", and "the expiration time is at the discretion of the
+    authorization server"; a week is the figure of OAuth 2.1's own example (draft 17, section 1.3.2:
+    "extended as long as the refresh token is used at least once every 7 days"). It is also OWASP
+    ASVS 5.0, 7.3.1. A device put away, or a token stolen and not yet used, is out in a week.
+  - `session_lifetime`, none by default (when set: no shorter than `session_inactivity`, ten years
+    at most): how long a session may live at all, from the sign-in that made it. Nothing starts it
+    over, neither a renewal nor a proof made again. **A deliberate deviation from guidance**: OWASP
+    ASVS 5.0, 7.3.2, asks for "an absolute maximum session lifetime", and NIST SP 800-63B-4 section
+    2.1.3 for an overall timeout of 30 days at most at AAL1 (24 hours at AAL2). No standard asks for
+    one: RFC 9700 names inactivity alone. With none, a session renewed at least weekly lives until it
+    is revoked, and what bounds a stolen token is reuse detection (above), which ends the session the
+    first time thief and owner both renew. A host that follows ASVS or NIST sets it.
+
+  A renewal of a session past either is refused as any session that has ended is (`session_ended`,
+  told only to whoever holds its token; the audit log says `session_unused` or `session_too_old`),
+  and the session is deleted in that step, the step that would have renewed it
+  (`Sessions::rotate_refresh_token`). Reuse is still told as reuse, first. The bearer check refuses
+  its access tokens the same (`session_ended`), and `delete_expired` deletes such sessions, so none
+  waits to be tried.
 - **A user's account is the hook's to name.** The hook is told the token's claims (above). It may add
   claims and change the user's own; it may not change `sub`, `iss`, `exp`, `iat`, `jti`, `sid`, `amr`
   or `auth_time`, nor add a `typ` (the header's) or an `act`, which marks a client's token; it may name more audiences in `aud` but not drop
@@ -581,8 +605,9 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   calls it on a schedule (the library starts no task). A revoked refresh token's hash is kept a year by
   default, because detecting reuse needs its row: for that long, a revoked token sent again ends its
   session, and the client of a stolen session may come back only after months away. Once deleted it is a
-  token nobody knows, which gets no session either. A token that is not revoked is never deleted, and a
-  session goes only when it has no refresh token left (or at once, when reuse ends it). A link's code
+  token nobody knows, which gets no session either. A token that is not revoked is never deleted while
+  its session lives, and a session goes when it has no refresh token left, or is past a limit of its
+  age (above), its tokens with it, or at once, when reuse ends it. A link's code
   used is kept until it would have run out, so that its second use is told apart. A ticket for a
   second step goes as it runs out. A user signed up and
   never confirmed goes `expired_retention` after the last proof e-mailed to it ran out (ten minutes

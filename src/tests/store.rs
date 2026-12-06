@@ -20,8 +20,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    EmailClaim, Expired, Grant, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, SignOutScope, Store,
-    UserChange,
+    EmailClaim, Expired, Grant, Link, Linked, NewSession, NewTicket, NewUser, Outlived, Removal, Rotation,
+    SignOutScope, Store, UserChange,
 };
 use crate::core::audit::{AuditEntry, Who};
 use crate::core::model::{AmrEntry, EMAIL, Json, Ticket, User};
@@ -124,8 +124,19 @@ pub(crate) async fn signed_in<S: Store>(store: &S, user: &User, now: DateTime<Ut
 
 /// Whether a session is there.
 pub(crate) async fn alive<S: Store>(store: &S, session_id: Uuid) -> bool {
-    store.session_amr(session_id).await.unwrap().is_some()
+    store.session(session_id).await.unwrap().is_some()
 }
+
+/// How a session was authenticated, newest first.
+async fn steps_of<S: Store>(store: &S, session_id: Uuid) -> Option<Vec<AmrEntry>> {
+    store.session(session_id).await.unwrap().map(|kept| kept.steps)
+}
+
+/// No limit to a session's age: none was made or used before the epoch.
+pub(crate) const NO_LIMIT: Outlived = Outlived {
+    made_before: DateTime::UNIX_EPOCH,
+    used_before: DateTime::UNIX_EPOCH,
+};
 
 /// The same thing done by [`TASKS`] tasks at once: what each got, in the tasks' order.
 pub(crate) async fn at_once<T, F>(each: impl Fn(usize) -> F) -> Vec<T>
@@ -150,6 +161,7 @@ pub async fn suite<S: Store + 'static>(store: Arc<S>) {
     grants(&store).await;
     rotation(&store).await;
     rotation_at_once(&store).await;
+    outlived(&store).await;
     sign_out(&store).await;
     expiry(&store).await;
 }
@@ -420,7 +432,7 @@ async fn grants<S: Store + 'static>(store: &Arc<S>) {
     let mut new = new_session(user.id);
     new.account_role = Some("role".to_owned());
     assert!(grant(store, &user, Grant::Session(new.clone()), at(1)).await.is_some());
-    assert_eq!(store.session_amr(new.id).await.unwrap(), Some(new.steps.clone()));
+    assert_eq!(steps_of(store, new.id).await, Some(new.steps.clone()));
     let owner = store
         .refresh_token_owner(&new.refresh_token_hash)
         .await
@@ -465,14 +477,14 @@ async fn grants<S: Store + 'static>(store: &Arc<S>) {
             .await
             .is_some()
     );
-    let amr = store.session_amr(new.id).await.unwrap();
+    let amr = steps_of(store, new.id).await;
     assert_eq!(amr, Some(vec![second.clone(), new.steps[0].clone()]));
     assert!(
         grant(store, &user, steps(new.id, vec![again.clone()]), at(4))
             .await
             .is_some()
     );
-    assert_eq!(store.session_amr(new.id).await.unwrap(), Some(vec![again, second]));
+    assert_eq!(steps_of(store, new.id).await, Some(vec![again, second]));
 
     // A session that is gone, or another user's: nothing is made.
     let made = grant(store, &user, steps(Uuid::new_v4(), vec![step(KIND, 5)]), at(5)).await;
@@ -481,7 +493,7 @@ async fn grants<S: Store + 'static>(store: &Arc<S>) {
     let theirs = signed_in(store, &other, at(5)).await;
     let made = grant(store, &user, steps(theirs.id, vec![step("second", 5)]), at(5)).await;
     assert!(made.is_none(), "steps were added to another user's session");
-    assert_eq!(store.session_amr(theirs.id).await.unwrap(), Some(theirs.steps));
+    assert_eq!(steps_of(store, theirs.id).await, Some(theirs.steps));
 }
 
 /// The reuse interval the checks of rotation renew with.
@@ -490,7 +502,7 @@ const INTERVAL: i64 = 10;
 /// A refresh token sent for another: what became of it, and the other.
 async fn rotate<S: Store>(store: &S, token: &Secret<String>, seconds: i64) -> (Rotation, Secret<String>) {
     let (next, interval) = (hash(), Duration::seconds(INTERVAL));
-    let rotation = store.rotate_refresh_token(token, &next, None, interval, at(seconds));
+    let rotation = store.rotate_refresh_token(token, &next, None, interval, NO_LIMIT, at(seconds));
     (rotation.await.unwrap(), next)
 }
 
@@ -518,7 +530,7 @@ async fn rotation<S: Store + 'static>(store: &Arc<S>) {
     issued(store, &sibling, 121).await;
     // With the swap, the session takes the role named.
     let (next, interval) = (hash(), Duration::seconds(INTERVAL));
-    let named = store.rotate_refresh_token(&sibling, &next, Some("role"), interval, at(122));
+    let named = store.rotate_refresh_token(&sibling, &next, Some("role"), interval, NO_LIMIT, at(122));
     assert!(matches!(named.await.unwrap(), Rotation::Issued));
     let owner = store.refresh_token_owner(&next).await.unwrap().unwrap();
     assert_eq!(owner.account_role.as_deref(), Some("role"));
@@ -586,6 +598,60 @@ async fn rotation_at_once<S: Store + 'static>(store: &Arc<S>) {
     assert!(matches!(rotate(&**store, &third, 501).await.0, Rotation::NotFound));
 }
 
+async fn outlived<S: Store + 'static>(store: &Arc<S>) {
+    let store = &**store;
+    let user = user(store).await;
+    let interval = Duration::seconds(INTERVAL);
+    let limits = |made: i64, used: i64| Outlived {
+        made_before: at(made),
+        used_before: at(used),
+    };
+    let rotate = |token: Secret<String>, limits, seconds| async move {
+        let next = hash();
+        let rotation = store.rotate_refresh_token(&token, &next, None, interval, limits, at(seconds));
+        (rotation.await.unwrap(), next)
+    };
+
+    // Made at the very limit, and renewed at it: good. It is kept with when it was made and renewed.
+    let session = signed_in(store, &user, at(100)).await;
+    let (rotation, second) = rotate(session.refresh_token_hash.clone(), limits(100, 100), 200).await;
+    assert!(
+        matches!(rotation, Rotation::Issued),
+        "a session at its limit got {rotation:?}"
+    );
+    let kept = store.session(session.id).await.unwrap().unwrap();
+    assert_eq!((kept.created_at, kept.refreshed_at), (at(100), Some(at(200))));
+    // Last renewed before the limit: ended in the step, its tokens with it, and no token given.
+    let (rotation, next) = rotate(second.clone(), limits(100, 201), 300).await;
+    assert!(
+        matches!(rotation, Rotation::Ended("session_unused")),
+        "a session unused got {rotation:?}"
+    );
+    assert!(!alive(store, session.id).await, "a session past its limit was kept");
+    assert!(store.refresh_token_owner(&next).await.unwrap().is_none());
+    assert!(matches!(rotate(second, NO_LIMIT, 301).await.0, Rotation::NotFound));
+
+    // Never renewed, it was last used when it was made.
+    let session = signed_in(store, &user, at(100)).await;
+    let (rotation, _) = rotate(session.refresh_token_hash, limits(0, 101), 300).await;
+    assert!(matches!(rotation, Rotation::Ended("session_unused")), "{rotation:?}");
+
+    // Made before the limit: ended however lately it was renewed.
+    let session = signed_in(store, &user, at(100)).await;
+    let second = issued(store, &session.refresh_token_hash, 200).await;
+    let (rotation, _) = rotate(second.clone(), limits(101, 0), 300).await;
+    assert!(matches!(rotation, Rotation::Ended("session_too_old")), "{rotation:?}");
+    assert!(!alive(store, session.id).await);
+
+    // Reuse is told as reuse, though the session is past its limit too.
+    let session = signed_in(store, &user, at(100)).await;
+    let second = issued(store, &session.refresh_token_hash, 200).await;
+    issued(store, &second, 201).await;
+    let (rotation, _) = rotate(session.refresh_token_hash, limits(101, 0), 300).await;
+    assert!(matches!(rotation, Rotation::AlreadyUsed), "{rotation:?}");
+    assert!(!alive(store, session.id).await);
+}
+
 async fn sign_out<S: Store + 'static>(store: &Arc<S>) {
     let store = &**store;
     let (user, other) = (user(store).await, user(store).await);
@@ -622,7 +688,7 @@ async fn expiry<S: Store + 'static>(store: &Arc<S>) {
     };
     let renew = |token: Secret<String>, seconds| async move {
         let (next, interval) = (hash(), Duration::seconds(INTERVAL));
-        let rotation = store.rotate_refresh_token(&token, &next, None, interval, long_ago(seconds));
+        let rotation = store.rotate_refresh_token(&token, &next, None, interval, NO_LIMIT, long_ago(seconds));
         assert!(matches!(rotation.await.unwrap(), Rotation::Issued));
         next
     };
@@ -647,6 +713,32 @@ async fn expiry<S: Store + 'static>(store: &Arc<S>) {
         alive(store, session.id).await,
         "a session with a refresh token was deleted"
     );
+
+    // A session past a limit of its age, by when it was made or last used, with its tokens; never
+    // one within both.
+    let aged = |made, used| {
+        Expired::Sessions(Outlived {
+            made_before: long_ago(made),
+            used_before: long_ago(used),
+        })
+    };
+    assert_eq!(
+        deleted(aged(0, 10), 10).await,
+        0,
+        "a session was deleted before its time"
+    );
+    assert_eq!(deleted(aged(0, 11), 10).await, 1);
+    assert!(!alive(store, session.id).await, "a session unused was kept");
+    let session = signed_in(store, &user, long_ago(-5)).await;
+    renew(session.refresh_token_hash.clone(), 10).await;
+    assert_eq!(deleted(aged(-5, 0), 10).await, 0);
+    assert_eq!(deleted(aged(-4, 0), 10).await, 1);
+    assert!(!alive(store, session.id).await, "a session too old was kept");
+    assert!(owner(session.refresh_token_hash).await.is_none());
+    let never_renewed = signed_in(store, &user, long_ago(5)).await;
+    assert_eq!(deleted(aged(0, 5), 10).await, 0);
+    assert_eq!(deleted(aged(0, 6), 10).await, 1);
+    assert!(!alive(store, never_renewed.id).await);
 
     // A batch at a time: fewer than the limit means none are left.
     for _ in 0..3 {

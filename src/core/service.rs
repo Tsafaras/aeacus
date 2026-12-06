@@ -26,7 +26,8 @@ use crate::core::secret::{Secret, random_hex, sha256_hex};
 use crate::core::template::EmailTemplate;
 use crate::methods::{Asked, Proof, SecondStep, SignInMethod, fits};
 use crate::store::{
-    Expired, Grant, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, SignOutScope, Store, UserChange,
+    Expired, Grant, Kept, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, SignOutScope, Store,
+    UserChange,
 };
 
 /// What the service and its sign-in methods work with.
@@ -1197,12 +1198,18 @@ impl Core {
             .await
             .map_err(store_failed("Database error loading user"))?;
         let user = user.ok_or_else(|| AuthError::new(401, "user_not_found", "The token's user no longer exists"))?;
-        let steps = self
+        let kept = self
             .store
-            .session_amr(session_id)
+            .session(session_id)
             .await
             .map_err(store_failed("Database error loading session"))?;
-        let Some(steps) = steps else {
+        let now = self.clock.now();
+        // One past a limit of its age has ended too, though no renewal or run has deleted it yet.
+        let live = kept.filter(|kept| {
+            let outlived = self.config.outlived(now);
+            outlived.which(kept.created_at, kept.refreshed_at).is_none()
+        });
+        let Some(Kept { steps, .. }) = live else {
             return Err(AuthError::new(401, "session_ended", "The token's session has ended"));
         };
         if user.is_banned(self.clock.now()) {
@@ -1413,11 +1420,8 @@ impl AuthService {
         }
         let session_id = owner.session_id;
         trail.set("session_id", session_id.to_string());
-        let steps = store
-            .session_amr(session_id)
-            .await
-            .map_err(store_failed(failed))?
-            .ok_or_else(no_session)?;
+        let kept = store.session(session_id).await.map_err(store_failed(failed))?;
+        let steps = kept.ok_or_else(no_session)?.steps;
         // The role named now, which the session takes with the swap, else the one it holds.
         let account_role = named.as_deref().or(owner.account_role.as_deref());
         if let Some(role) = &named {
@@ -1433,6 +1437,7 @@ impl AuthService {
                 &sha256_hex(&replacement),
                 named.as_deref(),
                 core.config.refresh_reuse_interval,
+                core.config.outlived(now),
                 now,
             )
             .await
@@ -1447,6 +1452,8 @@ impl AuthService {
                     "The refresh token was used already: the session has ended",
                 ))
             }
+            // Told as a session that has ended is, to whoever holds its token: the audit log says why.
+            Rotation::Ended(which) => Err(trail.refuse(which, no_session())),
             Rotation::NotFound => Err(not_found()),
         }
     }
@@ -1583,7 +1590,7 @@ impl AuthService {
         for rule in expiry::rules(config, now, next_run_in) {
             let count = match rule {
                 Expired::RevokedRefreshTokens { .. } => &mut deleted.refresh_tokens,
-                Expired::SessionsWithoutRefreshToken => &mut deleted.sessions,
+                Expired::SessionsWithoutRefreshToken | Expired::Sessions(_) => &mut deleted.sessions,
                 Expired::AuditEntries { .. } => &mut deleted.audit_entries,
                 Expired::UnconfirmedSignUps { .. } => &mut deleted.unconfirmed_users,
                 Expired::Tickets { .. } => &mut deleted.tickets,

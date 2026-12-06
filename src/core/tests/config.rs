@@ -29,6 +29,10 @@ fn unsafe_or_unworkable_settings_are_refused() {
     assert!(refused(|c| c.admin_roles = vec![String::new()]).contains("admin role"));
     assert!(refused(|c| c.client_id.clear()).contains("client id"));
     assert!(refused(|c| c.access_token_lifetime = Duration::days(30)).contains("access token"));
+    // A session unrenewed no longer than its access token lasts would end at its first renewal.
+    assert!(refused(|c| c.session_inactivity = Duration::seconds(3600)).contains("unrenewed"));
+    assert!(refused(|c| c.session_inactivity = Duration::days(366)).contains("unrenewed"));
+    assert!(refused(|c| c.session_lifetime = Some(Duration::days(6))).contains("session lifetime"));
     assert!(refused(|c| c.email_interval = Duration::seconds(0)).contains("e-mails"));
     assert!(refused(|c| c.refresh_reuse_interval = Duration::hours(1)).contains("reuse"));
     assert!(refused(|c| c.fresh_proof = Duration::hours(1)).contains("fresh"));

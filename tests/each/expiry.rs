@@ -16,9 +16,11 @@ const BACKEND: Backend = Backend::of(module_path!());
 const DAY: i64 = 86_400;
 /// The schedule's interval, as a host says it.
 const HOUR: chrono::Duration = chrono::Duration::hours(1);
-/// The settings' defaults: a revoked refresh token is kept a year, what has run out a day.
-const REVOKED_KEPT: i64 = 365 * DAY;
+/// A revoked refresh token is kept a month here ([`long_lived`]), what has run out a day, the default.
+const REVOKED_KEPT: i64 = 30 * DAY;
 const EXPIRED_KEPT: i64 = DAY;
+/// How long a session may go unrenewed: a week.
+const UNUSED: i64 = 7 * DAY;
 
 /// One test at a time: each run deletes across the database.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -52,10 +54,17 @@ async fn renewed_twice(h: &Harness, user: &User) -> [Value; 3] {
     [first, second, third]
 }
 
+/// A session that outlasts its revoked tokens, which otherwise go with it: one that may go a year
+/// unrenewed, its revoked tokens kept a month.
+fn long_lived(config: &mut aeacus::AuthConfig) {
+    config.session_inactivity = chrono::Duration::days(365);
+    config.revoked_refresh_token_retention = chrono::Duration::days(30);
+}
+
 #[tokio::test]
 async fn a_revoked_refresh_token_goes_after_its_time_and_a_live_session_stays() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let h = harness!();
+    let h = harness!(long_lived, None);
     let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
     let [first, second, current] = renewed_twice(&h, &user).await;
     let [reused, _, _] = renewed_twice(&h, &other).await;
@@ -83,12 +92,6 @@ async fn a_revoked_refresh_token_goes_after_its_time_and_a_live_session_stays() 
     h.refresh(&first).await.refused(401, "refresh_token_invalid");
     let renewed = h.refresh(&current).await.ok().clone();
     assert_eq!(renewed["user"]["id"], user.id.as_str());
-
-    // However long it is left alone, a session that can be renewed is.
-    h.advance(10 * REVOKED_KEPT);
-    h.service.delete_expired(HOUR).await.unwrap();
-    assert_eq!(sessions(&h, &user).await, 1);
-    h.refresh(&renewed["refresh_token"]).await.ok();
 }
 
 #[tokio::test]
@@ -113,11 +116,100 @@ async fn a_session_goes_only_when_nothing_can_renew_it() {
     assert!(deleted.sessions >= 1, "{deleted:?}");
     assert_eq!(sessions(&h, &user).await, 0);
 
-    // The session that was only left alone all this time is there, and renews.
-    h.advance(REVOKED_KEPT);
+    // The session that was only left alone, for less than it may be, is there, and renews.
+    h.advance(UNUSED - 11);
     h.service.delete_expired(HOUR).await.unwrap();
     assert_eq!(sessions(&h, &live).await, 1);
     h.refresh(&kept["refresh_token"]).await.ok();
+}
+
+/// RFC 9700 section 4.14.2: refresh tokens "SHOULD expire if the client has been inactive for some
+/// time". A week by default, counted from the last renewal.
+#[tokio::test]
+async fn a_session_unrenewed_for_a_week_ends_and_one_renewed_goes_on() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let h = harness!();
+    let (user, other, away) = (
+        h.user(json!({})).await,
+        h.user(json!({})).await,
+        h.user(json!({})).await,
+    );
+    let mut used = h.sign_in(&user).await;
+    let me = |session: &Value| session["access_token"].as_str().unwrap().to_owned();
+
+    // Renewed within the week, again and again, a session outlives any number of weeks: no lifetime
+    // is set.
+    for _ in 0..6 {
+        h.advance(UNUSED);
+        h.service.delete_expired(HOUR).await.unwrap();
+        used = h.refresh(&used["refresh_token"]).await.ok().clone();
+        h.as_user(&me(&used), "PATCH", "/me", json!({})).await.ok();
+    }
+
+    // Left alone a week and a second (its access tokens ran out long before): a renewal is refused
+    // as a session that has ended, and ends it in that step, its refresh tokens with it.
+    let fresh = h.sign_in(&other).await;
+    let unseen = h.sign_in(&away).await;
+    h.advance(UNUSED + 1);
+    assert_eq!(sessions(&h, &other).await, 1);
+    h.refresh(&fresh["refresh_token"]).await.refused(401, "session_ended");
+    assert_eq!(sessions(&h, &other).await, 0);
+    assert_eq!(refresh_tokens(&h, &fresh["refresh_token"]).await, 0);
+    // Gone, its token is one nobody knows. The audit log says why it ended.
+    h.refresh(&fresh["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+    let reasons = h.reasons(|entry| entry["user_id"] == other.id.as_str()).await;
+    assert!(reasons.contains(&"session_unused".to_owned()), "{reasons:?}");
+
+    // One nobody tries goes at the next run, and does not wait to be tried; one just made stays.
+    let made = h.sign_in(&away).await;
+    assert_eq!(sessions(&h, &away).await, 2);
+    let deleted = h.service.delete_expired(HOUR).await.unwrap();
+    assert!(deleted.sessions >= 1, "{deleted:?}");
+    assert_eq!(sessions(&h, &away).await, 1);
+    h.refresh(&unseen["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+    h.refresh(&made["refresh_token"]).await.ok();
+}
+
+/// OWASP ASVS 5.0, 7.3.2: a lifetime, for a host that sets one, counted from the sign-in and reset by
+/// nothing.
+#[tokio::test]
+async fn a_session_past_the_lifetime_a_host_set_ends_however_lately_it_was_renewed() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let h = harness!(
+        |config| config.session_lifetime = Some(chrono::Duration::days(30)),
+        None
+    );
+    let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
+    let mut used = h.sign_in(&user).await;
+    let mut unseen = h.sign_in(&other).await;
+    // Renewed every six days, to the lifetime's very second.
+    for _ in 0..5 {
+        h.advance(6 * DAY);
+        used = h.refresh(&used["refresh_token"]).await.ok().clone();
+        unseen = h.refresh(&unseen["refresh_token"]).await.ok().clone();
+    }
+    h.service.delete_expired(HOUR).await.unwrap();
+    assert_eq!((sessions(&h, &user).await, sessions(&h, &other).await), (1, 1));
+    let token = used["access_token"].as_str().unwrap().to_owned();
+    h.as_user(&token, "PATCH", "/me", json!({})).await.ok();
+
+    // A second past it, renewed a second ago or not: ended, at the bearer check and at a renewal.
+    h.advance(1);
+    h.as_user(&token, "PATCH", "/me", json!({}))
+        .await
+        .refused(401, "session_ended");
+    h.refresh(&used["refresh_token"]).await.refused(401, "session_ended");
+    assert_eq!(sessions(&h, &user).await, 0);
+    let reasons = h.reasons(|entry| entry["user_id"] == user.id.as_str()).await;
+    assert!(reasons.contains(&"session_too_old".to_owned()), "{reasons:?}");
+    // And at a run.
+    assert_eq!(sessions(&h, &other).await, 1);
+    h.service.delete_expired(HOUR).await.unwrap();
+    assert_eq!(sessions(&h, &other).await, 0);
 }
 
 /// RFC 6749 section 4.1.2: a used code is remembered, so its second use is told apart and ends the

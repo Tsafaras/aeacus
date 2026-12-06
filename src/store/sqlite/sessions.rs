@@ -12,7 +12,7 @@ use super::{SqliteStore, at, at_or_never, failed, micros};
 use crate::core::error::StoreError;
 use crate::core::model::{AmrEntry, Ticket};
 use crate::core::secret::Secret;
-use crate::store::{Grant, NewSession, RefreshTokenOwner, Rotation, Sessions, SignOutScope};
+use crate::store::{Grant, Kept, NewSession, Outlived, RefreshTokenOwner, Rotation, Sessions, SignOutScope};
 
 /// What a proof's use makes, in the transaction that uses it up, the write lock held: a session, a
 /// ticket for the second step, or steps of a session that exists. False when that session is no longer
@@ -95,13 +95,20 @@ async fn create_session(
 
 #[async_trait]
 impl Sessions for SqliteStore {
-    async fn session_amr(&self, session_id: Uuid) -> Result<Option<Vec<AmrEntry>>, StoreError> {
-        let amr: Option<SqlJson<Vec<AmrEntry>>> = sqlx::query_scalar("SELECT amr FROM auth_sessions WHERE id = $1")
+    async fn session(&self, session_id: Uuid) -> Result<Option<Kept>, StoreError> {
+        let row = sqlx::query("SELECT amr, created_at, refreshed_at FROM auth_sessions WHERE id = $1")
             .bind(session_id)
             .fetch_optional(&self.pool)
             .await
             .map_err(failed)?;
-        Ok(amr.map(|amr| amr.0))
+        let Some(row) = row else { return Ok(None) };
+        let steps: SqlJson<Vec<AmrEntry>> = row.try_get("amr").map_err(failed)?;
+        Ok(Some(Kept {
+            id: session_id,
+            steps: steps.0,
+            created_at: at(&row, "created_at").map_err(failed)?,
+            refreshed_at: at_or_never(&row, "refreshed_at").map_err(failed)?,
+        }))
     }
 
     async fn ticket(&self, token_hash: &Secret<String>) -> Result<Option<Ticket>, StoreError> {
@@ -159,12 +166,15 @@ impl Sessions for SqliteStore {
     ///   tokens with it, and that commits though the request is refused (RFC 9700 section 4.14.2: the
     ///   server "cannot determine which party submitted the invalid refresh token, but it will revoke
     ///   the active refresh token").
+    ///
+    /// A session past a limit of its age is ended the same way, whichever token of it was sent.
     async fn rotate_refresh_token(
         &self,
         token_hash: &Secret<String>,
         replacement_hash: &Secret<String>,
         account_role: Option<&str>,
         reuse_interval: Duration,
+        outlived: Outlived,
         now: DateTime<Utc>,
     ) -> Result<Rotation, StoreError> {
         let mut tx = self.write().await?;
@@ -178,6 +188,16 @@ impl Sessions for SqliteStore {
         let Some(session_id) = session_id else {
             return Ok(Rotation::NotFound);
         };
+        let age = sqlx::query("SELECT created_at, refreshed_at FROM auth_sessions WHERE id = $1")
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(failed)?;
+        let Some(age) = age else {
+            return Ok(Rotation::NotFound);
+        };
+        let created_at = at(&age, "created_at").map_err(failed)?;
+        let refreshed_at = at_or_never(&age, "refreshed_at").map_err(failed)?;
         // Whether a token was issued from it (it was used), and whether one of those was used in turn.
         let row = sqlx::query(
             "SELECT t.id, t.revoked_at, \
@@ -198,6 +218,22 @@ impl Sessions for SqliteStore {
         let used: bool = row.try_get("used").map_err(failed)?;
         let child_used: bool = row.try_get("child_used").map_err(failed)?;
 
+        // Reuse: a used token sent again that is neither racing nor an answer lost, or one revoked
+        // without being used. Told before the session's age, so a reuse is always audited as one.
+        let reuse = revoked_at.is_some_and(|first_use| !(used && (now <= first_use + reuse_interval || !child_used)));
+        let ended = outlived.which(created_at, refreshed_at);
+        if reuse || ended.is_some() {
+            sqlx::query("DELETE FROM auth_sessions WHERE id = $1")
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            tx.commit().await.map_err(failed)?;
+            return Ok(match ended {
+                Some(which) if !reuse => Rotation::Ended(which),
+                _ => Rotation::AlreadyUsed,
+            });
+        }
         match revoked_at {
             // Its first use.
             None => {
@@ -209,9 +245,9 @@ impl Sessions for SqliteStore {
                     .map_err(failed)?;
             }
             // Racing: a sibling, nothing revoked. A used token's `revoked_at` is its first use.
-            Some(first_use) if used && now <= first_use + reuse_interval => {}
+            Some(first_use) if now <= first_use + reuse_interval => {}
             // The answer lost: the unused tokens issued from it before give way to the new one.
-            Some(_) if used && !child_used => {
+            Some(_) => {
                 sqlx::query(
                     "UPDATE auth_refresh_tokens SET revoked_at = $3 WHERE session_id = $1 AND parent_hash = $2 \
                      AND revoked_at IS NULL",
@@ -222,15 +258,6 @@ impl Sessions for SqliteStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
-            }
-            Some(_) => {
-                sqlx::query("DELETE FROM auth_sessions WHERE id = $1")
-                    .bind(session_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(failed)?;
-                tx.commit().await.map_err(failed)?;
-                return Ok(Rotation::AlreadyUsed);
             }
         }
         sqlx::query(

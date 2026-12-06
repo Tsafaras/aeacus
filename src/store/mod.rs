@@ -102,7 +102,42 @@ pub enum Rotation {
     Issued,
     /// Reuse: the session is ended, its refresh tokens with it.
     AlreadyUsed,
+    /// The session had outlived a limit ([`Outlived::which`] says which): it is ended, as by reuse.
+    Ended(&'static str),
     NotFound,
+}
+
+/// A session as the store keeps it: a row of `sessions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub id: Uuid,
+    /// How it was authenticated, newest first.
+    pub steps: Vec<AmrEntry>,
+    pub created_at: DateTime<Utc>,
+    /// When it was last renewed, if ever.
+    pub refreshed_at: Option<DateTime<Utc>>,
+}
+
+/// The limits of a session's age, as times: a session made before the one, or last used (renewed, or
+/// made if never renewed) before the other, has ended. The times are the core's to work out
+/// ([`crate::core::config::AuthConfig::outlived`]); a store only compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outlived {
+    pub made_before: DateTime<Utc>,
+    pub used_before: DateTime<Utc>,
+}
+
+impl Outlived {
+    /// Which limit a session is past, for the audit log: None while it is good.
+    pub fn which(&self, created_at: DateTime<Utc>, refreshed_at: Option<DateTime<Utc>>) -> Option<&'static str> {
+        if created_at < self.made_before {
+            Some("session_too_old")
+        } else if refreshed_at.unwrap_or(created_at) < self.used_before {
+            Some("session_unused")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +179,8 @@ pub enum Expired {
     RevokedRefreshTokens { revoked_before: DateTime<Utc> },
     /// Sessions that have no refresh token left.
     SessionsWithoutRefreshToken,
+    /// Sessions past a limit of their age.
+    Sessions(Outlived),
     /// Audit entries written before this time.
     AuditEntries { written_before: DateTime<Utc> },
     /// Users made by signing up, never confirmed, last e-mailed before this time.
@@ -196,21 +233,24 @@ pub enum EmailClaim {
 /// uses up, in the same step ([`Grant`]): see each method's store.
 #[async_trait]
 pub trait Sessions: Send + Sync {
-    /// How a session was authenticated, newest first: None when there is no such session.
-    async fn session_amr(&self, session_id: Uuid) -> Result<Option<Vec<AmrEntry>>, StoreError>;
+    /// A session as it is kept, whatever its age: None when there is no such session.
+    async fn session(&self, session_id: Uuid) -> Result<Option<Kept>, StoreError>;
     /// The ticket a first step left, found by its token's hash. The second step's store uses it up, in
     /// the step that makes the session.
     async fn ticket(&self, token_hash: &Secret<String>) -> Result<Option<Ticket>, StoreError>;
     /// Whose refresh token this is, found by the token's hash.
     async fn refresh_token_owner(&self, token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError>;
     /// Swaps a refresh token for `replacement`, or detects its reuse (the rules: see the Postgres store),
-    /// each named by its hash. With the swap, the session takes `account_role` when one is named.
+    /// each named by its hash. With the swap, the session takes `account_role` when one is named. A
+    /// session past a limit of its age (`outlived`) is ended in the same step and given no token; reuse
+    /// is told first.
     async fn rotate_refresh_token(
         &self,
         token_hash: &Secret<String>,
         replacement_hash: &Secret<String>,
         account_role: Option<&str>,
         reuse_interval: chrono::Duration,
+        outlived: Outlived,
         now: DateTime<Utc>,
     ) -> Result<Rotation, StoreError>;
     /// Ends sessions of the user, with their refresh tokens: how many.

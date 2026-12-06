@@ -66,6 +66,9 @@ CREATE TABLE auth_sessions (
 ) STRICT;
 
 CREATE INDEX auth_sessions_user_id_idx ON auth_sessions (user_id);
+-- The sessions past a limit of their age, which `delete_expired` looks for.
+CREATE INDEX auth_sessions_created_at_idx ON auth_sessions (created_at);
+CREATE INDEX auth_sessions_used_at_idx ON auth_sessions (COALESCE(refreshed_at, created_at));
 
 -- A session's refresh tokens, the current one and those it replaced: reuse detection needs the revoked.
 -- Only hashes are kept: whoever reads the table holds no token.

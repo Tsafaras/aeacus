@@ -33,6 +33,17 @@ impl Expiry for PgStore {
                     .execute(&self.pool)
                     .await
                 }
+                Expired::Sessions(outlived) => {
+                    sqlx::query(
+                        "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE created_at < $1 \
+                     OR COALESCE(refreshed_at, created_at) < $2 LIMIT $3 FOR UPDATE SKIP LOCKED)",
+                    )
+                    .bind(outlived.made_before)
+                    .bind(outlived.used_before)
+                    .bind(limit)
+                    .execute(&self.pool)
+                    .await
+                }
                 Expired::AuditEntries { written_before } => {
                     sqlx::query(
                         "DELETE FROM audit_log_entries WHERE id IN (SELECT id FROM audit_log_entries WHERE \

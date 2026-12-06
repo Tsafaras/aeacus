@@ -1,9 +1,10 @@
 //! The service's settings, checked before anything is served.
 
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use url::Url;
 
 use crate::core::redirect::Pattern;
+use crate::store::Outlived;
 
 /// What the service is set up with: what every way to sign in shares. Each method has its own settings
 /// (`methods::*`), checked when it is made. There is no setting for passwords, anonymous users or
@@ -28,6 +29,14 @@ pub struct AuthConfig {
     /// The `role` claims that make an admin key (a token signed with the shared secret) an admin's.
     pub admin_roles: Vec<String>,
     pub access_token_lifetime: Duration,
+    /// How long a session may go unrenewed (RFC 9700 section 4.14.2: refresh tokens "SHOULD expire if
+    /// the client has been inactive for some time"). A renewal is the only use of a session the
+    /// server sees, so it is longer than an access token lasts.
+    pub session_inactivity: Duration,
+    /// How long a session may live at all, from the sign-in that made it, which nothing resets,
+    /// neither a renewal nor a proof made again. None, the default: as long as it is renewed. No
+    /// standard asks for it; OWASP ASVS 5.0, 7.3.2, does, and a host that follows it names one.
+    pub session_lifetime: Option<Duration>,
     /// The wait between two e-mails to one address, whichever method sends them.
     pub email_interval: Duration,
     /// How long a used refresh token still renews (two requests racing).
@@ -75,6 +84,10 @@ impl AuthConfig {
             sign_up: true,
             admin_roles: vec!["service_role".to_owned()],
             access_token_lifetime: Duration::seconds(3600),
+            // "The expiration time is at the discretion of the authorization server" (RFC 9700 section
+            // 4.14.2): a week, the figure of OAuth 2.1's own example (draft 17, section 1.3.2).
+            session_inactivity: Duration::days(7),
+            session_lifetime: None,
             email_interval: Duration::seconds(60),
             refresh_reuse_interval: Duration::seconds(10),
             fresh_proof: Duration::seconds(300),
@@ -84,6 +97,17 @@ impl AuthConfig {
             expired_retention: Duration::days(1),
             audit_retention: Duration::days(90),
             client_address_header: None,
+        }
+    }
+
+    /// The limits of a session's age at `now`, as the times a store compares with.
+    pub fn outlived(&self, now: DateTime<Utc>) -> Outlived {
+        Outlived {
+            // With no lifetime, the epoch: no session was made before it.
+            made_before: self
+                .session_lifetime
+                .map_or(DateTime::UNIX_EPOCH, |lifetime| now - lifetime),
+            used_before: now - self.session_inactivity,
         }
     }
 
@@ -110,6 +134,24 @@ impl AuthConfig {
             return Err("an admin role must not be empty".to_owned());
         }
         within("access token lifetime", self.access_token_lifetime, 30, DAY)?;
+        within(
+            "time a session may go unrenewed",
+            self.session_inactivity,
+            300,
+            365 * DAY,
+        )?;
+        // A client renews when its access token runs out: a shorter limit would end every session.
+        if self.session_inactivity <= self.access_token_lifetime {
+            return Err("the time a session may go unrenewed must be longer than the access token lifetime".to_owned());
+        }
+        if let Some(lifetime) = self.session_lifetime {
+            within(
+                "session lifetime",
+                lifetime,
+                self.session_inactivity.num_seconds(),
+                3650 * DAY,
+            )?;
+        }
         within("wait between two e-mails to an address", self.email_interval, 1, DAY)?;
         within("refresh token reuse interval", self.refresh_reuse_interval, 0, 60)?;
         // Minutes: long enough to sign in again and act, short enough that a session left open is not a proof.

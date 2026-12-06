@@ -50,8 +50,9 @@ where
 ///   then, sent again, it is answered as a reuse (and its session is ended); after, it is a
 ///   token nobody knows, which gets no session either. A token that is not revoked is never deleted.
 /// - **A session** goes once it has no refresh token left: only a refresh token renews a session, so
-///   nothing can renew this one. A session that can still be renewed has its current token, which the
-///   rule above keeps, and so stays.
+///   nothing can renew this one; and once it is past a limit of its age (`session_lifetime` since it
+///   was made, if one is set, `session_inactivity` since it was last renewed), its tokens with it: a renewal would
+///   end it anyway, so it does not wait for one.
 /// - **What a method keeps** goes by the method's own rules, in its own tables
 ///   ([`crate::methods::SignInMethod::delete_expired`]), `expired_retention` after it ran out: a
 ///   link's flow and token, a code. A used token or code is deleted as it is used; a link's code used
@@ -86,6 +87,7 @@ pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> 
             revoked_before: now - config.revoked_refresh_token_retention,
         },
         Expired::SessionsWithoutRefreshToken,
+        Expired::Sessions(config.outlived(now)),
         Expired::AuditEntries { written_before },
         Expired::UnconfirmedSignUps {
             emailed_before: now - LONGEST_EMAILED_PROOF - config.expired_retention,

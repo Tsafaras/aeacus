@@ -16,15 +16,15 @@ use std::sync::{Arc, Mutex};
 
 use aeacus::core::audit::AuditEntry;
 use aeacus::core::error::StoreError;
-use aeacus::core::model::{AmrEntry, Identity, Json, Ticket, User as Account};
+use aeacus::core::model::{Identity, Json, Ticket, User as Account};
 use aeacus::core::ports::Mailer;
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code::store::{EmailCodeStore, Tried};
 use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed};
 use aeacus::methods::{NotUsed, email_code, magic_link};
 use aeacus::store::{
-    AuditLog, EmailClaim, Expired, Expiry, Grant, Identities, Link, Linked, NewUser, RefreshTokenOwner, Removal,
-    Rotation, Sessions, SignOutScope, UserChange, Users,
+    AuditLog, EmailClaim, Expired, Expiry, Grant, Identities, Kept, Link, Linked, NewUser, Outlived, RefreshTokenOwner,
+    Removal, Rotation, Sessions, SignOutScope, UserChange, Users,
 };
 use aeacus::{
     AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, SecondStep, Secret,
@@ -223,7 +223,7 @@ recorded! {
         fn link_identity(link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
     }
     Sessions {
-        fn session_amr(session_id: Uuid) -> Result<Option<Vec<AmrEntry>>, StoreError>;
+        fn session(session_id: Uuid) -> Result<Option<Kept>, StoreError>;
         fn ticket(token_hash: &Secret<String>) -> Result<Option<Ticket>, StoreError>;
         fn refresh_token_owner(token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError>;
         fn rotate_refresh_token(
@@ -231,6 +231,7 @@ recorded! {
             replacement_hash: &Secret<String>,
             account_role: Option<&str>,
             reuse_interval: Duration,
+            outlived: Outlived,
             now: DateTime<Utc>
         ) -> Result<Rotation, StoreError>;
         fn sign_out(user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError>;
