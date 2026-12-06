@@ -37,6 +37,9 @@ pub struct AuthConfig {
     /// neither a renewal nor a proof made again. None, the default: as long as it is renewed. No
     /// standard asks for it; OWASP ASVS 5.0, 7.3.2, does, and a host that follows it names one.
     pub session_lifetime: Option<Duration>,
+    /// The most sessions a user may have at once. None, the default: any number. With one, a sign-in
+    /// past it is never refused: the sessions last used longest ago are ended to make room.
+    pub max_sessions: Option<u32>,
     /// The wait between two e-mails to one address, whichever method sends them.
     pub email_interval: Duration,
     /// How long a used refresh token still renews (two requests racing).
@@ -88,6 +91,7 @@ impl AuthConfig {
             // 4.14.2): a week, the figure of OAuth 2.1's own example (draft 17, section 1.3.2).
             session_inactivity: Duration::days(7),
             session_lifetime: None,
+            max_sessions: None,
             email_interval: Duration::seconds(60),
             refresh_reuse_interval: Duration::seconds(10),
             fresh_proof: Duration::seconds(300),
@@ -151,6 +155,9 @@ impl AuthConfig {
                 self.session_inactivity.num_seconds(),
                 3650 * DAY,
             )?;
+        }
+        if self.max_sessions == Some(0) {
+            return Err("the most sessions a user may have must be at least one".to_owned());
         }
         within("wait between two e-mails to an address", self.email_interval, 1, DAY)?;
         within("refresh token reuse interval", self.refresh_reuse_interval, 0, 60)?;

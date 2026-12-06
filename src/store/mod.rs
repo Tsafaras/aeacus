@@ -41,6 +41,11 @@ pub struct NewSession {
     pub steps: Vec<AmrEntry>,
     /// The role its client named: kept with the session, and told to the hook at every token of it.
     pub account_role: Option<String>,
+    /// The most sessions the user may have, this one among them, if the host set a limit
+    /// ([`crate::core::config::AuthConfig::max_sessions`]). The sessions past it, those last used
+    /// longest ago, are ended in the step that makes this one, under the user's lock, each with an
+    /// audit entry (`session_ended`, `too_many_sessions`): only the store knows which they are.
+    pub limit: Option<u32>,
 }
 
 /// A ticket to make: what a first step leaves for the second ([`crate::core::model::Ticket`]).

@@ -7,8 +7,10 @@ use sqlx::types::Json as SqlJson;
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
+use super::audit::record;
 use super::users::{is_there, user};
 use super::{SqliteStore, at, at_or_never, failed, micros};
+use crate::core::audit::{AuditEntry, Who};
 use crate::core::error::StoreError;
 use crate::core::model::{AmrEntry, Ticket};
 use crate::core::secret::Secret;
@@ -90,6 +92,33 @@ async fn create_session(
         .bind(micros(now))
         .execute(&mut *connection)
         .await?;
+    let Some(limit) = new.limit else { return Ok(()) };
+    // Past the limit, the sessions last used longest ago give way, never the one just made: a
+    // sign-in is not refused for it, or whoever holds one session could lock the user out.
+    let ended: Vec<Uuid> = sqlx::query_scalar(
+        "DELETE FROM auth_sessions WHERE id IN (SELECT id FROM auth_sessions WHERE user_id = $1 AND id <> $2 \
+         ORDER BY COALESCE(refreshed_at, created_at) DESC, id LIMIT -1 OFFSET $3) RETURNING id",
+    )
+    .bind(new.user_id)
+    .bind(new.id)
+    .bind(i64::from(limit.saturating_sub(1)))
+    .fetch_all(&mut *connection)
+    .await?;
+    for session_id in ended {
+        let details = [("session_id", session_id), ("for_session", new.id)];
+        let entry = AuditEntry {
+            at: now,
+            action: "session_ended",
+            who: Who::User(new.user_id),
+            reason: Some("too_many_sessions"),
+            details: details
+                .into_iter()
+                .map(|(name, id)| (name.to_owned(), id.to_string().into()))
+                .collect(),
+            address: None,
+        };
+        record(&mut *connection, entry).await?;
+    }
     Ok(())
 }
 

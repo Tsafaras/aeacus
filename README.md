@@ -595,6 +595,16 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   (`Sessions::rotate_refresh_token`). Reuse is still told as reuse, first. The bearer check refuses
   its access tokens the same (`session_ended`), and `delete_expired` deletes such sessions, so none
   waits to be tried.
+- **A user may have any number of sessions at once, unless the host sets a limit.** OWASP ASVS 5.0,
+  7.1.2, asks that this be decided and written down, with what happens at the maximum. The default is
+  no limit: a phone, a laptop and a tablet are three sessions already, a limit set too low signs
+  people out for no reason they understand, and what bounds the number is that sessions unused end
+  (above). A host may name one, `AuthConfig::max_sessions` (at least one). A sign-in past it is never
+  refused, or whoever holds one session could lock the user out: the sessions last used longest ago
+  (renewed, or made if never renewed) are ended to make room, in the step that makes the new one and
+  under the user's lock, so sign-ins at once never pass the limit together. Each is an audit entry
+  (`session_ended`, `too_many_sessions`), written in the same step by the store, which alone knows
+  which they were.
 - **A user's account is the hook's to name.** The hook is told the token's claims (above). It may add
   claims and change the user's own; it may not change `sub`, `iss`, `exp`, `iat`, `jti`, `sid`, `amr`
   or `auth_time`, nor add a `typ` (the header's) or an `act`, which marks a client's token; it may name more audiences in `aud` but not drop
@@ -1061,9 +1071,10 @@ a provider's sign-in its provider as `provider`.
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
 | `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `too_many_attempts_again` (the user's tries at codes to prove itself again are spent), `other_session` (only a code to prove the user again waits, for another session's token: not tried), `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `other_session` (a link to prove the user again traded without the token of the session that asked: not used up), `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `no_code` and `no_verifier` (a landing without its code, or without the cookie that keeps its verifier), `code_reused` (traded again: `sessions_ended` says if the session it made was ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address, and sign-up is off: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
-| `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
+| `token_refresh_refused` | a refresh token got no session | `banned`, `session_unused` or `session_too_old` (the session was past a limit of its age, and was ended), or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
 | `user_metadata_changed` | a user saved metadata | `keys`: the names of the keys, not their values |
+| `session_ended` | a session was ended by the store to make room for a new one | `too_many_sessions`; `session_id`, and `for_session`, the one it gave way to |
 | `signed_out` | a session ended: revoked, or by `DELETE /session` | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session` |
 | `second_step_added` | a user turned its second step on: the first code of a secret was right | `by: user` |
 | `second_step_add_refused` | a secret was asked for and not made | `no_ticket`, or the error code: `insufficient_user_authentication`, `second_step_on`, `second_step_invalid` (a ticket's user has one on) |

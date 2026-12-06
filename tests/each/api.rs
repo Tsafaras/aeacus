@@ -1557,6 +1557,54 @@ async fn signing_out_ends_this_session_the_others_or_all() {
     assert!(h.db.refresh_tokens(&user.id).await.is_empty());
 }
 
+/// OWASP ASVS 5.0, 7.1.2: how many sessions a user may have at once is the host's to say. Past the
+/// limit a sign-in is never refused: the session last used longest ago gives way, in the step that
+/// makes the new one, and the audit log says which.
+#[tokio::test]
+async fn a_sign_in_past_the_limit_a_host_set_ends_the_session_used_longest_ago() {
+    let h = harness!(|config| config.max_sessions = Some(2), None);
+    let user = h.user(json!({})).await;
+    let token = |session: &Value| session["access_token"].as_str().unwrap().to_owned();
+    let (first, second) = (h.sign_in(&user).await, h.sign_in(&user).await);
+    // The older of the two is renewed, and so used last.
+    h.advance(60);
+    let first = h.refresh(&first["refresh_token"]).await.ok().clone();
+    h.advance(60);
+    let third = h.sign_in(&user).await;
+
+    h.as_user(&token(&second), "PATCH", "/me", json!({}))
+        .await
+        .refused(401, "session_ended");
+    h.refresh(&second["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+    for kept in [&first, &third] {
+        h.as_user(&token(kept), "PATCH", "/me", json!({})).await.ok();
+    }
+    assert_eq!(h.db.count("sessions", "user_id", &user.id).await, 2);
+    // The entry names the session ended and the one it gave way to, and no token.
+    let ended: Vec<Value> = h.audit(&user.id).await;
+    let ended: Vec<&Value> = ended
+        .iter()
+        .filter(|entry| entry["action"] == "session_ended")
+        .collect();
+    let sid = |session: &Value| claims_of(&token(session))["sid"].clone();
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0]["reason"], "too_many_sessions");
+    assert_eq!(
+        (&ended[0]["session_id"], &ended[0]["for_session"]),
+        (&sid(&second), &sid(&third))
+    );
+
+    // With no limit, the default, any number.
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    for _ in 0..5 {
+        h.sign_in(&user).await;
+    }
+    assert_eq!(h.db.count("sessions", "user_id", &user.id).await, 5);
+}
+
 /// The answer to a revocation, as a client sees it: status, headers, body.
 fn seen(answer: &Answer) -> (StatusCode, Vec<(String, String)>, String) {
     let mut headers: Vec<(String, String)> = answer

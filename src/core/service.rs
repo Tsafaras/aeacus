@@ -567,6 +567,7 @@ impl Core {
             refresh_token_hash: sha256_hex(&refresh_token),
             steps,
             account_role,
+            limit: self.config.max_sessions,
         };
         let role = session.account_role.as_deref();
         let minted = self.mint(&user, session.id, &session.steps, method.name(), role, now);

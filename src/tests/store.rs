@@ -99,6 +99,7 @@ pub(crate) fn new_session(user_id: Uuid) -> NewSession {
         refresh_token_hash: hash(),
         steps: vec![step(KIND, 0)],
         account_role: None,
+        limit: None,
     }
 }
 
@@ -162,6 +163,7 @@ pub async fn suite<S: Store + 'static>(store: Arc<S>) {
     rotation(&store).await;
     rotation_at_once(&store).await;
     outlived(&store).await;
+    limit(&store).await;
     sign_out(&store).await;
     expiry(&store).await;
 }
@@ -650,6 +652,67 @@ async fn outlived<S: Store + 'static>(store: &Arc<S>) {
     let (rotation, _) = rotate(session.refresh_token_hash, limits(101, 0), 300).await;
     assert!(matches!(rotation, Rotation::AlreadyUsed), "{rotation:?}");
     assert!(!alive(store, session.id).await);
+}
+
+async fn limit<S: Store + 'static>(store: &Arc<S>) {
+    let user = user(&**store).await;
+    let limited = |limit| NewSession {
+        limit: Some(limit),
+        ..new_session(user.id)
+    };
+    let mut before = Vec::new();
+    for seconds in 1..=3 {
+        before.push(signed_in(&**store, &user, at(seconds)).await);
+    }
+    // The oldest of them is renewed, and so used last.
+    issued(&**store, &before[0].refresh_token_hash, 10).await;
+    // A sign-in past the limit is made, and the sessions last used longest ago give way to it.
+    let new = limited(2);
+    let made = grant(&**store, &user, Grant::Session(new.clone()), at(20)).await;
+    assert!(made.is_some(), "a sign-in past the limit was refused");
+    let alive_of = |sessions: &[NewSession]| {
+        let (store, ids) = (
+            store.clone(),
+            sessions.iter().map(|session| session.id).collect::<Vec<_>>(),
+        );
+        async move {
+            let mut there = Vec::new();
+            for id in ids {
+                there.push(alive(&*store, id).await);
+            }
+            there
+        }
+    };
+    assert!(alive(&**store, new.id).await, "the session just made gave way");
+    assert_eq!(alive_of(&before).await, [true, false, false]);
+    let owner = store.refresh_token_owner(&before[1].refresh_token_hash).await.unwrap();
+    assert!(owner.is_none(), "a refresh token outlived its session");
+
+    // Sign-ins at once never pass the limit together, and none is refused.
+    let made = at_once(|_| {
+        let (store, user, new) = (store.clone(), user.clone(), limited(2));
+        async move {
+            let made = grant(&*store, &user, Grant::Session(new.clone()), at(30)).await;
+            assert!(made.is_some(), "a sign-in past the limit was refused");
+            new
+        }
+    })
+    .await;
+    let left = alive_of(&made).await.into_iter().filter(|alive| *alive).count();
+    assert_eq!(left, 2, "sign-ins at once left {left} sessions past a limit of 2");
+    assert_eq!(alive_of(&[new, before[0].clone()]).await, [false, false]);
+
+    // Another user's sessions are never counted, nor ended.
+    let other = self::user(&**store).await;
+    let theirs = signed_in(&**store, &other, at(0)).await;
+    let one = limited(1);
+    assert!(
+        grant(&**store, &user, Grant::Session(one.clone()), at(40))
+            .await
+            .is_some()
+    );
+    assert_eq!(alive_of(&made).await.into_iter().filter(|alive| *alive).count(), 0);
+    assert!(alive(&**store, one.id).await && alive(&**store, theirs.id).await);
 }
 
 async fn sign_out<S: Store + 'static>(store: &Arc<S>) {

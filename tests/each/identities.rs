@@ -598,6 +598,7 @@ async fn a_code_is_not_used_up_once_its_address_is_no_way_in() {
             ..AmrEntry::default()
         }],
         account_role: None,
+        limit: None,
     });
     let (store, hash) = (h.store(), Secret::new(hash));
     let redeemed = store.redeem_code(false, &hash, false, session, Utc::now());
