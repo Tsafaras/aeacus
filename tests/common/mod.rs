@@ -1,6 +1,11 @@
-//! What the API's tests share: a database of the run's own with the `auth` schema and a host
-//! application's ties, a server on it with the ways to sign in a test names, an outbox for its e-mail,
-//! a clock to move, and its callers.
+//! What the API's tests share: a database of the run's own on each backend, with the crate's tables and
+//! a host application's ties, a server on it with the ways to sign in a test names, an outbox for its
+//! e-mail, a clock to move, and its callers.
+//!
+//! Each test of `each/` runs once on each backend, its file a module `sqlite` and a module `postgres` of
+//! its root ([`Backend::of`]): on SQLite always, in a file of the run's
+//! own, and on PostgreSQL when `AUTH_TEST_DATABASE_URL` names a server. A test reads what the store
+//! keeps through [`Db`], never in a backend's own SQL.
 
 #![allow(dead_code)] // each test binary uses its own part of this
 
@@ -13,7 +18,9 @@ use aeacus::core::redirect::Pattern;
 use aeacus::core::service::{NOTICE_VARIABLES, Notice};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::{email_code, magic_link};
+#[cfg(feature = "postgres")]
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
+use aeacus::store::sqlite::{self, SqliteStore};
 use aeacus::{
     AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, SecondStep, Secret,
     SignInMethod,
@@ -28,10 +35,14 @@ use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{AssertSqlSafe, PgPool};
+#[cfg(feature = "postgres")]
+use sqlx::PgPool;
+use sqlx::sqlite::SqliteRow;
+use sqlx::{AssertSqlSafe, Row, SqlitePool, TypeInfo, ValueRef};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod hook;
 pub mod leaks;
 #[cfg(feature = "oidc")]
 pub mod provider;
@@ -55,10 +66,168 @@ pub const SITE: &str = "http://localhost:8080";
 pub const AUDIENCE: &str = "https://api.example.test";
 pub const LANDING: &str = "http://localhost:8080/auth/callback";
 
+/// A backend the tests run on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    #[cfg(feature = "postgres")]
+    Postgres,
+    Sqlite,
+}
+
+impl Backend {
+    /// The backend a copy of the tests runs on, by its module's path: `postgres`, or else `sqlite`.
+    pub const fn of(module: &str) -> Self {
+        let (path, name) = (module.as_bytes(), b"postgres");
+        let mut same = path.len() >= name.len();
+        let mut at = 0;
+        while same && at < name.len() {
+            same = path[path.len() - name.len() + at] == name[at];
+            at += 1;
+        }
+        match same {
+            #[cfg(feature = "postgres")]
+            true => Self::Postgres,
+            _ => Self::Sqlite,
+        }
+    }
+
+    pub fn is_postgres(self) -> bool {
+        self != Self::Sqlite
+    }
+}
+
+/// The store of a test's server, on either backend: each store trait passed on to the backend's own
+/// ([`stored`]).
+#[derive(Debug, Clone)]
+pub enum TestStore {
+    #[cfg(feature = "postgres")]
+    Postgres(PgStore),
+    Sqlite(SqliteStore),
+}
+
+impl TestStore {
+    /// The run's database the store is on, for what a test changes behind its back.
+    pub async fn db(&self) -> Db {
+        let backend = match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(_) => Backend::Postgres,
+            Self::Sqlite(_) => Backend::Sqlite,
+        };
+        Db::open(backend).await.unwrap()
+    }
+}
+
+/// A store that is never reached: for a server that is made, and not asked.
+pub fn unreached_store() -> TestStore {
+    let pool = SqlitePool::connect_lazy("sqlite:///nowhere/aeacus.db").unwrap();
+    TestStore::Sqlite(SqliteStore::new(pool))
+}
+
+/// Implements store traits for [`TestStore`], each method passed on to the backend's store: the traits'
+/// methods are listed as `fn name(arg: Type) -> Answer;`.
+#[macro_export]
+macro_rules! stored {
+    ($($store:path { $(fn $name:ident($($arg:ident: $ty:ty),*) -> $answer:ty;)* })*) => {$(
+        #[async_trait::async_trait]
+        impl $store for $crate::common::TestStore {
+            $(async fn $name(&self, $($arg: $ty),*) -> $answer {
+                match self {
+                    #[cfg(feature = "postgres")]
+                    Self::Postgres(store) => store.$name($($arg),*).await,
+                    Self::Sqlite(store) => store.$name($($arg),*).await,
+                }
+            })*
+        }
+    )*};
+}
+
+/// What the store traits' methods name, for the lists below: each method's store, given to [`TestStore`]
+/// and to the leak harness's recording store.
+#[allow(unused_imports)]
+mod stored_types {
+    pub use aeacus::Secret;
+    pub use aeacus::core::error::StoreError;
+    pub use aeacus::core::model::{Identity, User};
+    pub use aeacus::store::{Grant, Link, Linked};
+    pub use serde_json::Value;
+}
+
+#[cfg(feature = "totp")]
+mod totp_stored {
+    use aeacus::methods::totp::store::*;
+    use chrono::{DateTime, Utc};
+    use uuid::Uuid;
+
+    use super::stored_types::*;
+
+    crate::recorded! {
+        TotpStore {
+            fn is_on(user_id: Uuid) -> Result<bool, StoreError>;
+            fn recovery_codes_left(user_id: Uuid) -> Result<Option<u32>, StoreError>;
+            fn save_secret(user_id: Uuid, sealed: &Sealed, now: DateTime<Utc>) -> Result<bool, StoreError>;
+            fn attempt(user_id: Uuid, recovery_hash: Option<&Secret<String>>, now: DateTime<Utc>, quiet_before: DateTime<Utc>) -> Result<Option<Attempt>, StoreError>;
+            fn redeem(used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+            fn replace_recovery_codes(used: Use, hashes: Vec<Secret<String>>, now: DateTime<Utc>) -> Result<bool, StoreError>;
+            fn remove(user_id: Uuid, used: Option<Use>, now: DateTime<Utc>) -> Result<bool, StoreError>;
+            fn delete_unconfirmed(made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+            fn count_by_key() -> Result<Vec<(String, u64)>, StoreError>;
+        }
+    }
+}
+
+#[cfg(feature = "passkeys")]
+mod passkeys_stored {
+    use aeacus::methods::passkeys::store::*;
+    use chrono::{DateTime, Utc};
+    use uuid::Uuid;
+
+    use super::stored_types::*;
+
+    crate::recorded! {
+        PasskeyStore {
+            fn save_challenge(id: Uuid, user_id: Option<Uuid>, state: &Value, now: DateTime<Utc>) -> Result<(), StoreError>;
+            fn challenge(id: Uuid) -> Result<Option<Challenge>, StoreError>;
+            fn take_challenge(id: Uuid, user_id: Uuid) -> Result<Option<Challenge>, StoreError>;
+            fn passkey(credential_id: &str) -> Result<Option<Found>, StoreError>;
+            fn passkeys(user_id: Uuid) -> Result<Vec<Listed>, StoreError>;
+            fn add_passkey(user_id: Uuid, new: &NewPasskey, now: DateTime<Utc>) -> Result<Option<Identity>, StoreError>;
+            fn rename_passkey(user_id: Uuid, id: Uuid, name: &str) -> Result<bool, StoreError>;
+            fn redeem(used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+            fn delete_expired_challenges(made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+        }
+    }
+}
+
+#[cfg(feature = "oidc")]
+mod oidc_stored {
+    use aeacus::methods::oidc::store::*;
+    use chrono::{DateTime, Utc};
+    use uuid::Uuid;
+
+    use super::stored_types::*;
+
+    crate::recorded! {
+        OidcStore {
+            fn save_flow(new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError>;
+            fn flow(state_hash: &Secret<String>) -> Result<Option<Flow>, StoreError>;
+            fn issue_code(state_hash: &Secret<String>, code_hash: &Secret<String>, account: &Account, now: DateTime<Utc>) -> Result<bool, StoreError>;
+            fn answered(code_hash: &Secret<String>) -> Result<Option<Answered>, StoreError>;
+            fn redeem(code_hash: &Secret<String>, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
+            fn end_reused(code_hash: &Secret<String>) -> Result<u64, StoreError>;
+            fn save_link(new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError>;
+            fn start_link(start_hash: &Secret<String>, provider: &str, state_hash: &Secret<String>, browser_hash: &Secret<String>, made_after: DateTime<Utc>) -> Result<Option<Uuid>, StoreError>;
+            fn answered_link(code_hash: &Secret<String>) -> Result<Option<LinkAnswered>, StoreError>;
+            fn add_linked(code_hash: &Secret<String>, user_id: Uuid, session_id: Uuid, subject: &str, now: DateTime<Utc>) -> Result<Option<Identity>, StoreError>;
+            fn delete_expired_flows(unanswered_before: DateTime<Utc>, issued_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+        }
+    }
+}
+
 /// What a host application ties to the auth schema: accounts that go with their user
 /// (cascade) or hold on to it (restrict), a trigger on the names in user metadata, and the hook, which
 /// keeps names out of tokens, names the user's account of the role its session is for, and refuses a
 /// role the user has no account of.
+#[cfg(feature = "postgres")]
 pub const HOST_APPLICATION: &str = r#"
 CREATE TABLE public.accounts (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -101,7 +270,83 @@ CREATE FUNCTION public.hook_breaks(event jsonb) RETURNS jsonb LANGUAGE plpgsql A
 BEGIN RAISE EXCEPTION 'the hook broke'; END $$;
 "#;
 
-/// The run's database, made once: its URL, or None when the run has no PostgreSQL.
+/// What a host application ties to the `auth_` tables in SQLite: the same accounts, keepers and trigger
+/// on the names. Its hook is written in Rust (`hook`).
+const SQLITE_HOST_APPLICATION: &str = "
+CREATE TABLE accounts (
+    id BLOB NOT NULL PRIMARY KEY,
+    auth_user_id BLOB NOT NULL REFERENCES auth_users ON DELETE CASCADE,
+    role TEXT NOT NULL
+);
+CREATE TABLE keepers (auth_user_id BLOB NOT NULL REFERENCES auth_users ON DELETE RESTRICT);
+CREATE TRIGGER names_fit_insert BEFORE INSERT ON auth_users
+WHEN length(NEW.user_metadata ->> 'first_name') > 200
+BEGIN SELECT RAISE(ABORT, 'a name is 200 characters at most'); END;
+CREATE TRIGGER names_fit_update BEFORE UPDATE OF user_metadata ON auth_users
+WHEN length(NEW.user_metadata ->> 'first_name') > 200
+BEGIN SELECT RAISE(ABORT, 'a name is 200 characters at most'); END;
+";
+
+/// A SQLite database of the caller's own, empty: a file among the system's temporary ones. The files
+/// of runs an hour past are deleted first, once: one still running keeps its own.
+pub fn sqlite_file() -> String {
+    static SWEPT: OnceLock<()> = OnceLock::new();
+    let directory = std::env::temp_dir();
+    SWEPT.get_or_init(|| {
+        let old = |file: &std::fs::DirEntry| {
+            let age = file.metadata().and_then(|file| file.modified()).map(|at| at.elapsed());
+            let ours = file.file_name().to_string_lossy().starts_with("aeacus-test-");
+            ours && matches!(age, Ok(Ok(age)) if age.as_secs() > 3600)
+        };
+        for file in std::fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(old)
+        {
+            let _ = std::fs::remove_file(file.path());
+        }
+    });
+    let file = directory.join(format!("aeacus-test-{}.db", Uuid::new_v4().simple()));
+    format!("sqlite://{}", file.display())
+}
+
+/// The run's SQLite database, made once, with every method's tables and the host application's: its URL.
+pub fn sqlite_url() -> &'static str {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| {
+        // On a thread and a runtime of its own: tests each have theirs, and this outlives them.
+        std::thread::spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let url = sqlite_file();
+                let pool = sqlite::connect(&url, 1).await.unwrap();
+                let methods = [
+                    sqlite::EMAIL_CODE,
+                    sqlite::MAGIC_LINK,
+                    #[cfg(feature = "totp")]
+                    sqlite::TOTP,
+                    #[cfg(feature = "passkeys")]
+                    sqlite::PASSKEYS,
+                    #[cfg(feature = "oidc")]
+                    sqlite::OIDC,
+                ];
+                assert!(sqlite::migrate(&pool, &methods).await.unwrap() >= 3);
+                sqlx::raw_sql(SQLITE_HOST_APPLICATION).execute(&pool).await.unwrap();
+                pool.close().await;
+                url
+            })
+        })
+        .join()
+        .unwrap()
+    })
+}
+
+/// The run's PostgreSQL database, made once: its URL, or None when the run has no PostgreSQL.
+#[cfg(feature = "postgres")]
 pub fn database_url() -> Option<&'static str> {
     static URL: OnceLock<Option<String>> = OnceLock::new();
     URL.get_or_init(|| {
@@ -160,6 +405,7 @@ pub fn database_url() -> Option<&'static str> {
 }
 
 /// A database of the caller's own, empty, on the run's server: dropped at the next run with the rest.
+#[cfg(feature = "postgres")]
 pub async fn empty_database() -> Option<PgPool> {
     let url = database_url()?;
     let admin = PgPool::connect(url).await.unwrap();
@@ -170,6 +416,38 @@ pub async fn empty_database() -> Option<PgPool> {
         .unwrap();
     let (base, _) = url.rsplit_once('/').unwrap();
     Some(postgres::connect(&format!("{base}/{name}"), 4).await.unwrap())
+}
+
+#[derive(Clone, Default)]
+pub struct Captured(pub Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Everything this process logs and records in spans, at the most verbose level. A process has one
+/// subscriber, set by whichever test asks first: each then finds its own run in what all logged.
+pub fn captured_log() -> &'static Captured {
+    static CAPTURED: OnceLock<Captured> = OnceLock::new();
+    CAPTURED.get_or_init(|| {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        captured
+    })
 }
 
 pub struct TestClock(pub Mutex<DateTime<Utc>>);
@@ -277,7 +555,7 @@ pub struct Harness {
     pub clock: Arc<TestClock>,
     pub outbox: Arc<Outbox>,
     pub later: Arc<Later>,
-    pub pool: PgPool,
+    pub db: Db,
     pub keys: Arc<JwkKeys>,
 }
 
@@ -311,9 +589,9 @@ pub struct Methods {
     pub code: bool,
     pub link: bool,
     /// Methods of the test's own, made on the server's store.
-    pub others: fn(&Arc<PgStore>) -> Vec<Arc<dyn SignInMethod>>,
+    pub others: fn(&Arc<TestStore>) -> Vec<Arc<dyn SignInMethod>>,
     /// The second step, if the server has one.
-    pub second: fn(&Arc<PgStore>) -> Option<Arc<dyn SecondStep>>,
+    pub second: fn(&Arc<TestStore>) -> Option<Arc<dyn SecondStep>>,
 }
 
 impl Methods {
@@ -351,25 +629,24 @@ pub fn notice(mailer: Arc<dyn Mailer>) -> Notice {
 
 impl Harness {
     /// A server with both ways to sign in by e-mail.
-    pub async fn new() -> Option<Self> {
-        Self::with(|_| {}, Some("public.token_hook")).await
+    pub async fn new(backend: Backend) -> Option<Self> {
+        Self::with(backend, |_| {}, Some("public.token_hook")).await
     }
 
-    pub async fn with(configure: impl FnOnce(&mut AuthConfig), hook: Option<&str>) -> Option<Self> {
-        Self::with_methods(configure, hook, Methods::BOTH).await
+    pub async fn with(backend: Backend, configure: impl FnOnce(&mut AuthConfig), hook: Option<&str>) -> Option<Self> {
+        Self::with_methods(backend, configure, hook, Methods::BOTH).await
     }
 
-    /// A server of the test's own on the run's database, or None when there is none to test against.
+    /// A server of the test's own on the run's database of a backend, or None when there is none to test
+    /// against. `hook` names the host application's (`public.token_hook`): PostgreSQL's function of that
+    /// name, and its like in Rust for SQLite.
     pub async fn with_methods(
+        backend: Backend,
         configure: impl FnOnce(&mut AuthConfig),
         hook: Option<&str>,
         methods: Methods,
     ) -> Option<Self> {
-        let Some(url) = database_url() else {
-            eprintln!("skipped: AUTH_TEST_DATABASE_URL is not set");
-            return None;
-        };
-        let pool = postgres::connect(url, 5).await.unwrap();
+        let db = Db::open(backend).await?;
         let mut config = AuthConfig::new(ISSUER, SITE, AUDIENCE);
         config.redirect_allow_list = vec![Pattern::new("https://app.example.test/**").unwrap()];
         config.emails_per_hour = 1000;
@@ -386,10 +663,10 @@ impl Harness {
             .unwrap(),
         );
         let hook: Arc<dyn ClaimsHook> = match hook {
-            Some(function) => Arc::new(PgFunctionHook::new(pool.clone(), function).unwrap()),
+            Some(function) => db.hook(function),
             None => Arc::new(NoHook),
         };
-        let store = Arc::new(PgStore::new(pool.clone()));
+        let store = Arc::new(db.store());
         let later = Arc::new(Later::default());
         let mailer: Arc<dyn Mailer> = outbox.clone();
         let code = methods.code.then(|| {
@@ -436,7 +713,7 @@ impl Harness {
             clock,
             outbox,
             later,
-            pool,
+            db,
             keys,
         })
     }
@@ -638,14 +915,21 @@ impl Harness {
     /// The audit entries about a user (by its id) or about an address no user has: each entry's
     /// payload, with the address it was recorded from as `ip`.
     pub async fn audit(&self, who: &str) -> Vec<Value> {
-        sqlx::query_scalar(
-            "SELECT payload::jsonb || jsonb_build_object('ip', ip_address) FROM audit_log_entries \
-             WHERE payload ->> 'user_id' = $1 OR payload ->> 'email' = $1 ORDER BY created_at",
-        )
-        .bind(who)
-        .fetch_all(&self.pool)
-        .await
-        .unwrap()
+        let mut entries = self.db.audit_log().await;
+        entries.retain(|entry| entry["user_id"] == who || entry["email"] == who);
+        entries
+    }
+
+    /// The reasons of the audit entries that fit, oldest first.
+    pub async fn reasons(&self, fits: impl Fn(&Value) -> bool) -> Vec<String> {
+        let entries = self.db.audit_log().await;
+        let reason = |entry: &Value| entry["reason"].as_str().map(str::to_owned);
+        entries.iter().filter(|entry| fits(entry)).filter_map(reason).collect()
+    }
+
+    /// The server's store.
+    pub fn store(&self) -> TestStore {
+        self.db.store()
     }
 
     /// What the entries about a user say happened: each action, with its reason after a colon.
@@ -670,34 +954,406 @@ impl Harness {
         said
     }
 
+    /// An account of the host application's for a user: its id.
     pub async fn add_account(&self, user: &User, role: &str) -> String {
-        let id: Uuid =
-            sqlx::query_scalar("INSERT INTO public.accounts (auth_user_id, role) VALUES ($1::uuid, $2) RETURNING id")
-                .bind(&user.id)
-                .bind(role)
-                .fetch_one(&self.pool)
+        self.db.add_account(&user.id, role).await
+    }
+}
+
+/// The run's database on a backend: what a test reads and changes of it, behind the store's back, said
+/// once for both. A table is named without its schema or prefix (`sessions`), and a row is found by one
+/// column: an id (`id`, `user_id`) given as a UUID's text, or a text.
+#[derive(Clone)]
+pub enum Db {
+    #[cfg(feature = "postgres")]
+    Postgres(PgPool),
+    Sqlite(SqlitePool),
+}
+
+fn is_id(column: &str) -> bool {
+    column == "id" || column == "asked_by" || (column.ends_with("_id") && column != "key_id")
+}
+
+fn is_time(column: &str) -> bool {
+    column.ends_with("_at") || column == "banned_until"
+}
+
+fn is_json(column: &str) -> bool {
+    [
+        "amr",
+        "payload",
+        "step",
+        "state",
+        "credential",
+        "user_metadata",
+        "app_metadata",
+    ]
+    .contains(&column)
+}
+
+/// What a SQLite row's first column holds, as PostgreSQL's `to_jsonb` would say it.
+fn cell(row: &SqliteRow, column: &str) -> Value {
+    let raw = row.try_get_raw(0).unwrap();
+    if raw.is_null() {
+        return Value::Null;
+    }
+    match raw.type_info().name() {
+        "INTEGER" => json!(row.get::<i64, _>(0)),
+        "TEXT" if is_json(column) => serde_json::from_str(row.get(0)).unwrap(),
+        "TEXT" => json!(row.get::<String, _>(0)),
+        _ => {
+            let bytes: Vec<u8> = row.get(0);
+            match Uuid::from_slice(&bytes) {
+                Ok(id) if is_id(column) => json!(id),
+                _ => json!(format!("\\x{}", hex(&bytes))),
+            }
+        }
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The bytes of a cell that holds some (`\\x` and their hex).
+pub fn bytes_of(cell: &Value) -> Vec<u8> {
+    let hex = cell.as_str().unwrap().strip_prefix("\\x").unwrap();
+    let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+    (0..hex.len()).step_by(2).map(byte).collect()
+}
+
+/// What the store keeps of a token: its SHA-256, in hex.
+pub fn sha256_hex(token: &str) -> String {
+    hex(&Sha256::digest(token.as_bytes()))
+}
+
+impl Db {
+    /// The run's database on a backend; None, and a line to say so, when the run has no PostgreSQL.
+    pub async fn open(backend: Backend) -> Option<Self> {
+        match backend {
+            #[cfg(feature = "postgres")]
+            Backend::Postgres => {
+                let Some(url) = database_url() else {
+                    eprintln!("skipped: AUTH_TEST_DATABASE_URL is not set");
+                    return None;
+                };
+                Some(Self::Postgres(postgres::connect(url, 5).await.unwrap()))
+            }
+            Backend::Sqlite => Some(Self::Sqlite(sqlite::connect(sqlite_url(), 5).await.unwrap())),
+        }
+    }
+
+    pub fn backend(&self) -> Backend {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(_) => Backend::Postgres,
+            Self::Sqlite(_) => Backend::Sqlite,
+        }
+    }
+
+    pub fn store(&self) -> TestStore {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => TestStore::Postgres(PgStore::new(pool.clone())),
+            Self::Sqlite(pool) => TestStore::Sqlite(SqliteStore::new(pool.clone())),
+        }
+    }
+
+    /// The host application's hook of a name: PostgreSQL's function, or its like in Rust.
+    pub fn hook(&self, function: &str) -> Arc<dyn ClaimsHook> {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => Arc::new(PgFunctionHook::new(pool.clone(), function).unwrap()),
+            Self::Sqlite(pool) => Arc::new(hook::HostHook::new(pool.clone(), function)),
+        }
+    }
+
+    /// A column of the rows found, in the values' order: a text as a string, a number as one, JSON as
+    /// it is, an id as a UUID's text, a time as its microseconds since the epoch, bytes as `\x` and
+    /// their hex.
+    pub async fn cells(&self, table: &str, column: &str, by: &str, key: &str) -> Vec<Value> {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => {
+                let value = match is_time(column) {
+                    true => format!("(extract(epoch FROM {column}) * 1000000)::bigint"),
+                    false => column.to_owned(),
+                };
+                let cast = if is_id(by) { "::uuid" } else { "" };
+                let query = format!("SELECT to_jsonb({value}) FROM {table} WHERE {by} = $1{cast} ORDER BY 1");
+                let cells: Vec<Option<Value>> = sqlx::query_scalar(AssertSqlSafe(query))
+                    .bind(key)
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
+                cells.into_iter().map(Option::unwrap_or_default).collect()
+            }
+            Self::Sqlite(pool) => {
+                let query = format!("SELECT {column} FROM auth_{table} WHERE {by} = $1 ORDER BY 1");
+                let query = sqlx::query(AssertSqlSafe(query));
+                let query = match is_id(by) {
+                    true => query.bind(Uuid::parse_str(key).unwrap()),
+                    false => query.bind(key),
+                };
+                let rows = query.fetch_all(pool).await.unwrap();
+                rows.iter().map(|row| cell(row, column)).collect()
+            }
+        }
+    }
+
+    /// The one such cell.
+    pub async fn the_cell(&self, table: &str, column: &str, by: &str, key: &str) -> Value {
+        let mut cells = self.cells(table, column, by, key).await;
+        assert_eq!(cells.len(), 1, "{table}.{column} where {by} is {key}: {cells:?}");
+        cells.remove(0)
+    }
+
+    /// How many rows are found.
+    pub async fn count(&self, table: &str, by: &str, key: &str) -> i64 {
+        self.cells(table, by, by, key).await.len() as i64
+    }
+
+    /// Every audit entry, oldest first: its payload, with the address it was recorded from as `ip`.
+    pub async fn audit_log(&self) -> Vec<Value> {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_scalar(
+                "SELECT payload::jsonb || jsonb_build_object('ip', ip_address) FROM audit_log_entries ORDER BY created_at, ctid",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap(),
+            Self::Sqlite(pool) => {
+                let entries: Vec<(String, String)> =
+                    sqlx::query_as("SELECT payload, ip_address FROM auth_audit_log_entries ORDER BY created_at, rowid")
+                        .fetch_all(pool)
+                        .await
+                        .unwrap();
+                let entry = |(payload, ip): (String, String)| {
+                    let mut entry: Value = serde_json::from_str(&payload).unwrap();
+                    entry["ip"] = json!(ip);
+                    entry
+                };
+                entries.into_iter().map(entry).collect()
+            }
+        }
+    }
+
+    /// When each audit entry was written: the microseconds since the epoch.
+    pub async fn audit_times(&self) -> Vec<i64> {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => {
+                sqlx::query_scalar("SELECT (extract(epoch FROM created_at) * 1000000)::bigint FROM audit_log_entries")
+                    .fetch_all(pool)
+                    .await
+                    .unwrap()
+            }
+            Self::Sqlite(pool) => sqlx::query_scalar("SELECT created_at FROM auth_audit_log_entries")
+                .fetch_all(pool)
                 .await
-                .unwrap();
-        id.to_string()
+                .unwrap(),
+        }
+    }
+
+    /// Runs a statement that changes rows, written for each backend, with these texts bound: how many
+    /// rows it changed.
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))]
+    pub async fn execute(&self, postgres: &str, sqlite: &str, texts: &[&str]) -> u64 {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => {
+                let mut query = sqlx::query(AssertSqlSafe(postgres.to_owned()));
+                for text in texts {
+                    query = query.bind(*text);
+                }
+                query.execute(pool).await.unwrap().rows_affected()
+            }
+            Self::Sqlite(pool) => {
+                let mut query = sqlx::query(AssertSqlSafe(sqlite.to_owned()));
+                for text in texts {
+                    query = query.bind(*text);
+                }
+                query.execute(pool).await.unwrap().rows_affected()
+            }
+        }
+    }
+
+    /// Deletes the rows found.
+    pub async fn delete(&self, table: &str, by: &str, key: &str) -> u64 {
+        let (cast, id) = if is_id(by) {
+            ("::uuid", "unhex(replace($1, '-', ''))")
+        } else {
+            ("", "$1")
+        };
+        let postgres = format!("DELETE FROM {table} WHERE {by} = $1{cast}");
+        let sqlite = format!("DELETE FROM auth_{table} WHERE {by} = {id}");
+        self.execute(&postgres, &sqlite, &[key]).await
+    }
+
+    /// Makes the rows found older: their `created_at` moved back.
+    pub async fn age(&self, table: &str, by: &str, key: &str, seconds: i64) -> u64 {
+        let (cast, id) = if is_id(by) {
+            ("::uuid", "unhex(replace($1, '-', ''))")
+        } else {
+            ("", "$1")
+        };
+        let postgres =
+            format!("UPDATE {table} SET created_at = created_at - interval '{seconds} seconds' WHERE {by} = $1{cast}");
+        let sqlite = format!("UPDATE auth_{table} SET created_at = created_at - {seconds} * 1000000 WHERE {by} = {id}");
+        self.execute(&postgres, &sqlite, &[key]).await
+    }
+
+    /// The crate's tables, by name, and every column of them as `table.column`.
+    pub async fn columns(&self) -> Vec<String> {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_scalar(
+                "SELECT table_name || '.' || column_name FROM information_schema.columns \
+                 WHERE table_schema = 'auth' ORDER BY 1",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap(),
+            Self::Sqlite(pool) => sqlx::query_scalar(
+                "SELECT substr(m.name, 6) || '.' || c.name FROM sqlite_master m, pragma_table_info(m.name) c \
+                 WHERE m.type = 'table' AND m.name LIKE 'auth\\_%' ESCAPE '\\' ORDER BY 1",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap(),
+        }
+    }
+
+    /// The crate's tables, by name.
+    pub async fn tables(&self) -> Vec<String> {
+        let mut tables: Vec<String> = self
+            .columns()
+            .await
+            .iter()
+            .map(|column| column.split('.').next().unwrap().to_owned())
+            .collect();
+        tables.dedup();
+        tables
+    }
+
+    /// An index of the crate's, as the database says it was made.
+    pub async fn index(&self, name: &str) -> String {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE indexname = $1")
+                .bind(name)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            Self::Sqlite(pool) => sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'auth_' || $1")
+                .bind(name)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+        }
+    }
+
+    /// Runs `migrate` again for the e-mail methods: how many steps it applied.
+    pub async fn migrate_again(&self) -> usize {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => postgres::migrate(pool, &[postgres::EMAIL_CODE, postgres::MAGIC_LINK])
+                .await
+                .unwrap(),
+            Self::Sqlite(pool) => sqlite::migrate(pool, &[sqlite::EMAIL_CODE, sqlite::MAGIC_LINK])
+                .await
+                .unwrap(),
+        }
+    }
+
+    /// The refresh tokens of a user's sessions, oldest first: each one's hash, its parent's, and whether
+    /// it is revoked.
+    pub async fn refresh_tokens(&self, user_id: &str) -> Vec<(String, Option<String>, bool)> {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => sqlx::query_as(
+                "SELECT r.token_hash, r.parent_hash, r.revoked_at IS NOT NULL FROM refresh_tokens r \
+                 JOIN sessions s ON s.id = r.session_id WHERE s.user_id = $1::uuid ORDER BY r.id",
+            )
+            .bind(user_id)
+            .fetch_all(pool)
+            .await
+            .unwrap(),
+            Self::Sqlite(pool) => sqlx::query_as(
+                "SELECT r.token_hash, r.parent_hash, r.revoked_at IS NOT NULL FROM auth_refresh_tokens r \
+                 JOIN auth_sessions s ON s.id = r.session_id WHERE s.user_id = $1 ORDER BY r.id",
+            )
+            .bind(Uuid::parse_str(user_id).unwrap())
+            .fetch_all(pool)
+            .await
+            .unwrap(),
+        }
+    }
+
+    /// How many accounts of the host application's a user has.
+    pub async fn accounts(&self, user_id: &str) -> i64 {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => {
+                sqlx::query_scalar("SELECT count(*) FROM public.accounts WHERE auth_user_id = $1::uuid")
+                    .bind(user_id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap()
+            }
+            Self::Sqlite(pool) => sqlx::query_scalar("SELECT count(*) FROM accounts WHERE auth_user_id = $1")
+                .bind(Uuid::parse_str(user_id).unwrap())
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+        }
+    }
+
+    /// Holds a user to the host application, which then refuses its deletion; or lets every user go.
+    pub async fn keep(&self, user_id: Option<&str>) {
+        match user_id {
+            Some(id) => {
+                let postgres = "INSERT INTO public.keepers (auth_user_id) VALUES ($1::uuid)";
+                let sqlite = "INSERT INTO keepers (auth_user_id) VALUES (unhex(replace($1, '-', '')))";
+                self.execute(postgres, sqlite, &[id]).await
+            }
+            None => {
+                self.execute("DELETE FROM public.keepers", "DELETE FROM keepers", &[])
+                    .await
+            }
+        };
+    }
+
+    pub async fn add_account(&self, user_id: &str, role: &str) -> String {
+        let id = Uuid::new_v4().to_string();
+        self.execute(
+            "INSERT INTO public.accounts (id, auth_user_id, role) VALUES ($1::uuid, $2::uuid, $3)",
+            "INSERT INTO accounts (id, auth_user_id, role) \
+             VALUES (unhex(replace($1, '-', '')), unhex(replace($2, '-', '')), $3)",
+            &[&id, user_id, role],
+        )
+        .await;
+        id
     }
 }
 
 #[macro_export]
 macro_rules! harness {
     () => {
-        match $crate::common::Harness::new().await {
+        match $crate::common::Harness::new(BACKEND).await {
             Some(harness) => harness,
             None => return,
         }
     };
     ($configure:expr, $hook:expr) => {
-        match $crate::common::Harness::with($configure, $hook).await {
+        match $crate::common::Harness::with(BACKEND, $configure, $hook).await {
             Some(harness) => harness,
             None => return,
         }
     };
     ($configure:expr, $hook:expr, $methods:expr) => {
-        match $crate::common::Harness::with_methods($configure, $hook, $methods).await {
+        match $crate::common::Harness::with_methods(BACKEND, $configure, $hook, $methods).await {
             Some(harness) => harness,
             None => return,
         }

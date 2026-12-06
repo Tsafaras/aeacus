@@ -22,7 +22,6 @@ use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code::store::{EmailCodeStore, Tried};
 use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed};
 use aeacus::methods::{NotUsed, email_code, magic_link};
-use aeacus::store::postgres::{self, PgStore};
 use aeacus::store::{
     AuditLog, EmailClaim, Expired, Expiry, Grant, Identities, Link, Linked, NewUser, RefreshTokenOwner, Removal,
     Rotation, Sessions, SignOutScope, UserChange, Users,
@@ -39,7 +38,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{ADMIN_SECRET, AUDIENCE, ISSUER, JWKS, Later, Outbox, SITE, database_url, notice};
+use super::{ADMIN_SECRET, AUDIENCE, Backend, Db, ISSUER, JWKS, Later, Outbox, SITE, TestStore, notice};
 
 /// What the address a probe names is, or what is true of the server, when the probe is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,17 +151,17 @@ pub trait Part: Send + Sync {
     fn probes(&self, email: &str) -> Vec<Probe>;
     /// Puts what it keeps into `situation`, for the address's user if it has one; the harness has made
     /// the user, its interval, the allowance and the mailer what the situation says.
-    async fn prepare(&self, _situation: Situation, _user: Option<&Account>, _store: &PgStore) {}
+    async fn prepare(&self, _situation: Situation, _user: Option<&Account>, _store: &TestStore) {}
 }
 
 /// The store, which records the name of each store call before making it.
 pub struct Recording {
-    pub inner: PgStore,
+    pub inner: TestStore,
     calls: Mutex<Vec<&'static str>>,
 }
 
 impl Recording {
-    pub fn new(inner: PgStore) -> Self {
+    pub fn new(inner: TestStore) -> Self {
         Self {
             inner,
             calls: Mutex::new(Vec::new()),
@@ -180,14 +179,17 @@ impl Recording {
     }
 }
 
-/// Each method of a store trait, noted, then passed on to the Postgres store.
+/// Each method of a store trait, noted, then passed on to the backend's store (which [`TestStore`] is
+/// given the trait for too): the traits' methods are listed as `fn name(arg: Type) -> Answer;`.
+#[macro_export]
 macro_rules! recorded {
     ($($store:path { $(fn $name:ident($($arg:ident: $ty:ty),*) -> $answer:ty;)* })*) => {$(
-        #[async_trait]
-        impl $store for Recording {
+        $crate::stored! { $store { $(fn $name($($arg: $ty),*) -> $answer;)* } }
+        #[async_trait::async_trait]
+        impl $store for $crate::common::leaks::Recording {
             $(async fn $name(&self, $($arg: $ty),*) -> $answer {
                 self.note(stringify!($name));
-                <PgStore as $store>::$name(&self.inner, $($arg),*).await
+                self.inner.$name($($arg),*).await
             })*
         }
     )*};
@@ -358,9 +360,9 @@ fn core_probes() -> Vec<Probe> {
 }
 
 /// Holds every route of the parts' methods, and the core's, to the rules: what broke them, if any.
-/// Needs the run's database (`database_url`).
-pub async fn check(parts: &[&dyn Part]) -> Result<(), String> {
-    let pool = postgres::connect(database_url().unwrap(), 5).await.unwrap();
+/// None when the run has no database of the backend.
+pub async fn check(backend: Backend, parts: &[&dyn Part]) -> Option<Result<(), String>> {
+    let db = Db::open(backend).await?;
     let email = format!("leak-{}@example.test", Uuid::new_v4().simple());
     let probes: Vec<Probe> = core_probes()
         .into_iter()
@@ -369,7 +371,7 @@ pub async fn check(parts: &[&dyn Part]) -> Result<(), String> {
     let mut failures = Vec::new();
 
     // Every route registered has a probe, and every probe a route.
-    let store = Arc::new(Recording::new(PgStore::new(pool.clone())));
+    let store = Arc::new(Recording::new(db.store()));
     let registered: BTreeSet<&str> = aeacus::http::routes(server(&store, parts, Situation::NoUser, true))
         .into_iter()
         .map(|(route, _)| route)
@@ -395,7 +397,7 @@ pub async fn check(parts: &[&dyn Part]) -> Result<(), String> {
         );
         let mut seen = Vec::new();
         for situation in SITUATIONS {
-            seen.push((situation, send(&pool, parts, probe, situation, &email, sign_up).await));
+            seen.push((situation, send(&db, parts, probe, situation, &email, sign_up).await));
         }
         let (first, answer) = &seen[0];
         for (situation, other) in &seen[1..] {
@@ -436,11 +438,11 @@ pub async fn check(parts: &[&dyn Part]) -> Result<(), String> {
             }
         }
     }
-    if failures.is_empty() {
+    Some(if failures.is_empty() {
         Ok(())
     } else {
         Err(failures.join("\n"))
-    }
+    })
 }
 
 /// A server on `store` with the parts' methods, the mailer failing in that situation.
@@ -473,15 +475,8 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation, sig
 }
 
 /// The probe sent in a situation, on a server of its own.
-async fn send(
-    pool: &sqlx::PgPool,
-    parts: &[&dyn Part],
-    probe: &Probe,
-    situation: Situation,
-    email: &str,
-    sign_up: bool,
-) -> Seen {
-    let store = Arc::new(Recording::new(PgStore::new(pool.clone())));
+async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation, email: &str, sign_up: bool) -> Seen {
+    let store = Arc::new(Recording::new(db.store()));
     let base = &store.inner;
     if let Some(before) = base.user_by_email(email).await.unwrap() {
         base.delete_user(before.id).await.unwrap();
@@ -592,7 +587,7 @@ impl Part for EmailCodePart {
     }
 
     /// A user has a code waiting, which the probe's is not; out of tries, it has had them all.
-    async fn prepare(&self, situation: Situation, user: Option<&Account>, store: &PgStore) {
+    async fn prepare(&self, situation: Situation, user: Option<&Account>, store: &TestStore) {
         let Some(user) = user else { return };
         let hash = Secret::new("0".repeat(56));
         let now = Utc::now();

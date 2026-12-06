@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use aeacus::http::answer as json_answer;
 use aeacus::methods::oidc::{Protocol, Provider};
-use aeacus::store::postgres::PgStore;
 use aeacus::{Oidc, OidcSettings, Secret, SignInMethod};
 use axum::Router;
 use axum::body::Bytes;
@@ -25,7 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Answer, Harness, ISSUER, JWKS, LANDING, Methods, SITE, STRANGER_JWKS, User, pkce};
+use super::{Answer, Harness, ISSUER, JWKS, LANDING, Methods, SITE, STRANGER_JWKS, TestStore, User, pkce};
 
 // --- the providers ---------------------------------------------------------------------------------------
 
@@ -372,7 +371,7 @@ pub fn settings() -> OidcSettings {
 }
 
 /// The method with one provider, the tenant of that name, alone: what it keeps is the test's own.
-pub fn at_tenant(store: &Arc<PgStore>, tenant: &str) -> Vec<Arc<dyn SignInMethod>> {
+pub fn at_tenant(store: &Arc<TestStore>, tenant: &str) -> Vec<Arc<dyn SignInMethod>> {
     let secret = Secret::new(CLIENT_SECRET.to_owned());
     let mut settings = OidcSettings::new(vec![Provider::openid_connect(
         tenant,
@@ -384,7 +383,7 @@ pub fn at_tenant(store: &Arc<PgStore>, tenant: &str) -> Vec<Arc<dyn SignInMethod
     vec![Arc::new(Oidc::new(store.clone(), settings).unwrap())]
 }
 
-pub fn oidc(store: &Arc<PgStore>) -> Vec<Arc<dyn SignInMethod>> {
+pub fn oidc(store: &Arc<TestStore>) -> Vec<Arc<dyn SignInMethod>> {
     vec![Arc::new(Oidc::new(store.clone(), settings()).unwrap())]
 }
 

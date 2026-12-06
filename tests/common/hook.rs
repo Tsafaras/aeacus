@@ -1,0 +1,78 @@
+//! The host application's claims hook on SQLite, written in Rust as a host would: what PostgreSQL's
+//! functions of the same names do (`HOST_APPLICATION`).
+
+use aeacus::AuthError;
+use aeacus::core::model::Json;
+use aeacus::core::ports::{ClaimsHook, HookInput};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use uuid::Uuid;
+
+pub struct HostHook {
+    pool: SqlitePool,
+    function: String,
+}
+
+impl HostHook {
+    pub fn new(pool: SqlitePool, function: &str) -> Self {
+        Self {
+            pool,
+            function: function.to_owned(),
+        }
+    }
+
+    /// Keeps names out of tokens, names the user's account of the role its session is for, and refuses
+    /// a role the user has no account of.
+    async fn token_hook(&self, input: HookInput) -> Result<Json, AuthError> {
+        let mut claims = input.claims;
+        let account: Option<Uuid> = sqlx::query_scalar("SELECT id FROM accounts WHERE auth_user_id = $1 AND role = $2")
+            .bind(input.user_id)
+            .bind(&input.account_role)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| AuthError::internal("Error running hook URI"))?;
+        if let Some(Value::Object(metadata)) = claims.get_mut("user_metadata") {
+            metadata.remove("first_name");
+        }
+        match (input.account_role, account) {
+            (Some(_), None) => Err(AuthError {
+                status: 403,
+                code: Some("hook_refused"),
+                message: "No account of this role".to_owned(),
+                database: None,
+                retry_after: None,
+            }),
+            (Some(role), Some(account)) => {
+                claims.insert("account_id".to_owned(), json!(account));
+                claims.insert("account_role".to_owned(), json!(role));
+                Ok(claims)
+            }
+            (None, _) => Ok(claims),
+        }
+    }
+}
+
+#[async_trait]
+impl ClaimsHook for HostHook {
+    async fn customize(&self, input: HookInput) -> Result<Json, AuthError> {
+        match self.function.as_str() {
+            "public.token_hook" => self.token_hook(input).await,
+            // Writes over the claim the user's app_metadata names as `take`, `sub` if none.
+            "public.hook_takes_over" => {
+                let mut claims = input.claims;
+                let named = claims
+                    .get("app_metadata")
+                    .and_then(|metadata| metadata["take"].as_str());
+                let claim = named.unwrap_or("sub").to_owned();
+                claims.insert(claim, json!("00000000-0000-4000-8000-000000000001"));
+                Ok(claims)
+            }
+            // Hooks that fail, as the function hook reports its own that say nothing or break.
+            "public.hook_says_nothing" => Err(AuthError::internal(
+                "output claims do not conform to the expected schema",
+            )),
+            _ => Err(AuthError::internal("Error running hook URI")),
+        }
+    }
+}

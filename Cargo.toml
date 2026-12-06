@@ -72,55 +72,63 @@ webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
 
 [[test]]
 name = "again"
-required-features = ["axum", "postgres", "totp"]
+required-features = ["axum", "sqlite", "totp"]
 
 [[test]]
 name = "api"
-required-features = ["axum", "postgres"]
+required-features = ["axum", "sqlite"]
 
 [[test]]
 name = "codes"
-required-features = ["axum", "postgres"]
+required-features = ["axum", "sqlite"]
 
 [[test]]
 name = "expiry"
-required-features = ["axum", "postgres"]
+required-features = ["axum", "sqlite"]
 
 [[test]]
 name = "identities"
-required-features = ["axum", "postgres"]
+required-features = ["axum", "sqlite"]
 
 [[test]]
 name = "leaks"
-required-features = ["axum", "postgres"]
+required-features = ["axum", "sqlite"]
 
 [[test]]
 name = "logs"
-required-features = ["axum", "postgres"]
+required-features = ["axum", "sqlite"]
 
 [[test]]
 name = "methods"
-required-features = ["axum", "postgres"]
+required-features = ["axum", "sqlite"]
 
 [[test]]
 name = "openapi"
-required-features = ["axum", "postgres", "passkeys", "totp", "oidc"]
+required-features = ["axum", "sqlite", "passkeys", "totp", "oidc"]
 
 [[test]]
 name = "oidc"
-required-features = ["axum", "postgres", "oidc", "totp"]
+required-features = ["axum", "sqlite", "oidc", "totp"]
 
 [[test]]
 name = "passkeys"
-required-features = ["axum", "postgres", "passkeys", "totp"]
+required-features = ["axum", "sqlite", "passkeys", "totp"]
+
+[[test]]
+name = "migrations"
+required-features = ["axum", "sqlite"]
 
 [[test]]
 name = "store"
-required-features = ["postgres", "testing"]
+required-features = ["axum", "sqlite", "testing"]
 
 [[test]]
 name = "totp"
-required-features = ["axum", "postgres", "totp"]
+required-features = ["axum", "sqlite", "totp"]
+
+[[test]]
+name = "sign_up"
+required-features = ["axum", "sqlite"]
 
 [lints.rust]
 unsafe_code = "forbid"
