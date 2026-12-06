@@ -225,6 +225,15 @@ impl Users for PgStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
+            // A ban ends the user's sessions, their refresh tokens with them, in the same step (OWASP
+            // ASVS 5.0, 7.4.2): none is left to work again when the ban is over.
+            if banned_until.is_some() {
+                sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+            }
         }
         let updated = user(&mut tx, id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;

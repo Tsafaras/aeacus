@@ -163,7 +163,7 @@ pub struct UserChange {
     pub user_metadata: Option<Json>,
     pub app_metadata: Option<Json>,
     pub confirm: bool,
-    /// `Some(None)` lifts a ban.
+    /// `Some(None)` lifts a ban. A ban set ends the user's sessions in the same step.
     pub banned_until: Option<Option<DateTime<Utc>>>,
 }
 

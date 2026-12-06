@@ -197,9 +197,23 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
         banned_until: Some(Some(at(100))),
         ..UserChange::default()
     };
+    // A ban ends the user's sessions in its step, and no session is made behind it: a proof checked
+    // before the ban makes nothing.
+    let before = signed_in(&**store, &user, at(1)).await;
     let changed = store.update_user(user.id, change, at(2)).await.unwrap().unwrap();
     assert_eq!(object(json!({"kept": 1, "added": 3})), Some(changed.user_metadata));
     assert_eq!((changed.banned_until, changed.updated_at), (Some(at(100)), at(2)));
+    assert!(!alive(&**store, before.id).await, "a session outlived its user's ban");
+    let owner = store.refresh_token_owner(&before.refresh_token_hash).await.unwrap();
+    assert!(owner.is_none(), "a refresh token outlived its user's ban");
+    let behind = new_session(user.id);
+    let made = grant(&**store, &user, Grant::Session(behind.clone()), at(99)).await;
+    assert!(
+        made.is_none() && !alive(&**store, behind.id).await,
+        "a banned user got a session"
+    );
+    // Once the ban has run out, a session is made again.
+    signed_in(&**store, &user, at(100)).await;
     let change = UserChange {
         banned_until: Some(None),
         ..UserChange::default()

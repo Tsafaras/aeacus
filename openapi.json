@@ -469,7 +469,7 @@
           },
           "ban_duration": {
             "type": "string",
-            "description": "As `1h30m`; `none` lifts a ban."
+            "description": "As `1h30m`; `none` lifts a ban. A ban ends the user's sessions at once: they stay ended when it is over."
           }
         }
       },

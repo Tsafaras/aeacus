@@ -209,7 +209,7 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET /oidc/{provider}/link?start` | the browser sent with a link's start: a 303 to the provider, and the browser's cookie, or the callback's one refusal |
 | `POST /oidc/link` | `{"code", "code_verifier"}`: a link's code, with the token that started it, for the account added as a way in: the identity, after a fresh proof |
 | `GET`, `POST /admin/users` | a page of users (`?page&per_page`); a user made |
-| `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed; deleted (204) |
+| `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed (a ban, `ban_duration`, ends its sessions); deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
 | `DELETE /admin/users/{id}/identities/{identity}` | one of them removed, never the last; no fresh proof (204) |
 | `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link's token for a user, answered and e-mailed to nobody, for `/magic-link/verify` |
@@ -595,6 +595,13 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   (`Sessions::rotate_refresh_token`). Reuse is still told as reuse, first. The bearer check refuses
   its access tokens the same (`session_ended`), and `delete_expired` deletes such sessions, so none
   waits to be tried.
+- **A ban ends the user's sessions.** OWASP ASVS 5.0, 7.4.2: "the application terminates all active
+  sessions when a user account is disabled or deleted". A ban set (`PATCH /admin/users/{id}`,
+  `ban_duration`) deletes the user's sessions and their refresh tokens in the step that sets it, as a
+  deletion does, so none works again when the ban is over: the user signs in again. No session is
+  made behind a ban either: the store's step that uses a proof up makes none for a user banned since
+  the proof was checked, and uses nothing up. The audit entry is the ban's (`user_changed`,
+  `banned`).
 - **A user may have any number of sessions at once, unless the host sets a limit.** OWASP ASVS 5.0,
   7.1.2, asks that this be decided and written down, with what happens at the maximum. The default is
   no limit: a phone, a laptop and a tablet are three sessions already, a limit set too low signs

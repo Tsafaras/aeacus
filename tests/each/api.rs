@@ -1088,19 +1088,19 @@ async fn a_banned_user_keeps_no_session_and_gets_no_new_one() {
         .clone();
     assert!(banned["banned_until"].is_string());
 
-    assert_eq!(
-        h.refresh(&session["refresh_token"]).await.refused(403, "user_banned"),
-        "The refresh token's user is banned"
-    );
-    assert_eq!(
-        h.as_user(access, "PATCH", "/me", json!({"user_metadata": {}}))
-            .await
-            .refused(403, "user_banned"),
-        "The user is banned"
-    );
+    // The ban ended its sessions in the same step (OWASP ASVS 5.0, 7.4.2): their tokens are those
+    // of a session that has ended, and stay so when the ban is over.
+    assert_eq!(h.db.count("sessions", "user_id", &user.id).await, 0);
+    assert!(h.db.refresh_tokens(&user.id).await.is_empty());
+    h.refresh(&session["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+    h.as_user(access, "PATCH", "/me", json!({"user_metadata": {}}))
+        .await
+        .refused(401, "session_ended");
     h.as_user(access, "DELETE", "/session?scope=others", Value::Null)
         .await
-        .refused(403, "user_banned");
+        .refused(401, "session_ended");
     // The code of a link opened before the ban.
     h.exchange(&code, &verifier).await.refused(403, "user_banned");
     // A link, even an admin's: refused when verified, and when opened.
@@ -1127,9 +1127,9 @@ async fn a_banned_user_keeps_no_session_and_gets_no_new_one() {
         ("access_denied", "user_banned")
     );
     let sessions = h.db.count("sessions", "user_id", &user.id).await;
-    assert_eq!(sessions, 1);
+    assert_eq!(sessions, 0);
 
-    // The ban over, or lifted, it signs in again.
+    // The ban over, or lifted, it signs in again: the sessions it had are gone for good.
     h.admin(
         "PATCH",
         &format!("/admin/users/{}", user.id),
@@ -1137,7 +1137,10 @@ async fn a_banned_user_keeps_no_session_and_gets_no_new_one() {
     )
     .await
     .ok();
-    h.refresh(&session["refresh_token"]).await.ok();
+    h.refresh(&session["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+    h.sign_in(&user).await;
     h.admin(
         "PATCH",
         &format!("/admin/users/{}", user.id),
@@ -2022,7 +2025,9 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
     .ok();
     let banned = h.generate(&user).await["token"].clone();
     h.verify_link(&banned).await.refused(403, "user_banned");
-    h.refresh(&kept["refresh_token"]).await.refused(403, "user_banned");
+    h.refresh(&kept["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
     assert_eq!(
         h.admin("DELETE", &path, Value::Null).await.status,
         StatusCode::NO_CONTENT
@@ -2049,7 +2054,6 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
             "signed_in",
             "signed_in",
             "signed_out",
-            "token_refresh_refused:banned",
             "token_refreshed",
             "token_refreshed",
             "token_refreshed",

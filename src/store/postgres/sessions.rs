@@ -24,7 +24,15 @@ pub(super) async fn grant(
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     match grant {
-        Grant::Session(new) => create_session(connection, new, now).await.map(|()| true),
+        Grant::Session(new) => {
+            // A user banned, or deleted, since the proof was checked gets no session, and nothing is
+            // used up: a ban ends the user's sessions, and none is made behind it.
+            let owner = user(&mut *connection, new.user_id).await?;
+            if owner.is_none_or(|owner| owner.is_banned(now)) {
+                return Ok(false);
+            }
+            create_session(connection, new, now).await.map(|()| true)
+        }
         Grant::Ticket(new) => {
             sqlx::query(
                 "INSERT INTO second_step_tickets (token_hash, user_id, session_id, step, account_role, created_at) \
