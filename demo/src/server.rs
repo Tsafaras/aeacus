@@ -4,15 +4,17 @@
 
 use std::sync::Arc;
 
+use aeacus::core::model::SignedIn;
 use aeacus::core::ports::{Background, Mailer, Work};
 use aeacus::core::service::{NOTICE_VARIABLES, Notice};
 use aeacus::core::template::EmailTemplate;
+use aeacus::methods::oidc::Landing;
 use aeacus::methods::{email_code, magic_link};
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgStore};
 use aeacus::{
-    AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, PasskeySettings,
-    Passkeys, Secret, Totp, TotpKeys, TotpSettings,
+    AuthConfig, AuthError, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Oidc,
+    OidcSettings, PasskeySettings, Passkeys, Provider, Secret, Totp, TotpKeys, TotpSettings,
 };
 use axum::Router;
 use axum::body::Body;
@@ -118,12 +120,7 @@ impl Api {
     /// A cookie for this site: `HttpOnly`, so no script reads a token; `SameSite=Lax`, sent along
     /// when an e-mailed link is opened, not with another site's POST.
     pub fn cookie(&self, name: &str, value: &str, max_age: i64) -> String {
-        let secure = if self.site.starts_with("https:") {
-            "; Secure"
-        } else {
-            ""
-        };
-        format!("{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}")
+        site_cookie(&self.site, name, value, max_age)
     }
 
     /// The cookies that keep a session the API answered.
@@ -139,12 +136,50 @@ impl Api {
     /// The cookies a first step's answer is kept in, and the page to go to: the session's, or, for a
     /// user with a second step, the ticket and the page that trades it with a code.
     pub fn after_first_step(&self, answer: &Value) -> (Vec<String>, &'static str) {
-        match answer["ticket"].as_str() {
-            Some(ticket) => {
-                let lifetime = answer["expires_in"].as_i64().unwrap_or_default();
-                (vec![self.cookie(TICKET_COOKIE, ticket, lifetime)], "/totp")
+        first_step(&self.site, answer)
+    }
+}
+
+fn site_cookie(site: &str, name: &str, value: &str, max_age: i64) -> String {
+    let secure = if site.starts_with("https:") { "; Secure" } else { "" };
+    format!("{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}")
+}
+
+/// [`Api::after_first_step`], for the site: what the provider's landing needs before there is an `Api`.
+fn first_step(site: &str, answer: &Value) -> (Vec<String>, &'static str) {
+    let cookie = |name, value: &str, max_age| site_cookie(site, name, value, max_age);
+    let lifetime = answer["expires_in"].as_i64().unwrap_or_default();
+    match answer["ticket"].as_str() {
+        Some(ticket) => (vec![cookie(TICKET_COOKIE, ticket, lifetime)], "/totp"),
+        None => {
+            let token = |name: &str| answer[name].as_str().unwrap_or_default().to_owned();
+            let access = cookie(ACCESS_COOKIE, &token("access_token"), lifetime);
+            let refresh = cookie(REFRESH_COOKIE, &token("refresh_token"), REFRESH_COOKIE_AGE);
+            (vec![access, refresh], "/session")
+        }
+    }
+}
+
+/// The demo's answer to a browser back from a provider (`GET /oidc/{provider}/landing`): all a host
+/// writes to sign in with one, beside the link. A session is kept in the demo's cookies, as every other
+/// way in's is, and a refusal is shown on the provider's page.
+struct Landed {
+    site: String,
+}
+
+#[async_trait::async_trait]
+impl Landing for Landed {
+    async fn landed(&self, outcome: Result<SignedIn, AuthError>, _redirect_to: &str) -> Response {
+        match outcome {
+            Ok(signed_in) => {
+                // The demo's pages after a first step, whatever page the sign-in was started on.
+                let (cookies, next) = first_step(&self.site, &signed_in.to_json());
+                see_other(next, &cookies)
             }
-            None => (self.session_cookies(answer), "/session"),
+            Err(error) => {
+                let said = format!("{} ({})", error.message, error.code.unwrap_or("refused"));
+                see_other(&format!("/google?error={}", encode(&said)), &[])
+            }
         }
     }
 }
@@ -269,7 +304,7 @@ pub async fn run() -> Result<(), String> {
     axum::serve(listener, app).await.map_err(|error| error.to_string())
 }
 
-/// aeacus's ways to sign in (a code, a link, a passkey), and the second step offered, on PostgreSQL,
+/// aeacus's ways to sign in (a code, a link, a passkey, and Google if it is set up), and the second step offered, on PostgreSQL,
 /// e-mailing through SMTP (Mailpit, locally).
 async fn auth_service(site: &str) -> Result<AuthService, String> {
     let pool = postgres::connect(&setting("DATABASE_URL")?, 5)
@@ -282,6 +317,7 @@ async fn auth_service(site: &str) -> Result<AuthService, String> {
             postgres::MAGIC_LINK,
             postgres::TOTP,
             postgres::PASSKEYS,
+            postgres::OIDC,
         ],
     )
     .await
@@ -309,7 +345,16 @@ async fn auth_service(site: &str) -> Result<AuthService, String> {
     let keys = TotpKeys::new(vec![("demo".to_owned(), totp_key()?)])?;
     let totp = Totp::new(store.clone(), keys, TotpSettings::new("aeacus demo"))?;
     let config = AuthConfig::new(&format!("{site}{API}"), site, &format!("{site}/resources"));
-    AuthService::builder(config)
+    let mut builder = AuthService::builder(config);
+    // Google, when the host has a client of its own there (`demo/.env.example`): registered with the
+    // redirection URI `{site}/auth/v1/oidc/google/callback`.
+    if let (Some(id), Some(secret)) = (optional("GOOGLE_CLIENT_ID"), optional("GOOGLE_CLIENT_SECRET")) {
+        let providers = vec![Provider::google(&id, Secret::new(secret))];
+        let landed = Landed { site: site.to_owned() };
+        let google = Oidc::new(store.clone(), OidcSettings::new(providers))?.landing(Arc::new(landed));
+        builder = builder.method(Arc::new(google));
+    }
+    builder
         .second_step(Arc::new(totp))
         .store(store)
         .method(Arc::new(code))
@@ -370,14 +415,17 @@ fn totp_key() -> Result<Secret<[u8; 32]>, String> {
 
 /// A setting: the environment's, else the one in `demo/.env`.
 fn setting(name: &str) -> Result<String, String> {
-    std::env::var(name)
-        .ok()
-        .or_else(|| {
-            let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/.env")).ok()?;
-            file.lines()
-                .filter_map(|line| line.split_once('='))
-                .find(|(key, _)| key.trim() == name)
-                .map(|(_, value)| value.trim().to_owned())
-        })
-        .ok_or_else(|| format!("{name} is not set: copy demo/.env.example to demo/.env"))
+    optional(name).ok_or_else(|| format!("{name} is not set: copy demo/.env.example to demo/.env"))
+}
+
+/// A setting the demo runs without: None when it is not set, or set to nothing.
+fn optional(name: &str) -> Option<String> {
+    let set = std::env::var(name).ok().or_else(|| {
+        let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/.env")).ok()?;
+        file.lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(key, _)| key.trim() == name)
+            .map(|(_, value)| value.trim().to_owned())
+    });
+    set.filter(|value| !value.is_empty())
 }
