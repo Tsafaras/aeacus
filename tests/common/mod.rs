@@ -1142,11 +1142,13 @@ impl Db {
     }
 
     /// Every audit entry, oldest first: its payload, with the address it was recorded from as `ip`.
+    /// The tests' clock stands still, so entries of one time are told apart by the transaction that
+    /// wrote each (`xmin`): a row's place (`ctid`) is reused once rows are deleted.
     pub async fn audit_log(&self) -> Vec<Value> {
         match self {
             #[cfg(feature = "postgres")]
             Self::Postgres(pool) => sqlx::query_scalar(
-                "SELECT payload::jsonb || jsonb_build_object('ip', ip_address) FROM audit_log_entries ORDER BY created_at, ctid",
+                "SELECT payload::jsonb || jsonb_build_object('ip', ip_address) FROM audit_log_entries ORDER BY created_at, xmin::text::bigint, ctid",
             )
             .fetch_all(pool)
             .await
