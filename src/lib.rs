@@ -2,7 +2,7 @@
 //! e-mail (a code typed into the app, a link opened and its code traded for a session with PKCE, or
 //! both), sessions renewed with rotating refresh tokens, ES256 access tokens whose claims a hook of the
 //! host application completes.
-//! Its tables are in the `auth` schema.
+//! Its tables are in PostgreSQL's `auth` schema, or in a SQLite file, named `auth_`.
 //!
 //! Three parts. The core ([`core`]) is [`AuthService`] and everything every way to sign in shares,
 //! framework-free, given everything outside it as a trait: the store ([`store`]), and the clock, the
@@ -10,6 +10,7 @@
 //! units a host builds, each with its store trait, its settings, its e-mail and its routes, and names
 //! to the service; the core makes every session ([`core::service::Core::sign_in`]). Optional features
 //! add what a server is made of: `postgres` (the store, the schema it works on, the hook as a function),
+//! `sqlite` (the store on a file, with no server),
 //! `smtp` (the mailer) and `axum` (the HTTP API as a `Router`); `testing` adds the suite every store
 //! must pass ([`store::testing`]).
 //!

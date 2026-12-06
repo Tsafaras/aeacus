@@ -2,7 +2,8 @@
 
 # aeacus
 
-A sign-in server as a library, with its HTTP API and its tables in the `auth` schema: users who sign up
+A sign-in server as a library, with its HTTP API and its tables in PostgreSQL's `auth` schema or in a
+SQLite file: users who sign up
 by e-mail or are made by an admin, who sign in by e-mail (a code sent to the user's address and typed
 into the app, or a link sent there, opened, and its code traded for a session with PKCE: the host names
 which, or both), with a passkey they added once signed in, or with their account at a provider
@@ -31,7 +32,8 @@ core                              framework-free: what every way to sign in shar
      ├─ Clock                     the time                                          core::ports::SystemClock
      ├─ Keys                      signs tokens, verifies them, publishes the JWKS   core::keys::JwkKeys
      ├─ Background                runs what a request leaves to do once answered    the host's runtime
-     └─ ClaimsHook                the host's say over a token's claims              store::postgres::PgFunctionHook, core::ports::NoHook
+     └─ ClaimsHook                the host's say over a token's claims              store::postgres::PgFunctionHook, core::ports::NoHook,
+                                                                                       or the host's own, in Rust
 methods                           the ways to sign in, each one unit (SignInMethod) with its name, its
  │                                settings, its store trait, its e-mail, its routes and its Proof
  ├─ email_code::EmailCode         a code e-mailed and typed                         email_code::store::EmailCodeStore
@@ -47,7 +49,8 @@ store                             the core's store traits: Users, Identities, Se
  │                                (methods::*::store::testing::suite): the `testing` feature
  ├─ postgres::PgStore             all of them, and each method's, a file to each; migrate, and each owner's
  │                                steps (migrations/postgres/)
- └─ SQLite                        planned
+ └─ sqlite::SqliteStore           the same on SQLite, in a file and with no server: tables named
+                                  `auth_`, migrate, and each owner's steps (migrations/sqlite/)
 http                              the core's routes and each named method's, as an axum Router
 smtp::SmtpMailer                  the mailer
 ```
@@ -63,6 +66,7 @@ The core has no feature. What a server is made of is optional:
 | Feature | Adds |
 |---|---|
 | `postgres` | `store::postgres`: `PgStore` on the `auth` schema's tables; `migrate`, which brings them up to date (below); `PgFunctionHook` |
+| `sqlite` | `store::sqlite`: `SqliteStore` on tables named `auth_`, in a file and with no server (SQLite is built in); `connect` (WAL mode, a busy timeout) and `migrate` ("The schema"). The claims hook is a `ClaimsHook` the host writes in Rust |
 | `smtp` | `SmtpMailer`: sends each e-mail as HTML |
 | `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`) |
 | `totp` | `methods::totp`: the second step by an authenticator app (`Totp`), with the crates that compute its codes (`hmac`, `sha1`) and encrypt its secrets (`chacha20poly1305`) |
@@ -136,6 +140,18 @@ let service = AuthService::builder(config)
     // Optional: without a hook, tokens carry the crate's claims only. The clock is the system's.
     .hook(Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?))
     .build()?;
+```
+
+The same on SQLite, with the `sqlite` feature: only the store's three lines change, and the hook, which
+is the host's own `core::ports::ClaimsHook` in Rust (or none).
+
+```rust
+use aeacus::store::sqlite::{self, SqliteStore};
+
+// The file is made if it is missing. WAL mode, a five-second wait for another writer, foreign keys on.
+let pool = sqlite::connect("sqlite://auth.db", 5).await?;
+sqlite::migrate(&pool, &[sqlite::EMAIL_CODE, sqlite::MAGIC_LINK]).await?;
+let store = Arc::new(SqliteStore::new(pool.clone()));
 let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service)));
 ```
 
@@ -231,7 +247,8 @@ that is not the JSON asked for is told where and of what kind, not with the pars
 would quote it. A database's own refusal is told under `database` (`{"code", "message", "detail"?,
 "hint"?}`) of a `server_error` only when a function of the host application (a trigger's) raised it on
 purpose (SQLSTATE `P0001`, `RAISE EXCEPTION`'s, or `PTxxx`): a constraint's own error names the row it
-met, a user's id among them, and is not told.
+met, a user's id among them, and is not told. On SQLite a trigger's `RAISE(ABORT, 'message')` is such a
+refusal, told under the same code, `P0001`: the answer is the same on both backends.
 
 Every answer of a route that can carry a token or a code (`/session/refresh`, `/session/revoke`,
 `/email-code/verify`, `/magic-link/open`, `/magic-link/session`, `/magic-link/verify`,
@@ -913,9 +930,24 @@ a provider's sign-in its provider as `provider`.
 
 ## Behaviour to know
 
-- The second step and signing in with a provider have one backend, PostgreSQL, and their parts of a
-  store suite every backend runs wait for the suite (#16); the no-leak harness holds their routes on
-  PostgreSQL.
+- There are two backends, PostgreSQL and SQLite, and every way to sign in is on both. Each passes the
+  store suite ("Writing a store"), and the API's tests run on both, with the same answers to the byte.
+  They differ in what a host sees of the database, not in what a client sees:
+  - **Where the tables are.** PostgreSQL: in the `auth` schema. SQLite has no schemas: the tables are
+    named `auth_` (`auth_users`), in a file the host may share with its own tables, which may refer to
+    `auth_users (id)` as they would to `auth.users`.
+  - **How a step is atomic.** PostgreSQL: row locks, in one order. SQLite has one writer at a time: a
+    step of several statements is a transaction that takes the write lock at its start (`BEGIN
+    IMMEDIATE`), so what it reads holds until it ends; another writer waits for it, up to `connect`'s
+    busy timeout of five seconds, and readers never wait (WAL mode). So `delete_expired`, which on
+    PostgreSQL skips the rows a request holds, on SQLite waits its turn like any writer, a batch at a
+    time.
+  - **What a value is kept as.** On SQLite a time is the microseconds since the epoch, in UTC, as an
+    integer: it sorts and compares as the time does whatever the host's time zone, and is as fine as
+    PostgreSQL's `timestamptz`. An id is a UUID's 16 bytes (sqlx's `Uuid`), JSON is text, and the tables
+    are `STRICT`.
+  - **The claims hook.** PostgreSQL's may be a function (`PgFunctionHook`); SQLite has no functions of
+    the host's, so its hook is a `ClaimsHook` in Rust, with the same say.
 - The host names the ways to sign in (`AuthService::builder`), one or both e-mail methods; with none the
   service is refused. Asking for an e-mail answers the method's terms, in seconds, as `GET /settings`
   does: `{"lifetime", "max_attempts", "interval"}` for a code (how long it is good for, the tries it
@@ -988,7 +1020,8 @@ a provider's sign-in its provider as `provider`.
 
 ## The schema
 
-Every table is in the `auth` schema, and each has one owner, whose numbered steps make it:
+Every table is in the `auth` schema (on SQLite: named `auth_`, so `auth_users`), and each has one owner,
+whose numbered steps make it:
 
 | Owner | Table | Columns |
 |---|---|---|
@@ -1011,9 +1044,12 @@ Every table is in the `auth` schema, and each has one owner, whose numbered step
 | `oidc` | `oidc_flows` | `id`, `kind` (`sign_in` or `link`), `start_hash` (a link's, until its browser is sent), `state_hash` (null once answered), `browser_hash`, `provider`, `code_challenge` (the app's), `redirect_to`, `created_at`, `code_hash`, `code_issued_at`, `subject`, `email`, `email_verified` (the account the provider vouched for, until the code is traded), `code_used_at`, `session_id` (the session a sign-in's code made), `user_id`, `link_session_id` (a link's user and session, the row going with either): hashes only (SHA-256), a row kept until its code would have run out; the provider's tokens never |
 
 A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
-are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`),
-built into the crate, and each is a `store::Migrations`: `postgres::CORE`, `postgres::EMAIL_CODE`,
-`postgres::MAGIC_LINK`, `postgres::TOTP`, `postgres::PASSKEYS`, `postgres::OIDC`. A step once released never changes; a change is a step added.
+are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`,
+SQLite's under `migrations/sqlite/`), built into the crate, and each is a `store::Migrations`:
+`postgres::CORE`, `postgres::EMAIL_CODE`, `postgres::MAGIC_LINK`, `postgres::TOTP`, `postgres::PASSKEYS`,
+`postgres::OIDC`, and the same names in `sqlite`. A step once released never changes; a change is a step
+added. Each backend numbers its own: SQLite's began later, with the tables as they were then, so its
+first steps make what PostgreSQL's first and second do.
 
 `store::postgres::migrate(&pool, methods)` applies the core's steps, always, and those of each set it is
 given: the methods the host names, and a method of its own with its own steps. It applies what is not
@@ -1034,6 +1070,11 @@ postgres::migrate(&pool, &[postgres::EMAIL_CODE, FAKE]).await?;
 
 It refuses, and changes nothing, when the schema has a step recorded that this build does not know (a
 newer build migrated it), and when the `auth` schema has tables but no record of migrations.
+
+`store::sqlite::migrate(&pool, methods)` does the same for SQLite, recording in `auth_migrations`. All of
+a run is one transaction that holds the write lock: it applies every step or none, and of two servers
+starting at once the second waits and finds nothing left to do. It refuses a step recorded that the
+build does not know; tables of the host's own in the same file are not its concern.
 
 **There is no upgrade from 0.1.0.** Its schema was another server's (`schema/schema.sql`, 26 tables), made once
 and never changed; `migrate` refuses it. A host on 0.1.0 starts from an empty `auth` schema, and its
@@ -1240,11 +1281,22 @@ cargo cov                   # the tests under cargo-llvm-cov, failing under 85 %
 `unsafe` is forbidden, and `unwrap`, `expect` and `panic!` are denied outside tests (the crate's lints,
 `Cargo.toml` and `clippy.toml`).
 
-The API's tests (`tests/`) are its contract, with `openapi.json`: they run against a real PostgreSQL: they make a database of their own on the server
-`AUTH_TEST_DATABASE_URL` names, as a superuser, `migrate` the `auth` schema in it (`tests/migrations.rs`
-makes more databases, one to a test, and so does the store suite, `tests/store.rs`) and drop them at
-the next run.
-Without the variable they pass without running, and the coverage is far under its floor:
+The API's tests are its contract, with `openapi.json`, and they run against a real database of each
+backend. A file of `tests/each/` is the tests of one part of the API; its root in `tests/` loads it as
+two modules, `sqlite` and `postgres`, so each test runs once on each backend (`sqlite::a_link_is_...`,
+`postgres::a_link_is_...`) and must pass on both with one set of assertions. A test reads what the
+store keeps through `common::Db`, never in a backend's own SQL.
+
+- **SQLite, always.** A database file of the run's own among the system's temporary files, deleted by
+  a run an hour later. No server and no variable: `cargo test --features sqlite,axum` runs the API's
+  tests with nothing else installed.
+- **PostgreSQL, when `AUTH_TEST_DATABASE_URL` names a server.** They make a database of their own on
+  it, as a superuser, `migrate` the `auth` schema in it and drop it at the next run. Without the
+  variable the `postgres` copies pass without running, and nothing covers the PostgreSQL store.
+
+`tests/migrations.rs` and the store suite (`tests/store.rs`) make more databases, one to a test, on
+each backend. The pre-push hook runs `cargo test --all-features`: with the variable set, that is every
+test on both backends, and there is no other pipeline.
 
 ```sh
 export AUTH_TEST_DATABASE_URL="postgresql://postgres:$POSTGRES_PASSWORD@127.0.0.1:5432/postgres"

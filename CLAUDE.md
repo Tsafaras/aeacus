@@ -43,13 +43,17 @@ No weak methods: no passwords, SMS codes, security questions, implicit flow or s
 
 - `src/core/`: what every method shares. `Core::sign_in` is the only way to a session.
 - `src/methods/<name>/`: one way to sign in, a unit: its routes, proof, settings, store trait.
-- `src/store/`: the core's store traits; `postgres/` implements them and each method's.
+- `src/store/`: the core's store traits; `postgres/` and `sqlite/` each implement them and each
+  method's. A change to what a store does is made in both, and the suite and the API's tests say if
+  they still agree.
 - The store suite (`testing` feature): what a store must do in one step, checked against the traits.
   A store trait's part is its module's `tests/store.rs`, exported as `store::testing`; every backend
   passes them all (`tests/store.rs`). A change to a store trait changes its part.
 - `migrations/<backend>/<owner>/NNNN_*.sql`: numbered steps, the core's and each method's.
 - `openapi.json`: the HTTP API. A test holds the router to it.
-- `tests/`: the API's tests, from outside, through public items only. A module's own tests are never
+- `tests/`: the API's tests, from outside, through public items only. A file of `tests/each/` runs on
+  each backend, loaded as modules `sqlite` and `postgres` by its root in `tests/`; a test reads the
+  database through `common::Db`, never in one backend's SQL. A module's own tests are never
   inline: module `x` of folder `F` (`F/x.rs`, or `F/x/mod.rs`) declares `#[cfg(test)] mod tests;`
   with `#[path]` to `F/tests/x.rs`.
 
@@ -57,8 +61,9 @@ No stubs for what isn't built. No new dependency for a few lines. An account is 
 
 ## Working on it
 
-- The integration tests **skip silently** without `AUTH_TEST_DATABASE_URL`. Start a throwaway
-  PostgreSQL for them; never use another project's database.
+- The tests' SQLite copies always run, on a temporary file. Their PostgreSQL copies **skip silently**
+  without `AUTH_TEST_DATABASE_URL`: start a throwaway PostgreSQL for them; never use another project's
+  database.
 - A change passes: `cargo fmt --all --check`, `cargo clippy --all-features --all-targets -- -D warnings`,
   a build of each feature alone, `cargo test --all-features`, `cargo deny check`.
 - `unsafe`, `unwrap`, `expect`, `panic`, `todo` and `dbg!` are denied.
