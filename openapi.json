@@ -2619,7 +2619,16 @@
                 "type": "string"
               }
             }
-          ],
+  ,
+          {
+            "name": "account_role",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "The role the session is for, as `POST /oidc/session`'s: a short plain word, the claims hook's to grant."
+          }
+        ],
           "responses": {
             "303": {
               "description": "To the provider, with both cookies.",
@@ -2695,7 +2704,16 @@
                 "type": "string"
               }
             }
-          ],
+  ,
+          {
+            "name": "account_role",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "The role the session is for, as `POST /oidc/session`'s: a short plain word, the claims hook's to grant."
+          }
+        ],
           "responses": {
             "default": {
               "description": "The host's answer, with the verifier's cookie cleared.",

@@ -206,7 +206,9 @@ async fn start(
     RawQuery(query): RawQuery,
 ) -> Response {
     let (redirect_to, referer) = (parameter(&query, "redirect_to"), referer(&headers));
-    let started = method.start(&core, &provider, redirect_to.as_deref(), referer).await;
+    let role = parameter(&query, "account_role");
+    let started = method.start(&core, &provider, redirect_to.as_deref(), referer, role);
+    let started = started.await;
     no_store(match started {
         Ok((started, verifier)) => {
             let mut response = to_provider(&method, &core, started);
@@ -234,7 +236,8 @@ async fn land(
     let code = parameter(&query, "code").map(Secret::new);
     let from = origin(&core.config, &headers);
     let verifier = kept(&headers, VERIFIER_COOKIE);
-    let outcome = method.land(&core, from, &provider, code, verifier).await;
+    let role = parameter(&query, "account_role");
+    let outcome = method.land(&core, from, &provider, code, verifier, role).await;
     // Held to the allow list again: the query is the browser's to change.
     let page = core.landing_page(parameter(&query, "redirect_to").as_deref(), None);
     let response = landing.landed(outcome, &page).await;

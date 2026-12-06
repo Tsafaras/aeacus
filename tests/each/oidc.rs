@@ -889,6 +889,22 @@ fn encoded(text: &str) -> String {
     url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
 }
 
+#[tokio::test]
+async fn a_hosted_sign_in_asks_for_the_role_its_link_named() {
+    let h = harness!(|_| {}, None, HOSTED);
+    let user = h.user(json!({})).await;
+    let link = format!("{LANDING}&account_role=student");
+    let (path, verifier) = sent_to_landing(&h, &Uuid::new_v4().to_string(), &user.email, &link).await;
+    assert!(path.contains("account_role=student"), "{path}");
+    assert_eq!(land(&h, &path, &verifier).await.landing().0, LANDING);
+    let entries = h.audit(&user.id).await;
+    let signed_in = entries.iter().find(|entry| entry["action"] == "signed_in").unwrap();
+    assert_eq!(signed_in["account_role"], "student");
+    // What is no role's name is refused at the start, from the request's shape: the host's page.
+    let refused = h.send("GET", "/oidc/good/start?account_role=Teacher!", &[], None).await;
+    assert_eq!((refused.status.as_u16(), cookies(&refused).len()), (400, 0));
+}
+
 /// With a second step every user must have, and the hosted routes.
 const HOSTED_WITH_SECOND_STEP: Methods = Methods {
     second: |store| Some(crate::common::totp::totp(store.clone(), true)),

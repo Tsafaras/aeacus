@@ -389,8 +389,9 @@ impl Oidc {
     /// PKCE verifier is made here (RFC 7636 section 4.1: 256 random bits) and answered for the browser's
     /// cookie; only its challenge goes on. The browser lands at `GET /oidc/{provider}/landing`, with the
     /// page asked for (`redirect_to` if it is allowed, else the page the request came from, else the
-    /// site), where the verifier trades the code ([`Oidc::land`]). The answer depends on the request's
-    /// shape, the settings and the provider's discovery document alone.
+    /// site), where the verifier trades the code ([`Oidc::land`]), and with the role the session is
+    /// asked for, if one is named. The answer depends on the request's shape, the settings and the
+    /// provider's discovery document alone.
     #[tracing::instrument(skip_all)]
     pub async fn start(
         &self,
@@ -398,8 +399,10 @@ impl Oidc {
         provider: &str,
         redirect_to: Option<&str>,
         referer: Option<&str>,
+        account_role: Option<String>,
     ) -> Result<(Started, Secret<String>), AuthError> {
         let provider = self.provider(provider)?;
+        let account_role = input::role(account_role)?;
         let page = core.landing_page(redirect_to, referer);
         let failed = || AuthError::internal("Error starting a sign-in");
         let verifier = random_hex::<32>().ok_or_else(failed)?;
@@ -408,6 +411,11 @@ impl Oidc {
         let landing = format!("{}/oidc/{}/landing", core.config.issuer, provider.name);
         let mut landing = Url::parse(&landing).map_err(|_| AuthError::internal("The issuer is not a URL"))?;
         landing.query_pairs_mut().append_pair("redirect_to", &page);
+        // Carried in the landing's query, the browser's to change: a role is the client's to name, and
+        // the claims hook's to grant.
+        if let Some(role) = &account_role {
+            landing.query_pairs_mut().append_pair("account_role", role);
+        }
         let started = self
             .begin(core, provider, Secret::new(challenge), landing.into())
             .await?;
@@ -415,7 +423,7 @@ impl Oidc {
     }
 
     /// `GET /oidc/{provider}/landing`: the code the callback landed with and the verifier the browser's
-    /// cookie kept, for a session, as [`Oidc::trade`] gives one. Without either, the refusal is a wrong
+    /// cookie kept, for a session of the role named, as [`Oidc::trade`] gives one. Without either, the refusal is a wrong
     /// code's, the same to the byte; the audit log says which.
     #[tracing::instrument(skip_all)]
     pub async fn land(
@@ -425,6 +433,7 @@ impl Oidc {
         provider: &str,
         code: Option<Secret<String>>,
         verifier: Option<Secret<String>>,
+        account_role: Option<String>,
     ) -> Result<SignedIn, AuthError> {
         let (code, verifier) = (secret_text(code), secret_text(verifier));
         let missing = match (code.expose().is_empty(), verifier.expose().is_empty()) {
@@ -442,7 +451,7 @@ impl Oidc {
         let request = SessionRequest {
             code: Some(code),
             code_verifier: Some(verifier),
-            account_role: None,
+            account_role,
         };
         self.trade(core, origin, request, None).await
     }

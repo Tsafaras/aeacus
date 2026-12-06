@@ -192,8 +192,8 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET /oidc/{provider}/authorize?code_challenge&code_challenge_method=S256&redirect_to?` | a sign-in at the provider: a 303 there, and the browser's cookie |
 | `GET /oidc/{provider}/callback` | the provider's answer: a 303 to the landing page with a code, or the one refusal |
 | `POST /oidc/session` | `{"code", "code_verifier", "account_role"?}`: the code traded for a session, or the caller proved again |
-| `GET /oidc/{provider}/start?redirect_to?` | for a host that renders its pages on the server (with `Oidc::landing`): as `authorize`, the PKCE verifier made by the server and kept in a second cookie of the browser's |
-| `GET /oidc/{provider}/landing?code&redirect_to?` | where such a sign-in lands: the code traded with the cookie's verifier, and the session, or the refusal, given to the host's `Landing`, which answers |
+| `GET /oidc/{provider}/start?redirect_to?&account_role?` | for a host that renders its pages on the server (with `Oidc::landing`): as `authorize`, the PKCE verifier made by the server and kept in a second cookie of the browser's |
+| `GET /oidc/{provider}/landing?code&redirect_to?&account_role?` | where such a sign-in lands: the code traded with the cookie's verifier, and the session, or the refusal, given to the host's `Landing`, which answers |
 | `POST /oidc/{provider}/link` | `{"code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: the caller starts linking an account at the provider, after a fresh proof: `{"url", "expires_in"}`, where to send the browser |
 | `GET /oidc/{provider}/link?start` | the browser sent with a link's start: a 303 to the provider, and the browser's cookie, or the callback's one refusal |
 | `POST /oidc/link` | `{"code", "code_verifier"}`: a link's code, with the token that started it, for the account added as a way in: the identity, after a fresh proof |
@@ -783,7 +783,8 @@ one would never expire.
     redirect with the error in its query), and `invalid_grant` for the code (`no_verifier` and
     `no_code` in the audit log for a landing without its cookie or its code). `start` gives the hook
     its own refusals too (`provider_not_found`, `provider_unavailable`). Every answer of the hook's is
-    sent with `Cache-Control: no-store`. The session asks for no `account_role`. The two routes are
+    sent with `Cache-Control: no-store`. `start` takes an `account_role` as `POST /oidc/session` does (the role the session is for, the claims
+    hook's to grant), and carries it to the landing in its query. The two routes are
     there only with a hook; an app that holds its own verifier uses `authorize` and `session` as
     before, beside them.
   - **The answer is checked** before anything is kept: the `state` is one the store has, made for this
