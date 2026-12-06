@@ -1,0 +1,253 @@
+//! The users, in `auth_users`.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use sqlx::sqlite::SqliteRow;
+use sqlx::types::Json as SqlJson;
+use sqlx::{Row, SqliteConnection};
+use uuid::Uuid;
+
+use super::{SqliteStore, at, at_or_never, failed, micros};
+use crate::core::error::StoreError;
+use crate::core::model::{EMAIL, Json, User};
+use crate::store::{EmailClaim, NewUser, UserChange, Users};
+
+macro_rules! user_columns {
+    () => {
+        "id, email, confirmed_at, email_sent_at, last_sign_in_at, app_metadata, user_metadata, created_at, \
+         updated_at, banned_until"
+    };
+}
+
+fn user_of(row: &SqliteRow) -> Result<User, sqlx::Error> {
+    Ok(User {
+        id: row.try_get("id")?,
+        email: row.try_get("email")?,
+        confirmed_at: at_or_never(row, "confirmed_at")?,
+        email_sent_at: at_or_never(row, "email_sent_at")?,
+        last_sign_in_at: at_or_never(row, "last_sign_in_at")?,
+        app_metadata: row.try_get::<SqlJson<Json>, _>("app_metadata")?.0,
+        user_metadata: row.try_get::<SqlJson<Json>, _>("user_metadata")?.0,
+        created_at: at(row, "created_at")?,
+        updated_at: at(row, "updated_at")?,
+        banned_until: at_or_never(row, "banned_until")?,
+    })
+}
+
+pub(super) async fn user(connection: &mut SqliteConnection, id: Uuid) -> Result<Option<User>, sqlx::Error> {
+    let row = sqlx::query(concat!("SELECT ", user_columns!(), " FROM auth_users WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(&mut *connection)
+        .await?;
+    row.as_ref().map(user_of).transpose()
+}
+
+/// Whether the user is there, asked by a step that holds the write lock ([`SqliteStore::write`]): the
+/// answer holds until the step ends, as a row's lock makes it hold in PostgreSQL.
+pub(super) async fn is_there(connection: &mut SqliteConnection, id: Uuid) -> Result<bool, sqlx::Error> {
+    let found: Option<Uuid> = sqlx::query_scalar("SELECT id FROM auth_users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *connection)
+        .await?;
+    Ok(found.is_some())
+}
+
+/// A user confirmed: the address confirmed.
+pub(super) async fn confirm(
+    connection: &mut SqliteConnection,
+    id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE auth_users SET confirmed_at = $2, updated_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(micros(now))
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
+}
+
+/// Stamps when an e-mail was last sent to the user's address, with what it sends saved. An e-mail asked
+/// for was claimed already (`claim_email`), at the same time; an admin's link, sent to nobody, holds the
+/// address to its interval too.
+pub(super) async fn stamp_email(
+    connection: &mut SqliteConnection,
+    id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE auth_users SET email_sent_at = $2, updated_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(micros(now))
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
+}
+
+/// A metadata change made to what is kept: a key with `null` removed, any other set, at the top level
+/// only, as PostgreSQL's `||` and `-` do.
+fn patched(mut kept: Json, patch: Json) -> Json {
+    for (key, value) in patch {
+        if value.is_null() {
+            kept.remove(&key);
+        } else {
+            kept.insert(key, value);
+        }
+    }
+    kept
+}
+
+#[async_trait]
+impl Users for SqliteStore {
+    async fn user_by_id(&self, id: Uuid) -> Result<Option<User>, StoreError> {
+        let mut connection = self.pool.acquire().await.map_err(failed)?;
+        user(&mut connection, id).await.map_err(failed)
+    }
+
+    async fn user_by_email(&self, email: &str) -> Result<Option<User>, StoreError> {
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            user_columns!(),
+            // Stored as `input::email` normalised it, and asked for so: equality.
+            " FROM auth_users WHERE email = $1"
+        ))
+        .bind(email)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
+        row.as_ref().map(user_of).transpose().map_err(failed)
+    }
+
+    async fn list_users(&self, page: u64, per_page: u64) -> Result<Vec<User>, StoreError> {
+        let (limit, offset) = (
+            per_page.min(i64::MAX as u64) as i64,
+            (page.saturating_sub(1)).saturating_mul(per_page),
+        );
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            user_columns!(),
+            " FROM auth_users ORDER BY created_at DESC LIMIT $1 OFFSET $2"
+        ))
+        .bind(limit)
+        .bind(offset.min(i64::MAX as u64) as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        rows.iter().map(user_of).collect::<Result<_, _>>().map_err(failed)
+    }
+
+    async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+        let mut tx = self.write().await?;
+        // The address is taken, by a user before or by a request at the same moment: the unique index
+        // decides.
+        let inserted = sqlx::query(
+            "INSERT INTO auth_users (id, email, app_metadata, user_metadata, created_at, updated_at, banned_until, \
+             signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7) ON CONFLICT (email) DO NOTHING",
+        )
+        .bind(new.id)
+        .bind(&new.email)
+        .bind(SqlJson(&new.app_metadata))
+        .bind(SqlJson(&new.user_metadata))
+        .bind(micros(now))
+        .bind(new.banned_until.map(micros))
+        .bind(new.signed_up)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if inserted.rows_affected() == 0 {
+            return Ok(None);
+        }
+        // Its address is its first way in.
+        super::identities::insert(&mut tx, new.id, EMAIL, &new.email, now).await?;
+        if new.confirmed {
+            confirm(&mut tx, new.id, now).await.map_err(failed)?;
+        }
+        let created = user(&mut tx, new.id).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(created)
+    }
+
+    async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+        let mut tx = self.write().await?;
+        let Some(found) = user(&mut tx, id).await.map_err(failed)? else {
+            return Ok(None);
+        };
+        // Each part its own statement, naming only its column: a trigger on a column fires when that
+        // column is written.
+        if change.confirm {
+            confirm(&mut tx, id, now).await.map_err(failed)?;
+        }
+        let parts = [
+            (
+                "UPDATE auth_users SET app_metadata = $2, updated_at = $3 WHERE id = $1",
+                found.app_metadata,
+                change.app_metadata,
+            ),
+            (
+                "UPDATE auth_users SET user_metadata = $2, updated_at = $3 WHERE id = $1",
+                found.user_metadata,
+                change.user_metadata,
+            ),
+        ];
+        for (statement, kept, patch) in parts {
+            if let Some(patch) = patch {
+                sqlx::query(statement)
+                    .bind(id)
+                    .bind(SqlJson(patched(kept, patch)))
+                    .bind(micros(now))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+            }
+        }
+        if let Some(banned_until) = change.banned_until {
+            sqlx::query("UPDATE auth_users SET banned_until = $2, updated_at = $3 WHERE id = $1")
+                .bind(id)
+                .bind(banned_until.map(micros))
+                .bind(micros(now))
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+        }
+        let updated = user(&mut tx, id).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(updated)
+    }
+
+    async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError> {
+        let deleted = sqlx::query("DELETE FROM auth_users WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
+        Ok(deleted.map_err(failed)?.rows_affected() > 0)
+    }
+
+    async fn claim_email(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+        interval: Duration,
+        allowed: &(dyn Fn() -> bool + Sync),
+    ) -> Result<EmailClaim, StoreError> {
+        let mut tx = self.write().await?;
+        // Of two requests at once, the second waits for the first's step and then finds the stamp too
+        // recent.
+        let claimed: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE auth_users SET email_sent_at = $2, updated_at = $2 \
+             WHERE id = $1 AND (email_sent_at IS NULL OR email_sent_at <= $3) RETURNING id",
+        )
+        .bind(id)
+        .bind(micros(now))
+        .bind(micros(now - interval))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if claimed.is_none() {
+            return Ok(EmailClaim::TooSoon);
+        }
+        // Dropping the transaction leaves the stamp as it was: the allowance refused, the interval is not used.
+        if !allowed() {
+            return Ok(EmailClaim::OverAllowance);
+        }
+        tx.commit().await.map_err(failed)?;
+        Ok(EmailClaim::Claimed)
+    }
+}

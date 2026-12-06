@@ -15,6 +15,8 @@ use crate::core::secret::Secret;
 
 #[cfg(feature = "postgres")]
 pub mod postgres;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 #[cfg(feature = "testing")]
 #[path = "../tests/store.rs"]
 pub mod testing;

@@ -1,0 +1,279 @@
+//! Sessions, how each was authenticated, and their refresh tokens: `auth_sessions`,
+//! `auth_refresh_tokens`, `auth_second_step_tickets`.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use sqlx::types::Json as SqlJson;
+use sqlx::{Row, SqliteConnection};
+use uuid::Uuid;
+
+use super::users::{is_there, user};
+use super::{SqliteStore, at, at_or_never, failed, micros};
+use crate::core::error::StoreError;
+use crate::core::model::{AmrEntry, Ticket};
+use crate::core::secret::Secret;
+use crate::store::{Grant, NewSession, RefreshTokenOwner, Rotation, Sessions, SignOutScope};
+
+/// What a proof's use makes, in the transaction that uses it up, the write lock held: a session, a
+/// ticket for the second step, or steps of a session that exists. False when that session is no longer
+/// there, or not the user's: the caller then makes nothing, and its transaction is dropped.
+pub(super) async fn grant(
+    connection: &mut SqliteConnection,
+    grant: &Grant,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    match grant {
+        Grant::Session(new) => create_session(connection, new, now).await.map(|()| true),
+        Grant::Ticket(new) => {
+            sqlx::query(
+                "INSERT INTO auth_second_step_tickets (token_hash, user_id, session_id, step, account_role, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(new.token_hash.expose())
+            .bind(new.user_id)
+            .bind(new.session_id)
+            .bind(SqlJson(&new.step))
+            .bind(&new.account_role)
+            .bind(micros(now))
+            .execute(&mut *connection)
+            .await?;
+            Ok(true)
+        }
+        Grant::Steps {
+            user_id,
+            session_id,
+            steps,
+        } => {
+            let kept: Option<SqlJson<Vec<AmrEntry>>> =
+                sqlx::query_scalar("SELECT amr FROM auth_sessions WHERE id = $1 AND user_id = $2")
+                    .bind(session_id)
+                    .bind(user_id)
+                    .fetch_optional(&mut *connection)
+                    .await?;
+            let Some(SqlJson(kept)) = kept else { return Ok(false) };
+            // Each method's newest step is kept: the new ones first, then the others as they were.
+            let replaced = |kept: &AmrEntry| steps.iter().any(|step| step.method == kept.method);
+            let mut amr = steps.clone();
+            amr.extend(kept.into_iter().filter(|kept| !replaced(kept)));
+            sqlx::query("UPDATE auth_sessions SET amr = $2 WHERE id = $1")
+                .bind(session_id)
+                .bind(SqlJson(amr))
+                .execute(&mut *connection)
+                .await?;
+            Ok(true)
+        }
+    }
+}
+
+/// A session with its first refresh token and how it was authenticated.
+async fn create_session(
+    connection: &mut SqliteConnection,
+    new: &NewSession,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO auth_sessions (id, user_id, amr, account_role, created_at) VALUES ($1, $2, $3, $4, $5)")
+        .bind(new.id)
+        .bind(new.user_id)
+        .bind(SqlJson(&new.steps))
+        .bind(&new.account_role)
+        .bind(micros(now))
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query("INSERT INTO auth_refresh_tokens (token_hash, session_id, created_at) VALUES ($1, $2, $3)")
+        .bind(new.refresh_token_hash.expose())
+        .bind(new.id)
+        .bind(micros(now))
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query("UPDATE auth_users SET last_sign_in_at = $2, updated_at = $2 WHERE id = $1")
+        .bind(new.user_id)
+        .bind(micros(now))
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
+}
+
+#[async_trait]
+impl Sessions for SqliteStore {
+    async fn session_amr(&self, session_id: Uuid) -> Result<Option<Vec<AmrEntry>>, StoreError> {
+        let amr: Option<SqlJson<Vec<AmrEntry>>> = sqlx::query_scalar("SELECT amr FROM auth_sessions WHERE id = $1")
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(failed)?;
+        Ok(amr.map(|amr| amr.0))
+    }
+
+    async fn ticket(&self, token_hash: &Secret<String>) -> Result<Option<Ticket>, StoreError> {
+        let row = sqlx::query(
+            "SELECT user_id, session_id, step, account_role, created_at FROM auth_second_step_tickets WHERE token_hash = $1",
+        )
+        .bind(token_hash.expose())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
+        let Some(row) = row else { return Ok(None) };
+        let step: SqlJson<AmrEntry> = row.try_get("step").map_err(failed)?;
+        Ok(Some(Ticket {
+            user_id: row.try_get("user_id").map_err(failed)?,
+            session_id: row.try_get("session_id").map_err(failed)?,
+            step: step.0,
+            account_role: row.try_get("account_role").map_err(failed)?,
+            created_at: at(&row, "created_at").map_err(failed)?,
+        }))
+    }
+
+    async fn refresh_token_owner(&self, token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError> {
+        let mut connection = self.pool.acquire().await.map_err(failed)?;
+        let row = sqlx::query(
+            "SELECT s.user_id, s.id AS session_id, s.account_role FROM auth_refresh_tokens r \
+             JOIN auth_sessions s ON s.id = r.session_id WHERE r.token_hash = $1",
+        )
+        .bind(token_hash.expose())
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(failed)?;
+        let Some(row) = row else { return Ok(None) };
+        let user_id: Uuid = row.try_get("user_id").map_err(failed)?;
+        let session_id: Uuid = row.try_get("session_id").map_err(failed)?;
+        let account_role: Option<String> = row.try_get("account_role").map_err(failed)?;
+        let owner = user(&mut connection, user_id).await.map_err(failed)?;
+        Ok(owner.map(|user| RefreshTokenOwner {
+            user,
+            session_id,
+            account_role,
+        }))
+    }
+
+    /// The rotation of the refresh tokens kept in `auth_refresh_tokens`, each by its hash. A token is
+    /// revoked as it is first used, and a token has been used when another was issued from it (its
+    /// parent). A used token sent again:
+    ///
+    /// - within the reuse interval of its first use (clients racing), gets a sibling of the token
+    ///   issued before, and nothing is revoked: only hashes are kept, so that token can't be given
+    ///   again, and every racer holds a live one;
+    /// - after it, while none of the tokens issued from it has been used (the answer was lost), gets a
+    ///   new token, and the unused ones issued from it before are revoked: a token has one live child
+    ///   at most outside the interval;
+    /// - otherwise, and for a token revoked without being used, it is reuse: the session is ended, its
+    ///   tokens with it, and that commits though the request is refused (RFC 9700 section 4.14.2: the
+    ///   server "cannot determine which party submitted the invalid refresh token, but it will revoke
+    ///   the active refresh token").
+    async fn rotate_refresh_token(
+        &self,
+        token_hash: &Secret<String>,
+        replacement_hash: &Secret<String>,
+        account_role: Option<&str>,
+        reuse_interval: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Rotation, StoreError> {
+        let mut tx = self.write().await?;
+        // Under the write lock: a session's renewals happen one at a time.
+        let session_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT session_id FROM auth_refresh_tokens WHERE token_hash = $1")
+                .bind(token_hash.expose())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(failed)?;
+        let Some(session_id) = session_id else {
+            return Ok(Rotation::NotFound);
+        };
+        // Whether a token was issued from it (it was used), and whether one of those was used in turn.
+        let row = sqlx::query(
+            "SELECT t.id, t.revoked_at, \
+             EXISTS (SELECT 1 FROM auth_refresh_tokens c WHERE c.session_id = $2 AND c.parent_hash = $1) AS used, \
+             EXISTS (SELECT 1 FROM auth_refresh_tokens c JOIN auth_refresh_tokens g \
+               ON g.session_id = $2 AND g.parent_hash = c.token_hash \
+               WHERE c.session_id = $2 AND c.parent_hash = $1) AS child_used \
+             FROM auth_refresh_tokens t WHERE t.token_hash = $1 AND t.session_id = $2",
+        )
+        .bind(token_hash.expose())
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let Some(row) = row else { return Ok(Rotation::NotFound) };
+        let id: i64 = row.try_get("id").map_err(failed)?;
+        let revoked_at = at_or_never(&row, "revoked_at").map_err(failed)?;
+        let used: bool = row.try_get("used").map_err(failed)?;
+        let child_used: bool = row.try_get("child_used").map_err(failed)?;
+
+        match revoked_at {
+            // Its first use.
+            None => {
+                sqlx::query("UPDATE auth_refresh_tokens SET revoked_at = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(micros(now))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+            }
+            // Racing: a sibling, nothing revoked. A used token's `revoked_at` is its first use.
+            Some(first_use) if used && now <= first_use + reuse_interval => {}
+            // The answer lost: the unused tokens issued from it before give way to the new one.
+            Some(_) if used && !child_used => {
+                sqlx::query(
+                    "UPDATE auth_refresh_tokens SET revoked_at = $3 WHERE session_id = $1 AND parent_hash = $2 \
+                     AND revoked_at IS NULL",
+                )
+                .bind(session_id)
+                .bind(token_hash.expose())
+                .bind(micros(now))
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            }
+            Some(_) => {
+                sqlx::query("DELETE FROM auth_sessions WHERE id = $1")
+                    .bind(session_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+                tx.commit().await.map_err(failed)?;
+                return Ok(Rotation::AlreadyUsed);
+            }
+        }
+        sqlx::query(
+            "INSERT INTO auth_refresh_tokens (token_hash, session_id, parent_hash, created_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(replacement_hash.expose())
+        .bind(session_id)
+        .bind(token_hash.expose())
+        .bind(micros(now))
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        sqlx::query(
+            "UPDATE auth_sessions SET refreshed_at = $2, account_role = COALESCE($3, account_role) WHERE id = $1",
+        )
+        .bind(session_id)
+        .bind(micros(now))
+        .bind(account_role)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(Rotation::Issued)
+    }
+
+    async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError> {
+        // A session's refresh tokens go with it (ON DELETE CASCADE).
+        let statement = match scope {
+            SignOutScope::Global => "DELETE FROM auth_sessions WHERE user_id = $1 AND $2 IS NOT NULL",
+            SignOutScope::Local => "DELETE FROM auth_sessions WHERE user_id = $1 AND id = $2",
+            SignOutScope::Others => "DELETE FROM auth_sessions WHERE user_id = $1 AND id <> $2",
+        };
+        let mut tx = self.write().await?;
+        if !is_there(&mut tx, user_id).await.map_err(failed)? {
+            return Ok(0);
+        }
+        let ended = sqlx::query(statement)
+            .bind(user_id)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(ended.rows_affected())
+    }
+}

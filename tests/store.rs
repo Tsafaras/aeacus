@@ -92,3 +92,55 @@ async fn a_store_whose_code_can_be_used_twice_fails_the_suite() {
     let said = said.downcast_ref::<String>().expect("the failure says why");
     assert!(said.contains("a code was used"), "{said}");
 }
+
+/// The same suite on `SqliteStore`, each part on a database file of its own, which needs no server.
+#[cfg(feature = "sqlite")]
+mod on_sqlite {
+    use std::sync::Arc;
+
+    use aeacus::methods::{email_code, magic_link};
+    use aeacus::store::sqlite::{self, SqliteStore};
+    use aeacus::store::{Migrations, testing};
+    use uuid::Uuid;
+
+    async fn store(methods: &[Migrations]) -> Arc<SqliteStore> {
+        let file = std::env::temp_dir().join(format!("aeacus-test-{}.db", Uuid::new_v4().simple()));
+        let url = format!("sqlite://{}", file.display());
+        let pool = sqlite::connect(&url, testing::TASKS as u32).await.unwrap();
+        sqlite::migrate(&pool, methods).await.unwrap();
+        Arc::new(SqliteStore::new(pool))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_core() {
+        testing::suite(store(&[]).await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn email_codes() {
+        email_code::store::testing::suite(store(&[sqlite::EMAIL_CODE]).await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn magic_links() {
+        magic_link::store::testing::suite(store(&[sqlite::MAGIC_LINK]).await).await;
+    }
+
+    #[cfg(feature = "totp")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn totp() {
+        aeacus::methods::totp::store::testing::suite(store(&[sqlite::TOTP]).await).await;
+    }
+
+    #[cfg(feature = "passkeys")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn passkeys() {
+        aeacus::methods::passkeys::store::testing::suite(store(&[sqlite::PASSKEYS]).await).await;
+    }
+
+    #[cfg(feature = "oidc")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oidc() {
+        aeacus::methods::oidc::store::testing::suite(store(&[sqlite::OIDC]).await).await;
+    }
+}

@@ -13,7 +13,9 @@ members = ["demo", "demo/src-tauri", "xtask"]
 [features]
 default = []
 # PostgreSQL: the store, the auth schema it works on, and the claims hook as a function.
-postgres = ["dep:sqlx"]
+postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs-native-roots"]
+# SQLite: the store, the `auth_` tables it works on, in a file and with no server. SQLite is built in.
+sqlite = ["dep:sqlx", "sqlx/sqlite-bundled"]
 # E-mail over SMTP.
 smtp = ["dep:lettre"]
 # The HTTP API as an axum Router.
@@ -47,7 +49,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = { version = "0.11.0", optional = true }
 sha2 = "0.11.1"
-sqlx = { version = "0.9.1", default-features = false, features = ["chrono", "json", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs-native-roots", "uuid"], optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["chrono", "json", "runtime-tokio", "uuid"], optional = true }
 subtle = "2.6.1"
 thiserror = "2.0.21"
 # One fetch of a provider's discovery document at a time, shared by the sign-ins waiting on it; and the
