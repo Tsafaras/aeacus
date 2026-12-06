@@ -55,12 +55,23 @@ impl SqliteStore {
     }
 }
 
+/// PostgreSQL's `raise_exception`, which [`DatabaseError::is_public`] knows.
+const RAISED: &str = "P0001";
+
 fn failed(error: sqlx::Error) -> StoreError {
     let Some(database) = error.as_database_error() else {
         return StoreError::Other(error.to_string());
     };
+    // A trigger's `RAISE(ABORT, ...)` is what a host application raises on purpose, as PostgreSQL's
+    // `RAISE EXCEPTION` is: told to the caller under the same code, so both backends answer the same.
+    // SQLite gives a foreign key's `ON DELETE RESTRICT` the same code (it runs as a trigger), with a
+    // message of its own: that one is a constraint's error, and stays the server's.
+    let code = match database.code().unwrap_or_default().as_ref() {
+        "1811" if database.message() != "FOREIGN KEY constraint failed" => RAISED.to_owned(),
+        code => code.to_owned(),
+    };
     StoreError::Database(DatabaseError {
-        code: database.code().unwrap_or_default().into_owned(),
+        code,
         message: database.message().to_owned(),
         detail: None,
         hint: None,
