@@ -126,22 +126,38 @@ async fn create_session(
     Ok(())
 }
 
+/// A row of `sessions`, as the core is given it.
+fn kept(row: &sqlx::postgres::PgRow) -> Result<Kept, sqlx::Error> {
+    let steps: SqlJson<Vec<AmrEntry>> = row.try_get("amr")?;
+    Ok(Kept {
+        id: row.try_get("id")?,
+        steps: steps.0,
+        created_at: row.try_get("created_at")?,
+        refreshed_at: row.try_get("refreshed_at")?,
+    })
+}
+
 #[async_trait]
 impl Sessions for PgStore {
     async fn session(&self, session_id: Uuid) -> Result<Option<Kept>, StoreError> {
-        let row = sqlx::query("SELECT amr, created_at, refreshed_at FROM sessions WHERE id = $1")
+        let row = sqlx::query("SELECT id, amr, created_at, refreshed_at FROM sessions WHERE id = $1")
             .bind(session_id)
             .fetch_optional(&self.pool)
             .await
             .map_err(failed)?;
-        let Some(row) = row else { return Ok(None) };
-        let steps: SqlJson<Vec<AmrEntry>> = row.try_get("amr").map_err(failed)?;
-        Ok(Some(Kept {
-            id: session_id,
-            steps: steps.0,
-            created_at: row.try_get("created_at").map_err(failed)?,
-            refreshed_at: row.try_get("refreshed_at").map_err(failed)?,
-        }))
+        row.as_ref().map(kept).transpose().map_err(failed)
+    }
+
+    async fn sessions(&self, user_id: Uuid) -> Result<Vec<Kept>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, amr, created_at, refreshed_at FROM sessions WHERE user_id = $1 \
+             ORDER BY created_at DESC, id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        rows.iter().map(kept).collect::<Result<_, _>>().map_err(failed)
     }
 
     async fn ticket(&self, token_hash: &Secret<String>) -> Result<Option<Ticket>, StoreError> {

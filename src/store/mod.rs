@@ -240,6 +240,8 @@ pub enum EmailClaim {
 pub trait Sessions: Send + Sync {
     /// A session as it is kept, whatever its age: None when there is no such session.
     async fn session(&self, session_id: Uuid) -> Result<Option<Kept>, StoreError>;
+    /// A user's sessions as they are kept, whatever their age, the newest made first.
+    async fn sessions(&self, user_id: Uuid) -> Result<Vec<Kept>, StoreError>;
     /// The ticket a first step left, found by its token's hash. The second step's store uses it up, in
     /// the step that makes the session.
     async fn ticket(&self, token_hash: &Secret<String>) -> Result<Option<Ticket>, StoreError>;

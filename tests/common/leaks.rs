@@ -224,6 +224,7 @@ recorded! {
     }
     Sessions {
         fn session(session_id: Uuid) -> Result<Option<Kept>, StoreError>;
+        fn sessions(user_id: Uuid) -> Result<Vec<Kept>, StoreError>;
         fn ticket(token_hash: &Secret<String>) -> Result<Option<Ticket>, StoreError>;
         fn refresh_token_owner(token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError>;
         fn rotate_refresh_token(
@@ -353,6 +354,8 @@ fn core_probes() -> Vec<Probe> {
         Probe::new(Rule::Admin, "GET", "/admin/users/{id}", None).at(user),
         Probe::new(Rule::Admin, "PATCH", "/admin/users/{id}", Some(json!({}))).at(user),
         Probe::new(Rule::Admin, "DELETE", "/admin/users/{id}", None).at(user),
+        Probe::new(Rule::Bearer, "GET", "/session", None),
+        Probe::new(Rule::Bearer, "DELETE", "/session/{id}", None).at(format!("/session/{identity}")),
         Probe::new(Rule::Bearer, "GET", "/me/identities", None),
         Probe::new(Rule::Bearer, "DELETE", "/me/identities/{id}", None).at(format!("/me/identities/{identity}")),
         Probe::new(Rule::Admin, "GET", "/admin/users/{id}/identities", None).at(format!("{user}/identities")),

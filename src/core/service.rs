@@ -16,7 +16,7 @@ use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::{self, Deleted};
 use crate::core::input::{self, text};
-use crate::core::model::{AmrEntry, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User};
+use crate::core::model::{AmrEntry, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User, format_time};
 use crate::core::ports::{
     Background, ClaimsHook, Clock, Email, HookInput, Keys, Mailer, NoHook, SystemClock, VerifiedToken,
 };
@@ -1518,6 +1518,61 @@ impl AuthService {
             .with("scope", named);
         self.core.record(origin, "signed_out", trail).await;
         Ok(())
+    }
+
+    /// `GET /session`: the caller's sessions, the newest made first, each with when it was made and
+    /// last renewed and how it was authenticated, and which is the caller's. One past a limit of its
+    /// age has ended, and is not among them. OWASP ASVS 5.0, 7.5.2: "users are able to view and
+    /// (having authenticated again with at least one factor) terminate any or all currently active
+    /// sessions".
+    pub async fn sessions(&self, caller: &Authenticated) -> Result<Value, AuthError> {
+        let core = &self.core;
+        let kept = core.store.sessions(caller.user.id).await;
+        let kept = kept.map_err(store_failed("Database error finding sessions"))?;
+        let outlived = core.config.outlived(core.clock.now());
+        let live = kept
+            .iter()
+            .filter(|kept| outlived.which(kept.created_at, kept.refreshed_at).is_none());
+        let shown = |kept: &Kept| {
+            // As a token of the session says them: `amr` oldest first, `auth_time` the newest step's.
+            let amr: Vec<&str> = kept.steps.iter().rev().map(|step| step.amr.as_str()).collect();
+            json!({
+                "id": kept.id,
+                "created_at": format_time(&kept.created_at),
+                "refreshed_at": kept.refreshed_at.as_ref().map(format_time),
+                "auth_time": kept.steps.iter().map(|step| step.at).max(),
+                "amr": amr,
+                "current": kept.id == caller.session_id,
+            })
+        };
+        Ok(json!({ "sessions": live.map(shown).collect::<Vec<_>>() }))
+    }
+
+    /// `DELETE /session/{id}`: one of the caller's sessions ended, whichever, after a fresh proof
+    /// ([`Core::require_fresh_proof`]), as OWASP ASVS 5.0, 7.5.2, asks: a session stolen does not end
+    /// the user's others one by one. Another user's is no session at all.
+    #[tracing::instrument(skip_all, fields(user_id = %caller.user.id))]
+    pub async fn end_session(&self, origin: Origin, caller: &Authenticated, id: &str) -> Result<(), AuthError> {
+        let core = &self.core;
+        let trail = Trail::of(caller.user.id).with("by_session", caller.session_id.to_string());
+        let ended = async {
+            core.require_fresh_proof(caller)?;
+            let no_session = || AuthError::not_found("session_not_found", "No such session");
+            let id: Uuid = id.parse().map_err(|_| no_session())?;
+            let ended = core.store.sign_out(caller.user.id, id, SignOutScope::Local).await;
+            match ended.map_err(store_failed("Error signing out user"))? {
+                0 => Err(no_session()),
+                _ => Ok(id),
+            }
+        }
+        .await;
+        let trail = match &ended {
+            Ok(id) => trail.with("session_id", id.to_string()),
+            Err(_) => trail,
+        };
+        core.outcome(origin, "signed_out", "sign_out_refused", trail, &ended)
+            .await;
+        ended.map(|_| ())
     }
 
     // --- a user's own calls ------------------------------------------------------------------------

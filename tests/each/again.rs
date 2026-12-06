@@ -385,3 +385,104 @@ async fn a_link_to_prove_oneself_again_is_traded_only_with_the_session_that_aske
     let proved = h.as_user(&mine, "POST", "/magic-link/session", traded).await;
     assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
 }
+
+/// OWASP ASVS 5.0, 7.5.2: "users are able to view and (having authenticated again with at least one
+/// factor) terminate any or all currently active sessions".
+#[tokio::test]
+async fn a_user_sees_its_sessions_and_ends_any_one_after_proving_itself_again() {
+    let h = open!();
+    let (user, here) = signed_up(&h).await;
+    let (_, theirs) = signed_up(&h).await;
+    h.advance(60);
+    let second = h.sign_in(&user).await;
+    h.advance(60);
+    let third = h.sign_in(&user).await;
+    let third = h.refresh(&third["refresh_token"]).await.ok().clone();
+    let sid = |session: &Value| claims_of(&token(session))["sid"].clone();
+
+    // Its own, the newest made first, as their tokens say them; never another user's.
+    let listed = h.as_user(&token(&here), "GET", "/session", Value::Null).await;
+    let listed = listed.ok()["sessions"].as_array().unwrap().clone();
+    let ids: Vec<&Value> = listed.iter().map(|session| &session["id"]).collect();
+    assert_eq!(ids, [&sid(&third), &sid(&second), &sid(&here)]);
+    let current: Vec<&Value> = listed.iter().map(|session| &session["current"]).collect();
+    assert_eq!(current, [false, false, true]);
+    let claims = claims_of(&token(&third));
+    assert_eq!(
+        (&listed[0]["amr"], &listed[0]["auth_time"]),
+        (&claims["amr"], &claims["auth_time"])
+    );
+    assert!(listed[0]["created_at"].is_string() && listed[0]["refreshed_at"].is_string());
+    assert!(listed[2]["refreshed_at"].is_null(), "{listed:?}");
+    // Nothing of a session but these: no token, no hash.
+    let keys: Vec<&String> = listed[0].as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        ["amr", "auth_time", "created_at", "current", "id", "refreshed_at"]
+    );
+    let seen = h.as_user(&token(&theirs), "GET", "/session", Value::Null).await;
+    assert_eq!(seen.ok()["sessions"].as_array().unwrap().len(), 1);
+
+    // To end one, the caller proves itself again first (RFC 9470 section 3 says how it is refused).
+    let ending = |from: &Value, id: &Value| {
+        let (from, path) = (token(from), format!("/session/{}", id.as_str().unwrap()));
+        let h = &h;
+        async move { h.as_user(&from, "DELETE", &path, Value::Null).await }
+    };
+    let stale = ending(&here, &sid(&second)).await;
+    stale.refused(401, "insufficient_user_authentication");
+    let challenge = stale.headers["www-authenticate"].to_str().unwrap();
+    assert!(challenge.contains(r#"max_age="300""#), "{challenge}");
+    h.as_user(&token(&second), "PATCH", "/me", json!({})).await.ok();
+    ask_code_again(&h, &token(&here), &user.email).await.ok();
+    verify_again(&h, &token(&here), &user.email, &h.code_to(&user.email))
+        .await
+        .ok();
+
+    // Another user's session is no session at all, and stays.
+    ending(&here, &sid(&theirs)).await.refused(404, "session_not_found");
+    ending(&here, &json!("not-an-id"))
+        .await
+        .refused(404, "session_not_found");
+    h.as_user(&token(&theirs), "PATCH", "/me", json!({})).await.ok();
+
+    // Any one of its own: ended with its refresh tokens, the others left.
+    assert_eq!(ending(&here, &sid(&second)).await.status, 204);
+    h.as_user(&token(&second), "PATCH", "/me", json!({}))
+        .await
+        .refused(401, "session_ended");
+    h.refresh(&second["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+    ending(&here, &sid(&second)).await.refused(404, "session_not_found");
+    h.as_user(&token(&third), "PATCH", "/me", json!({})).await.ok();
+    let listed = h.as_user(&token(&here), "GET", "/session", Value::Null).await;
+    assert_eq!(listed.ok()["sessions"].as_array().unwrap().len(), 2);
+    // The audit log says which session was ended, and from which; and what was refused.
+    let entries = h.audit(&user.id).await;
+    let ended = entries.iter().rfind(|entry| entry["action"] == "signed_out").unwrap();
+    assert_eq!(
+        (&ended["session_id"], &ended["by_session"]),
+        (&sid(&second), &sid(&here))
+    );
+    let refused: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["action"] == "sign_out_refused")
+        .map(|entry| &entry["reason"])
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            "insufficient_user_authentication",
+            "session_not_found",
+            "session_not_found",
+            "session_not_found"
+        ]
+    );
+
+    // The caller's own too.
+    assert_eq!(ending(&here, &sid(&here)).await.status, 204);
+    h.as_user(&token(&here), "GET", "/session", Value::Null)
+        .await
+        .refused(401, "session_ended");
+}

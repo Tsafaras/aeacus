@@ -34,7 +34,8 @@ pub fn routes(service: Arc<AuthService>) -> Vec<(&'static str, MethodRouter)> {
         ("/.well-known/jwks.json", get(jwks)),
         ("/session/refresh", post(refresh)),
         ("/session/revoke", post(revoke)),
-        ("/session", delete(sign_out)),
+        ("/session", get(my_sessions).delete(sign_out)),
+        ("/session/{id}", delete(end_session)),
         ("/me", axum::routing::patch(update_me)),
         ("/me/identities", get(my_identities)),
         ("/me/identities/{id}", delete(remove_my_identity)),
@@ -312,6 +313,26 @@ async fn sign_out(State(service): Service, headers: HeaderMap, RawQuery(query): 
             .await
     };
     done(signed_out.await)
+}
+
+async fn my_sessions(State(service): Service, headers: HeaderMap) -> Response {
+    let listed = async {
+        let caller = service.authenticate(bearer(&headers).as_ref()).await?;
+        service.sessions(&caller).await
+    };
+    respond(listed.await)
+}
+
+async fn end_session(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let ended = async {
+        let caller = service.authenticate(bearer(&headers).as_ref()).await?;
+        let from = origin(service.config(), &headers);
+        service.end_session(from, &caller, &id).await
+    };
+    match ended.await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => refuse_stale(service.config(), error),
+    }
 }
 
 async fn admin_list_users(State(service): Service, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {

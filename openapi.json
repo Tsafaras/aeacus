@@ -515,6 +515,65 @@
           }
         }
       },
+      "SessionInfo": {
+        "type": "object",
+        "required": [
+          "id",
+          "created_at",
+          "refreshed_at",
+          "auth_time",
+          "amr",
+          "current"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The session's id: the `sid` of its tokens."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "refreshed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was last renewed; `null` if never."
+          },
+          "auth_time": {
+            "type": "integer",
+            "description": "When its user last proved itself in it, as its tokens' `auth_time`."
+          },
+          "amr": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "How it was authenticated, as its tokens' `amr`."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether it is the caller's."
+          }
+        }
+      },
+      "SessionList": {
+        "type": "object",
+        "required": [
+          "sessions"
+        ],
+        "properties": {
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionInfo"
+            }
+          }
+        }
+      },
       "IdentityList": {
         "type": "object",
         "required": [
@@ -1343,6 +1402,35 @@
       }
     },
     "/session": {
+      "get": {
+        "summary": "The caller's sessions, the newest made first: when each was made and last renewed, how it was authenticated, and which is the caller's (OWASP ASVS 5.0, 7.5.2). A session past a limit of its age has ended and is not listed.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "500": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
       "delete": {
         "summary": "Ends the caller's other sessions (`others`) or all the user's (`all`). To end only the caller's own session, revoke its refresh token at `/session/revoke`.",
         "security": [
@@ -1382,6 +1470,44 @@
         }
       }
     },
+      "/session/{id}": {
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "delete": {
+          "summary": "One of the caller's sessions ended, whichever, with its refresh tokens, after a fresh proof (OWASP ASVS 5.0, 7.5.2). Without one: 401 `insufficient_user_authentication`, with `WWW-Authenticate` naming the `max_age` (RFC 9470 section 3). A session that is not the caller's user's is a 404.",
+          "security": [
+            {
+              "bearer": []
+            }
+          ],
+          "responses": {
+            "204": {
+              "description": "Ended."
+            },
+            "401": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "403": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "404": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "500": {
+              "$ref": "#/components/responses/Problem"
+            }
+          }
+        }
+      },
     "/me": {
       "patch": {
         "summary": "The caller's user metadata changed.",

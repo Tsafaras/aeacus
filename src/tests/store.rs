@@ -746,6 +746,14 @@ async fn sign_out<S: Store + 'static>(store: &Arc<S>) {
         let owner = store.refresh_token_owner(&gone.refresh_token_hash).await.unwrap();
         assert!(owner.is_none(), "a refresh token outlived its session");
     }
+    // A user's sessions, the newest made first, and never another user's.
+    let fourth = signed_in(store, &user, at(1)).await;
+    let listed = store.sessions(user.id).await.unwrap();
+    let ids: Vec<Uuid> = listed.iter().map(|kept| kept.id).collect();
+    assert_eq!(ids, [fourth.id, sessions[0].id]);
+    assert_eq!((listed[0].created_at, listed[0].refreshed_at), (at(1), None));
+    assert_eq!(listed[0].steps, fourth.steps);
+    assert_eq!(ended(fourth.id, SignOutScope::Local).await.unwrap(), 1);
     assert_eq!(ended(theirs.id, SignOutScope::Local).await.unwrap(), 0);
     assert_eq!(ended(sessions[0].id, SignOutScope::Local).await.unwrap(), 1);
     assert_eq!(ended(sessions[0].id, SignOutScope::Local).await.unwrap(), 0);

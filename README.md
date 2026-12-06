@@ -178,6 +178,8 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /session/refresh` | `{"refresh_token", "account_role"?}`: the session renewed |
 | `POST /session/revoke` | a form, `token=…&token_type_hint=…`: RFC 7009's revocation, the way to sign out (below); 200, no body |
 | `DELETE /session?scope=others\|all` | ends the caller's other sessions, or all the user's (`all` unless named); 204 |
+| `GET /session` | the caller's sessions, the newest made first: `{"sessions": [{"id", "created_at", "refreshed_at", "auth_time", "amr", "current"}]}` |
+| `DELETE /session/{id}` | one of the caller's sessions ended, whichever, after a fresh proof; 204 |
 | `PATCH /me` | `{"user_metadata"}`: the caller's metadata, over the keys held |
 | `GET /me/identities` | the caller's ways in: `{"identities": [{"id", "kind", "subject", "created_at"}]}`, oldest first |
 | `DELETE /me/identities/{id}` | one of them removed, after a fresh proof, never the last (204) |
@@ -260,7 +262,7 @@ one is its `detail`:
 `code` is what a client switches on: `invalid_request`, `invalid_json`, `token_missing`,
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
 `passkey_invalid`, `link_invalid`, `link_without_flow`, `provider_not_found`, `provider_unavailable`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
-`email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`,
+`email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`, `session_not_found`,
 `identity_taken`, `identity_linked`, `last_identity`, `hook_refused`, `too_many_emails`, `too_many_clients`, `client_token`,
 `client_revoked`, `client_not_found`, `invalid_client`, `invalid_scope`, `invalid_target`,
 `unsupported_grant_type`, `server_error`. A refusal that must not tell its causes apart is the
@@ -597,6 +599,19 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   (`Sessions::rotate_refresh_token`). Reuse is still told as reuse, first. The bearer check refuses
   its access tokens the same (`session_ended`), and `delete_expired` deletes such sessions, so none
   waits to be tried.
+- **A user sees its sessions, and ends any one after proving itself again.** OWASP ASVS 5.0, 7.5.2:
+  "users are able to view and (having authenticated again with at least one factor) terminate any or
+  all currently active sessions". `GET /session` lists the caller's user's sessions, the newest made
+  first: each one's id (its tokens' `sid`), when it was made and last renewed, its `auth_time` and
+  `amr` as its tokens say them, and which is the caller's. Nothing else is kept of a session to show:
+  no device's name, no address (the audit log has the address of each sign-in, where the host names a
+  header for it). `DELETE /session/{id}` ends one of them, the caller's own or another, with its
+  refresh tokens, after a fresh proof (`Core::require_fresh_proof`; refused as RFC 9470 section 3
+  says, as a way in's removal is): whoever holds a stolen session does not pick off the user's others
+  by it. A session of another user's is no session (`session_not_found`), as one that never was. The
+  audit entry says which session ended and from which (`signed_out`: `session_id`, `by_session`).
+  `DELETE /session?scope=others|all` asks no fresh proof, as before: it is what OWASP ASVS 5.0, 7.4.3,
+  asks to be offered after a way in is changed, when the user has just proved itself.
 - **An admin ends a user's sessions, or everyone's.** OWASP ASVS 5.0, 7.4.5: "application
   administrators are able to terminate active sessions for an individual user or for all users".
   `DELETE /admin/users/{id}/sessions` ends every session of one user, with their refresh tokens, and
@@ -1095,7 +1110,8 @@ a provider's sign-in its provider as `provider`.
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
 | `user_metadata_changed` | a user saved metadata | `keys`: the names of the keys, not their values |
 | `session_ended` | a session was ended by the store to make room for a new one | `too_many_sessions`; `session_id`, and `for_session`, the one it gave way to |
-| `signed_out` | a session ended: revoked, or by `DELETE /session`; or an admin ended a user's | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session`; an admin's: `by: admin`, `scope: all`, `sessions_ended` (how many) |
+| `signed_out` | a session ended: revoked, or by `DELETE /session`, or by `DELETE /session/{id}`; or an admin ended a user's | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session`, `by_session` (the caller's) for `DELETE /session/{id}`; an admin's: `by: admin`, `scope: all`, `sessions_ended` (how many) |
+| `sign_out_refused` | `DELETE /session/{id}` ended nothing | `by_session`; `insufficient_user_authentication` (no fresh proof), `session_not_found` |
 | `all_signed_out` | an admin ended every session of every user | `by: admin`, `users`, `sessions_ended` (how many of each) |
 | `second_step_added` | a user turned its second step on: the first code of a secret was right | `by: user` |
 | `second_step_add_refused` | a secret was asked for and not made | `no_ticket`, or the error code: `insufficient_user_authentication`, `second_step_on`, `second_step_invalid` (a ticket's user has one on) |
