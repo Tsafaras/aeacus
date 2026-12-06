@@ -85,7 +85,8 @@ pub trait ClientStore: Send + Sync {
     async fn client(&self, id: Uuid) -> Result<Option<Found>, StoreError>;
     /// Revokes a user's client: the client, or None when the user has no such client not revoked.
     async fn revoke_client(&self, user_id: Uuid, id: Uuid, now: DateTime<Utc>) -> Result<Option<Client>, StoreError>;
-    /// Uses a client for a token, in one step: the client is there, good at `now`, and its user there;
+    /// Uses a client for a token, in one step: the client is there, good at `now`, and its user there
+    /// and not banned at `now`;
     /// the assertion, if one, was never used before, and is remembered; when the client was last used
     /// is stamped `now` if the stamp is older than `stamp_before` (so a client used often is not a write
     /// each time). The user, or None, using nothing up, when any of these does not hold.

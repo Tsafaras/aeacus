@@ -1,6 +1,6 @@
 //! Clients' part of the suite every store must pass ([`crate::store::testing`]): a client its user's,
 //! revoked once; an assertion used once, by one of the requests that come with it at once; a client
-//! revoked, run out or gone used by none; its last use stamped to the hour; what has run out deleted at
+//! revoked, run out or gone, or of a banned user, used by none; its last use stamped to the hour; what has run out deleted at
 //! its time, not before.
 
 // A suite of tests: it fails as a test does.
@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use super::{Assertion, Client, ClientStore, Credential, NewClient};
 use crate::core::model::User;
-use crate::store::Store;
 use crate::store::testing::{at, at_once, hash, long_ago, user};
+use crate::store::{Store, UserChange};
 
 /// A client to add: a key's, or an issuer's, running out at `expires_at` if given.
 fn new_client(keyed: bool, expires_at: Option<DateTime<Utc>>) -> NewClient {
@@ -192,6 +192,23 @@ async fn good_only<S: Store + ClientStore>(store: &S) {
     );
     // A client nobody has gets nothing.
     assert!(!used(store, Uuid::new_v4(), Some(&assertion(at(60))), at(1)).await);
+    // Nor one of a user banned at the time, and its assertion is good once the ban is over.
+    let ban = |until| UserChange {
+        banned_until: Some(until),
+        ..UserChange::default()
+    };
+    let banned = user(store).await;
+    let held = client(store, &banned, true, at(0)).await;
+    store.update_user(banned.id, ban(Some(at(3))), at(1)).await.unwrap();
+    let kept = assertion(at(60));
+    assert!(
+        !used(store, held.id, Some(&kept), at(2)).await,
+        "a banned user's client got a token"
+    );
+    assert!(
+        used(store, held.id, Some(&kept), at(3)).await,
+        "a use that got nothing used its assertion up"
+    );
 }
 
 async fn stamped_to_the_hour<S: Store + ClientStore>(store: &S) {

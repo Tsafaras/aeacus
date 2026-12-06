@@ -174,9 +174,13 @@ impl ClientStore for SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
+        // A user banned since the proof was checked gets nothing, and nothing is used up.
         let used = user(&mut tx, owner).await.map_err(failed)?;
+        let Some(used) = used.filter(|user| !user.is_banned(now)) else {
+            return Ok(None);
+        };
         tx.commit().await.map_err(failed)?;
-        Ok(used)
+        Ok(Some(used))
     }
 
     async fn delete_expired_clients(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {

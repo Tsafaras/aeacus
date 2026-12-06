@@ -1117,7 +1117,8 @@ impl Core {
             .await
             .map_err(store_failed("Database error using a client"))?;
         if redeemed.is_none() {
-            // The client revoked or run out meanwhile, or its proof used by another request first.
+            // The client revoked or run out or its user banned meanwhile, or its proof used by another
+            // request first.
             return Err(trail.refuse("unknown_or_used", refusal));
         }
         tracing::info!(user_id = %user.id, %client_id, "a client's token issued");
