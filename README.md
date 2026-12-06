@@ -921,7 +921,8 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
     and a day, an hour without one, and five minutes for `no-store` or `no-cache`. A fresh document
     is always fetched from the issuer, so a changed one points no call elsewhere. Sign-ins at once share
     one fetch (a lock to each issuer), and a fetch that fails keeps nothing and leaves what was kept as
-    it was. An ID token whose `kid` the kept keys lack has them fetched again from `jwks_uri` (OpenID
+    it was: those that waited on it are refused as it was, and the next tries again, so a provider that
+    is down never has sign-ins wait one behind another, each on a fetch of its own. An ID token whose `kid` the kept keys lack has them fetched again from `jwks_uri` (OpenID
     Connect Core section 10.1.1, a key rotated in), at most once a minute for each issuer, so tokens of
     made-up `kid`s can't have the provider asked at every request.
 - **A user's clients act for it, within a scope** (`methods/clients/`, the `clients` feature): a script,

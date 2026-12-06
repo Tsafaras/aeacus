@@ -2,8 +2,11 @@
 //! speaks HTTPS only, follows no redirect (openidconnect's documentation: following one "opens the
 //! client up to SSRF") and gives up after a timeout; and how long what such a server answers is kept.
 
+use std::sync::{Mutex, PoisonError};
+
 use chrono::Duration;
 use reqwest::header::{CACHE_CONTROL, HeaderMap};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
 /// The least, the most and, without a `max-age`, the time a discovery document or a key set is kept.
 const KEPT_LEAST: i64 = 300;
@@ -11,6 +14,47 @@ const KEPT_MOST: i64 = 86_400;
 const KEPT_DEFAULT: i64 = 3_600;
 /// The least time, in seconds, between two fetches of an issuer's keys for a `kid` they lack.
 pub(crate) const REFETCH_EVERY: i64 = 60;
+
+/// A cache's place for one server: one lock, so that requests at once share one fetch, a failed one
+/// too. Else each request waiting on a server that is down would wait out a fetch of its own, one
+/// behind another, and anyone could have them queue.
+pub(crate) struct Slot<T> {
+    kept: AsyncMutex<Option<T>>,
+    /// How many fetches failed, and why the last did.
+    failed: Mutex<(u64, &'static str)>,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self {
+            kept: AsyncMutex::new(None),
+            failed: Mutex::new((0, "")),
+        }
+    }
+}
+
+impl<T> Slot<T> {
+    fn failed(&self) -> (u64, &'static str) {
+        *self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What is kept, locked; or, for a request that waited through a fetch that failed, why it did.
+    pub(crate) async fn lock(&self) -> Result<MutexGuard<'_, Option<T>>, &'static str> {
+        let (before, _) = self.failed();
+        let kept = self.kept.lock().await;
+        let (after, why) = self.failed();
+        if after == before { Ok(kept) } else { Err(why) }
+    }
+
+    /// A fetch's outcome, noted if it failed: made with the lock held.
+    pub(crate) fn tried<R>(&self, fetched: Result<R, &'static str>) -> Result<R, &'static str> {
+        if let Err(why) = fetched {
+            let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+            *failed = (failed.0 + 1, why);
+        }
+        fetched
+    }
+}
 
 /// How long an answer is kept: its `Cache-Control: max-age` (RFC 9111 section 5.2.2.1; section 4.2.1:
 /// "If the max-age response directive ... is present, use its value"), held between [`KEPT_LEAST`] and
@@ -66,3 +110,7 @@ pub(crate) fn client(
         .build()
         .map_err(|error| format!("the HTTP client for {}: {error}", whose.trim_end_matches('\'')))
 }
+
+#[cfg(test)]
+#[path = "tests/fetch.rs"]
+mod tests;

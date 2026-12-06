@@ -14,11 +14,10 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 
 use crate::core::model::Json;
-use crate::methods::fetch::{REFETCH_EVERY, client, kept_for};
+use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for};
 
 /// Why a token was refused, for the audit log.
 pub(super) type Why = &'static str;
@@ -97,7 +96,7 @@ fn pick(keys: &[Key], kid: Option<&str>) -> Option<Key> {
 /// The issuers' HTTP client, and what it keeps of each.
 pub(super) struct Issuers {
     client: reqwest::Client,
-    cache: Mutex<HashMap<String, Arc<AsyncMutex<Option<Entry>>>>>,
+    cache: Mutex<HashMap<String, Arc<Slot<Entry>>>>,
 }
 
 impl Issuers {
@@ -151,25 +150,25 @@ impl Issuers {
     }
 
     /// The cache's place for an issuer: one lock to each, so that requests at once share one fetch.
-    fn slot(&self, issuer: &str) -> Arc<AsyncMutex<Option<Entry>>> {
+    fn slot(&self, issuer: &str) -> Arc<Slot<Entry>> {
         let mut slots = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         slots.entry(issuer.to_owned()).or_default().clone()
     }
 
     /// The issuer's keys: kept while fresh, else fetched. A fetch that fails leaves what was kept as it
-    /// was, to be tried again by the next request.
+    /// was, to be tried again by the next request, and refuses those that waited on it as it was.
     async fn keys(&self, issuer: &str, now: DateTime<Utc>) -> Result<Arc<Vec<Key>>, Why> {
         let slot = self.slot(issuer);
-        let mut kept = slot.lock().await;
+        let mut kept = slot.lock().await?;
         if let Some(entry) = kept.as_mut().filter(|entry| now < entry.document_until) {
             if now >= entry.keys_until {
-                let (keys, until) = self.key_set(&entry.jwks_uri, now).await?;
+                let (keys, until) = slot.tried(self.key_set(&entry.jwks_uri, now).await)?;
                 (entry.keys, entry.keys_until) = (keys, until);
             }
             return Ok(entry.keys.clone());
         }
-        let (jwks_uri, document_until) = self.document(issuer, now).await?;
-        let (keys, keys_until) = self.key_set(&jwks_uri, now).await?;
+        let (jwks_uri, document_until) = slot.tried(self.document(issuer, now).await)?;
+        let (keys, keys_until) = slot.tried(self.key_set(&jwks_uri, now).await)?;
         let refetched_at = kept.as_ref().and_then(|entry| entry.refetched_at);
         *kept = Some(Entry {
             jwks_uri,
@@ -186,7 +185,7 @@ impl Issuers {
     /// asked at every request: None when the last refetch was too recent.
     async fn refetch(&self, issuer: &str, now: DateTime<Utc>) -> Result<Option<Arc<Vec<Key>>>, Why> {
         let slot = self.slot(issuer);
-        let mut kept = slot.lock().await;
+        let mut kept = slot.lock().await?;
         let Some(entry) = kept.as_mut() else {
             return Ok(None);
         };
@@ -197,7 +196,7 @@ impl Issuers {
             return Ok(None);
         }
         entry.refetched_at = Some(now);
-        let (keys, until) = self.key_set(&entry.jwks_uri, now).await?;
+        let (keys, until) = slot.tried(self.key_set(&entry.jwks_uri, now).await)?;
         (entry.keys, entry.keys_until) = (keys.clone(), until);
         Ok(Some(keys))
     }

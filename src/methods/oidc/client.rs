@@ -25,12 +25,11 @@ use openidconnect::{
     SignatureVerificationError, TokenResponse, TokenUrl, UserInfoError,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
 
 use super::store::Account;
 use super::{Protocol, Provider};
 use crate::core::secret::Secret;
-use crate::methods::fetch::{REFETCH_EVERY, client, kept_for};
+use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for};
 
 /// A call that went wrong, said for the log: never with what the provider answered.
 #[derive(Debug, thiserror::Error)]
@@ -65,7 +64,7 @@ pub(super) type Metadata = ProviderMetadata<
 /// The HTTP client every provider is called with, and what it keeps of each issuer.
 pub(super) struct Http {
     client: reqwest::Client,
-    cache: Mutex<HashMap<String, Arc<AsyncMutex<Option<Entry>>>>>,
+    cache: Mutex<HashMap<String, Arc<Slot<Entry>>>>,
 }
 
 /// A JWK Set, as openidconnect reads it.
@@ -187,28 +186,28 @@ impl Http {
     }
 
     /// The cache's place for an issuer: one lock to each, so that sign-ins at once share one fetch.
-    fn slot(&self, issuer: &str) -> Arc<AsyncMutex<Option<Entry>>> {
+    fn slot(&self, issuer: &str) -> Arc<Slot<Entry>> {
         let mut slots = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         slots.entry(issuer.to_owned()).or_default().clone()
     }
 
     /// The provider's discovery document with its keys: kept in memory while fresh, else fetched, the
     /// document from the issuer and the keys from its `jwks_uri`. A fetch that fails leaves what was kept
-    /// as it was, to be tried again by the next sign-in.
+    /// as it was, to be tried again by the next sign-in, and refuses those that waited on it as it was.
     pub(super) async fn discover(&self, issuer: &str, now: DateTime<Utc>) -> Result<Metadata, Why> {
         let issuer_url = IssuerUrl::new(issuer.to_owned()).map_err(|error| refused("discovery_failed", error))?;
         let slot = self.slot(issuer);
-        let mut kept = slot.lock().await;
+        let mut kept = slot.lock().await?;
         if let Some(entry) = kept.as_mut().filter(|entry| now < entry.document_until) {
             if now >= entry.keys_until {
-                let (keys, until) = self.fetch_keys(&entry.metadata, now).await?;
+                let (keys, until) = slot.tried(self.fetch_keys(&entry.metadata, now).await)?;
                 entry.metadata = entry.metadata.clone().set_jwks(keys);
                 entry.keys_until = until;
             }
             return Ok(entry.metadata.clone());
         }
-        let (metadata, document_until) = self.fetch_document(&issuer_url, now).await?;
-        let (keys, keys_until) = self.fetch_keys(&metadata, now).await?;
+        let (metadata, document_until) = slot.tried(self.fetch_document(&issuer_url, now).await)?;
+        let (keys, keys_until) = slot.tried(self.fetch_keys(&metadata, now).await)?;
         let metadata = metadata.set_jwks(keys);
         let refetched_at = kept.as_ref().and_then(|entry| entry.refetched_at);
         *kept = Some(Entry {
@@ -226,7 +225,7 @@ impl Http {
     /// None when the last refetch was too recent.
     pub(super) async fn refetch_keys(&self, issuer: &str, now: DateTime<Utc>) -> Result<Option<Metadata>, Why> {
         let slot = self.slot(issuer);
-        let mut kept = slot.lock().await;
+        let mut kept = slot.lock().await?;
         let Some(entry) = kept.as_mut() else {
             return Ok(None);
         };
@@ -237,7 +236,7 @@ impl Http {
             return Ok(None);
         }
         entry.refetched_at = Some(now);
-        let (keys, until) = self.fetch_keys(&entry.metadata, now).await?;
+        let (keys, until) = slot.tried(self.fetch_keys(&entry.metadata, now).await)?;
         entry.metadata = entry.metadata.clone().set_jwks(keys);
         entry.keys_until = until;
         Ok(Some(entry.metadata.clone()))
