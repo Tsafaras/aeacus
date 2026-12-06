@@ -159,14 +159,16 @@ impl Issuers {
     /// was, to be tried again by the next request, and refuses those that waited on it as it was.
     async fn keys(&self, issuer: &str, now: DateTime<Utc>) -> Result<Arc<Vec<Key>>, Why> {
         let slot = self.slot(issuer);
-        let mut kept = slot.lock().await?;
+        let (mut kept, may_fetch) = slot.lock().await;
         if let Some(entry) = kept.as_mut().filter(|entry| now < entry.document_until) {
             if now >= entry.keys_until {
+                may_fetch?;
                 let (keys, until) = slot.tried(self.key_set(&entry.jwks_uri, now).await)?;
                 (entry.keys, entry.keys_until) = (keys, until);
             }
             return Ok(entry.keys.clone());
         }
+        may_fetch?;
         let (jwks_uri, document_until) = slot.tried(self.document(issuer, now).await)?;
         let (keys, keys_until) = slot.tried(self.key_set(&jwks_uri, now).await)?;
         let refetched_at = kept.as_ref().and_then(|entry| entry.refetched_at);
@@ -185,7 +187,7 @@ impl Issuers {
     /// asked at every request: None when the last refetch was too recent.
     async fn refetch(&self, issuer: &str, now: DateTime<Utc>) -> Result<Option<Arc<Vec<Key>>>, Why> {
         let slot = self.slot(issuer);
-        let mut kept = slot.lock().await?;
+        let (mut kept, may_fetch) = slot.lock().await;
         let Some(entry) = kept.as_mut() else {
             return Ok(None);
         };
@@ -195,6 +197,7 @@ impl Issuers {
         {
             return Ok(None);
         }
+        may_fetch?;
         entry.refetched_at = Some(now);
         let (keys, until) = slot.tried(self.key_set(&entry.jwks_uri, now).await)?;
         (entry.keys, entry.keys_until) = (keys.clone(), until);

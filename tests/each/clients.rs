@@ -607,6 +607,42 @@ async fn of_job(h: &Harness, user: &User, subject: &str) -> String {
     made["id"].as_str().unwrap().to_owned()
 }
 
+/// An issuer the host trusts that is down: a tenant of the test's provider, this backend's own.
+#[cfg(feature = "oidc")]
+fn down() -> String {
+    let backend = if BACKEND.is_postgres() { "postgres" } else { "sqlite" };
+    format!("down-clients-{backend}")
+}
+
+#[cfg(feature = "oidc")]
+#[tokio::test]
+async fn exchanges_at_once_share_one_fetch_of_an_issuer_that_is_down() {
+    use crate::common::provider::{issuer, server};
+    let methods = Methods {
+        others: |store| {
+            let mut settings = settings();
+            settings.issuers.push(issuer(&down()));
+            vec![Arc::new(Clients::new(store.clone(), settings).unwrap())]
+        },
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    // Signed by anyone, for a client nobody has: the issuer is asked for its keys all the same.
+    let now = h.clock.now().timestamp();
+    let said = json!({"iss": issuer(&down()), "sub": "a-job", "aud": ISSUER, "exp": now + 600});
+    let (job_token, nobody) = (signed(STRANGER_JWKS, &said, None), Uuid::new_v4().to_string());
+    let trade = || exchange(&h, &nobody, &job_token, &[]);
+    let (a, b, c, d) = tokio::join!(trade(), trade(), trade(), trade());
+    for answer in [&a, &b, &c, &d] {
+        refused_token(answer, "invalid_request");
+        assert_eq!(answer.text, a.text, "the same refusal, to the byte");
+    }
+    // Those that waited on the fetch that failed made none of their own; the next tries again.
+    assert_eq!(server().hits(&down(), "discovery"), 1);
+    trade().await;
+    assert_eq!(server().hits(&down(), "discovery"), 2);
+}
+
 #[cfg(feature = "oidc")]
 #[tokio::test]
 async fn a_ci_job_s_token_is_traded_for_a_token_of_its_client() {

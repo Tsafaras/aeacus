@@ -17,7 +17,8 @@ pub(crate) const REFETCH_EVERY: i64 = 60;
 
 /// A cache's place for one server: one lock, so that requests at once share one fetch, a failed one
 /// too. Else each request waiting on a server that is down would wait out a fetch of its own, one
-/// behind another, and anyone could have them queue.
+/// behind another, and anyone could have them queue. What is kept and still fresh serves a request
+/// that waited all the same: only its own fetch is not made.
 pub(crate) struct Slot<T> {
     kept: AsyncMutex<Option<T>>,
     /// How many fetches failed, and why the last did.
@@ -38,12 +39,13 @@ impl<T> Slot<T> {
         *self.failed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What is kept, locked; or, for a request that waited through a fetch that failed, why it did.
-    pub(crate) async fn lock(&self) -> Result<MutexGuard<'_, Option<T>>, &'static str> {
+    /// What is kept, locked, and whether the request may fetch: not one that waited through a fetch
+    /// that failed, which is told why that one did.
+    pub(crate) async fn lock(&self) -> (MutexGuard<'_, Option<T>>, Result<(), &'static str>) {
         let (before, _) = self.failed();
         let kept = self.kept.lock().await;
         let (after, why) = self.failed();
-        if after == before { Ok(kept) } else { Err(why) }
+        (kept, if after == before { Ok(()) } else { Err(why) })
     }
 
     /// A fetch's outcome, noted if it failed: made with the lock held.

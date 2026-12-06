@@ -984,6 +984,30 @@ async fn signed_in_at(h: &Harness, tenant: &str, user: &User) {
 }
 
 #[tokio::test]
+async fn sign_ins_at_once_share_one_fetch_of_a_provider_that_is_down() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("down")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let (_, challenge) = pkce();
+    let uri = format!(
+        "/oidc/{}/authorize?code_challenge={challenge}&code_challenge_method=S256&redirect_to={LANDING}",
+        tenant("down")
+    );
+    let start = || h.send("GET", &uri, &[], None);
+    let (a, b, c, d) = tokio::join!(start(), start(), start(), start());
+    for answer in [&b, &c, &d] {
+        assert_eq!((answer.status, &answer.text), (a.status, &a.text));
+    }
+    assert!(!a.status.is_success() && !a.status.is_redirection(), "{}", a.text);
+    // Those that waited on the fetch that failed made none of their own; the next tries again.
+    assert_eq!(server().hits(&tenant("down"), "discovery"), 1);
+    start().await;
+    assert_eq!(server().hits(&tenant("down"), "discovery"), 2);
+}
+
+#[tokio::test]
 async fn discovery_and_keys_are_kept_between_sign_ins() {
     let methods = Methods {
         others: |store| at_tenant(store, &tenant("kept")),

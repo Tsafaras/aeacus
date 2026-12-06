@@ -197,15 +197,17 @@ impl Http {
     pub(super) async fn discover(&self, issuer: &str, now: DateTime<Utc>) -> Result<Metadata, Why> {
         let issuer_url = IssuerUrl::new(issuer.to_owned()).map_err(|error| refused("discovery_failed", error))?;
         let slot = self.slot(issuer);
-        let mut kept = slot.lock().await?;
+        let (mut kept, may_fetch) = slot.lock().await;
         if let Some(entry) = kept.as_mut().filter(|entry| now < entry.document_until) {
             if now >= entry.keys_until {
+                may_fetch?;
                 let (keys, until) = slot.tried(self.fetch_keys(&entry.metadata, now).await)?;
                 entry.metadata = entry.metadata.clone().set_jwks(keys);
                 entry.keys_until = until;
             }
             return Ok(entry.metadata.clone());
         }
+        may_fetch?;
         let (metadata, document_until) = slot.tried(self.fetch_document(&issuer_url, now).await)?;
         let (keys, keys_until) = slot.tried(self.fetch_keys(&metadata, now).await)?;
         let metadata = metadata.set_jwks(keys);
@@ -225,7 +227,7 @@ impl Http {
     /// None when the last refetch was too recent.
     pub(super) async fn refetch_keys(&self, issuer: &str, now: DateTime<Utc>) -> Result<Option<Metadata>, Why> {
         let slot = self.slot(issuer);
-        let mut kept = slot.lock().await?;
+        let (mut kept, may_fetch) = slot.lock().await;
         let Some(entry) = kept.as_mut() else {
             return Ok(None);
         };
@@ -235,6 +237,7 @@ impl Http {
         {
             return Ok(None);
         }
+        may_fetch?;
         entry.refetched_at = Some(now);
         let (keys, until) = slot.tried(self.fetch_keys(&entry.metadata, now).await)?;
         entry.metadata = entry.metadata.clone().set_jwks(keys);

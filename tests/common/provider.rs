@@ -163,6 +163,11 @@ pub fn issuer(tenant: &str) -> String {
 
 pub async fn discovery(State(server): Provided, Path(tenant): Path<String>) -> Response {
     server.hit(&tenant, "discovery");
+    // A tenant named `down-...` is down: slow to say so, as a server that is.
+    if tenant.starts_with("down-") {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let issuer = format!("{}/{tenant}", server.base);
     cached(json!({
         "issuer": issuer,
