@@ -25,6 +25,9 @@ passkeys = ["dep:webauthn-rs"]
 # Signing in with a provider: OpenID Connect, and OAuth 2.0 alone for GitHub, by the openidconnect and
 # oauth2 crates, over reqwest with rustls.
 oidc = ["dep:openidconnect", "dep:oauth2", "dep:reqwest", "dep:tokio"]
+# The suite every store must pass (`store::testing`, and each method's part), for a backend's tests
+# and a host's own store.
+testing = ["dep:tokio", "tokio/rt"]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -47,7 +50,8 @@ sha2 = "0.11.1"
 sqlx = { version = "0.9.1", default-features = false, features = ["chrono", "json", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs-native-roots", "uuid"], optional = true }
 subtle = "2.6.1"
 thiserror = "2.0.21"
-# One fetch of a provider's discovery document at a time, shared by the sign-ins waiting on it.
+# One fetch of a provider's discovery document at a time, shared by the sign-ins waiting on it; and the
+# tasks of the store suite.
 tokio = { version = "1.54.1", default-features = false, features = ["sync"], optional = true }
 tracing = "0.1.44"
 url = "2.5.9"
@@ -107,6 +111,10 @@ required-features = ["axum", "postgres", "oidc", "totp"]
 [[test]]
 name = "passkeys"
 required-features = ["axum", "postgres", "passkeys", "totp"]
+
+[[test]]
+name = "store"
+required-features = ["postgres", "testing"]
 
 [[test]]
 name = "totp"

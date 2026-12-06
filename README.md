@@ -43,6 +43,8 @@ methods                           the ways to sign in, each one unit (SignInMeth
  └─ API key                       planned: a module, beside these
 store                             the core's store traits: Users, Identities, Sessions, AuditLog, Expiry (together: Store);
  │                                Migrations, a set of numbered steps of one owner's tables
+ ├─ testing::suite                the suite every store must pass, and each method's part
+ │                                (methods::*::store::testing::suite): the `testing` feature
  ├─ postgres::PgStore             all of them, and each method's, a file to each; migrate, and each owner's
  │                                steps (migrations/postgres/)
  └─ SQLite                        planned
@@ -66,6 +68,7 @@ The core has no feature. What a server is made of is optional:
 | `totp` | `methods::totp`: the second step by an authenticator app (`Totp`), with the crates that compute its codes (`hmac`, `sha1`) and encrypt its secrets (`chacha20poly1305`) |
 | `passkeys` | `methods::passkeys`: signing in with a passkey (`Passkeys`), its WebAuthn ceremonies the `webauthn-rs` crate's (below) |
 | `oidc` | `methods::oidc`: signing in with an account at a provider (`Oidc`), by the `openidconnect` and `oauth2` crates over `reqwest` with rustls (below) |
+| `testing` | `store::testing` and each method's `store::testing`: the suite every store must pass ("Writing a store"), for a backend's tests and a host's own store |
 
 ```rust
 use aeacus::core::ports::{Mailer, SystemClock};
@@ -1104,7 +1107,9 @@ can be. A method gives:
   is two factors by itself says so (`Proof::factor`).
 - **its records**: a store trait of its own, beside the method (`email_code::store::EmailCodeStore`),
   which a backend implements, on tables of its own; what runs out it deletes itself
-  (`SignInMethod::delete_expired`, a batch at a time with `core::expiry::in_batches`).
+  (`SignInMethod::delete_expired`, a batch at a time with `core::expiry::in_batches`). What the trait
+  must do in one step (what is used once, what is counted) it states as its part of the store suite
+  (`email_code::store::testing::suite`, "Writing a store"), which every backend's store then passes.
 - **its tables**: a `store::Migrations` of its own per backend, the numbered steps that make them,
   which the host passes to `migrate` (below).
 - **its settings** (`settings`): what a client may read of it, the same for everyone.
@@ -1128,6 +1133,52 @@ tells"), and `tests/leaks.rs` holds every route to them: a method supplies its p
 (`common::leaks::Part`: a probe of each route and the rule it is held to, and what it keeps in each
 situation of the address), and a route without a probe fails it. `tests/methods.rs` shows one for a
 method of the host's own.
+
+## Writing a store
+
+A store is a type that implements the core's traits (`store::Users`, `Identities`, `Sessions`,
+`AuditLog`, `Expiry`: together `store::Store`) and the store trait of each method the host names. The
+crate's security rests on what a store does in one step, and a store that gets one subtly wrong still
+signs users in. So **a store must pass the suite**, the crate's own and one a host writes: it is
+written against the traits, with no database, behind the `testing` feature.
+
+- `store::testing::suite(store)`: the core's part. One user to an address and one owner to a way in,
+  whoever asks first; an address's interval claimed once; never a user's last way in removed; an
+  account linked once, and what an unconfirmed address's confirmation removes; a session, a ticket and
+  the steps of a session made as granted, or nothing; the rules of refresh token rotation (requests
+  racing, the answer lost, reuse detected and the session ended with its tokens); a sign-out's scopes;
+  and `delete_expired`, which deletes what has run out, a batch at a time, and nothing a session needs.
+- `methods::<name>::store::testing::suite(store)`: each method's part, beside its store trait. An
+  e-mailed code, a link's token, a link's code, a provider's state and code, a link's start, a
+  passkey's challenge, an authenticator's code, a recovery code and a ticket are each used once, by
+  one of the requests that come with it at once, in the step that makes the session; a step that makes
+  nothing uses nothing up; tries made at once are each counted; a new code or link replaces the one
+  before; a proof of one kind is never taken for another's; and what has run out is deleted at its
+  time, not before.
+
+A check fails by panicking, as a test does, and says what the store got wrong. What is done at once is
+done by `store::testing::TASKS` tasks: run the suite on a runtime with more than one thread, with a
+pool wide enough for them to meet in the store. Give it a store of its own, because it deletes what
+has run out, whoever made it:
+
+```toml
+[dev-dependencies]
+aeacus = { version = "...", features = ["testing"] }
+```
+
+```rust
+#[tokio::test(flavor = "multi_thread")]
+async fn my_store_passes_the_suite() {
+    let store = Arc::new(MyStore::new(/* a database of the test's own */));
+    aeacus::store::testing::suite(store.clone()).await;
+    aeacus::methods::email_code::store::testing::suite(store.clone()).await;
+    aeacus::methods::magic_link::store::testing::suite(store).await;
+}
+```
+
+`tests/store.rs` runs it on `PgStore`, a part to a database, and on a store with a deliberate fault
+(a code deleted is put back, so it can be used twice), which the suite must fail. A method added to the
+crate brings its part; a backend added passes them all.
 
 ## Trying it by hand
 
@@ -1191,7 +1242,8 @@ cargo cov                   # the tests under cargo-llvm-cov, failing under 85 %
 
 The API's tests (`tests/`) are its contract, with `openapi.json`: they run against a real PostgreSQL: they make a database of their own on the server
 `AUTH_TEST_DATABASE_URL` names, as a superuser, `migrate` the `auth` schema in it (`tests/migrations.rs`
-makes more databases, one to a test) and drop them at the next run.
+makes more databases, one to a test, and so does the store suite, `tests/store.rs`) and drop them at
+the next run.
 Without the variable they pass without running, and the coverage is far under its floor:
 
 ```sh

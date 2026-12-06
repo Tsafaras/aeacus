@@ -44,6 +44,9 @@ No weak methods: no passwords, SMS codes, security questions, implicit flow or s
 - `src/core/`: what every method shares. `Core::sign_in` is the only way to a session.
 - `src/methods/<name>/`: one way to sign in, a unit: its routes, proof, settings, store trait.
 - `src/store/`: the core's store traits; `postgres/` implements them and each method's.
+- The store suite (`testing` feature): what a store must do in one step, checked against the traits.
+  A store trait's part is its module's `tests/store.rs`, exported as `store::testing`; every backend
+  passes them all (`tests/store.rs`). A change to a store trait changes its part.
 - `migrations/<backend>/<owner>/NNNN_*.sql`: numbered steps, the core's and each method's.
 - `openapi.json`: the HTTP API. A test holds the router to it.
 - `tests/`: the API's tests, from outside, through public items only. A module's own tests are never

@@ -128,3 +128,8 @@ pub trait MagicLinkStore: Send + Sync {
         limit: u32,
     ) -> Result<u64, StoreError>;
 }
+
+/// This method's part of the suite every store must pass ([`crate::store::testing`]).
+#[cfg(feature = "testing")]
+#[path = "tests/store.rs"]
+pub mod testing;

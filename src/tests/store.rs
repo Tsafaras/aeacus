@@ -1,0 +1,653 @@
+//! The suite every store must pass: what the crate's security rests on, checked against the store
+//! traits and no database. A backend runs it on its own store, and a host on a store it wrote:
+//! [`suite`] for the core's traits, and each method's part beside its store trait
+//! (`methods::*::store::testing::suite`).
+//!
+//! A check fails by panicking, as a test does, with what the store got wrong. Each makes the users it
+//! needs, so the suite runs beside itself; but give it a store of its own, because it deletes what
+//! has run out, whoever made it. What is done at once is done by [`TASKS`] tasks: run it on a runtime
+//! with more than one thread (`#[tokio::test(flavor = "multi_thread")]`), and a pool that lets them
+//! wait for each other.
+
+// A suite of tests: it fails as a test does.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::future::Future;
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{
+    EmailClaim, Expired, Grant, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, SignOutScope, Store,
+    UserChange,
+};
+use crate::core::audit::{AuditEntry, Who};
+use crate::core::model::{AmrEntry, EMAIL, Json, Ticket, User};
+use crate::core::secret::Secret;
+
+/// How many tasks do at once what must be done once.
+pub const TASKS: usize = 12;
+
+/// The kind of the way in the suite gives its users to make their sessions by.
+const KIND: &str = "suite";
+
+/// The suite's time: whole seconds from a fixed moment, so a time read back is the time written.
+pub(crate) fn at(seconds: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(1_700_000_000 + seconds, 0).unwrap_or_default()
+}
+
+/// A time long before every other check's: what a check of expiry makes, so that its deletions find
+/// its own rows only.
+pub(crate) fn long_ago(seconds: i64) -> DateTime<Utc> {
+    at(seconds - 1_000_000_000)
+}
+
+/// What stands for the hash of a token or a code: one no other check has.
+pub(crate) fn hash() -> Secret<String> {
+    Secret::new(format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()))
+}
+
+fn new_user(email: &str, confirmed: bool, signed_up: bool) -> NewUser {
+    NewUser {
+        id: Uuid::new_v4(),
+        email: email.to_owned(),
+        confirmed,
+        user_metadata: Json::new(),
+        app_metadata: Json::new(),
+        banned_until: None,
+        signed_up,
+    }
+}
+
+fn address() -> String {
+    format!("suite-{}@example.test", Uuid::new_v4().simple())
+}
+
+/// A user of the check's own, its address confirmed.
+pub(crate) async fn user<S: Store>(store: &S) -> User {
+    made(store, true, false, at(0)).await
+}
+
+/// A user of the check's own, its address not confirmed.
+pub(crate) async fn unconfirmed<S: Store>(store: &S) -> User {
+    made(store, false, false, at(0)).await
+}
+
+async fn made<S: Store>(store: &S, confirmed: bool, signed_up: bool, now: DateTime<Utc>) -> User {
+    let new = new_user(&address(), confirmed, signed_up);
+    store.create_user(new, now).await.unwrap().expect("a user made")
+}
+
+pub(crate) fn step(method: &str, seconds: i64) -> AmrEntry {
+    AmrEntry {
+        method: method.to_owned(),
+        amr: "otp".to_owned(),
+        at: at(seconds).timestamp(),
+        ..AmrEntry::default()
+    }
+}
+
+/// A session to make, for a proof to be used up with.
+pub(crate) fn new_session(user_id: Uuid) -> NewSession {
+    NewSession {
+        id: Uuid::new_v4(),
+        user_id,
+        refresh_token_hash: hash(),
+        steps: vec![step(KIND, 0)],
+        account_role: None,
+    }
+}
+
+/// Makes what is granted to a confirmed user, by the core's own step that makes one: linking an account
+/// the suite gives the user, matched by its address the first time.
+pub(crate) async fn grant<S: Store>(store: &S, user: &User, grant: Grant, now: DateTime<Utc>) -> Option<Linked> {
+    let link = Link {
+        kind: KIND.to_owned(),
+        subject: user.id.to_string(),
+        email: Some(user.email.clone()),
+    };
+    store.link_identity(link, grant, now).await.unwrap()
+}
+
+/// A session of a confirmed user's.
+pub(crate) async fn signed_in<S: Store>(store: &S, user: &User, now: DateTime<Utc>) -> NewSession {
+    let new = new_session(user.id);
+    let made = grant(store, user, Grant::Session(new.clone()), now).await;
+    assert!(made.is_some(), "a session was not made");
+    new
+}
+
+/// Whether a session is there.
+pub(crate) async fn alive<S: Store>(store: &S, session_id: Uuid) -> bool {
+    store.session_amr(session_id).await.unwrap().is_some()
+}
+
+/// The same thing done by [`TASKS`] tasks at once: what each got, in the tasks' order.
+pub(crate) async fn at_once<T, F>(each: impl Fn(usize) -> F) -> Vec<T>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let tasks: Vec<_> = (0..TASKS).map(|task| tokio::spawn(each(task))).collect();
+    let mut got = Vec::with_capacity(TASKS);
+    for task in tasks {
+        got.push(task.await.expect("a task of the suite failed"));
+    }
+    got
+}
+
+/// The core's part: users, ways in, sessions and their refresh tokens, and what has run out.
+pub async fn suite<S: Store + 'static>(store: Arc<S>) {
+    users(&store).await;
+    email_claimed_once(&store).await;
+    ways_in(&store).await;
+    linking(&store).await;
+    grants(&store).await;
+    rotation(&store).await;
+    rotation_at_once(&store).await;
+    sign_out(&store).await;
+    expiry(&store).await;
+}
+
+async fn users<S: Store + 'static>(store: &Arc<S>) {
+    // One user to an address, whoever asks first.
+    let email = address();
+    let made = at_once(|_| {
+        let (store, new) = (store.clone(), new_user(&email, true, false));
+        async move { store.create_user(new, at(0)).await.unwrap() }
+    })
+    .await;
+    assert_eq!(made.iter().flatten().count(), 1, "one address made two users");
+    let user = made.into_iter().flatten().next().unwrap();
+    assert_eq!((user.created_at, user.confirmed_at), (at(0), Some(at(0))));
+    let found = store.user_by_email(&email).await.unwrap();
+    assert_eq!(found.map(|found| found.id), Some(user.id));
+    // Its address is its first way in.
+    let found = store.user_by_identity(EMAIL, &email).await.unwrap();
+    assert_eq!(found.map(|found| found.id), Some(user.id));
+
+    // In the metadata, a key with null is removed and any other is set.
+    let object = |value: serde_json::Value| value.as_object().cloned();
+    let change = UserChange {
+        user_metadata: object(json!({"kept": 1, "removed": 2})),
+        ..UserChange::default()
+    };
+    store.update_user(user.id, change, at(1)).await.unwrap();
+    let change = UserChange {
+        user_metadata: object(json!({"removed": null, "added": 3})),
+        banned_until: Some(Some(at(100))),
+        ..UserChange::default()
+    };
+    let changed = store.update_user(user.id, change, at(2)).await.unwrap().unwrap();
+    assert_eq!(object(json!({"kept": 1, "added": 3})), Some(changed.user_metadata));
+    assert_eq!((changed.banned_until, changed.updated_at), (Some(at(100)), at(2)));
+    let change = UserChange {
+        banned_until: Some(None),
+        ..UserChange::default()
+    };
+    let changed = store.update_user(user.id, change, at(3)).await.unwrap().unwrap();
+    assert_eq!(changed.banned_until, None, "a ban was not lifted");
+
+    // What is a user's goes with it.
+    let session = signed_in(&**store, &user, at(4)).await;
+    assert!(store.delete_user(user.id).await.unwrap());
+    assert!(!store.delete_user(user.id).await.unwrap(), "a user was deleted twice");
+    assert!(store.user_by_id(user.id).await.unwrap().is_none());
+    assert!(!alive(&**store, session.id).await, "a session outlived its user");
+    let owner = store.refresh_token_owner(&session.refresh_token_hash).await.unwrap();
+    assert!(owner.is_none(), "a refresh token outlived its user");
+    let change = UserChange::default();
+    assert!(store.update_user(user.id, change, at(5)).await.unwrap().is_none());
+}
+
+async fn email_claimed_once<S: Store + 'static>(store: &Arc<S>) {
+    let minute = Duration::seconds(60);
+    let user = user(&**store).await;
+    // Of the requests made at once, one has the address's interval.
+    let claims = at_once(|_| {
+        let store = store.clone();
+        async move { store.claim_email(user.id, at(0), minute, &|| true).await.unwrap() }
+    })
+    .await;
+    let claimed = claims.iter().filter(|claim| **claim == EmailClaim::Claimed).count();
+    assert_eq!(claimed, 1, "an address's interval was claimed {claimed} times at once");
+    assert!(claims.iter().all(|claim| *claim != EmailClaim::OverAllowance));
+    let claim = |seconds, allowed: bool| {
+        let store = store.clone();
+        async move {
+            let allowed = move || allowed;
+            store.claim_email(user.id, at(seconds), minute, &allowed).await.unwrap()
+        }
+    };
+    assert_eq!(claim(59, true).await, EmailClaim::TooSoon);
+    // A request the allowance refuses leaves the interval as it was.
+    assert_eq!(claim(60, false).await, EmailClaim::OverAllowance);
+    assert_eq!(claim(60, true).await, EmailClaim::Claimed);
+    let stamped = store.user_by_id(user.id).await.unwrap().unwrap().email_sent_at;
+    assert_eq!(stamped, Some(at(60)));
+}
+
+async fn ways_in<S: Store + 'static>(store: &Arc<S>) {
+    // A way in is one user's.
+    let (one, other) = (user(&**store).await, user(&**store).await);
+    let subject = hash().into_inner();
+    let added = at_once(|task| {
+        let (store, subject) = (store.clone(), subject.clone());
+        let owner = if task % 2 == 0 { one.id } else { other.id };
+        async move { store.add_identity(owner, KIND, &subject, at(1)).await.unwrap() }
+    })
+    .await;
+    assert_eq!(added.iter().flatten().count(), 1, "one way in was added twice");
+    let owner = added.into_iter().flatten().next().unwrap().user_id;
+    let found = store.user_by_identity(KIND, &subject).await.unwrap();
+    assert_eq!(found.map(|found| found.id), Some(owner));
+    // Oldest first.
+    let kinds = |ways: Vec<crate::core::model::Identity>| ways.into_iter().map(|way| way.kind).collect::<Vec<_>>();
+    let ways = store.identities(owner).await.unwrap();
+    assert_eq!(kinds(ways.clone()), [EMAIL, KIND]);
+
+    // Never the last: of a user's two ways in removed at once, one stays.
+    let stranger = if owner == one.id { other.id } else { one.id };
+    let removal = store.remove_identity(stranger, ways[0].id).await.unwrap();
+    assert!(
+        matches!(removal, Removal::NotFound),
+        "another user's way in was removed"
+    );
+    let removed = at_once(|task| {
+        let (store, id) = (store.clone(), ways[task % 2].id);
+        async move { store.remove_identity(owner, id).await.unwrap() }
+    })
+    .await;
+    let gone = removed.iter().filter(|removal| matches!(removal, Removal::Removed(..)));
+    assert_eq!(gone.count(), 1, "a user's last way in was removed");
+    assert!(removed.iter().any(|removal| matches!(removal, Removal::Last)));
+    assert_eq!(store.identities(owner).await.unwrap().len(), 1);
+
+    let nobody = Uuid::new_v4();
+    let added = store.add_identity(nobody, KIND, &hash().into_inner(), at(2)).await;
+    assert!(added.unwrap().is_none(), "a way in was added to no user");
+}
+
+async fn linking<S: Store + 'static>(store: &Arc<S>) {
+    let account = |subject: &str, email: Option<&str>| Link {
+        kind: "provider".to_owned(),
+        subject: subject.to_owned(),
+        email: email.map(str::to_owned),
+    };
+    // An account is one user's: of two users linking it at once, each by its own address, one has it.
+    let (one, other) = (user(&**store).await, user(&**store).await);
+    let subject = hash().into_inner();
+    let linked = at_once(|task| {
+        let user = if task % 2 == 0 { one.clone() } else { other.clone() };
+        let (store, link) = (store.clone(), account(&subject, Some(&user.email)));
+        async move {
+            let session = new_session(user.id);
+            let linked = store.link_identity(link, Grant::Session(session.clone()), at(1));
+            (session.id, linked.await.unwrap())
+        }
+    })
+    .await;
+    let owners: Vec<Uuid> = linked
+        .iter()
+        .filter_map(|(_, linked)| linked.as_ref()?.added.as_ref())
+        .map(|way| way.user_id)
+        .collect();
+    assert_eq!(owners.len(), 1, "one account was linked {} times at once", owners.len());
+    // What was refused made nothing; the account's own user signs in by it from then on.
+    for (session, linked) in &linked {
+        let made = linked.as_ref().is_some_and(|linked| linked.user.id == owners[0]);
+        assert_eq!(alive(&**store, *session).await, made, "a refused link made a session");
+    }
+
+    // Matched by an address that is no longer the user's: nothing.
+    let user = user(&**store).await;
+    let session = new_session(user.id);
+    let link = account(&hash().into_inner(), Some(&address()));
+    let linked = store.link_identity(link, Grant::Session(session.clone()), at(2)).await;
+    assert!(linked.unwrap().is_none(), "an account was linked by another address");
+    assert!(!alive(&**store, session.id).await);
+
+    // An address never confirmed, confirmed by its owner's proof: what whoever made the user attached
+    // goes, its sessions and its other ways in.
+    let user = unconfirmed(&**store).await;
+    let theirs = hash().into_inner();
+    store.add_identity(user.id, KIND, &theirs, at(3)).await.unwrap();
+    let before = new_session(user.id);
+    let link = Link {
+        kind: KIND.to_owned(),
+        subject: theirs,
+        email: None,
+    };
+    let linked = store.link_identity(link, Grant::Session(before.clone()), at(3)).await;
+    assert!(linked.unwrap().is_some_and(|linked| linked.added.is_none()));
+    assert!(alive(&**store, before.id).await);
+    let after = new_session(user.id);
+    let link = account(&hash().into_inner(), Some(&user.email));
+    let linked = store.link_identity(link, Grant::Session(after.clone()), at(4)).await;
+    let linked = linked.unwrap().expect("an account linked by the address");
+    assert_eq!(linked.user.confirmed_at, Some(at(4)));
+    assert_eq!((linked.removed.len(), linked.sessions_ended), (1, 1));
+    assert!(linked.added.is_some());
+    assert!(
+        !alive(&**store, before.id).await,
+        "a session outlived the address's confirmation"
+    );
+    assert!(alive(&**store, after.id).await);
+    let ways = store.identities(user.id).await.unwrap();
+    let kinds: Vec<&str> = ways.iter().map(|way| way.kind.as_str()).collect();
+    assert_eq!(kinds, [EMAIL, "provider"]);
+}
+
+async fn grants<S: Store + 'static>(store: &Arc<S>) {
+    let store = &**store;
+    let user = user(store).await;
+    // A session: its steps as given, its first refresh token, and the user's last sign-in.
+    let mut new = new_session(user.id);
+    new.account_role = Some("role".to_owned());
+    assert!(grant(store, &user, Grant::Session(new.clone()), at(1)).await.is_some());
+    assert_eq!(store.session_amr(new.id).await.unwrap(), Some(new.steps.clone()));
+    let owner = store
+        .refresh_token_owner(&new.refresh_token_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((owner.session_id, owner.user.id), (new.id, user.id));
+    assert_eq!(owner.account_role.as_deref(), Some("role"));
+    assert_eq!(owner.user.last_sign_in_at, Some(at(1)));
+
+    // A ticket, and no session.
+    let ticket = NewTicket {
+        token_hash: hash(),
+        user_id: user.id,
+        session_id: Some(new.id),
+        step: step("first", 2),
+        account_role: Some("role".to_owned()),
+    };
+    assert!(
+        grant(store, &user, Grant::Ticket(ticket.clone()), at(2))
+            .await
+            .is_some()
+    );
+    let kept = Ticket {
+        user_id: user.id,
+        session_id: Some(new.id),
+        step: ticket.step,
+        account_role: ticket.account_role,
+        created_at: at(2),
+    };
+    assert_eq!(store.ticket(&ticket.token_hash).await.unwrap(), Some(kept));
+    assert_eq!(store.ticket(&hash()).await.unwrap(), None);
+
+    // Steps of a session that exists: newest first, each in place of its method's step before.
+    let steps = |session_id, steps| Grant::Steps {
+        user_id: user.id,
+        session_id,
+        steps,
+    };
+    let (second, again) = (step("second", 3), step(KIND, 4));
+    assert!(
+        grant(store, &user, steps(new.id, vec![second.clone()]), at(3))
+            .await
+            .is_some()
+    );
+    let amr = store.session_amr(new.id).await.unwrap();
+    assert_eq!(amr, Some(vec![second.clone(), new.steps[0].clone()]));
+    assert!(
+        grant(store, &user, steps(new.id, vec![again.clone()]), at(4))
+            .await
+            .is_some()
+    );
+    assert_eq!(store.session_amr(new.id).await.unwrap(), Some(vec![again, second]));
+
+    // A session that is gone, or another user's: nothing is made.
+    let made = grant(store, &user, steps(Uuid::new_v4(), vec![step(KIND, 5)]), at(5)).await;
+    assert!(made.is_none(), "steps were added to a session that is gone");
+    let other = self::user(store).await;
+    let theirs = signed_in(store, &other, at(5)).await;
+    let made = grant(store, &user, steps(theirs.id, vec![step("second", 5)]), at(5)).await;
+    assert!(made.is_none(), "steps were added to another user's session");
+    assert_eq!(store.session_amr(theirs.id).await.unwrap(), Some(theirs.steps));
+}
+
+/// The reuse interval the checks of rotation renew with.
+const INTERVAL: i64 = 10;
+
+/// A refresh token sent for another: what became of it, and the other.
+async fn rotate<S: Store>(store: &S, token: &Secret<String>, seconds: i64) -> (Rotation, Secret<String>) {
+    let (next, interval) = (hash(), Duration::seconds(INTERVAL));
+    let rotation = store.rotate_refresh_token(token, &next, None, interval, at(seconds));
+    (rotation.await.unwrap(), next)
+}
+
+async fn issued<S: Store>(store: &S, token: &Secret<String>, seconds: i64) -> Secret<String> {
+    let (rotation, next) = rotate(store, token, seconds).await;
+    assert!(
+        matches!(rotation, Rotation::Issued),
+        "a refresh token got {rotation:?} at {seconds}"
+    );
+    next
+}
+
+async fn rotation<S: Store + 'static>(store: &Arc<S>) {
+    let store = &**store;
+    let user = user(store).await;
+    assert!(matches!(rotate(store, &hash(), 0).await.0, Rotation::NotFound));
+
+    // Used again within the interval of its first use (clients racing): a sibling, nothing revoked.
+    let session = signed_in(store, &user, at(0)).await;
+    let first = issued(store, &session.refresh_token_hash, 100).await;
+    let sibling = issued(store, &session.refresh_token_hash, 100 + INTERVAL).await;
+    let owner = store.refresh_token_owner(&first).await.unwrap().unwrap();
+    assert_eq!((owner.session_id, owner.user.id), (session.id, user.id));
+    issued(store, &first, 120).await;
+    issued(store, &sibling, 121).await;
+    // With the swap, the session takes the role named.
+    let (next, interval) = (hash(), Duration::seconds(INTERVAL));
+    let named = store.rotate_refresh_token(&sibling, &next, Some("role"), interval, at(122));
+    assert!(matches!(named.await.unwrap(), Rotation::Issued));
+    let owner = store.refresh_token_owner(&next).await.unwrap().unwrap();
+    assert_eq!(owner.account_role.as_deref(), Some("role"));
+
+    // After the interval, none of its replacements used (the answer was lost): a new token, and the
+    // one issued before gives way. That one sent later is reuse: it was revoked without being used.
+    let session = signed_in(store, &user, at(0)).await;
+    let lost = issued(store, &session.refresh_token_hash, 100).await;
+    let kept = issued(store, &session.refresh_token_hash, 101 + INTERVAL).await;
+    let current = issued(store, &kept, 200).await;
+    assert!(alive(store, session.id).await);
+    let (reuse, _) = rotate(store, &lost, 201).await;
+    assert!(
+        matches!(reuse, Rotation::AlreadyUsed),
+        "a token that gave way was renewed: {reuse:?}"
+    );
+    assert!(!alive(store, session.id).await, "reuse did not end the session");
+    assert!(store.refresh_token_owner(&current).await.unwrap().is_none());
+    assert!(matches!(rotate(store, &current, 202).await.0, Rotation::NotFound));
+
+    // After the interval, a replacement used: reuse, and the session ends with its refresh tokens.
+    let session = signed_in(store, &user, at(0)).await;
+    let second = issued(store, &session.refresh_token_hash, 100).await;
+    let third = issued(store, &second, 101).await;
+    let (reuse, _) = rotate(store, &session.refresh_token_hash, 101 + INTERVAL).await;
+    assert!(
+        matches!(reuse, Rotation::AlreadyUsed),
+        "a used refresh token was renewed: {reuse:?}"
+    );
+    assert!(!alive(store, session.id).await, "reuse did not end the session");
+    assert!(matches!(rotate(store, &third, 300).await.0, Rotation::NotFound));
+}
+
+async fn rotation_at_once<S: Store + 'static>(store: &Arc<S>) {
+    let user = user(&**store).await;
+    // Clients racing with one token: every one holds a live token after.
+    let session = signed_in(&**store, &user, at(0)).await;
+    let racers = at_once(|_| {
+        let (store, token) = (store.clone(), session.refresh_token_hash.clone());
+        async move { rotate(&*store, &token, 100).await }
+    })
+    .await;
+    for (rotation, next) in &racers {
+        assert!(matches!(rotation, Rotation::Issued), "a racing client got {rotation:?}");
+        let owner = store.refresh_token_owner(next).await.unwrap();
+        assert_eq!(owner.map(|owner| owner.session_id), Some(session.id));
+    }
+    for (seconds, (_, next)) in (200..).zip(&racers) {
+        issued(&**store, next, seconds).await;
+    }
+
+    // A used token sent again by many at once: none is given a token, and the session ends.
+    let session = signed_in(&**store, &user, at(0)).await;
+    let second = issued(&**store, &session.refresh_token_hash, 100).await;
+    let third = issued(&**store, &second, 101).await;
+    let thieves = at_once(|_| {
+        let (store, token) = (store.clone(), session.refresh_token_hash.clone());
+        async move { rotate(&*store, &token, 500).await.0 }
+    })
+    .await;
+    let renewed = thieves.iter().filter(|rotation| matches!(rotation, Rotation::Issued));
+    assert_eq!(renewed.count(), 0, "a used refresh token was renewed");
+    assert!(thieves.iter().any(|rotation| matches!(rotation, Rotation::AlreadyUsed)));
+    assert!(!alive(&**store, session.id).await, "reuse did not end the session");
+    assert!(matches!(rotate(&**store, &third, 501).await.0, Rotation::NotFound));
+}
+
+async fn sign_out<S: Store + 'static>(store: &Arc<S>) {
+    let store = &**store;
+    let (user, other) = (user(store).await, user(store).await);
+    let theirs = signed_in(store, &other, at(0)).await;
+    let mut sessions = Vec::new();
+    for _ in 0..3 {
+        sessions.push(signed_in(store, &user, at(0)).await);
+    }
+    let ended = |session_id, scope| store.sign_out(user.id, session_id, scope);
+    // All but the one named, then the one named, and never another user's.
+    assert_eq!(ended(sessions[0].id, SignOutScope::Others).await.unwrap(), 2);
+    assert!(alive(store, sessions[0].id).await);
+    for gone in &sessions[1..] {
+        assert!(!alive(store, gone.id).await);
+        let owner = store.refresh_token_owner(&gone.refresh_token_hash).await.unwrap();
+        assert!(owner.is_none(), "a refresh token outlived its session");
+    }
+    assert_eq!(ended(theirs.id, SignOutScope::Local).await.unwrap(), 0);
+    assert_eq!(ended(sessions[0].id, SignOutScope::Local).await.unwrap(), 1);
+    assert_eq!(ended(sessions[0].id, SignOutScope::Local).await.unwrap(), 0);
+    for _ in 0..2 {
+        signed_in(store, &user, at(1)).await;
+    }
+    assert_eq!(ended(Uuid::new_v4(), SignOutScope::Global).await.unwrap(), 2);
+    assert!(alive(store, theirs.id).await, "a sign-out ended another user's session");
+}
+
+async fn expiry<S: Store + 'static>(store: &Arc<S>) {
+    let store = &**store;
+    let user = user(store).await;
+    let deleted = |expired, limit| async move { store.delete_expired(expired, limit).await.unwrap() };
+    let revoked = |seconds| Expired::RevokedRefreshTokens {
+        revoked_before: long_ago(seconds),
+    };
+    let renew = |token: Secret<String>, seconds| async move {
+        let (next, interval) = (hash(), Duration::seconds(INTERVAL));
+        let rotation = store.rotate_refresh_token(&token, &next, None, interval, long_ago(seconds));
+        assert!(matches!(rotation.await.unwrap(), Rotation::Issued));
+        next
+    };
+
+    // A revoked refresh token, once its time is past; never a session's current one, however old.
+    let session = signed_in(store, &user, long_ago(0)).await;
+    let current = renew(session.refresh_token_hash.clone(), 10).await;
+    assert_eq!(
+        deleted(revoked(10), 10).await,
+        0,
+        "a refresh token was deleted before its time"
+    );
+    assert_eq!(deleted(revoked(11), 10).await, 1);
+    let owner = |token: Secret<String>| async move { store.refresh_token_owner(&token).await.unwrap() };
+    assert!(owner(session.refresh_token_hash).await.is_none());
+    assert!(
+        owner(current).await.is_some(),
+        "a session's current refresh token was deleted"
+    );
+    assert_eq!(deleted(Expired::SessionsWithoutRefreshToken, 10).await, 0);
+    assert!(
+        alive(store, session.id).await,
+        "a session with a refresh token was deleted"
+    );
+
+    // A batch at a time: fewer than the limit means none are left.
+    for _ in 0..3 {
+        let session = signed_in(store, &user, long_ago(0)).await;
+        renew(session.refresh_token_hash, 20).await;
+    }
+    assert_eq!(deleted(revoked(21), 2).await, 2);
+    assert_eq!(deleted(revoked(21), 2).await, 1);
+
+    let written = |seconds| Expired::AuditEntries {
+        written_before: long_ago(seconds),
+    };
+    for _ in 0..2 {
+        let entry = AuditEntry {
+            at: long_ago(30),
+            action: "suite",
+            who: Who::User(user.id),
+            reason: None,
+            details: Json::new(),
+            address: None,
+        };
+        store.record_audit(entry).await.unwrap();
+    }
+    assert_eq!(
+        deleted(written(30), 10).await,
+        0,
+        "an audit entry was deleted before its time"
+    );
+    assert_eq!(deleted(written(31), 10).await, 2);
+
+    let tickets = |seconds| Expired::Tickets {
+        made_before: long_ago(seconds),
+    };
+    let ticket = NewTicket {
+        token_hash: hash(),
+        user_id: user.id,
+        session_id: None,
+        step: step("first", 0),
+        account_role: None,
+    };
+    assert!(
+        grant(store, &user, Grant::Ticket(ticket.clone()), long_ago(40))
+            .await
+            .is_some()
+    );
+    assert_eq!(
+        deleted(tickets(40), 10).await,
+        0,
+        "a ticket was deleted before its time"
+    );
+    assert!(store.ticket(&ticket.token_hash).await.unwrap().is_some());
+    assert_eq!(deleted(tickets(41), 10).await, 1);
+    assert!(store.ticket(&ticket.token_hash).await.unwrap().is_none());
+
+    // A user who signed up and never confirmed, by its last e-mail: not one confirmed, nor an admin's.
+    let signed_up = |seconds| Expired::UnconfirmedSignUps {
+        emailed_before: long_ago(seconds),
+    };
+    let never = made(store, false, true, long_ago(50)).await;
+    let emailed = made(store, false, true, long_ago(50)).await;
+    let claim = store.claim_email(emailed.id, long_ago(60), Duration::seconds(60), &|| true);
+    assert_eq!(claim.await.unwrap(), EmailClaim::Claimed);
+    let confirmed = made(store, true, true, long_ago(50)).await;
+    let admins = made(store, false, false, long_ago(50)).await;
+    let there = |id| async move { store.user_by_id(id).await.unwrap().is_some() };
+    assert_eq!(
+        deleted(signed_up(50), 10).await,
+        0,
+        "a sign-up was deleted before its time"
+    );
+    assert_eq!(deleted(signed_up(51), 10).await, 1);
+    assert!(!there(never.id).await && there(emailed.id).await);
+    assert_eq!(deleted(signed_up(61), 10).await, 1);
+    assert!(!there(emailed.id).await);
+    assert!(there(confirmed.id).await, "a confirmed user was deleted");
+    assert!(there(admins.id).await, "an admin's user was deleted");
+}

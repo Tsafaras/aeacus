@@ -105,3 +105,8 @@ pub trait TotpStore: Send + Sync {
     /// is under it.
     async fn count_by_key(&self) -> Result<Vec<(String, u64)>, StoreError>;
 }
+
+/// This method's part of the suite every store must pass ([`crate::store::testing`]).
+#[cfg(feature = "testing")]
+#[path = "tests/store.rs"]
+pub mod testing;

@@ -91,3 +91,8 @@ pub trait PasskeyStore: Send + Sync {
     /// no row another request holds: how many it deleted.
     async fn delete_expired_challenges(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
 }
+
+/// This method's part of the suite every store must pass ([`crate::store::testing`]).
+#[cfg(feature = "testing")]
+#[path = "tests/store.rs"]
+pub mod testing;

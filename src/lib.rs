@@ -10,7 +10,8 @@
 //! units a host builds, each with its store trait, its settings, its e-mail and its routes, and names
 //! to the service; the core makes every session ([`core::service::Core::sign_in`]). Optional features
 //! add what a server is made of: `postgres` (the store, the schema it works on, the hook as a function),
-//! `smtp` (the mailer) and `axum` (the HTTP API as a `Router`).
+//! `smtp` (the mailer) and `axum` (the HTTP API as a `Router`); `testing` adds the suite every store
+//! must pass ([`store::testing`]).
 //!
 //! Tokens, codes, links and keys are [`Secret`]s: they have no `Display`, and their `Debug` says
 //! nothing, so they reach no log line or span.

@@ -15,6 +15,9 @@ use crate::core::secret::Secret;
 
 #[cfg(feature = "postgres")]
 pub mod postgres;
+#[cfg(feature = "testing")]
+#[path = "../tests/store.rs"]
+pub mod testing;
 
 /// The numbered steps that make and change one owner's tables (the core's, or a method's), for one
 /// backend: step 1 is the first. A step once released is never changed; a change is a step added.
