@@ -249,8 +249,13 @@ pub(crate) async fn recipient(
             trail.who = Who::User(user.id);
             let entry = Trail::of(user.id).with("method", trail.details.get("method").cloned().unwrap_or_default());
             core.record(origin, "signed_up", entry).await;
-            // Its interval, claimed with the allowance already taken.
-            return claimed(core, user, now, &|| true, trail).await;
+            // Its interval, claimed with the allowance already taken: given back if a request at the same
+            // moment, which found the user just made, claimed the interval first and sends the e-mail.
+            let claimed = claimed(core, user, now, &|| true, trail).await;
+            if !matches!(claimed, Ok(Some(_))) {
+                core.email_limiter.give_back(now);
+            }
+            return claimed;
         }
         // Made by a request at the same moment: that one is answered as any user is.
         found = find().await?;
