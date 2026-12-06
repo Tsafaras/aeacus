@@ -212,6 +212,48 @@ async fn a_session_past_the_lifetime_a_host_set_ends_however_lately_it_was_renew
     assert_eq!(sessions(&h, &other).await, 0);
 }
 
+/// OWASP ASVS 5.0, 7.4.5: an admin ends every session of every user. Here, where the database is
+/// the test's own: it ends whoever's sessions the database holds.
+#[tokio::test]
+async fn an_admin_ends_every_session_of_every_user() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let h = harness!();
+    let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
+    let mine = [h.sign_in(&user).await, h.sign_in(&user).await];
+    let theirs = h.sign_in(&other).await;
+    h.call("DELETE", "/admin/sessions", Value::Null)
+        .await
+        .refused(401, "token_missing");
+    assert_eq!((sessions(&h, &user).await, sessions(&h, &other).await), (2, 1));
+
+    let ended = h.admin("DELETE", "/admin/sessions", Value::Null).await.ok().clone();
+    assert!(ended["sessions_ended"].as_u64().unwrap() >= 3, "{ended}");
+    assert_eq!((sessions(&h, &user).await, sessions(&h, &other).await), (0, 0));
+    for ended in mine.iter().chain([&theirs]) {
+        let token = ended["access_token"].as_str().unwrap();
+        h.as_user(token, "PATCH", "/me", json!({}))
+            .await
+            .refused(401, "session_ended");
+        h.refresh(&ended["refresh_token"])
+            .await
+            .refused(401, "refresh_token_invalid");
+    }
+    let entries = h.db.audit_log().await;
+    let entry = entries.iter().rfind(|entry| entry["action"] == "all_signed_out");
+    let entry = entry.expect("no audit entry");
+    assert_eq!(
+        (&entry["by"], &entry["sessions_ended"]),
+        (&json!("admin"), &ended["sessions_ended"])
+    );
+    assert!(entry["users"].as_u64().unwrap() >= 2, "{entry}");
+    // Nothing is left to end, and they sign in again.
+    assert_eq!(
+        h.admin("DELETE", "/admin/sessions", Value::Null).await.ok()["sessions_ended"],
+        0
+    );
+    h.sign_in(&user).await;
+}
+
 /// RFC 6749 section 4.1.2: a used code is remembered, so its second use is told apart and ends the
 /// session it made, until it would have run out; then it goes with its flow.
 #[tokio::test]

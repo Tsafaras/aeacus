@@ -235,6 +235,7 @@ recorded! {
             now: DateTime<Utc>
         ) -> Result<Rotation, StoreError>;
         fn sign_out(user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError>;
+        fn signed_in_users(made_by: DateTime<Utc>, limit: u32) -> Result<Vec<Uuid>, StoreError>;
     }
     AuditLog {
         fn record_audit(entry: AuditEntry) -> Result<(), StoreError>;
@@ -357,6 +358,8 @@ fn core_probes() -> Vec<Probe> {
         Probe::new(Rule::Admin, "GET", "/admin/users/{id}/identities", None).at(format!("{user}/identities")),
         Probe::new(Rule::Admin, "DELETE", "/admin/users/{id}/identities/{identity}", None)
             .at(format!("{user}/identities/{identity}")),
+        Probe::new(Rule::Admin, "DELETE", "/admin/users/{id}/sessions", None).at(format!("{user}/sessions")),
+        Probe::new(Rule::Admin, "DELETE", "/admin/sessions", None),
     ]
 }
 

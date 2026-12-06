@@ -1763,6 +1763,52 @@ impl AuthService {
         Ok(())
     }
 
+    /// `DELETE /admin/users/{id}/sessions`: every session of the user ended, with their refresh
+    /// tokens: how many. OWASP ASVS 5.0, 7.4.5: "application administrators are able to terminate
+    /// active sessions for an individual user or for all users".
+    #[tracing::instrument(skip_all, fields(user_id = id))]
+    pub async fn admin_end_sessions(&self, origin: Origin, id: &str) -> Result<Value, AuthError> {
+        let user = self.admin_get_user(id).await?;
+        let ended = self
+            .core
+            .store
+            .sign_out(user.id, Uuid::nil(), SignOutScope::Global)
+            .await;
+        let ended = ended.map_err(store_failed("Error signing out user"))?;
+        let trail = by_admin(user.id).with("scope", "all").with("sessions_ended", ended);
+        self.core.record(origin, "signed_out", trail).await;
+        Ok(json!({ "sessions_ended": ended }))
+    }
+
+    /// `DELETE /admin/sessions`: every session of every user ended (OWASP ASVS 5.0, 7.4.5): those made
+    /// by now, a user at a time, each under the user's lock as any sign-out is, so none is skipped
+    /// for being renewed just then, and no request waits long or fails for it.
+    #[tracing::instrument(skip_all)]
+    pub async fn admin_end_all_sessions(&self, origin: Origin) -> Result<Value, AuthError> {
+        let (store, now) = (&self.core.store, self.core.clock.now());
+        let failed = "Error signing out users";
+        let (mut users, mut ended) = (0_u64, 0_u64);
+        loop {
+            // A user listed has all its sessions ended, so is not listed again: the list runs out.
+            let batch = store.signed_in_users(now, expiry::BATCH).await;
+            let batch = batch.map_err(store_failed(failed))?;
+            for user in &batch {
+                let signed_out = store.sign_out(*user, Uuid::nil(), SignOutScope::Global).await;
+                ended += signed_out.map_err(store_failed(failed))?;
+            }
+            users += batch.len() as u64;
+            if batch.len() < expiry::BATCH as usize {
+                break;
+            }
+        }
+        let trail = Trail::default()
+            .with("by", "admin")
+            .with("users", users)
+            .with("sessions_ended", ended);
+        self.core.record(origin, "all_signed_out", trail).await;
+        Ok(json!({ "sessions_ended": ended }))
+    }
+
     /// `GET /admin/users/{id}/identities`.
     pub async fn admin_identities(&self, id: &str) -> Result<Value, AuthError> {
         let user = self.admin_get_user(id).await?;

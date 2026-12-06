@@ -212,6 +212,8 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed (a ban, `ban_duration`, ends its sessions); deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
 | `DELETE /admin/users/{id}/identities/{identity}` | one of them removed, never the last; no fresh proof (204) |
+| `DELETE /admin/users/{id}/sessions` | every session of the user ended: `{"sessions_ended"}` |
+| `DELETE /admin/sessions` | every session of every user ended: `{"sessions_ended"}` |
 | `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link's token for a user, answered and e-mailed to nobody, for `/magic-link/verify` |
 | `POST /clients/token` | a form: a client's proof, its key's assertion (`client_credentials`) or an issuer's token (token exchange), for `{"access_token", "token_type": "bearer", "expires_in", "scope"?}` and no refresh token (below) |
 | `GET`, `POST /clients` | the caller's clients, `{"clients": [...]}`, oldest first; `{"name", "scope"?, "jwk"}` or `{"name", "scope"?, "issuer", "subject"}`, and `"expires_at"?`: a client made, after a fresh proof |
@@ -595,6 +597,17 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   (`Sessions::rotate_refresh_token`). Reuse is still told as reuse, first. The bearer check refuses
   its access tokens the same (`session_ended`), and `delete_expired` deletes such sessions, so none
   waits to be tried.
+- **An admin ends a user's sessions, or everyone's.** OWASP ASVS 5.0, 7.4.5: "application
+  administrators are able to terminate active sessions for an individual user or for all users".
+  `DELETE /admin/users/{id}/sessions` ends every session of one user, with their refresh tokens, and
+  leaves the user and its ways in as they were: for a device lost, when a ban or a deletion is too
+  much. `DELETE /admin/sessions` ends every session of every user, for a signing key or a database
+  feared read: the sessions made by the time of the request, a user at a time, each under the user's
+  lock as any sign-out is, so none is skipped for being renewed just then and no request waits for
+  the whole of it. A sign-in made while it runs is a new session, which may stay. Both answer how
+  many ended, and leave an audit entry (`signed_out` with `by: admin`; `all_signed_out`). As after
+  any revocation, the crate's own check refuses the sessions' access tokens at once; a host's service
+  that checks tokens alone takes one until it runs out.
 - **A ban ends the user's sessions.** OWASP ASVS 5.0, 7.4.2: "the application terminates all active
   sessions when a user account is disabled or deleted". A ban set (`PATCH /admin/users/{id}`,
   `ban_duration`) deletes the user's sessions and their refresh tokens in the step that sets it, as a
@@ -1082,7 +1095,8 @@ a provider's sign-in its provider as `provider`.
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
 | `user_metadata_changed` | a user saved metadata | `keys`: the names of the keys, not their values |
 | `session_ended` | a session was ended by the store to make room for a new one | `too_many_sessions`; `session_id`, and `for_session`, the one it gave way to |
-| `signed_out` | a session ended: revoked, or by `DELETE /session` | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session` |
+| `signed_out` | a session ended: revoked, or by `DELETE /session`; or an admin ended a user's | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session`; an admin's: `by: admin`, `scope: all`, `sessions_ended` (how many) |
+| `all_signed_out` | an admin ended every session of every user | `by: admin`, `users`, `sessions_ended` (how many of each) |
 | `second_step_added` | a user turned its second step on: the first code of a secret was right | `by: user` |
 | `second_step_add_refused` | a secret was asked for and not made | `no_ticket`, or the error code: `insufficient_user_authentication`, `second_step_on`, `second_step_invalid` (a ticket's user has one on) |
 | `second_step_removed`, `second_step_remove_refused` | a second step was turned off by its user, or removed by an admin; or was not | `by`: `user`, `admin`; a refusal's reason as a second step's below, or `second_step_not_found` |

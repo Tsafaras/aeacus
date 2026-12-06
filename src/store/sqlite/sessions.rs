@@ -340,4 +340,13 @@ impl Sessions for SqliteStore {
         tx.commit().await.map_err(failed)?;
         Ok(ended.rows_affected())
     }
+
+    async fn signed_in_users(&self, made_by: DateTime<Utc>, limit: u32) -> Result<Vec<Uuid>, StoreError> {
+        sqlx::query_scalar("SELECT DISTINCT user_id FROM auth_sessions WHERE created_at <= $1 LIMIT $2")
+            .bind(micros(made_by))
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(failed)
+    }
 }

@@ -752,8 +752,17 @@ async fn sign_out<S: Store + 'static>(store: &Arc<S>) {
     for _ in 0..2 {
         signed_in(store, &user, at(1)).await;
     }
+    // Who has a session made by a time: each user once, and never one whose sessions are all later
+    // or ended.
+    let late = self::user(store).await;
+    signed_in(store, &late, at(2)).await;
+    let listed = store.signed_in_users(at(1), u32::MAX).await.unwrap();
+    let times = |id| listed.iter().filter(|listed| **listed == id).count();
+    assert_eq!((times(user.id), times(other.id), times(late.id)), (1, 1, 0));
+    assert_eq!(store.signed_in_users(at(1), 1).await.unwrap().len(), 1);
     assert_eq!(ended(Uuid::new_v4(), SignOutScope::Global).await.unwrap(), 2);
     assert!(alive(store, theirs.id).await, "a sign-out ended another user's session");
+    assert!(!store.signed_in_users(at(1), u32::MAX).await.unwrap().contains(&user.id));
 }
 
 async fn expiry<S: Store + 'static>(store: &Arc<S>) {

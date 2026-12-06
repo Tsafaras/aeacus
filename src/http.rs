@@ -43,6 +43,8 @@ pub fn routes(service: Arc<AuthService>) -> Vec<(&'static str, MethodRouter)> {
             "/admin/users/{id}",
             get(admin_get_user).patch(admin_update_user).delete(admin_delete_user),
         ),
+        ("/admin/users/{id}/sessions", delete(admin_end_sessions)),
+        ("/admin/sessions", delete(admin_end_all_sessions)),
         ("/admin/users/{id}/identities", get(admin_identities)),
         ("/admin/users/{id}/identities/{identity}", delete(admin_remove_identity)),
     ]
@@ -367,6 +369,24 @@ async fn admin_delete_user(State(service): Service, headers: HeaderMap, Path(id)
         service.admin_delete_user(from, &id).await
     };
     done(deleted.await)
+}
+
+async fn admin_end_sessions(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let ended = async {
+        let from = origin(service.config(), &headers);
+        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
+        service.admin_end_sessions(from, &id).await
+    };
+    respond(ended.await)
+}
+
+async fn admin_end_all_sessions(State(service): Service, headers: HeaderMap) -> Response {
+    let ended = async {
+        let from = origin(service.config(), &headers);
+        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
+        service.admin_end_all_sessions(from).await
+    };
+    respond(ended.await)
 }
 
 async fn my_identities(State(service): Service, headers: HeaderMap) -> Response {

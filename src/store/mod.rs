@@ -260,6 +260,9 @@ pub trait Sessions: Send + Sync {
     ) -> Result<Rotation, StoreError>;
     /// Ends sessions of the user, with their refresh tokens: how many.
     async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError>;
+    /// Users who have a session made at or before `made_by`, `limit` at most, in no order: whose
+    /// sessions an admin ending everyone's ends, a user at a time, each under its own lock.
+    async fn signed_in_users(&self, made_by: DateTime<Utc>, limit: u32) -> Result<Vec<Uuid>, StoreError>;
 }
 
 /// What became of a way in asked to be removed.

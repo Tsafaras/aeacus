@@ -1805,6 +1805,100 @@
         }
       }
     },
+      "/admin/users/{id}/sessions": {
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "delete": {
+          "summary": "Every session of a user ended, with their refresh tokens (OWASP ASVS 5.0, 7.4.5). The bearer check refuses their access tokens from then on.",
+          "security": [
+            {
+              "bearer": []
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Ended.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "required": [
+                      "sessions_ended"
+                    ],
+                    "properties": {
+                      "sessions_ended": {
+                        "type": "integer",
+                        "description": "How many sessions were ended."
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "401": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "403": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "404": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "500": {
+              "$ref": "#/components/responses/Problem"
+            }
+          }
+        }
+      },
+      "/admin/sessions": {
+        "delete": {
+          "summary": "Every session of every user ended, with their refresh tokens (OWASP ASVS 5.0, 7.4.5): those made by the time of the request, a user at a time.",
+          "security": [
+            {
+              "bearer": []
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Ended.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "required": [
+                      "sessions_ended"
+                    ],
+                    "properties": {
+                      "sessions_ended": {
+                        "type": "integer",
+                        "description": "How many sessions were ended."
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "401": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "403": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "500": {
+              "$ref": "#/components/responses/Problem"
+            }
+          }
+        }
+      },
     "/email-code": {
       "post": {
         "summary": "E-mails a code to sign in with; with sign-up on, makes an unconfirmed user for an address no user has, which the code confirms. The same answer for every well-formed request, made before the address is looked at. With the token of a user signed in and its own address, a code to prove the user again (for `/email-code/verify` with the token): sent at once, without the address's interval, and answered once sent; a 429 when the hour's e-mails are spent. Any other token is no token.",

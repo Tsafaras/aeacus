@@ -1608,6 +1608,51 @@ async fn a_sign_in_past_the_limit_a_host_set_ends_the_session_used_longest_ago()
     assert_eq!(h.db.count("sessions", "user_id", &user.id).await, 5);
 }
 
+/// OWASP ASVS 5.0, 7.4.5: an admin ends the sessions of one user.
+#[tokio::test]
+async fn an_admin_ends_a_user_s_sessions() {
+    let h = harness!();
+    let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
+    let token = |session: &Value| session["access_token"].as_str().unwrap().to_owned();
+    let (one, two, theirs) = (h.sign_in(&user).await, h.sign_in(&user).await, h.sign_in(&other).await);
+    let path = format!("/admin/users/{}/sessions", user.id);
+
+    // Only an admin: a user's own token is not one, and nothing ends.
+    h.as_user(&token(&one), "DELETE", &path, Value::Null)
+        .await
+        .refused(403, "not_admin");
+    h.as_user(&token(&one), "DELETE", "/admin/sessions", Value::Null)
+        .await
+        .refused(403, "not_admin");
+    h.as_user(&token(&one), "PATCH", "/me", json!({})).await.ok();
+
+    // One user's: all of them, with their refresh tokens, and nobody else's. The user stays.
+    assert_eq!(h.admin("DELETE", &path, Value::Null).await.ok()["sessions_ended"], 2);
+    for ended in [&one, &two] {
+        h.as_user(&token(ended), "PATCH", "/me", json!({}))
+            .await
+            .refused(401, "session_ended");
+        h.refresh(&ended["refresh_token"])
+            .await
+            .refused(401, "refresh_token_invalid");
+    }
+    assert!(h.db.refresh_tokens(&user.id).await.is_empty());
+    h.as_user(&token(&theirs), "PATCH", "/me", json!({})).await.ok();
+    assert_eq!(h.admin("DELETE", &path, Value::Null).await.ok()["sessions_ended"], 0);
+    let nobody = format!("/admin/users/{}/sessions", uuid::Uuid::new_v4());
+    h.admin("DELETE", &nobody, Value::Null)
+        .await
+        .refused(404, "user_not_found");
+    let entries = h.audit(&user.id).await;
+    let entry = entries.iter().rfind(|entry| entry["sessions_ended"] == 2).unwrap();
+    assert_eq!(
+        (&entry["action"], &entry["by"], &entry["scope"]),
+        (&json!("signed_out"), &json!("admin"), &json!("all"))
+    );
+
+    // Everyone's is tested where a test has a database of its own (`each/expiry.rs`).
+}
+
 /// The answer to a revocation, as a client sees it: status, headers, body.
 fn seen(answer: &Answer) -> (StatusCode, Vec<(String, String)>, String) {
     let mut headers: Vec<(String, String)> = answer
