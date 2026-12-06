@@ -259,7 +259,7 @@ one is its `detail`:
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
 `passkey_invalid`, `link_invalid`, `link_without_flow`, `provider_not_found`, `provider_unavailable`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`,
-`identity_taken`, `identity_linked`, `last_identity`, `hook_refused`, `too_many_emails`, `client_token`,
+`identity_taken`, `identity_linked`, `last_identity`, `hook_refused`, `too_many_emails`, `too_many_clients`, `client_token`,
 `client_revoked`, `client_not_found`, `invalid_client`, `invalid_scope`, `invalid_target`,
 `unsupported_grant_type`, `server_error`. A refusal that must not tell its causes apart is the
 same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
@@ -933,7 +933,9 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   - **A client is made by its user, after a fresh proof**, as a way in is added (`POST /clients`), or by
     an admin with none; its user is told by the notice (`kind` `clients`). It has a name, a scope (of
     `ClientSettings::scopes`, the host's words, which its services read), when it runs out if it does,
-    and what it proves itself by. It is revoked by its user (no fresh proof: revoking takes a way to
+    and what it proves itself by. A user has `ClientSettings::most` clients not revoked at most
+    (twenty), counted by the store in the step that adds one, so requests at once add none more: else
+    a 409 `too_many_clients`, and revoking one makes room. It is revoked by its user (no fresh proof: revoking takes a way to
     act for the user away, and a leaked key must stop at once) or by an admin, and stops at once: the
     store's step that uses it checks it under its row's lock.
   - **A key of its own** (`grant_type=client_credentials` with `client_assertion_type`
@@ -1045,7 +1047,7 @@ a provider's sign-in its provider as `provider`.
 | `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_linked`, `identity_not_found`, `last_identity`; a passkey's answer refused, as a passkey's sign-in (`no_challenge`, `wrong_origin`, ...); a provider's link (`provider`): its start (`no_start`, `no_flow`: unknown, used, run out or another provider's, naming nobody; `provider_unavailable`), its answer as a sign-in's (`other_browser`, `wrong_nonce`, ...), its code (`no_flow`, `other_session`, `wrong_verifier`, `flow_expired`, `code_reused`) |
 | `passkey_renamed`, `passkey_rename_refused` | a user named one of its passkeys again; or did not | `identity_id`; `identity_not_found` |
 | `admin_refused` | the admin API was called without an admin key | the error code; the user, if the bearer was a user's token |
-| `client_added`, `client_add_refused` | a client was made for a user; or was not | `by`: `user`, `admin`; `client_id`, `kind` (`key`, `issuer`); the error code (`insufficient_user_authentication`) |
+| `client_added`, `client_add_refused` | a client was made for a user; or was not | `by`: `user`, `admin`; `client_id`, `kind` (`key`, `issuer`); the error code (`insufficient_user_authentication`, `too_many_clients`) |
 | `client_revoked`, `client_revoke_refused` | a client was revoked; or was not | `by`, `client_id`; `client_not_found` |
 | `client_token_issued`, `client_token_refused` | a client got a token; or did not | `method: clients`, `grant`, `client_id`, `issuer` for a token exchange; `no_client`, `wrong_kind`, `revoked`, `expired`, `banned`, `unknown_or_used` (an assertion used, or the client revoked or its user banned meanwhile), `malformed`, `bad_signature`, `wrong_algorithm`, `wrong_type`, `wrong_issuer`, `wrong_audience`, `no_exp`, `expired_assertion`, `assertion_too_long`, `not_yet`, `no_jti`; a subject token's `unknown_issuer`, `wrong_subject`, `expired_token`, `unknown_key`, `discovery_failed`, `keys_failed`; `invalid_scope` |
 | `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name |

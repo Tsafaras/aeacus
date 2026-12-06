@@ -13,7 +13,7 @@ use super::users::{is_there, user};
 use super::{SqliteStore, at, at_or_never, failed, micros};
 use crate::core::error::StoreError;
 use crate::core::model::User;
-use crate::methods::clients::store::{Assertion, Client, ClientStore, Credential, Found, NewClient};
+use crate::methods::clients::store::{Added, Assertion, Client, ClientStore, Credential, Found, NewClient};
 
 macro_rules! columns {
     () => {
@@ -53,12 +53,23 @@ impl ClientStore for SqliteStore {
         &self,
         user_id: Uuid,
         new: &NewClient,
+        most: u32,
         now: DateTime<Utc>,
-    ) -> Result<Option<Client>, StoreError> {
+    ) -> Result<Added, StoreError> {
         let mut tx = self.write().await?;
         // Under the write lock, as the user's deletion is.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
-            return Ok(None);
+            return Ok(Added::NoUser);
+        }
+        // Counted with the user's row held: of requests at once, none adds one more than `most`.
+        let held: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM auth_clients WHERE user_id = $1 AND revoked_at IS NULL")
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(failed)?;
+        if held >= i64::from(most) {
+            return Ok(Added::Full);
         }
         let (public_key, issuer, subject) = match &new.credential {
             Credential::Key(jwk) => (Some(SqlJson(jwk)), None, None),
@@ -83,7 +94,7 @@ impl ClientStore for SqliteStore {
         .map_err(failed)?;
         let client = client_of(&row).map_err(failed)?;
         tx.commit().await.map_err(failed)?;
-        Ok(Some(client))
+        Ok(Added::Client(client))
     }
 
     async fn clients(&self, user_id: Uuid) -> Result<Vec<Client>, StoreError> {

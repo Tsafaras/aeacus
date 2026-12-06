@@ -327,6 +327,25 @@ async fn every_refusal_of_a_client_s_key_is_the_same() {
     assert_eq!(reasons.await, expected);
 }
 
+#[tokio::test]
+async fn a_user_has_no_more_clients_than_the_most() {
+    let h = harness!(|_| {}, None, CLIENTS);
+    let user = h.user(json!({})).await;
+    let path = format!("/admin/users/{}/clients", user.id);
+    let body = || json!({"name": "a", "jwk": public(STRANGER_JWKS)});
+    let mut last = String::new();
+    for _ in 0..20 {
+        last = h.admin("POST", &path, body()).await.ok()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    }
+    h.admin("POST", &path, body()).await.refused(409, "too_many_clients");
+    // One revoked makes room for one.
+    h.admin("DELETE", &format!("{path}/{last}"), json!({})).await;
+    h.admin("POST", &path, body()).await.ok();
+}
+
 /// The client credentials grant with an assertion, asking for a scope.
 async fn scoped(h: &Harness, id: &str, scope: &str) -> Answer {
     let assertion = signed(STRANGER_JWKS, &claims(h, id), None);
@@ -795,7 +814,8 @@ impl Part for ClientsPart {
             credential: Credential::Key(public(STRANGER_JWKS)),
             expires_at: None,
         };
-        assert!(store.add_client(user.id, &keyed, Utc::now()).await.unwrap().is_some());
+        let added = store.add_client(user.id, &keyed, 20, Utc::now()).await;
+        assert!(added.unwrap().client().is_some());
         #[cfg(feature = "oidc")]
         {
             let job = NewClient {
@@ -806,7 +826,8 @@ impl Part for ClientsPart {
                 },
                 ..keyed
             };
-            assert!(store.add_client(user.id, &job, Utc::now()).await.unwrap().is_some());
+            let added = store.add_client(user.id, &job, 20, Utc::now()).await;
+            assert!(added.unwrap().client().is_some());
         }
     }
 }

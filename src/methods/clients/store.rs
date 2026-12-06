@@ -62,6 +62,26 @@ pub struct NewClient {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// What became of a client to add.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Added {
+    Client(Client),
+    /// The user is gone.
+    NoUser,
+    /// The user has as many clients not revoked as it may.
+    Full,
+}
+
+impl Added {
+    /// The client, if it was added.
+    pub fn client(self) -> Option<Client> {
+        match self {
+            Self::Client(client) => Some(client),
+            Self::NoUser | Self::Full => None,
+        }
+    }
+}
+
 /// An assertion of a client's key, used once: the hash of its `jti`, and its `exp`, until which it is
 /// remembered (RFC 7523 section 3, item 7).
 #[derive(Debug, Clone)]
@@ -72,13 +92,15 @@ pub struct Assertion {
 
 #[async_trait]
 pub trait ClientStore: Send + Sync {
-    /// Adds a client to a user: None when the user is gone.
+    /// Adds a client to a user, in one step: the user is there, and has fewer than `most` clients not
+    /// revoked, so that of requests at once none adds one more.
     async fn add_client(
         &self,
         user_id: Uuid,
         new: &NewClient,
+        most: u32,
         now: DateTime<Utc>,
-    ) -> Result<Option<Client>, StoreError>;
+    ) -> Result<Added, StoreError>;
     /// A user's clients that are not revoked, oldest first.
     async fn clients(&self, user_id: Uuid) -> Result<Vec<Client>, StoreError>;
     /// A client, revoked, run out or good, with its user.

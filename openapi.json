@@ -94,6 +94,7 @@
               "last_identity",
               "hook_refused",
               "too_many_emails",
+              "too_many_clients",
               "client_token",
               "client_revoked",
               "client_not_found",
@@ -3302,7 +3303,7 @@
         }
       },
       "post": {
-        "summary": "A client for the caller, which acts for it within the scope it is given: proving itself by its public key (`jwk`), or by tokens of a trusted `issuer` about one `subject`. From a user signed in who has just proved itself again (else a 401 `insufficient_user_authentication` with `WWW-Authenticate`, RFC 9470 section 3); never with a client's token (`client_token`). The user is e-mailed.",
+        "summary": "A client for the caller, which acts for it within the scope it is given: proving itself by its public key (`jwk`), or by tokens of a trusted `issuer` about one `subject`. From a user signed in who has just proved itself again (else a 401 `insufficient_user_authentication` with `WWW-Authenticate`, RFC 9470 section 3); never with a client's token (`client_token`). A user has twenty clients not revoked at most, or the settings' number: else a 409 `too_many_clients`. The user is e-mailed.",
         "tags": [
           "clients"
         ],
@@ -3339,6 +3340,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
             "$ref": "#/components/responses/Problem"
           },
           "500": {
@@ -3476,6 +3480,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
             "$ref": "#/components/responses/Problem"
           },
           "500": {

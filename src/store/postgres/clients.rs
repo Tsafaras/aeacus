@@ -12,7 +12,7 @@ use super::users::{lock_user, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::User;
-use crate::methods::clients::store::{Assertion, Client, ClientStore, Credential, Found, NewClient};
+use crate::methods::clients::store::{Added, Assertion, Client, ClientStore, Credential, Found, NewClient};
 
 macro_rules! columns {
     () => {
@@ -52,12 +52,22 @@ impl ClientStore for PgStore {
         &self,
         user_id: Uuid,
         new: &NewClient,
+        most: u32,
         now: DateTime<Utc>,
-    ) -> Result<Option<Client>, StoreError> {
+    ) -> Result<Added, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         // The user's row first (`lock_user`), as its deletion takes it.
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
-            return Ok(None);
+            return Ok(Added::NoUser);
+        }
+        // Counted with the user's row held: of requests at once, none adds one more than `most`.
+        let held: i64 = sqlx::query_scalar("SELECT count(*) FROM clients WHERE user_id = $1 AND revoked_at IS NULL")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(failed)?;
+        if held >= i64::from(most) {
+            return Ok(Added::Full);
         }
         let (public_key, issuer, subject) = match &new.credential {
             Credential::Key(jwk) => (Some(jwk), None, None),
@@ -82,7 +92,7 @@ impl ClientStore for PgStore {
         .map_err(failed)?;
         let client = client_of(&row).map_err(failed)?;
         tx.commit().await.map_err(failed)?;
-        Ok(Some(client))
+        Ok(Added::Client(client))
     }
 
     async fn clients(&self, user_id: Uuid) -> Result<Vec<Client>, StoreError> {

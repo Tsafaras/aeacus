@@ -235,7 +235,7 @@ mod clients_stored {
 
     crate::recorded! {
         ClientStore {
-            fn add_client(user_id: Uuid, new: &NewClient, now: DateTime<Utc>) -> Result<Option<Client>, StoreError>;
+            fn add_client(user_id: Uuid, new: &NewClient, most: u32, now: DateTime<Utc>) -> Result<Added, StoreError>;
             fn clients(user_id: Uuid) -> Result<Vec<Client>, StoreError>;
             fn client(id: Uuid) -> Result<Option<Found>, StoreError>;
             fn revoke_client(user_id: Uuid, id: Uuid, now: DateTime<Utc>) -> Result<Option<Client>, StoreError>;

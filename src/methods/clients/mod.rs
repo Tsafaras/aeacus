@@ -53,7 +53,7 @@ mod issuers;
 pub mod store;
 
 use issuers::Issuers;
-use store::{Assertion, Client, ClientStore, Credential, Found, NewClient};
+use store::{Added, Assertion, Client, ClientStore, Credential, Found, NewClient};
 
 /// Its name: in the audit log, `GET /settings` and the notice of a client made or revoked.
 pub const NAME: &str = "clients";
@@ -100,6 +100,8 @@ pub struct ClientSettings {
     /// document: none. `https://gitlab.com` for GitLab's CI, `https://token.actions.githubusercontent.com`
     /// for GitHub Actions.
     pub issuers: Vec<String>,
+    /// The most clients not revoked a user may have: twenty; one at least.
+    pub most: u32,
     /// How long a call to an issuer may take: ten seconds; one to sixty.
     pub timeout: Duration,
     /// The root certificates (PEM) an issuer's certificate is checked against, in place of the system's:
@@ -114,6 +116,7 @@ impl ClientSettings {
             scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
             keys: true,
             issuers: Vec::new(),
+            most: 20,
             timeout: Duration::seconds(10),
             roots: None,
         }
@@ -122,6 +125,9 @@ impl ClientSettings {
     fn check(&self) -> Result<(), String> {
         if !self.keys && self.issuers.is_empty() {
             return Err("a client proves itself with a key or an issuer's token: allow one".to_owned());
+        }
+        if self.most == 0 {
+            return Err("a user may have one client at least".to_owned());
         }
         within("call to an issuer's timeout", self.timeout, 1, 60)?;
         for (at, scope) in self.scopes.iter().enumerate() {
@@ -781,8 +787,17 @@ impl Clients {
             }
             let now = core.clock.now();
             let new = self.new_client(request, now)?;
-            let added = self.store.add_client(user.id, &new, now).await.map_err(store_failed)?;
-            added.ok_or_else(|| AuthError::new(401, "user_not_found", "The user no longer exists"))
+            let most = self.settings.most;
+            let added = self.store.add_client(user.id, &new, most, now).await;
+            match added.map_err(store_failed)? {
+                Added::Client(client) => Ok(client),
+                Added::NoUser => Err(AuthError::new(401, "user_not_found", "The user no longer exists")),
+                Added::Full => Err(AuthError::new(
+                    409,
+                    "too_many_clients",
+                    format!("A user has {most} clients at most: revoke one first"),
+                )),
+            }
         };
         let made = made.await;
         if let Ok(client) = &made {
