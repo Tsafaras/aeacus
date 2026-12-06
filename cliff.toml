@@ -97,8 +97,3 @@ topo_order_commits = true
 sort_commits = "oldest"
 # Process submodules commits
 recurse_submodules = false
-
-[bump]
-# Cargo's semver for 0.x: a breaking change bumps the minor, a feature the patch.
-features_always_bump_minor = false
-breaking_always_bump_major = false
