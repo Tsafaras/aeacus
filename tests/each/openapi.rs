@@ -27,6 +27,16 @@ const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 async fn the_description_and_the_router_have_the_same_routes() {
     let spec: Value = serde_json::from_str(include_str!("../../openapi.json")).unwrap();
     assert_eq!(spec["openapi"], "3.1.0");
+    // A name defined twice is one schema lost: a JSON parser keeps the last.
+    for name in spec["components"]["schemas"].as_object().unwrap().keys() {
+        let defined = format!("\n      \"{name}\": {{");
+        let schemas = include_str!("../../openapi.json")
+            .split("\n    \"schemas\": {")
+            .nth(1)
+            .unwrap();
+        let times = schemas.split("\n    }").next().unwrap().matches(&defined).count();
+        assert_eq!(times, 1, "the schema {name} is defined {times} times");
+    }
     let described: BTreeSet<(String, String)> = spec["paths"]
         .as_object()
         .unwrap()

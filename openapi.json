@@ -886,7 +886,7 @@
           }
         }
       },
-      "LinkRequest": {
+      "ProviderLinkRequest": {
         "type": "object",
         "required": [
           "code_challenge",
@@ -2792,7 +2792,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/LinkRequest"
+                "$ref": "#/components/schemas/ProviderLinkRequest"
               }
             }
           }
