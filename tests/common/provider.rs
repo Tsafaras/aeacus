@@ -392,6 +392,54 @@ pub const PROVIDERS: Methods = Methods {
     ..Methods::BOTH
 };
 
+/// A host that renders its pages on the server, as a test plays it: a session is kept in a cookie of
+/// its own and the browser sent to the page it asked for, a ticket is taken to the page of the second
+/// step, and a refusal is a page that says it.
+pub struct Host;
+
+#[async_trait::async_trait]
+impl aeacus::methods::oidc::Landing for Host {
+    async fn landed(
+        &self,
+        outcome: Result<aeacus::core::model::SignedIn, aeacus::AuthError>,
+        redirect_to: &str,
+    ) -> Response {
+        let see_other = |to: &str, cookie: String| {
+            let headers = [("location", to.to_owned()), ("set-cookie", cookie)];
+            (StatusCode::SEE_OTHER, headers).into_response()
+        };
+        match outcome.map(|signed_in| signed_in.to_json()) {
+            Ok(session) if session["access_token"].is_string() => {
+                let token = session["access_token"].as_str().unwrap();
+                see_other(redirect_to, format!("host_session={token}; Path=/; HttpOnly"))
+            }
+            Ok(asked) => {
+                let ticket = asked["ticket"].as_str().unwrap();
+                see_other(
+                    &format!("{SITE}/second-step"),
+                    format!("host_ticket={ticket}; Path=/; HttpOnly"),
+                )
+            }
+            Err(error) => {
+                let status = StatusCode::from_u16(error.status).unwrap();
+                let code = error.code.unwrap_or_default();
+                (status, format!("{code}: {} (from {redirect_to})", error.message)).into_response()
+            }
+        }
+    }
+}
+
+/// The providers, with the routes that hold the verifier for a browser, answered by [`Host`].
+pub fn hosted(store: &Arc<TestStore>) -> Vec<Arc<dyn SignInMethod>> {
+    let method = Oidc::new(store.clone(), settings()).unwrap();
+    vec![Arc::new(method.landing(Arc::new(Host)))]
+}
+
+pub const HOSTED: Methods = Methods {
+    others: hosted,
+    ..Methods::BOTH
+};
+
 /// A sign-in started by the app: where the provider was asked, with what, the browser's cookie, and the
 /// app's verifier.
 pub struct Started {

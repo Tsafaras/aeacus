@@ -192,6 +192,8 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET /oidc/{provider}/authorize?code_challenge&code_challenge_method=S256&redirect_to?` | a sign-in at the provider: a 303 there, and the browser's cookie |
 | `GET /oidc/{provider}/callback` | the provider's answer: a 303 to the landing page with a code, or the one refusal |
 | `POST /oidc/session` | `{"code", "code_verifier", "account_role"?}`: the code traded for a session, or the caller proved again |
+| `GET /oidc/{provider}/start?redirect_to?` | for a host that renders its pages on the server (with `Oidc::landing`): as `authorize`, the PKCE verifier made by the server and kept in a second cookie of the browser's |
+| `GET /oidc/{provider}/landing?code&redirect_to?` | where such a sign-in lands: the code traded with the cookie's verifier, and the session, or the refusal, given to the host's `Landing`, which answers |
 | `POST /oidc/{provider}/link` | `{"code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: the caller starts linking an account at the provider, after a fresh proof: `{"url", "expires_in"}`, where to send the browser |
 | `GET /oidc/{provider}/link?start` | the browser sent with a link's start: a 303 to the provider, and the browser's cookie, or the callback's one refusal |
 | `POST /oidc/link` | `{"code", "code_verifier"}`: a link's code, with the token that started it, for the account added as a way in: the identity, after a fresh proof |
@@ -254,7 +256,7 @@ Every answer of a route that can carry a token or a code (`/session/refresh`, `/
 `/email-code/verify`, `/magic-link/open`, `/magic-link/session`, `/magic-link/verify`,
 `/admin/magic-links`, `/totp/enroll`, `/totp/verify`, `/totp/recovery-codes`, `/totp/disable`, and a passkey's
 challenges and sign-in, `/passkeys/challenge`, `/passkeys/register`, `/passkeys/verify`, and a provider's
-routes, `/oidc/{provider}/authorize`, `/oidc/{provider}/callback`, `/oidc/session`, `/oidc/{provider}/link`, `/oidc/link`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
+routes, `/oidc/{provider}/authorize`, `/oidc/{provider}/callback`, `/oidc/session`, `/oidc/{provider}/start`, `/oidc/{provider}/landing`, `/oidc/{provider}/link`, `/oidc/link`), its refusals too, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749
 section 5.1: "in any response containing tokens, credentials, or other sensitive information"), so its
 headers say nothing of which it was. A list of ways in carries no secret (an address, a credential's id, an account at a provider)
 and is not marked: it answers only a request with `Authorization`, and a shared cache "MUST NOT use a
@@ -755,6 +757,35 @@ one would never expire.
     /oidc/{provider}/callback`; the browser lands on the page with a code (256 random bits, its hash
     kept), which the app trades with its verifier at `POST /oidc/session`. A page that merely saw a
     redirect holds neither verifier.
+  - **A host that renders its pages on the server** (axum with Leptos, askama, ...) has no client to
+    hold that verifier, and the glue that holds it on the server is the same in every host, each
+    mistake in it a security bug. With `Oidc::new(...).landing(hook)` (the `axum` feature) the crate
+    has it, as two more routes, and the host writes a link and the hook:
+    1. The host links to `GET /oidc/{provider}/start?redirect_to=...`, opened by a navigation (a full
+       page load, never a client-side route). It is `authorize` with the verifier made by the server
+       (RFC 7636 section 4.1: 256 random bits) and kept in a cookie of its own, `aeacus_oidc_verifier`
+       (`HttpOnly`, `Secure`, `SameSite=Lax`, its path the provider routes', gone with the flow's
+       lifetime). Only its challenge is kept; the verifier never leaves the server and that cookie.
+       The answer depends on the request's shape and the settings, as `authorize`'s.
+    2. The callback lands the code on `GET /oidc/{provider}/landing`, which trades it with the
+       cookie's verifier exactly as `POST /oidc/session` does (the linking rules, sign-up, the second
+       step; the code used up in the step that makes the session), clears the cookie whatever the
+       answer, and gives what it came to to the host's `methods::oidc::Landing`:
+       `landed(outcome, redirect_to)`. For `Ok(SignedIn::Session)` the host typically sets its own
+       session cookies and answers a 303 to `redirect_to`; for `Ok(SignedIn::SecondStep)` it keeps the
+       ticket and shows the page that asks for the step; for `Err` it shows its own page.
+       `redirect_to` is held to the allow list at the start and again at the landing (its query is
+       the browser's to change): a page not allowed is the site.
+
+    A refusal reaches the hook as one of two errors, each the same whatever the cause, the audit log
+    saying which: `provider_invalid` for the provider's answer (for a browser that has the verifier's
+    cookie the callback gives it to the hook, with the site as `redirect_to`, in place of the
+    redirect with the error in its query), and `invalid_grant` for the code (`no_verifier` and
+    `no_code` in the audit log for a landing without its cookie or its code). `start` gives the hook
+    its own refusals too (`provider_not_found`, `provider_unavailable`). Every answer of the hook's is
+    sent with `Cache-Control: no-store`. The session asks for no `account_role`. The two routes are
+    there only with a hook; an app that holds its own verifier uses `authorize` and `session` as
+    before, beside them.
   - **The answer is checked** before anything is kept: the `state` is one the store has, made for this
     provider, not run out, for the browser that sent it (its cookie's hash); then the code is traded at
     the provider's token endpoint with the verifier, and the ID token taken only with a good signature by
@@ -901,7 +932,7 @@ a provider's sign-in its provider as `provider`.
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `too_many_attempts_again` (the user's tries at codes to prove itself again are spent), `other_session` (only a code to prove the user again waits, for another session's token: not tried), `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `other_session` (a link to prove the user again traded without the token of the session that asked: not used up), `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `code_reused` (traded again: `sessions_ended` says if the session it made was ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address, and sign-up is off: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `too_many_attempts_again` (the user's tries at codes to prove itself again are spent), `other_session` (only a code to prove the user again waits, for another session's token: not tried), `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `other_session` (a link to prove the user again traded without the token of the session that asked: not used up), `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `no_code` and `no_verifier` (a landing without its code, or without the cookie that keeps its verifier), `code_reused` (traded again: `sessions_ended` says if the session it made was ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address, and sign-up is off: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
@@ -1124,6 +1155,8 @@ documentation when there is one.
   `/oidc/{provider}/authorize` with a PKCE challenge kept in the app and the page to land on; trade the
   `?code=` it lands with at `POST /oidc/session` with the verifier, then take it out of the address bar.
   One sign-in at a provider at a time in a browser: a second started in another tab takes the cookie.
+  A host that renders its pages on the server links to `/oidc/{provider}/start` instead, by a full page
+  load, and writes a `Landing` (above): no challenge, no verifier and no trade of its own.
 - **Link an account at a provider to a user signed in** in three steps: once it has proved itself
   again, `POST /oidc/{provider}/link` with its token and a PKCE challenge kept in the app; send the
   browser to the `url` answered by a navigation; post the `?code=` it lands with to `POST /oidc/link`

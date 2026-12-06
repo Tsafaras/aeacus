@@ -69,7 +69,8 @@ async fn the_description_and_the_router_have_the_same_routes() {
         Arc::new(code),
         Arc::new(link),
         Arc::new(passkeys),
-        Arc::new(oidc.unwrap()),
+        // With a host's answer to a landing, for the two routes that hold the verifier for a browser.
+        Arc::new(oidc.unwrap().landing(Arc::new(crate::common::provider::Host))),
     ];
     let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
     let totp_keys = TotpKeys::new(vec![("test".to_owned(), Secret::new([0; 32]))]).unwrap();

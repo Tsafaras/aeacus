@@ -25,6 +25,11 @@
 //! - an ID token without the address has it asked of UserInfo, whose `sub` must be the ID token's
 //!   (Core sections 5.4 and 5.3.2).
 //!
+//! A host that renders its pages on the server has no client to hold a PKCE verifier: with
+//! [`Oidc::landing`], `GET /oidc/{provider}/start` makes one and keeps it in a cookie of the browser's,
+//! and `GET /oidc/{provider}/landing` trades the code with it and gives what it comes to, a session or a
+//! refusal, to the host's [`Landing`].
+//!
 //! A user signed in links an account to itself, whatever its address, by three more routes: `POST
 //! /oidc/{provider}/link` (with its bearer and a fresh proof: a flow bound to the user and the session,
 //! and a start token for the browser), `GET /oidc/{provider}/link?start=` (the browser bound by the
@@ -61,6 +66,9 @@ mod client;
 mod http;
 pub mod store;
 
+#[cfg(feature = "axum")]
+pub use http::Landing;
+
 use client::Http;
 use store::{Account, Answered, NewFlow, NewLink, OidcStore};
 
@@ -68,6 +76,9 @@ use store::{Account, Answered, NewFlow, NewLink, OidcStore};
 pub const NAME: &str = "oidc";
 /// The cookie that ties a flow to its browser.
 pub const COOKIE: &str = "aeacus_oidc";
+/// The cookie that keeps the PKCE verifier of a sign-in the server holds for the browser
+/// ([`Oidc::start`]).
+pub const VERIFIER_COOKIE: &str = "aeacus_oidc_verifier";
 
 /// How a provider is spoken to.
 #[derive(Debug, Clone)]
@@ -209,6 +220,9 @@ pub struct Oidc {
     store: Arc<dyn OidcStore>,
     settings: OidcSettings,
     http: Http,
+    /// The host's answer to a browser signed in by `start` and `landing`: with it, those two routes.
+    #[cfg(feature = "axum")]
+    landing: Option<Arc<dyn Landing>>,
 }
 
 /// `POST /oidc/session`.
@@ -283,6 +297,13 @@ fn refused_landing(core: &Core) -> String {
     landing(&core.config.site_url, &said)
 }
 
+/// The same refusal, as the host's [`Landing`] is given it for a browser that started at `start`.
+#[cfg(feature = "axum")]
+fn provider_refused() -> AuthError {
+    let description = "The provider's answer is wrong, used or has run out";
+    AuthError::new(401, "provider_invalid", description)
+}
+
 /// The nonce of a browser's key: a hash of it (OpenID Connect Core section 15.5.2: "use a cryptographic
 /// hash of the value as the nonce parameter"), labelled so that it is not the key's PKCE challenge.
 fn nonce_of(key: &Secret<String>) -> String {
@@ -310,7 +331,23 @@ impl Oidc {
         }
         let timeout = settings.timeout.to_std().map_err(|_| "the timeout".to_owned())?;
         let http = Http::new(timeout, settings.roots.as_deref())?;
-        Ok(Self { store, settings, http })
+        Ok(Self {
+            store,
+            settings,
+            http,
+            #[cfg(feature = "axum")]
+            landing: None,
+        })
+    }
+
+    /// With the sign-in for a host that renders its pages on the server, which has no client to hold a
+    /// PKCE verifier: the routes `GET /oidc/{provider}/start` and `GET /oidc/{provider}/landing`, which
+    /// hold it for the browser, and `landing`, the host's answer to what they come to.
+    #[cfg(feature = "axum")]
+    #[must_use]
+    pub fn landing(mut self, landing: Arc<dyn Landing>) -> Self {
+        self.landing = Some(landing);
+        self
     }
 
     fn provider(&self, name: &str) -> Result<&Provider, AuthError> {
@@ -345,6 +382,80 @@ impl Oidc {
         let provider = self.provider(provider)?;
         let challenge = input::pkce(request.code_challenge, request.code_challenge_method)?;
         let page = core.landing_page(request.redirect_to.as_deref(), referer);
+        self.begin(core, provider, challenge, page).await
+    }
+
+    /// `GET /oidc/{provider}/start`: [`Oidc::authorize`] for a browser with no client of its own. The
+    /// PKCE verifier is made here (RFC 7636 section 4.1: 256 random bits) and answered for the browser's
+    /// cookie; only its challenge goes on. The browser lands at `GET /oidc/{provider}/landing`, with the
+    /// page asked for (`redirect_to` if it is allowed, else the page the request came from, else the
+    /// site), where the verifier trades the code ([`Oidc::land`]). The answer depends on the request's
+    /// shape, the settings and the provider's discovery document alone.
+    #[tracing::instrument(skip_all)]
+    pub async fn start(
+        &self,
+        core: &Core,
+        provider: &str,
+        redirect_to: Option<&str>,
+        referer: Option<&str>,
+    ) -> Result<(Started, Secret<String>), AuthError> {
+        let provider = self.provider(provider)?;
+        let page = core.landing_page(redirect_to, referer);
+        let failed = || AuthError::internal("Error starting a sign-in");
+        let verifier = random_hex::<32>().ok_or_else(failed)?;
+        // RFC 7636 section 4.2: BASE64URL-ENCODE(SHA256(ASCII(code_verifier))).
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
+        let landing = format!("{}/oidc/{}/landing", core.config.issuer, provider.name);
+        let mut landing = Url::parse(&landing).map_err(|_| AuthError::internal("The issuer is not a URL"))?;
+        landing.query_pairs_mut().append_pair("redirect_to", &page);
+        let started = self
+            .begin(core, provider, Secret::new(challenge), landing.into())
+            .await?;
+        Ok((started, verifier))
+    }
+
+    /// `GET /oidc/{provider}/landing`: the code the callback landed with and the verifier the browser's
+    /// cookie kept, for a session, as [`Oidc::trade`] gives one. Without either, the refusal is a wrong
+    /// code's, the same to the byte; the audit log says which.
+    #[tracing::instrument(skip_all)]
+    pub async fn land(
+        &self,
+        core: &Core,
+        origin: Origin,
+        provider: &str,
+        code: Option<Secret<String>>,
+        verifier: Option<Secret<String>>,
+    ) -> Result<SignedIn, AuthError> {
+        let (code, verifier) = (secret_text(code), secret_text(verifier));
+        let missing = match (code.expose().is_empty(), verifier.expose().is_empty()) {
+            (true, _) => Some("no_code"),
+            (_, true) => Some("no_verifier"),
+            _ => None,
+        };
+        if let Some(reason) = missing {
+            let mut trail = Trail::default().with("method", NAME).with("provider", provider);
+            let refused = Err(trail.refuse(reason, invalid_grant()));
+            core.outcome(origin, "signed_in", "sign_in_refused", trail, &refused)
+                .await;
+            return refused;
+        }
+        let request = SessionRequest {
+            code: Some(code),
+            code_verifier: Some(verifier),
+            account_role: None,
+        };
+        self.trade(core, origin, request, None).await
+    }
+
+    /// A sign-in's flow kept, with the app's challenge and the page its code lands on: where to send the
+    /// browser, and its key.
+    async fn begin(
+        &self,
+        core: &Core,
+        provider: &Provider,
+        challenge: Secret<String>,
+        page: String,
+    ) -> Result<Started, AuthError> {
         let failed = || AuthError::internal("Error starting a sign-in");
         // RFC 7636 section 4.1: a verifier of unreserved characters, 43 to 128, of high entropy: 256 bits,
         // in hex.
@@ -391,6 +502,19 @@ impl Oidc {
         answer: Answer,
         key: Option<Secret<String>>,
     ) -> Secret<String> {
+        let landed = self.answer_landing(core, origin, provider, answer, key).await;
+        landed.unwrap_or_else(|refused| refused)
+    }
+
+    /// [`Oidc::callback`], telling a code issued (`Ok`) from the one refusal (`Err`).
+    async fn answer_landing(
+        &self,
+        core: &Core,
+        origin: Origin,
+        provider: &str,
+        answer: Answer,
+        key: Option<Secret<String>>,
+    ) -> Result<Secret<String>, Secret<String>> {
         let mut trail = Trail::default().with("provider", provider);
         let mut linking = false;
         let issued = self
@@ -404,10 +528,10 @@ impl Oidc {
             "sign_in_refused"
         };
         core.outcome(origin, "provider_answered", refused, trail, &issued).await;
-        Secret::new(match issued {
-            Ok((page, code)) => landing(&page, &[("code", code.expose())]),
-            Err(_) => refused_landing(core),
-        })
+        match issued {
+            Ok((page, code)) => Ok(Secret::new(landing(&page, &[("code", code.expose())]))),
+            Err(_) => Err(Secret::new(refused_landing(core))),
+        }
     }
 
     /// The answer checked, and the account the provider vouches for kept with a new code as the state is

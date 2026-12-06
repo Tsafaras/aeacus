@@ -729,13 +729,189 @@ async fn a_link_s_refusals_at_the_browser_are_the_sign_in_s_to_the_byte() {
     }
 }
 
+// --- a host that renders its pages on the server -------------------------------------------------------
+
+const VERIFIER: &str = "aeacus_oidc_verifier";
+
+/// What an answer does to the browser's cookies: each one's value, empty for one cleared. Every cookie
+/// of the method's is for its routes alone, over HTTPS, and never a script's.
+fn cookies(answer: &Answer) -> Vec<(String, String)> {
+    let mut set = Vec::new();
+    for cookie in answer.headers.get_all("set-cookie") {
+        let cookie = cookie.to_str().unwrap();
+        let (pair, attributes) = cookie.split_once("; ").unwrap();
+        let (name, value) = pair.split_once('=').unwrap();
+        if name.starts_with("aeacus_oidc") {
+            let age = if value.is_empty() { 0 } else { 600 };
+            let expected = format!("Path=/auth/v1/oidc; Max-Age={age}; Secure; HttpOnly; SameSite=Lax");
+            assert_eq!(attributes, expected);
+        }
+        set.push((name.to_owned(), value.to_owned()));
+    }
+    set.sort();
+    set
+}
+
+/// The browser, having followed the host's link to `start` and signed in at the provider, back from the
+/// callback: the landing it is sent to (a path of the router's) and its verifier's cookie.
+async fn sent_to_landing(h: &Harness, sub: &str, email: &str, redirect_to: &str) -> (String, String) {
+    let sent = h
+        .send("GET", &format!("/oidc/good/start?redirect_to={redirect_to}"), &[], None)
+        .await;
+    let started = sent_to(&sent, "good", String::new());
+    let set = cookies(&sent);
+    assert_eq!(set.len(), 2, "{set:?}");
+    let verifier = format!("{VERIFIER}={}", set[1].1);
+    // RFC 7636 section 4.1: 256 random bits. It never leaves the server and the browser's cookie.
+    assert_eq!(set[1].1.len(), 64);
+    assert!(!sent.headers["location"].to_str().unwrap().contains(&set[1].1));
+    let code = at_provider(&started, "good", sub, &[(email, true, true)], Twist::None);
+    let both = format!("{}; {verifier}", started.cookie);
+    let back = callback(h, "good", &answer(&started, &code, "good"), &both).await;
+    // The browser's key is cleared; the verifier waits for the landing.
+    assert_eq!(cookies(&back), [("aeacus_oidc".to_owned(), String::new())]);
+    let location = back.headers["location"].to_str().unwrap();
+    let path = location.strip_prefix(ISSUER).expect("a landing of the server's own");
+    assert!(path.starts_with("/oidc/good/landing?"), "{path}");
+    (path.to_owned(), verifier)
+}
+
+/// The landing answered: the host's answer, with the verifier's cookie cleared and nothing cached.
+async fn land(h: &Harness, path: &str, cookie: &str) -> Answer {
+    let landed = h.send("GET", path, &[("cookie", cookie)], None).await;
+    assert!(landed.not_stored());
+    let cleared = (VERIFIER.to_owned(), String::new());
+    assert!(cookies(&landed).contains(&cleared), "the verifier's cookie was left");
+    landed
+}
+
+/// Issue 33 with issue 32: a provider's button works for someone new with a link and the hook alone.
+#[tokio::test]
+async fn a_host_signs_a_new_user_in_with_only_a_link_and_its_hook() {
+    let h = harness!(|config| config.sign_up = true, None, HOSTED);
+    let email = format!("new-{}@example.test", Uuid::new_v4().simple());
+    let sub = Uuid::new_v4().to_string();
+    let (path, verifier) = sent_to_landing(&h, &sub, &email, LANDING).await;
+
+    let landed = land(&h, &path, &verifier).await;
+    // The host's hook answered: its own cookie, and the page the link asked for.
+    let (page, query, _) = landed.landing();
+    assert_eq!((page.as_str(), query.len()), (LANDING, 0));
+    let set = cookies(&landed);
+    let (name, token) = &set[1];
+    assert_eq!((set.len(), name.as_str()), (2, "host_session"));
+    assert_eq!(claims_of(token)["email"], email.as_str());
+
+    // The code was used up in the step that made the session: the landing opened again is refused, and
+    // the session it made ends (RFC 6749 section 4.1.2).
+    let again = land(&h, &path, &verifier).await;
+    assert_eq!(again.status.as_u16(), 400);
+    assert!(again.text.starts_with("invalid_grant: "), "{}", again.text);
+    let ended = h.as_user(token, "GET", "/me/identities", json!(null)).await;
+    assert_eq!(ended.status.as_u16(), 401, "{}", ended.text);
+}
+
+#[tokio::test]
+async fn a_hosted_sign_in_s_refusals_are_the_host_s_page_and_leave_no_cookie() {
+    let h = harness!(|_| {}, None, HOSTED);
+    let user = h.user(json!({})).await;
+    let sub = Uuid::new_v4().to_string();
+    let (path, verifier) = sent_to_landing(&h, &sub, &user.email, LANDING).await;
+
+    // Every refusal of the code is one answer, whatever the cause: no cookie, another's verifier, no
+    // code, a code nobody was given.
+    let other = format!("{VERIFIER}={}", "0".repeat(64));
+    let unknown = format!("/oidc/good/landing?redirect_to={LANDING}&code={}", "0".repeat(64));
+    let no_code = format!("/oidc/good/landing?redirect_to={LANDING}");
+    let tries = [
+        (path.as_str(), "", "no_verifier"),
+        (path.as_str(), other.as_str(), "wrong_verifier"),
+        (no_code.as_str(), verifier.as_str(), "no_code"),
+        (unknown.as_str(), verifier.as_str(), "no_flow"),
+    ];
+    let mut answers = Vec::new();
+    for (path, cookie, why) in tries {
+        let refused = land(&h, path, cookie).await;
+        assert_eq!(refused.status.as_u16(), 400, "{why}");
+        answers.push(seen(&refused));
+        let reasons = h.reasons(|entry| entry["action"] == "sign_in_refused").await;
+        assert!(reasons.iter().any(|reason| reason == why), "{why} not in {reasons:?}");
+    }
+    assert!(answers.iter().all(|answer| *answer == answers[0]), "{answers:?}");
+    // None of them used the code up: with its verifier, it still signs in.
+    let landed = land(&h, &path, &verifier).await;
+    assert_eq!(landed.landing().0, LANDING);
+
+    // The provider's answer refused, for a browser that started at `start`: the host's page, not the
+    // site with an error in its query, and both cookies cleared.
+    let both = format!("aeacus_oidc=k; {verifier}");
+    let refused = callback(&h, "good", "code=x&state=nobody-s", &both).await;
+    assert_eq!(refused.status.as_u16(), 401);
+    assert_eq!(
+        refused.text,
+        format!("provider_invalid: The provider's answer is wrong, used or has run out (from {SITE})")
+    );
+    assert!(refused.not_stored());
+    let cleared = [
+        ("aeacus_oidc".to_owned(), String::new()),
+        (VERIFIER.to_owned(), String::new()),
+    ];
+    assert_eq!(cookies(&refused), cleared);
+    // A browser the app sent itself still lands on the site with the one refusal.
+    let refused = callback(&h, "good", "code=x&state=nobody-s", "aeacus_oidc=k").await;
+    assert_eq!(refused.headers["location"], refused_landing().as_str());
+
+    // A provider the host has not: its page too, and no cookie set.
+    let nowhere = h.send("GET", "/oidc/nowhere/start", &[], None).await;
+    assert_eq!((nowhere.status.as_u16(), cookies(&nowhere).len()), (404, 0));
+    assert!(nowhere.text.starts_with("provider_not_found: "), "{}", nowhere.text);
+}
+
+#[tokio::test]
+async fn a_hosted_sign_in_lands_on_the_site_when_the_page_asked_for_is_not_allowed() {
+    let h = harness!(|_| {}, None, HOSTED);
+    let user = h.user(json!({})).await;
+    let off_site = "https://evil.example.test/steal";
+    // Asked for at the start: the flow lands on the site.
+    let (path, verifier) = sent_to_landing(&h, &Uuid::new_v4().to_string(), &user.email, off_site).await;
+    assert!(path.contains(&format!("redirect_to={}", encoded(SITE))), "{path}");
+    assert_eq!(land(&h, &path, &verifier).await.landing().0, SITE);
+    // Put in the landing's query by the browser: held to the allow list again.
+    let (path, verifier) = sent_to_landing(&h, &Uuid::new_v4().to_string(), &user.email, LANDING).await;
+    let changed = path.replace(&encoded(LANDING), &encoded(off_site));
+    assert_ne!(changed, path);
+    let landed = land(&h, &changed, &verifier).await;
+    assert_eq!(landed.landing().0, SITE);
+    assert_eq!(cookies(&landed)[1].0, "host_session");
+}
+
+fn encoded(text: &str) -> String {
+    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
+}
+
+/// With a second step every user must have, and the hosted routes.
+const HOSTED_WITH_SECOND_STEP: Methods = Methods {
+    second: |store| Some(crate::common::totp::totp(store.clone(), true)),
+    ..HOSTED
+};
+
+#[tokio::test]
+async fn a_hosted_sign_in_gives_the_host_the_ticket_of_a_user_with_a_second_step() {
+    let h = harness!(|_| {}, None, HOSTED_WITH_SECOND_STEP);
+    let user = h.user(json!({})).await;
+    let (path, verifier) = sent_to_landing(&h, &Uuid::new_v4().to_string(), &user.email, LANDING).await;
+    let landed = land(&h, &path, &verifier).await;
+    assert_eq!(landed.landing().0, format!("{SITE}/second-step"));
+    assert_eq!(cookies(&landed)[1].0, "host_ticket");
+}
+
 // --- the no-leak harness ---------------------------------------------------------------------------------
 
 struct OidcPart;
 
 impl Part for OidcPart {
     fn method(&self, store: &Arc<Recording>, _: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
-        Arc::new(Oidc::new(store.clone(), settings()).unwrap())
+        Arc::new(Oidc::new(store.clone(), settings()).unwrap().landing(Arc::new(Host)))
     }
 
     fn probes(&self, _: &str) -> Vec<Probe> {
@@ -750,6 +926,12 @@ impl Part for OidcPart {
             Probe::new(Rule::Proof, "GET", "/oidc/{provider}/callback", None)
                 .at("/oidc/good/callback?code=x&state=nobody-s"),
             Probe::new(Rule::Proof, "POST", "/oidc/session", Some(session.clone())),
+            // The same two for a host that renders its pages: the verifier is random too.
+            Probe::new(Rule::Challenge("save_flow"), "GET", "/oidc/{provider}/start", None)
+                .at("/oidc/good/start")
+                .varying_headers(&["location", "set-cookie"]),
+            Probe::new(Rule::Proof, "GET", "/oidc/{provider}/landing", None)
+                .at(format!("/oidc/good/landing?code={}", "0".repeat(64))),
             // A link: only by a user signed in, and its start, which nobody was given, names nobody.
             Probe::new(
                 Rule::Bearer,
