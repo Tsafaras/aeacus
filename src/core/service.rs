@@ -16,9 +16,10 @@ use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::{self, Deleted};
 use crate::core::input::{self, text};
+use crate::core::logout::Teller;
 use crate::core::model::{AmrEntry, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User, format_time};
 use crate::core::ports::{
-    Background, ClaimsHook, Clock, Email, HookInput, Keys, Mailer, NoHook, SystemClock, VerifiedToken,
+    Background, ClaimsHook, Clock, Email, HookInput, Keys, LogoutReceiver, Mailer, NoHook, SystemClock, VerifiedToken,
 };
 use crate::core::rate::EmailLimiter;
 use crate::core::redirect::is_allowed;
@@ -41,6 +42,7 @@ pub struct Core {
     second_step: Option<Arc<dyn SecondStep>>,
     background: Arc<dyn Background>,
     notice: Notice,
+    logout: Arc<Teller>,
 }
 
 /// The caller of a route that needs a session: the user and the session its token names, with the
@@ -63,6 +65,7 @@ pub struct AuthServiceBuilder {
     hook: Arc<dyn ClaimsHook>,
     background: Option<Arc<dyn Background>>,
     notice: Option<Notice>,
+    logout_receivers: Vec<Arc<dyn LogoutReceiver>>,
 }
 
 impl AuthServiceBuilder {
@@ -115,6 +118,13 @@ impl AuthServiceBuilder {
         self
     }
 
+    /// A back end of the host's to tell when a session ends, in a logout token (OpenID Connect
+    /// Back-Channel Logout 1.0): any number, each told of every session. None, and nobody is told.
+    pub fn logout_receiver(mut self, receiver: Arc<dyn LogoutReceiver>) -> Self {
+        self.logout_receivers.push(receiver);
+        self
+    }
+
     /// The time. The system's clock unless named: a test names its own.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
@@ -135,6 +145,7 @@ impl AuthServiceBuilder {
             hook,
             background,
             notice,
+            logout_receivers,
         } = self;
         let store = store.ok_or("name the store")?;
         let keys = keys.ok_or("name the keys")?;
@@ -154,7 +165,16 @@ impl AuthServiceBuilder {
         if names.contains(EMAIL) {
             return Err(format!("a sign-in method can't be named {EMAIL}"));
         }
+        let logout = Teller {
+            store: store.clone(),
+            clock: clock.clone(),
+            keys: keys.clone(),
+            receivers: logout_receivers,
+            issuer: config.issuer.clone(),
+            client_id: config.client_id.clone(),
+        };
         let core = Core {
+            logout: Arc::new(logout),
             email_limiter: EmailLimiter::new(config.emails_per_hour),
             second_step,
             config,
@@ -362,6 +382,20 @@ impl Core {
         self.background.run(Box::pin(work.in_current_span()));
     }
 
+    /// Has the host's back ends told of the sessions that ended ([`Teller::tell`]), once the request
+    /// is answered: called by whatever may have ended one. Nothing to do when the host named none.
+    pub fn tell_ended(&self) {
+        if !self.logout.has_receivers() {
+            return;
+        }
+        let teller = self.logout.clone();
+        self.after_answer(async move {
+            if let Err(error) = teller.tell().await {
+                tracing::error!(%error, "the sessions that ended could not be told of");
+            }
+        });
+    }
+
     /// Where a link lands: the page asked for if it is allowed, else the page the request came from if
     /// that is, else the site.
     pub fn landing_page(&self, redirect_to: Option<&str>, referer: Option<&str>) -> String {
@@ -424,6 +458,8 @@ impl Core {
         };
         let (done, refused) = actions(&signed_in, bearer.is_some());
         self.outcome(origin, done, refused, trail, &signed_in).await;
+        // A sign-in ends sessions too: those that gave way to it, the one a code used twice made.
+        self.tell_ended();
         signed_in
     }
 
@@ -671,6 +707,7 @@ impl Core {
                     .await;
             }
         }
+        self.tell_ended();
         signed_in
     }
 
@@ -1357,6 +1394,7 @@ impl AuthService {
             hook: Arc::new(NoHook),
             background: None,
             notice: None,
+            logout_receivers: Vec::new(),
         }
     }
 
@@ -1390,6 +1428,10 @@ impl AuthService {
         self.core
             .outcome(origin, "token_refreshed", refused, trail, &renewed)
             .await;
+        // A renewal refused may have ended its session: for reuse, or for its age.
+        if renewed.is_err() {
+            self.core.tell_ended();
+        }
         renewed
     }
 
@@ -1495,6 +1537,7 @@ impl AuthService {
                 .with("session_id", session_id.to_string())
                 .with("revoked", kind);
             core.record(origin, "signed_out", trail).await;
+            core.tell_ended();
         }
         Ok(())
     }
@@ -1517,6 +1560,7 @@ impl AuthService {
             .with("session_id", caller.session_id.to_string())
             .with("scope", named);
         self.core.record(origin, "signed_out", trail).await;
+        self.core.tell_ended();
         Ok(())
     }
 
@@ -1572,6 +1616,7 @@ impl AuthService {
         };
         core.outcome(origin, "signed_out", "sign_out_refused", trail, &ended)
             .await;
+        core.tell_ended();
         ended.map(|_| ())
     }
 
@@ -1666,6 +1711,9 @@ impl AuthService {
                 deleted.methods.insert(method.name(), gone);
             }
         }
+        // The sessions that ended, this run's and those a receiver was away for, are told of here,
+        // or forgotten when the host named no receiver.
+        self.core.logout.tell().await?;
         Ok(deleted)
     }
 
@@ -1798,6 +1846,8 @@ impl AuthService {
             .ok_or_else(Self::no_user)?;
         let trail = by_admin(id).with("changed", changed);
         self.core.record(origin, "user_changed", trail).await;
+        // A ban ended the user's sessions.
+        self.core.tell_ended();
         Ok(user)
     }
 
@@ -1815,6 +1865,7 @@ impl AuthService {
             return Err(Self::no_user());
         }
         self.core.record(origin, "user_deleted", by_admin(id)).await;
+        self.core.tell_ended();
         Ok(())
     }
 
@@ -1832,6 +1883,7 @@ impl AuthService {
         let ended = ended.map_err(store_failed("Error signing out user"))?;
         let trail = by_admin(user.id).with("scope", "all").with("sessions_ended", ended);
         self.core.record(origin, "signed_out", trail).await;
+        self.core.tell_ended();
         Ok(json!({ "sessions_ended": ended }))
     }
 
@@ -1861,6 +1913,7 @@ impl AuthService {
             .with("users", users)
             .with("sessions_ended", ended);
         self.core.record(origin, "all_signed_out", trail).await;
+        self.core.tell_ended();
         Ok(json!({ "sessions_ended": ended }))
     }
 

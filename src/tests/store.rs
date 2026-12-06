@@ -164,6 +164,7 @@ pub async fn suite<S: Store + 'static>(store: Arc<S>) {
     rotation_at_once(&store).await;
     outlived(&store).await;
     limit(&store).await;
+    ended(&store).await;
     sign_out(&store).await;
     expiry(&store).await;
 }
@@ -727,6 +728,92 @@ async fn limit<S: Store + 'static>(store: &Arc<S>) {
     );
     assert_eq!(alive_of(&made).await.into_iter().filter(|alive| *alive).count(), 0);
     assert!(alive(&**store, one.id).await && alive(&**store, theirs.id).await);
+}
+
+async fn ended<S: Store + 'static>(store: &Arc<S>) {
+    // The sessions of the check's own that are claimed, whoever else's are: other checks end sessions
+    // beside it, and nothing else claims.
+    let claimed = |seconds: i64, before: i64, of: Vec<Uuid>| {
+        let store = store.clone();
+        async move {
+            let all = store.claim_ended(at(seconds), at(before), u32::MAX).await.unwrap();
+            let mut own: Vec<_> = all.into_iter().filter(|ended| of.contains(&ended.session_id)).collect();
+            own.sort_by_key(|ended| of.iter().position(|id| *id == ended.session_id));
+            own.into_iter()
+                .map(|ended| (ended.session_id, ended.user_id, ended.tries))
+                .collect::<Vec<_>>()
+        }
+    };
+    let store = &**store;
+    let (user, gone) = (user(store).await, user(store).await);
+    // However a session ends, it is one to tell of: signed out, reused, past a limit of its age at a
+    // renewal or at a run, or gone with its user.
+    let mut sessions = Vec::new();
+    for _ in 0..7 {
+        sessions.push(signed_in(store, &user, long_ago(-100)).await);
+    }
+    let last = signed_in(store, &gone, at(0)).await;
+    let ids: Vec<Uuid> = sessions.iter().chain([&last]).map(|session| session.id).collect();
+    assert!(
+        claimed(0, 0, ids.clone()).await.is_empty(),
+        "a live session was told of as ended"
+    );
+    let scope = SignOutScope::Local;
+    assert_eq!(store.sign_out(user.id, ids[0], scope).await.unwrap(), 1);
+    let second = issued(store, &sessions[1].refresh_token_hash, 100).await;
+    issued(store, &second, 101).await;
+    let (reuse, _) = rotate(store, &sessions[1].refresh_token_hash, 200).await;
+    assert!(matches!(reuse, Rotation::AlreadyUsed));
+    let old = Outlived {
+        made_before: long_ago(-99),
+        used_before: DateTime::UNIX_EPOCH,
+    };
+    let interval = Duration::seconds(INTERVAL);
+    let (token, next) = (&sessions[2].refresh_token_hash, hash());
+    let aged = store.rotate_refresh_token(token, &next, None, interval, old, at(0));
+    assert!(matches!(aged.await.unwrap(), Rotation::Ended(_)));
+    // The rest, at a run: whatever was made that long ago is the check's own.
+    assert_eq!(store.delete_expired(Expired::Sessions(old), 10).await.unwrap(), 4);
+    assert!(store.delete_user(gone.id).await.unwrap());
+    let told = claimed(1000, 1000, ids.clone()).await;
+    let owners: Vec<Uuid> = ids
+        .iter()
+        .map(|id| if *id == last.id { gone.id } else { user.id })
+        .collect();
+    let all: Vec<_> = ids.iter().zip(&owners).map(|(id, owner)| (*id, *owner, 1)).collect();
+    assert_eq!(told, all, "a session that ended was not told of, or not as its user's");
+
+    // Claimed, it is not claimed again until the claim is old, and then counted again; forgotten,
+    // never.
+    assert!(
+        claimed(1001, 1000, ids.clone()).await.is_empty(),
+        "an ended session was claimed twice"
+    );
+    store.forget_ended(&ids[1..]).await.unwrap();
+    assert_eq!(claimed(1060, 1001, ids.clone()).await, [(ids[0], user.id, 2)]);
+    store.forget_ended(&ids[..1]).await.unwrap();
+    assert!(
+        claimed(2000, 2000, ids).await.is_empty(),
+        "a forgotten session was told of"
+    );
+
+    // Of the servers claiming at once, one has each.
+    let user = self::user(store).await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(signed_in(store, &user, at(0)).await.id);
+    }
+    assert_eq!(
+        store
+            .sign_out(user.id, Uuid::nil(), SignOutScope::Global)
+            .await
+            .unwrap(),
+        3
+    );
+    let claims = at_once(|_| claimed(3000, 3000, ids.clone())).await;
+    let times = claims.iter().flatten().count();
+    assert_eq!(times, 3, "three ended sessions were claimed {times} times at once");
+    store.forget_ended(&ids).await.unwrap();
 }
 
 async fn sign_out<S: Store + 'static>(store: &Arc<S>) {

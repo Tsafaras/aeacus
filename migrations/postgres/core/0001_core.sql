@@ -67,6 +67,27 @@ CREATE INDEX sessions_user_id_idx ON auth.sessions (user_id);
 CREATE INDEX sessions_created_at_idx ON auth.sessions (created_at);
 CREATE INDEX sessions_used_at_idx ON auth.sessions (COALESCE(refreshed_at, created_at));
 
+-- The sessions that ended, by whatever step ended them: kept until the host's back ends are told
+-- (OpenID Connect Back-Channel Logout 1.0), then deleted. A trigger writes the row, so that no step
+-- that ends a session, nor a cascade, can forget to.
+CREATE TABLE auth.ended_sessions (
+    session_id uuid PRIMARY KEY,
+    user_id uuid NOT NULL,
+    -- How often telling of it was tried, and when last: by one server at a time, and not at once again.
+    tries integer NOT NULL DEFAULT 0,
+    claimed_at timestamptz
+);
+
+CREATE FUNCTION auth.session_ended() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO auth.ended_sessions (session_id, user_id) VALUES (OLD.id, OLD.user_id);
+    RETURN OLD;
+END
+$$;
+
+CREATE TRIGGER sessions_ended AFTER DELETE ON auth.sessions
+    FOR EACH ROW EXECUTE FUNCTION auth.session_ended();
+
 -- A session's refresh tokens, the current one and those it replaced: reuse detection needs the revoked.
 -- Only hashes are kept: whoever reads the table holds no token.
 CREATE TABLE auth.refresh_tokens (

@@ -114,6 +114,7 @@ const WITH_PROVIDER: Methods = Methods {
     link: true,
     others: |_| vec![Arc::new(Provider { name: PROVIDER })],
     second: |_| None,
+    told: false,
 };
 
 // --- what the tests share --------------------------------------------------------------------------------

@@ -50,6 +50,7 @@ async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_
             "audit_log_entries",
             "email_code_tries",
             "email_codes",
+            "ended_sessions",
             "identities",
             "magic_link_flows",
             "magic_link_tokens",

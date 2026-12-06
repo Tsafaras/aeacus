@@ -13,7 +13,7 @@ use crate::core::audit::{AuditEntry, Who};
 use crate::core::error::StoreError;
 use crate::core::model::{AmrEntry, Ticket};
 use crate::core::secret::Secret;
-use crate::store::{Grant, Kept, NewSession, Outlived, RefreshTokenOwner, Rotation, Sessions, SignOutScope};
+use crate::store::{Ended, Grant, Kept, NewSession, Outlived, RefreshTokenOwner, Rotation, Sessions, SignOutScope};
 
 /// What a proof's use makes, in the transaction that uses it up, the user's row locked: a session, a
 /// ticket for the second step, or steps of a session that exists. False when that session is no longer
@@ -134,6 +134,16 @@ fn kept(row: &sqlx::postgres::PgRow) -> Result<Kept, sqlx::Error> {
         steps: steps.0,
         created_at: row.try_get("created_at")?,
         refreshed_at: row.try_get("refreshed_at")?,
+    })
+}
+
+/// A row of `ended_sessions`.
+fn ended(row: &sqlx::postgres::PgRow) -> Result<Ended, sqlx::Error> {
+    let tries: i32 = row.try_get("tries")?;
+    Ok(Ended {
+        session_id: row.try_get("session_id")?,
+        user_id: row.try_get("user_id")?,
+        tries: tries.unsigned_abs(),
     })
 }
 
@@ -360,5 +370,35 @@ impl Sessions for PgStore {
             .fetch_all(&self.pool)
             .await
             .map_err(failed)
+    }
+
+    async fn claim_ended(
+        &self,
+        now: DateTime<Utc>,
+        claimed_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<Ended>, StoreError> {
+        // The rows it can lock at once: another server claiming just then takes others.
+        let rows = sqlx::query(
+            "UPDATE ended_sessions SET tries = tries + 1, claimed_at = $1 WHERE session_id IN \
+             (SELECT session_id FROM ended_sessions WHERE claimed_at IS NULL OR claimed_at < $2 \
+             ORDER BY claimed_at NULLS FIRST LIMIT $3 FOR UPDATE SKIP LOCKED) RETURNING session_id, user_id, tries",
+        )
+        .bind(now)
+        .bind(claimed_before)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        rows.iter().map(ended).collect::<Result<_, _>>().map_err(failed)
+    }
+
+    async fn forget_ended(&self, session_ids: &[Uuid]) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM ended_sessions WHERE session_id = ANY($1)")
+            .bind(session_ids)
+            .execute(&self.pool)
+            .await
+            .map_err(failed)?;
+        Ok(())
     }
 }

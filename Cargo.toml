@@ -30,6 +30,8 @@ oidc = ["dep:openidconnect", "dep:oauth2", "dep:reqwest", "dep:tokio"]
 # Clients of a user's, for scripts, services and CI: a key of the client's own (RFC 7523) or a token of an
 # issuer the host trusts (RFC 8693), traded for an access token; the issuers' keys fetched over reqwest.
 clients = ["dep:reqwest", "dep:tokio"]
+# Telling a back end of the host's over HTTPS that a session ended (OpenID Connect Back-Channel Logout).
+logout = ["dep:reqwest"]
 # The suite every store must pass (`store::testing`, and each method's part), for a backend's tests
 # and a host's own store.
 testing = ["dep:tokio", "tokio/rt"]
@@ -99,6 +101,10 @@ required-features = ["axum", "sqlite"]
 
 [[test]]
 name = "leaks"
+required-features = ["axum", "sqlite"]
+
+[[test]]
+name = "logout"
 required-features = ["axum", "sqlite"]
 
 [[test]]

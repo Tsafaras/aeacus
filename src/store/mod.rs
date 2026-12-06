@@ -123,6 +123,16 @@ pub struct Kept {
     pub refreshed_at: Option<DateTime<Utc>>,
 }
 
+/// A session that ended, by whatever step of the store ended it: kept until the host's back ends are
+/// told ([`crate::core::logout`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ended {
+    pub session_id: Uuid,
+    pub user_id: Uuid,
+    /// How often telling of it was claimed, this time among them.
+    pub tries: u32,
+}
+
 /// The limits of a session's age, as times: a session made before the one, or last used (renewed, or
 /// made if never renewed) before the other, has ended. The times are the core's to work out
 /// ([`crate::core::config::AuthConfig::outlived`]); a store only compares.
@@ -262,6 +272,19 @@ pub trait Sessions: Send + Sync {
     ) -> Result<Rotation, StoreError>;
     /// Ends sessions of the user, with their refresh tokens: how many.
     async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError>;
+    /// Claims sessions that ended, to tell the host's back ends of: `limit` at most, those never
+    /// claimed first, and none claimed at or after `claimed_before`. Each is marked claimed at `now`
+    /// and the claim counted, in one step, so that of two servers at once one tells of a session.
+    /// Every session a step of the store ends is one, however it ended: signed out, reused, past a
+    /// limit, given way, or gone with its user.
+    async fn claim_ended(
+        &self,
+        now: DateTime<Utc>,
+        claimed_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<Ended>, StoreError>;
+    /// Forgets sessions that ended: told of, or given up on.
+    async fn forget_ended(&self, session_ids: &[Uuid]) -> Result<(), StoreError>;
     /// Users who have a session made at or before `made_by`, `limit` at most, in no order: whose
     /// sessions an admin ending everyone's ends, a user at a time, each under its own lock.
     async fn signed_in_users(&self, made_by: DateTime<Utc>, limit: u32) -> Result<Vec<Uuid>, StoreError>;

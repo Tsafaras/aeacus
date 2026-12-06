@@ -70,6 +70,22 @@ CREATE INDEX auth_sessions_user_id_idx ON auth_sessions (user_id);
 CREATE INDEX auth_sessions_created_at_idx ON auth_sessions (created_at);
 CREATE INDEX auth_sessions_used_at_idx ON auth_sessions (COALESCE(refreshed_at, created_at));
 
+-- The sessions that ended, by whatever step ended them: kept until the host's back ends are told
+-- (OpenID Connect Back-Channel Logout 1.0), then deleted. A trigger writes the row, so that no step
+-- that ends a session, nor a cascade, can forget to.
+CREATE TABLE auth_ended_sessions (
+    session_id BLOB NOT NULL PRIMARY KEY,
+    user_id BLOB NOT NULL,
+    -- How often telling of it was tried, and when last: by one server at a time, and not at once again.
+    tries INTEGER NOT NULL DEFAULT 0,
+    claimed_at INTEGER
+) STRICT;
+
+CREATE TRIGGER auth_sessions_ended AFTER DELETE ON auth_sessions
+BEGIN
+    INSERT INTO auth_ended_sessions (session_id, user_id) VALUES (OLD.id, OLD.user_id);
+END;
+
 -- A session's refresh tokens, the current one and those it replaced: reuse detection needs the revoked.
 -- Only hashes are kept: whoever reads the table holds no token.
 CREATE TABLE auth_refresh_tokens (

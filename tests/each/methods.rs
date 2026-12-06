@@ -166,6 +166,7 @@ const WITH_FAKE: Methods = Methods {
     link: true,
     others: |store| vec![Arc::new(Fake { store: store.clone() })],
     second: |_| None,
+    told: false,
 };
 
 /// What the fake gives the harness that holds every route to the rules: its one route, probed with an
@@ -348,6 +349,7 @@ async fn links_that_are_not_public_are_an_admin_s_alone() {
             vec![Arc::new(link.unwrap())]
         },
         second: |_| None,
+        told: false,
     };
     let h = harness!(|_| {}, None, CODE_AND_ADMIN_LINKS);
     for (method, path) in [

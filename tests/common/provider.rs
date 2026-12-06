@@ -71,6 +71,9 @@ pub struct Server {
     pub hits: Mutex<HashMap<String, usize>>,
     /// The tenants whose signing key was rotated.
     pub rotated: Mutex<std::collections::HashSet<String>>,
+    /// The logout requests a back end of the host's got here: how it was to answer, the request's
+    /// content type, and its body.
+    pub logouts: Mutex<Vec<(String, String, String)>>,
 }
 
 /// The providers' server, started once for the run on a thread and a runtime of its own.
@@ -112,12 +115,14 @@ pub async fn serve(ready: std::sync::mpsc::Sender<&'static Server>) {
         issued: Mutex::default(),
         hits: Mutex::default(),
         rotated: Mutex::default(),
+        logouts: Mutex::default(),
     }));
     let app = Router::new()
         .route("/{tenant}/.well-known/openid-configuration", get(discovery))
         .route("/{tenant}/jwks", get(jwks))
         .route("/{tenant}/token", post(token))
         .route("/{tenant}/userinfo", get(userinfo))
+        .route("/logout/{answer}", post(logout))
         .route("/github/login/oauth/access_token", post(github_token))
         .route("/github/api/user", get(github_user))
         .route("/github/api/user/emails", get(github_emails))
@@ -140,6 +145,18 @@ pub async fn serve(ready: std::sync::mpsc::Sender<&'static Server>) {
 }
 
 pub type Provided = State<&'static Server>;
+
+/// A back end of the host's, told that a session ended: it answers with the status its path names.
+pub async fn logout(State(server): Provided, Path(answer): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    let content_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let got = (answer.clone(), content_type.to_owned(), body);
+    server.logouts.lock().unwrap().push(got);
+    StatusCode::from_u16(answer.parse().unwrap()).unwrap().into_response()
+}
 
 impl Server {
     fn hit(&self, tenant: &str, what: &str) {

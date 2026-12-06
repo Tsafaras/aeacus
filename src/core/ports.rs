@@ -47,6 +47,10 @@ pub struct VerifiedToken {
 pub trait Keys: Send + Sync {
     /// An access token of these claims, its header typed `at+jwt` (RFC 9068 section 2.1).
     fn sign(&self, claims: &Json) -> Result<Secret<String>, AuthError>;
+    /// A logout token of these claims, its header typed `logout+jwt` (OpenID Connect Back-Channel
+    /// Logout 1.0 section 2.4: "It is RECOMMENDED that Logout Tokens be explicitly typed"), signed as
+    /// an access token is. Its type is what keeps it from being taken for one.
+    fn sign_logout(&self, claims: &Json) -> Result<Secret<String>, AuthError>;
     /// Checks a token's signature by the algorithm of the key that made it, and, for an access token,
     /// its `typ`, that `iss` is `issuer` and that `aud` holds `audience` (RFC 9068 section 4); not its
     /// `exp`. An admin key, signed with the shared secret, is checked for its signature alone. The
@@ -102,4 +106,25 @@ pub struct Email {
 pub trait Mailer: Send + Sync {
     /// Sends it, or says why not (in words that hold nothing of the e-mail).
     async fn send(&self, email: Email) -> Result<(), String>;
+}
+
+/// Why a logout token was not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undelivered {
+    /// The receiver refused it: it is not sent again.
+    Refused(String),
+    /// The receiver could not be reached, or failed: it is sent again later.
+    Later(String),
+}
+
+/// A back end of the host's that is told when a session ends, in a logout token (OpenID Connect
+/// Back-Channel Logout 1.0 section 2.4): one over HTTP (`logout::HttpLogoutReceiver`, with
+/// the `logout` feature), or the host's own code, in the same process.
+#[async_trait]
+pub trait LogoutReceiver: Send + Sync {
+    /// What the audit log and the logs call it: its URL, or a word. Never a secret.
+    fn name(&self) -> &str;
+    /// Takes a logout token: the session it names (`sid`) of the user it names (`sub`) has ended.
+    /// Told more than once of one session, it answers the same: the session is ended already.
+    async fn ended(&self, logout_token: &Secret<String>) -> Result<(), Undelivered>;
 }

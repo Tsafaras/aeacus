@@ -29,12 +29,15 @@ core                              framework-free: what every way to sign in shar
  ├─ input                         the checks of what clients send (an address, PKCE, an account role)
  ├─ template                      an e-mail's subject and body, its variables checked when it is made
  ├─ expiry                        what has run out, and when it is deleted: the rules
+ ├─ logout                        telling the host's back ends that a session ended, in a logout token
  ├─ audit                         what an audit entry is, and what it may hold
  └─ ports                         everything outside but the store, each a trait
      ├─ Mailer                    sends an e-mail its method rendered                smtp::SmtpMailer
      ├─ Clock                     the time                                          core::ports::SystemClock
      ├─ Keys                      signs tokens, verifies them, publishes the JWKS   core::keys::JwkKeys
      ├─ Background                runs what a request leaves to do once answered    the host's runtime
+     ├─ LogoutReceiver            a back end of the host's, told a session ended    logout::HttpLogoutReceiver,
+     │                                                                              or the host's own, in Rust
      └─ ClaimsHook                the host's say over a token's claims              store::postgres::PgFunctionHook, core::ports::NoHook,
                                                                                        or the host's own, in Rust
 methods                           the ways to sign in, each one unit (SignInMethod) with its name, its
@@ -57,6 +60,7 @@ store                             the core's store traits: Users, Identities, Se
                                   `auth_`, migrate, and each owner's steps (migrations/sqlite/)
 http                              the core's routes and each named method's, as an axum Router
 smtp::SmtpMailer                  the mailer
+logout::HttpLogoutReceiver        a back end told over HTTPS that a session ended
 ```
 
 A method is what a host builds and hands to the service: `EmailCode::new(store, mailer, template,
@@ -72,6 +76,7 @@ The core has no feature. What a server is made of is optional:
 | `postgres` | `store::postgres`: `PgStore` on the `auth` schema's tables; `migrate`, which brings them up to date (below); `PgFunctionHook` |
 | `sqlite` | `store::sqlite`: `SqliteStore` on tables named `auth_`, in a file and with no server (SQLite is built in); `connect` (WAL mode, a busy timeout) and `migrate` ("The schema"). The claims hook is a `ClaimsHook` the host writes in Rust |
 | `smtp` | `SmtpMailer`: sends each e-mail as HTML |
+| `logout` | `logout::HttpLogoutReceiver`: tells a back end of the host's over HTTPS that a session ended (OpenID Connect Back-Channel Logout 1.0), by `reqwest` with rustls |
 | `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`) |
 | `totp` | `methods::totp`: the second step by an authenticator app (`Totp`), with the crates that compute its codes (`hmac`, `sha1`) and encrypt its secrets (`chacha20poly1305`) |
 | `passkeys` | `methods::passkeys`: signing in with a passkey (`Passkeys`), its WebAuthn ceremonies the `webauthn-rs` crate's (below) |
@@ -83,6 +88,7 @@ The core has no feature. What a server is made of is optional:
 use aeacus::core::ports::{Mailer, SystemClock};
 use aeacus::core::service::{NOTICE_VARIABLES, Notice};
 use aeacus::core::template::EmailTemplate;
+use aeacus::logout::HttpLogoutReceiver;
 use aeacus::methods::{email_code, magic_link};
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
@@ -123,6 +129,9 @@ let service = AuthService::builder(config)
         mailer,
         template: EmailTemplate::new("Your ways in", &std::fs::read_to_string("notice.html")?, NOTICE_VARIABLES)?,
     })
+    // Optional: a back end of the host's to tell when a session ends, any number of them. Over HTTPS
+    // with the `logout` feature, or the host's own `core::ports::LogoutReceiver`, in this process.
+    .logout_receiver(Arc::new(HttpLogoutReceiver::new("https://api.example.com/logout", None)?))
     // Optional: a second step, offered to users (`required: true` asks it of everyone). Its secrets are
     // encrypted under keys of the host's, each 32 random bytes with an id, kept where its other keys are,
     // oldest first: the last seals. Its tables: `postgres::TOTP`, passed to `migrate` with the methods'.
@@ -599,6 +608,49 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   (`Sessions::rotate_refresh_token`). Reuse is still told as reuse, first. The bearer check refuses
   its access tokens the same (`session_ended`), and `delete_expired` deletes such sessions, so none
   waits to be tried.
+- **The host's back ends are told when a session ends** (`core/logout.rs`): OpenID Connect
+  Back-Channel Logout 1.0. An access token is signed and self-contained: the crate's own check reads
+  the session and refuses a revoked one's token at once, but a host's service that checks the
+  signature alone goes on taking it until it runs out, an hour by default (RFC 7009 section 3 leaves
+  that to the deployment). So each receiver the host names (`AuthServiceBuilder::logout_receiver`, a
+  `LogoutReceiver`) is given a logout token for every session that ends, and drops what it holds of
+  that session.
+  - **Every session that ends, however it ended**: revoked, signed out, ended by its user or an
+    admin, reused, past a limit of its age, given way to a new one, or gone with a ban or with its
+    user. The store records it itself, in the step that ends the session (a trigger on `sessions`
+    writes `ended_sessions`), so no step, and no cascade, can forget to; the suite holds a store to
+    it. What is to be told therefore survives a restart.
+  - **The logout token** is section 2.4's: `iss`, `aud` (the host's application, `client_id`), `iat`,
+    `exp`, `jti`, `events` with the one member `http://schemas.openid.net/event/backchannel-logout`
+    and an empty object, and both `sub` and `sid`, the `sid` every access token of the session
+    carries. No `nonce` ("PROHIBITED"). Its header is typed `logout+jwt` ("It is RECOMMENDED that
+    Logout Tokens be explicitly typed"), and it is signed with the key the access tokens are, found in
+    the same JWKS. It is good for two minutes (section 4: "preferably at most two minutes in the
+    future"). Its type is what keeps it from being taken for an access token: the bearer check takes
+    `at+jwt` alone. The claims hook has no say in it, and it holds nothing of the session's tokens.
+  - **A receiver** validates the token as section 2.6 says (signature, `iss`, `aud`, `iat`, `exp`,
+    the event, no `nonce`), ends what it holds for the `sid`, and answers. Over HTTPS
+    (`logout::HttpLogoutReceiver`, the `logout` feature) it is section 2.5's request: a POST of the
+    form `logout_token=…` to the receiver's URL, HTTPS only and with no fragment (section 2.2), no
+    redirect followed, ten seconds waited. 200 or 204 is a logout that succeeded (section 2.8), 400
+    one that was refused. A host whose services are in this process implements the trait itself.
+  - **Sent once the request is answered** (`ports::Background`), and again at each
+    `delete_expired`. A receiver that refuses a token is not sent it again. One that is away, or
+    answers anything else, is sent it again a minute later at the soonest, five times in all
+    (section 2.5: the OP "SHOULD delay retransmission", and sends again only when the failure may
+    pass); then the session is given up, and the audit log says which (`logout_not_told`). Of two
+    servers at once, one tells of a session (the store's claim is one step). A receiver may be told
+    twice of one session, when another receiver was away: section 2.7 has it answer the same ("the
+    logout is considered to have succeeded"). A receiver found away is asked once in a run, not once
+    for each session.
+  - With no receiver, nobody is told, and what ended is forgotten at each `delete_expired`.
+
+  **Deviations**, each for a reason. The crate is no OpenID Provider: it issues no ID Token, serves no
+  discovery document, and registers no clients, so there is no `backchannel_logout_uri` registered
+  (section 2.2) and no `backchannel_logout_supported` published (section 2.1): the receivers are the
+  host's own back ends, named where the service is built. The `sid` is in the access token, where the
+  specification puts it in the ID Token. And every receiver is told of every session, since the crate
+  keeps no record of which back end saw which session (section 2.3).
 - **A user sees its sessions, and ends any one after proving itself again.** OWASP ASVS 5.0, 7.5.2:
   "users are able to view and (having authenticated again with at least one factor) terminate any or
   all currently active sessions". `GET /session` lists the caller's user's sessions, the newest made
@@ -621,8 +673,8 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   lock as any sign-out is, so none is skipped for being renewed just then and no request waits for
   the whole of it. A sign-in made while it runs is a new session, which may stay. Both answer how
   many ended, and leave an audit entry (`signed_out` with `by: admin`; `all_signed_out`). As after
-  any revocation, the crate's own check refuses the sessions' access tokens at once; a host's service
-  that checks tokens alone takes one until it runs out.
+  any revocation, the crate's own check refuses the sessions' access tokens at once, and the host's
+  back ends are told (above).
 - **A ban ends the user's sessions.** OWASP ASVS 5.0, 7.4.2: "the application terminates all active
   sessions when a user account is disabled or deleted". A ban set (`PATCH /admin/users/{id}`,
   `ban_duration`) deletes the user's sessions and their refresh tokens in the step that sets it, as a
@@ -1113,6 +1165,7 @@ a provider's sign-in its provider as `provider`.
 | `signed_out` | a session ended: revoked, or by `DELETE /session`, or by `DELETE /session/{id}`; or an admin ended a user's | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session`, `by_session` (the caller's) for `DELETE /session/{id}`; an admin's: `by: admin`, `scope: all`, `sessions_ended` (how many) |
 | `sign_out_refused` | `DELETE /session/{id}` ended nothing | `by_session`; `insufficient_user_authentication` (no fresh proof), `session_not_found` |
 | `all_signed_out` | an admin ended every session of every user | `by: admin`, `users`, `sessions_ended` (how many of each) |
+| `logout_not_told` | a back end of the host's was not told that a session ended | `session_id`; `refused` (it answered so; `receiver` names it), `unreachable` (given up after five tries) |
 | `second_step_added` | a user turned its second step on: the first code of a secret was right | `by: user` |
 | `second_step_add_refused` | a secret was asked for and not made | `no_ticket`, or the error code: `insufficient_user_authentication`, `second_step_on`, `second_step_invalid` (a ticket's user has one on) |
 | `second_step_removed`, `second_step_remove_refused` | a second step was turned off by its user, or removed by an admin; or was not | `by`: `user`, `admin`; a refusal's reason as a second step's below, or `second_step_not_found` |
@@ -1246,6 +1299,7 @@ whose numbered steps make it:
 | core | `users` | `id`, `email` (one user to an address, kept as the crate normalises it, lower-cased, and looked up by equality, never by PostgreSQL's collation-bound `lower()`), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `signed_up` (made by signing up, not by an admin), `created_at`, `updated_at` |
 | core | `identities` | `id`, `user_id`, `kind` (`email`, or the method's name), `subject` (what that method knows it by), `created_at`: a user's ways in, each one user's (`kind`, `subject` unique) |
 | core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, newest first, `{"method", "amr", "at", "again"?, "factor"?}`), `account_role`, `created_at`, `refreshed_at` |
+| core | `ended_sessions` | `session_id`, `user_id`, `tries`, `claimed_at`: the sessions that ended, written by a trigger on `sessions`, kept until the host's back ends are told, then deleted |
 | core | `second_step_tickets` | `token_hash`, `user_id`, `session_id` (when the first step was made while signed in), `step` (the first), `account_role`, `created_at`: what a first step leaves for the second |
 | core | `refresh_tokens` | `id`, `token_hash`, `session_id`, `parent_hash`, `created_at`, `revoked_at`: hashes only (SHA-256) |
 | core | `audit_log_entries` | `id`, `payload`, `ip_address`, `created_at` |
@@ -1414,7 +1468,10 @@ written against the traits, with no database, behind the `testing` feature.
   whoever asks first; an address's interval claimed once; never a user's last way in removed; an
   account linked once, and what an unconfirmed address's confirmation removes; a session, a ticket and
   the steps of a session made as granted, or nothing; the rules of refresh token rotation (requests
-  racing, the answer lost, reuse detected and the session ended with its tokens); a sign-out's scopes;
+  racing, the answer lost, reuse detected and the session ended with its tokens); a session past a
+  limit of its age ended at its renewal; a sign-in past the limit of sessions making room, and never
+  passing it at once; a ban ending the user's sessions, with none made behind it; a sign-out's scopes;
+  every session that ended, however it ended, kept to be told of and claimed by one server at a time;
   and `delete_expired`, which deletes what has run out, a batch at a time, and nothing a session needs.
 - `methods::<name>::store::testing::suite(store)`: each method's part, beside its store trait. An
   e-mailed code, a link's token, a link's code, a provider's state and code, a link's start, a

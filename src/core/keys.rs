@@ -38,6 +38,8 @@ impl std::fmt::Debug for JwkKeys {
 
 /// An access token's `typ` (RFC 9068 section 2.1).
 pub const ACCESS_TOKEN_TYPE: &str = "at+jwt";
+/// A logout token's `typ` (OpenID Connect Back-Channel Logout 1.0 section 2.4).
+pub const LOGOUT_TOKEN_TYPE: &str = "logout+jwt";
 
 /// The shortest shared secret taken: HS256's own key size (RFC 7518 section 3.2, RFC 8725 section 3.5).
 const SHARED_SECRET_BYTES: usize = 32;
@@ -119,18 +121,29 @@ fn public_jwk(mut key: Json) -> Value {
     Value::Object(key)
 }
 
-impl Keys for JwkKeys {
-    fn sign(&self, claims: &Json) -> Result<Secret<String>, AuthError> {
+impl JwkKeys {
+    /// A token of these claims and this type, signed with the signing key.
+    fn signed(&self, claims: &Json, typ: &str) -> Result<Secret<String>, AuthError> {
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some(self.signing_kid.clone());
-        // RFC 9068 section 2.1: "the typ value used SHOULD be at+jwt".
-        header.typ = Some(ACCESS_TOKEN_TYPE.to_owned());
+        header.typ = Some(typ.to_owned());
         jsonwebtoken::encode(&header, claims, &self.signing)
             .map(Secret::new)
             .map_err(|error| {
                 tracing::error!(kind = ?error.kind(), "signing a token failed");
                 AuthError::internal("error generating jwt token")
             })
+    }
+}
+
+impl Keys for JwkKeys {
+    fn sign(&self, claims: &Json) -> Result<Secret<String>, AuthError> {
+        // RFC 9068 section 2.1: "the typ value used SHOULD be at+jwt".
+        self.signed(claims, ACCESS_TOKEN_TYPE)
+    }
+
+    fn sign_logout(&self, claims: &Json) -> Result<Secret<String>, AuthError> {
+        self.signed(claims, LOGOUT_TOKEN_TYPE)
     }
 
     fn verify(&self, token: &Secret<String>, issuer: &str, audience: &str) -> Result<VerifiedToken, String> {

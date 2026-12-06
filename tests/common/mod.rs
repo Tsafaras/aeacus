@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use aeacus::core::ports::{Background, ClaimsHook, Clock, Email, Mailer, NoHook, Work};
+use aeacus::core::ports::{Background, ClaimsHook, Clock, Email, LogoutReceiver, Mailer, NoHook, Undelivered, Work};
 use aeacus::core::redirect::Pattern;
 use aeacus::core::service::{NOTICE_VARIABLES, Notice};
 use aeacus::core::template::EmailTemplate;
@@ -515,6 +515,32 @@ impl Background for Later {
     }
 }
 
+/// A back end of the host's, told of the sessions that end: the logout tokens it took, and what it
+/// answers in place of taking one, if the test says.
+#[derive(Default)]
+pub struct Received {
+    pub tokens: Mutex<Vec<String>>,
+    pub answers: Mutex<Option<Undelivered>>,
+    /// How often it was asked, taken or not.
+    pub asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl LogoutReceiver for Received {
+    fn name(&self) -> &str {
+        "the-test-s-back-end"
+    }
+
+    async fn ended(&self, logout_token: &Secret<String>) -> Result<(), Undelivered> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if let Some(refusal) = self.answers.lock().unwrap().clone() {
+            return Err(refusal);
+        }
+        self.tokens.lock().unwrap().push(logout_token.expose().to_owned());
+        Ok(())
+    }
+}
+
 /// What asking for a link answers, whoever asks: the settings' defaults.
 pub fn link_terms() -> Value {
     json!({"lifetime": 600, "interval": 60})
@@ -584,6 +610,8 @@ pub struct Harness {
     pub later: Arc<Later>,
     pub db: Db,
     pub keys: Arc<JwkKeys>,
+    /// The receiver told of the sessions that end, if the test's methods say so ([`Methods::told`]).
+    pub received: Arc<Received>,
 }
 
 pub struct User {
@@ -619,6 +647,8 @@ pub struct Methods {
     pub others: fn(&Arc<TestStore>) -> Vec<Arc<dyn SignInMethod>>,
     /// The second step, if the server has one.
     pub second: fn(&Arc<TestStore>) -> Option<Arc<dyn SecondStep>>,
+    /// Whether the server tells the test's receiver ([`Received`]) of the sessions that end.
+    pub told: bool,
 }
 
 impl Methods {
@@ -627,18 +657,21 @@ impl Methods {
         link: true,
         others: |_| Vec::new(),
         second: |_| None,
+        told: false,
     };
     pub const CODE: Self = Self {
         code: true,
         link: false,
         others: |_| Vec::new(),
         second: |_| None,
+        told: false,
     };
     pub const LINK: Self = Self {
         code: false,
         link: true,
         others: |_| Vec::new(),
         second: |_| None,
+        told: false,
     };
 }
 
@@ -721,6 +754,10 @@ impl Harness {
         if let Some(second) = (methods.second)(&store) {
             builder = builder.second_step(second);
         }
+        let received = Arc::new(Received::default());
+        if methods.told {
+            builder = builder.logout_receiver(received.clone());
+        }
         let service = builder
             .store(store)
             .methods(named)
@@ -742,6 +779,7 @@ impl Harness {
             later,
             db,
             keys,
+            received,
         })
     }
 

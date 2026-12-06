@@ -11,7 +11,8 @@
 //! to the service; the core makes every session ([`core::service::Core::sign_in`]). Optional features
 //! add what a server is made of: `postgres` (the store, the schema it works on, the hook as a function),
 //! `sqlite` (the store on a file, with no server),
-//! `smtp` (the mailer) and `axum` (the HTTP API as a `Router`); `testing` adds the suite every store
+//! `smtp` (the mailer), `logout` (telling a back end over HTTPS that a session ended) and `axum` (the
+//! HTTP API as a `Router`); `testing` adds the suite every store
 //! must pass ([`store::testing`]).
 //!
 //! Tokens, codes, links and keys are [`Secret`]s: they have no `Display`, and their `Debug` says
@@ -20,6 +21,8 @@
 pub mod core;
 #[cfg(feature = "axum")]
 pub mod http;
+#[cfg(feature = "logout")]
+pub mod logout;
 pub mod methods;
 #[cfg(feature = "smtp")]
 pub mod smtp;

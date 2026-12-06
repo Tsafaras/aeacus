@@ -23,8 +23,8 @@ use aeacus::methods::email_code::store::{EmailCodeStore, Tried};
 use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed};
 use aeacus::methods::{NotUsed, email_code, magic_link};
 use aeacus::store::{
-    AuditLog, EmailClaim, Expired, Expiry, Grant, Identities, Kept, Link, Linked, NewUser, Outlived, RefreshTokenOwner,
-    Removal, Rotation, Sessions, SignOutScope, UserChange, Users,
+    AuditLog, EmailClaim, Ended, Expired, Expiry, Grant, Identities, Kept, Link, Linked, NewUser, Outlived,
+    RefreshTokenOwner, Removal, Rotation, Sessions, SignOutScope, UserChange, Users,
 };
 use aeacus::{
     AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, SecondStep, Secret,
@@ -237,6 +237,8 @@ recorded! {
         ) -> Result<Rotation, StoreError>;
         fn sign_out(user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError>;
         fn signed_in_users(made_by: DateTime<Utc>, limit: u32) -> Result<Vec<Uuid>, StoreError>;
+        fn claim_ended(now: DateTime<Utc>, claimed_before: DateTime<Utc>, limit: u32) -> Result<Vec<Ended>, StoreError>;
+        fn forget_ended(session_ids: &[Uuid]) -> Result<(), StoreError>;
     }
     AuditLog {
         fn record_audit(entry: AuditEntry) -> Result<(), StoreError>;
