@@ -386,8 +386,9 @@ one would never expire.
 
 - **No password, no anonymous user.** There is no setting and no route for either; a password given to
   the admin API is not kept.
-- **Sign-up is asking for an e-mail** (`AuthConfig::sign_up`, on by default; off, only an admin makes
-  users). `POST /email-code` or `POST /magic-link` with an address no user has makes one, unconfirmed,
+- **Sign-up is asking for an e-mail, or a provider's verified address** (`AuthConfig::sign_up`, on by
+  default; off, only an admin makes users). A first sign-in with a provider is the linking rules'
+  (below). `POST /email-code` or `POST /magic-link` with an address no user has makes one, unconfirmed,
   with the address as its way in, and e-mails it a code or a link to sign in with; using it confirms the
   address and makes the session. A user never confirmed asks again the same way. Nothing in the answer
   differs (below), and the work is the background's. The hour's allowance is taken before the user is
@@ -478,12 +479,19 @@ one would never expire.
     ensure that this e-mail address was controlled by the End-User", section 5.1), and every session
     (with its refresh tokens) and every other way in it had is removed: whoever made the user for an
     address not theirs is locked out, and the owner gets it;
-  - a verified address no user has makes none: sign-up is by an e-mailed proof only (`no_user`, told
-    only to whoever proved the account; an unverified address gets the same).
+  - a verified address no user has signs a user up when `AuthConfig::sign_up` is on, as an e-mailed
+    proof does: the provider's word that it verified the address is that proof (section 5.1). The user
+    is made confirmed, with two ways in, the address and the account, and no restriction by the
+    address's domain. The audit log says `signed_up`, with the method and the provider; the user is
+    sent no notice, since none of its ways in changed. With sign-up off, or for a caller signed in
+    (who proves itself again, and is never another user), it is refused: `no_user`, told only to
+    whoever proved the account; an unverified address gets the same, sign-up on or off.
 
-  The match, the confirmation, the removals and the session are one step of the store
+  The match, the user made, the confirmation, the removals and the session are one step of the store
   (`Identities::link_identity`), under the user's lock, decided by what holds under it: of two sign-ins
-  at once, the second finds the account linked and only signs in.
+  at once, the second finds the account linked and only signs in, and of two sign-ups at once one
+  makes the user and the other, its step having made nothing, finds it and only signs in. The claims
+  hook is asked for a new user's claims before that step makes the user.
 - **Every way in added or removed is told**: an audit entry, and an e-mail to the user's address
   (`Notice`, its template the host's and not optional; OWASP ASVS 5.0 requirement 6.3.7: "users are
   notified after updates to authentication details"). The address is told even while unconfirmed: it
@@ -789,7 +797,7 @@ one would never expire.
   - **Whose account it is, is the core's** (`Core::sign_in_vouched_with`, the linking rules above): the
     account is the issuer and `sub` together (GitHub's: its origin and the user's id), an address
     counts only if the provider says it is verified (`email_verified`), and a verified address no user
-    has makes none. Then as any first step: the ban check, the second step if the user has one, the
+    has signs one up when sign-up is on. Then as any first step: the ban check, the second step if the user has one, the
     tokens. With the token of a user signed in, the account proves the user again.
   - **A user signed in links an account to itself**, whatever address the account has: the user has
     proved itself, so the provider's address is not looked at, verified or not. A browser's redirect
@@ -885,7 +893,7 @@ a provider's sign-in its provider as `provider`.
 | `action` | Written when | `reason`, details |
 |---|---|---|
 | `sign_in_requested` | a sign-in or confirmation e-mail was sent | `method`; `sent: confirmation` for a confirmation; `again: true` for one asked for by the user signed in, to prove itself again |
-| `signed_up` | an address no user had asked for an e-mail, and a user was made for it | `method` |
+| `signed_up` | an address no user had asked for an e-mail, or was verified by a provider as it signed in, and a user was made for it | `method`; `provider` for a provider's |
 | `sign_in_request_refused` | one was asked for and not sent (the answer was the same, but a 429 for `again: true`) | `no_user` (sign-up off, or the address no longer a way in), `not_confirmed` (sign-up off), `too_soon` (the address's interval), `hourly_limit` (about the address when no user was made), `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
 | `provider_answered` | a provider's answer was taken, and the browser landed with its code: a sign-in's names nobody yet, a link's its user | `method`, `provider`; a link's `by: user`, `kind` |
@@ -893,7 +901,7 @@ a provider's sign-in its provider as `provider`.
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `too_many_attempts_again` (the user's tries at codes to prove itself again are spent), `other_session` (only a code to prove the user again waits, for another session's token: not tried), `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `other_session` (a link to prove the user again traded without the token of the session that asked: not used up), `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `code_reused` (traded again: `sessions_ended` says if the session it made was ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `too_many_attempts_again` (the user's tries at codes to prove itself again are spent), `other_session` (only a code to prove the user again waits, for another session's token: not tried), `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `other_session` (a link to prove the user again traded without the token of the session that asked: not used up), `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `code_reused` (traded again: `sessions_ended` says if the session it made was ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address, and sign-up is off: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |

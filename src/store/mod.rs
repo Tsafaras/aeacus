@@ -237,6 +237,9 @@ pub struct Link {
     pub subject: String,
     /// The address, verified by the method, that matched the user.
     pub email: Option<String>,
+    /// The user to make first, with `email` as its address, when the core found no user with the
+    /// account or the address: the step then makes nothing if the address has a user by now.
+    pub sign_up: Option<NewUser>,
 }
 
 /// What the linking step did.
@@ -249,6 +252,8 @@ pub struct Linked {
     pub removed: Vec<Identity>,
     /// How many sessions that ended.
     pub sessions_ended: u64,
+    /// Whether the step made the user ([`Link::sign_up`]).
+    pub signed_up: bool,
 }
 
 /// A user's ways in. Each kind is one owner's: [`crate::core::model::EMAIL`] the core's, every other the
@@ -274,7 +279,9 @@ pub trait Identities: Send + Sync {
     /// decided by what holds under it: the account is the user's way in already, and only the grant is
     /// made; or the user's address is `link.email`, and the account is added, after, if the address was
     /// never confirmed, confirming it and removing every session and every other way in the user had.
-    /// None when neither holds any longer, or the account is another user's.
+    /// With [`Link::sign_up`], the user is made first, in the same step, its address its first way in
+    /// and the account its second: of two at once, one makes the user. None, making nothing, when none
+    /// of these holds any longer, or the account is another user's.
     async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
 }
 

@@ -90,7 +90,7 @@ impl Identities for SqliteStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             columns!(),
-            " FROM auth_identities WHERE user_id = $1 ORDER BY created_at, id"
+            " FROM auth_identities WHERE user_id = $1 ORDER BY created_at, kind <> 'email', id"
         ))
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -175,6 +175,12 @@ pub(super) async fn linked(
     now: DateTime<Utc>,
 ) -> Result<Option<Linked>, StoreError> {
     let user_id = grant.user_id();
+    // A sign-up: the user is made here, or, its address taken by now, nothing is.
+    if let Some(new) = &link.sign_up
+        && !super::users::insert(&mut *tx, new, now).await?
+    {
+        return Ok(None);
+    }
     // The caller holds the write lock: what is read here holds until its step ends.
     if !is_there(&mut *tx, user_id).await.map_err(failed)? {
         return Ok(None);
@@ -241,5 +247,6 @@ pub(super) async fn linked(
         added,
         removed,
         sessions_ended,
+        signed_up: link.sign_up.is_some(),
     }))
 }

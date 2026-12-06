@@ -60,6 +60,38 @@ pub(super) async fn lock_user(connection: &mut PgConnection, id: Uuid) -> Result
     Ok(locked.is_some())
 }
 
+/// Makes a user, with its address as its first way in, in the caller's transaction: false, making
+/// nothing, when the address is taken, by a user before or by a request at the same moment (the unique
+/// index decides, the second waiting for the first to end).
+pub(super) async fn insert(
+    connection: &mut PgConnection,
+    new: &NewUser,
+    now: DateTime<Utc>,
+) -> Result<bool, StoreError> {
+    let inserted = sqlx::query(
+        "INSERT INTO users (id, email, app_metadata, user_metadata, created_at, updated_at, banned_until, \
+         signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7) ON CONFLICT (email) DO NOTHING",
+    )
+    .bind(new.id)
+    .bind(&new.email)
+    .bind(Value::Object(new.app_metadata.clone()))
+    .bind(Value::Object(new.user_metadata.clone()))
+    .bind(now)
+    .bind(new.banned_until)
+    .bind(new.signed_up)
+    .execute(&mut *connection)
+    .await
+    .map_err(failed)?;
+    if inserted.rows_affected() == 0 {
+        return Ok(false);
+    }
+    super::identities::insert(&mut *connection, new.id, EMAIL, &new.email, now).await?;
+    if new.confirmed {
+        confirm(&mut *connection, new.id, now).await.map_err(failed)?;
+    }
+    Ok(true)
+}
+
 /// A user confirmed: the address confirmed.
 pub(super) async fn confirm(connection: &mut PgConnection, id: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE users SET confirmed_at = $2, updated_at = $2 WHERE id = $1")
@@ -136,29 +168,8 @@ impl Users for PgStore {
 
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
-        let inserted = sqlx::query(
-            "INSERT INTO users (id, email, app_metadata, user_metadata, created_at, updated_at, banned_until, \
-             signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7)",
-        )
-        .bind(new.id)
-        .bind(&new.email)
-        .bind(Value::Object(new.app_metadata))
-        .bind(Value::Object(new.user_metadata))
-        .bind(now)
-        .bind(new.banned_until)
-        .bind(new.signed_up)
-        .execute(&mut *tx)
-        .await;
-        match inserted.map_err(failed) {
-            // The address is taken, by a user before or by a request at the same moment: the unique index
-            // decides.
-            Err(StoreError::Database(error)) if error.code == "23505" => return Ok(None),
-            other => other?,
-        };
-        // Its address is its first way in.
-        super::identities::insert(&mut tx, new.id, EMAIL, &new.email, now).await?;
-        if new.confirmed {
-            confirm(&mut tx, new.id, now).await.map_err(failed)?;
+        if !insert(&mut tx, &new, now).await? {
+            return Ok(None);
         }
         let created = user(&mut tx, new.id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;

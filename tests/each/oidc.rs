@@ -130,8 +130,8 @@ async fn an_unverified_address_is_no_user_s_and_no_user_is_made() {
     let h = harness!(|config| config.sign_up = true, None, PROVIDERS);
     let user = h.user(json!({})).await;
     let sub = Uuid::new_v4().to_string();
-    let refused = sign_in(&h, &sub, &user.email, false).await;
-    refused.refused(403, "no_user");
+    let refused_answer = sign_in(&h, &sub, &user.email, false).await;
+    refused_answer.refused(403, "no_user");
     assert!(h.told(&user.id).await.is_empty());
     let refused = |entry: &Value| {
         entry["action"] == "sign_in_refused" && entry["method"] == "oidc" && entry["provider"] == "good"
@@ -141,10 +141,102 @@ async fn an_unverified_address_is_no_user_s_and_no_user_is_made() {
         reasons.iter().any(|reason| reason == "unverified_address"),
         "{reasons:?}"
     );
-    // A verified address no user has makes none: sign-up is by an e-mailed proof only.
+    // Nor does an unverified address no user has sign one up, sign-up on: refused the same.
     let nobody = format!("nobody-{}@example.test", Uuid::new_v4().simple());
-    sign_in(&h, &sub, &nobody, true).await.refused(403, "no_user");
+    let unverified = sign_in(&h, &sub, &nobody, false).await;
+    assert_eq!(
+        (unverified.status, &unverified.text),
+        (refused_answer.status, &refused_answer.text)
+    );
+    assert_eq!(h.db.count("users", "email", &nobody).await, 0);
+}
+
+/// OpenID Connect Core section 5.1: an address the provider says is verified is one it "took affirmative
+/// steps to ensure ... was controlled by the End-User", the proof an e-mailed code gives.
+#[tokio::test]
+async fn a_verified_address_no_user_has_signs_a_user_up() {
+    let h = harness!(|config| config.sign_up = true, None, PROVIDERS);
+    let sub = Uuid::new_v4().to_string();
+    let email = format!("new-{}@example.test", Uuid::new_v4().simple());
+
+    let session = sign_in(&h, &sub, &email, true).await;
+    let session = session.ok();
+    let id = session["user"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(session["user"]["email"], email.as_str());
+    // Confirmed: the provider vouched for the address.
+    assert!(session["user"]["confirmed_at"].is_string());
+    let token = session["access_token"].as_str().unwrap();
+    let claims = claims_of(token);
+    assert_eq!((&claims["sub"], &claims["amr"]), (&json!(id), &json!(["oidc:good"])));
+    assert_eq!(claims["email_verified"], true);
+    // Two ways in: the address, then the account.
+    let ways: Vec<(String, String)> = ways_in(&h, token)
+        .await
+        .into_iter()
+        .map(|(kind, subject, _)| (kind, subject))
+        .collect();
+    assert_eq!(
+        ways,
+        [("email".to_owned(), email.clone()), ("oidc".to_owned(), account(&sub))]
+    );
+    // The audit log says who signed up and how; a user just made is told of no change to its ways in.
+    assert_eq!(h.audited(&id).await, ["signed_in", "signed_up"]);
+    let entries = h.audit(&id).await;
+    let signed_up = entries.iter().find(|entry| entry["action"] == "signed_up").unwrap();
+    assert_eq!(
+        (&signed_up["method"], &signed_up["provider"]),
+        (&json!("oidc"), &json!("good"))
+    );
+    assert!(notices(&h, &email).is_empty());
+
+    // From then on the account signs in, whatever address it says: no second user.
+    let again = sign_in(&h, &sub, "another@example.test", false).await;
+    assert_eq!(again.ok()["user"]["id"], id.as_str());
+    // Another account with the same verified address is linked to the user, and told.
+    let other = sign_in(&h, &Uuid::new_v4().to_string(), &email, true).await;
+    assert_eq!(other.ok()["user"]["id"], id.as_str());
+    assert_eq!(h.db.count("users", "email", &email).await, 1);
+    assert_eq!(notices(&h, &email), ["oidc added"]);
+}
+
+#[tokio::test]
+async fn with_sign_up_off_a_verified_address_no_user_has_is_refused() {
+    let h = harness!(|_| {}, None, PROVIDERS);
+    let nobody = format!("nobody-{}@example.test", Uuid::new_v4().simple());
+    let refused = sign_in(&h, &Uuid::new_v4().to_string(), &nobody, true).await;
+    refused.refused(403, "no_user");
     assert!(h.audit(&nobody).await.iter().any(|e| e["reason"] == "no_user"));
+    assert_eq!(h.db.count("users", "email", &nobody).await, 0);
+}
+
+/// Two codes of one account, traded at once: one makes the user, the other finds the account linked and
+/// only signs in.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sign_ups_at_once_with_one_account_make_one_user() {
+    let h = harness!(|config| config.sign_up = true, None, PROVIDERS);
+    let sub = Uuid::new_v4().to_string();
+    let email = format!("new-{}@example.test", Uuid::new_v4().simple());
+    let mut landed = Vec::new();
+    for _ in 0..4 {
+        let started = start(&h, "good").await;
+        let code = at_provider(&started, "good", &sub, &[(&email, true, true)], Twist::None);
+        let answered = callback(&h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+        let (_, query, _) = answered.landing();
+        landed.push((query["code"].clone(), started.verifier));
+    }
+    let trade = |index: usize| trade(&h, &landed[index].0, &landed[index].1);
+    let sessions = tokio::join!(trade(0), trade(1), trade(2), trade(3));
+    let sessions = [sessions.0, sessions.1, sessions.2, sessions.3];
+    let users: std::collections::HashSet<String> = sessions
+        .iter()
+        .map(|session| session.ok()["user"]["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(users.len(), 1, "one account signed up {} users", users.len());
+    assert_eq!(h.db.count("users", "email", &email).await, 1);
+    let id = users.into_iter().next().unwrap();
+    let signed_up = h.audited(&id).await;
+    assert_eq!(signed_up.iter().filter(|said| *said == "signed_up").count(), 1);
+    assert_eq!(signed_up.iter().filter(|said| *said == "signed_in").count(), 4);
 }
 
 #[tokio::test]

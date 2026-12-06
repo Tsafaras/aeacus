@@ -241,7 +241,7 @@ fn actions(signed_in: &Result<SignedIn, AuthError>, again: bool) -> (&'static st
 
 const BANNED: &str = "The user is banned";
 
-/// The refusal of a sign-in whose way in no user has: only an e-mailed proof signs up.
+/// The refusal of a sign-in whose way in no user has, where none is signed up.
 fn no_user() -> AuthError {
     AuthError::forbidden("no_user", "No user has this way in")
 }
@@ -541,11 +541,14 @@ impl Core {
     /// - If that user's own address was never confirmed, the method's proof confirms it, and every
     ///   session and every other way in it had is removed: whoever made the user for an address not
     ///   theirs is locked out.
-    /// - No user: refused, since only an e-mailed proof signs up. The refusal is the same whether or not an unverified address has
-    ///   a user, after the same store calls.
+    /// - A verified address no user has signs a user up when [`AuthConfig::sign_up`] is on, confirmed
+    ///   (the method's word is the proof an e-mailed code gives), with the address and the account as
+    ///   its ways in; of two at once, one makes the user and the other finds it. Sign-up off, or a
+    ///   caller signed in: refused. The refusal is the same whether or not an unverified address has a
+    ///   user, after the same store calls.
     ///
     /// Then as [`Core::sign_in`]: the ban check, the second step, the hook, the tokens, the audit entry,
-    /// and with `bearer` a step added to the caller's session; the match, the
+    /// and with `bearer` a step added to the caller's session; the match, the user made, the
     /// confirmation, the removals and the session are one step of the store ([`crate::store::Identities::link_identity`]).
     /// Each way in added or removed is an audit entry and an e-mail to the user.
     pub async fn sign_in_vouched(
@@ -576,7 +579,7 @@ impl Core {
         account_role: Option<String>,
         bearer: Option<&Secret<String>>,
         mut trail: Trail,
-        link: impl FnOnce(Link, Grant, DateTime<Utc>) -> F + Send,
+        link: impl Fn(Link, Grant, DateTime<Utc>) -> F + Send,
     ) -> Result<SignedIn, AuthError>
     where
         F: Future<Output = Result<Option<Linked>, StoreError>> + Send,
@@ -591,8 +594,21 @@ impl Core {
             Err(refused) => (Err(refused), None),
         };
         let (done, refused) = actions(&signed_in, bearer.is_some());
+        // A user made: said before its sign-in, with the method and what else the trail names (a provider).
+        if let Some(linked) = changes.as_ref().filter(|linked| linked.signed_up) {
+            let mut entry = Trail::of(linked.user.id);
+            let named = trail
+                .details
+                .iter()
+                .filter(|(name, _)| *name == "method" || *name == "provider");
+            for (name, value) in named {
+                entry.set(name, value.clone());
+            }
+            self.record(origin, "signed_up", entry).await;
+        }
         self.outcome(origin, done, refused, trail, &signed_in).await;
-        if let Some(linked) = changes {
+        // A user just made was given its ways in, not a change to them: no entry, and no notice.
+        if let Some(linked) = changes.filter(|linked| !linked.signed_up) {
             for identity in &linked.removed {
                 let trail = Trail::of(linked.user.id).with("by", "address_confirmed");
                 self.identity_changed(origin, &linked.user, "removed", identity, trail)
@@ -614,7 +630,7 @@ impl Core {
         account_role: Option<String>,
         bearer: Option<&Secret<String>>,
         trail: &mut Trail,
-        store_step: impl FnOnce(Link, Grant, DateTime<Utc>) -> F + Send,
+        store_step: impl Fn(Link, Grant, DateTime<Utc>) -> F + Send,
     ) -> Result<(SignedIn, Linked), AuthError>
     where
         F: Future<Output = Result<Option<Linked>, StoreError>> + Send,
@@ -623,48 +639,97 @@ impl Core {
             return Err(AuthError::internal("The method vouched for no account"));
         }
         let (kind, failed) = (method.name(), "Database error finding user");
-        let found = self.store.user_by_identity(kind, &vouched.subject).await;
-        let (user, email) = match found.map_err(store_failed(failed))? {
-            Some(user) => (user, None),
-            None => {
-                let email = match vouched.email.as_deref().map(input::email) {
-                    Some(Ok(email)) if vouched.email_verified => email,
-                    Some(_) if !vouched.email_verified => return Err(trail.refuse("unverified_address", no_user())),
-                    _ => return Err(trail.refuse("no_user", no_user())),
-                };
-                let found = self.store.user_by_email(&email).await.map_err(store_failed(failed))?;
-                let Some(user) = found else {
-                    trail.who = Who::Address(email);
-                    return Err(trail.refuse("no_user", no_user()));
-                };
-                (user, Some(email))
+        let mut raced = false;
+        loop {
+            let found = self.store.user_by_identity(kind, &vouched.subject).await;
+            let (user, email, sign_up) = match found.map_err(store_failed(failed))? {
+                Some(user) => (user, None, None),
+                None => {
+                    let email = match vouched.email.as_deref().map(input::email) {
+                        Some(Ok(email)) if vouched.email_verified => email,
+                        Some(_) if !vouched.email_verified => {
+                            return Err(trail.refuse("unverified_address", no_user()));
+                        }
+                        _ => return Err(trail.refuse("no_user", no_user())),
+                    };
+                    let found = self.store.user_by_email(&email).await.map_err(store_failed(failed))?;
+                    match found {
+                        Some(user) => (user, Some(email), None),
+                        // A caller signed in proves itself again: never a user made.
+                        None if !self.config.sign_up || bearer.is_some() => {
+                            trail.who = Who::Address(email);
+                            return Err(trail.refuse("no_user", no_user()));
+                        }
+                        None => {
+                            let new = self.signing_up(&email);
+                            (new.0, Some(email), Some(new.1))
+                        }
+                    }
+                }
+            };
+            let confirms = email.is_some() && !user.is_confirmed();
+            let amr = vouched.amr.as_deref().unwrap_or(method.amr());
+            let step = Step {
+                method,
+                amr,
+                user: &user,
+                confirms,
+                factor: Factor::First,
+                follows: None,
+            };
+            let planned = self.plan(step, account_role.clone(), bearer, trail).await?;
+            let Planned { grant, signed_in, now } = planned;
+            let signing_up = sign_up.is_some();
+            let link = Link {
+                kind: kind.to_owned(),
+                subject: vouched.subject.clone(),
+                email,
+                sign_up,
+            };
+            let linked = store_step(link, grant, now).await;
+            let Some(linked) = linked.map_err(store_failed("Database error granting user"))? else {
+                if signing_up && !raced {
+                    // A sign-up at the same moment made the user: this one finds it, and only signs in.
+                    raced = true;
+                    continue;
+                }
+                // What it matched changed between the look and the lock: the client may try again.
+                return Err(trail.refuse("unknown_or_used", no_user()));
+            };
+            if confirms {
+                trail.set("sessions_ended", linked.sessions_ended);
             }
-        };
-        let confirms = email.is_some() && !user.is_confirmed();
-        let amr = vouched.amr.as_deref().unwrap_or(method.amr());
-        let step = Step {
-            method,
-            amr,
-            user: &user,
-            confirms,
-            factor: Factor::First,
-            follows: None,
-        };
-        let Planned { grant, signed_in, now } = self.plan(step, account_role, bearer, trail).await?;
-        let link = Link {
-            kind: kind.to_owned(),
-            subject: vouched.subject,
-            email,
-        };
-        let linked = store_step(link, grant, now).await;
-        let linked = linked.map_err(store_failed("Database error granting user"))?;
-        // What it matched changed between the look and the lock: the client may try again.
-        let linked = linked.ok_or_else(|| trail.refuse("unknown_or_used", no_user()))?;
-        if confirms {
-            trail.set("sessions_ended", linked.sessions_ended);
+            tracing::info!(user_id = %linked.user.id, method = kind, signed_up = linked.signed_up, "proved");
+            return Ok((signed_in.of(linked.user.clone()), linked));
         }
-        tracing::info!(user_id = %linked.user.id, method = kind, "proved");
-        Ok((signed_in.of(linked.user.clone()), linked))
+    }
+
+    /// A user to make for an address its provider verified, confirmed by that (OpenID Connect Core
+    /// section 5.1), as the tokens will find it and as the store is to make it.
+    fn signing_up(&self, email: &str) -> (User, NewUser) {
+        let now = self.clock.now();
+        let new = NewUser {
+            id: Uuid::new_v4(),
+            email: email.to_owned(),
+            confirmed: true,
+            user_metadata: Json::new(),
+            app_metadata: Json::new(),
+            banned_until: None,
+            signed_up: true,
+        };
+        let user = User {
+            id: new.id,
+            email: new.email.clone(),
+            confirmed_at: Some(now),
+            email_sent_at: None,
+            last_sign_in_at: None,
+            app_metadata: Json::new(),
+            user_metadata: Json::new(),
+            created_at: now,
+            updated_at: now,
+            banned_until: None,
+        };
+        (user, new)
     }
 
     /// Whether the caller proved itself again recently enough to add or remove a way in: a step of its

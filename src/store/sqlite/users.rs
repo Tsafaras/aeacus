@@ -52,6 +52,37 @@ pub(super) async fn is_there(connection: &mut SqliteConnection, id: Uuid) -> Res
     Ok(found.is_some())
 }
 
+/// Makes a user, with its address as its first way in, in the caller's transaction: false, making
+/// nothing, when the address is taken (the unique index decides).
+pub(super) async fn insert(
+    connection: &mut SqliteConnection,
+    new: &NewUser,
+    now: DateTime<Utc>,
+) -> Result<bool, StoreError> {
+    let inserted = sqlx::query(
+        "INSERT INTO auth_users (id, email, app_metadata, user_metadata, created_at, updated_at, banned_until, \
+         signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7) ON CONFLICT (email) DO NOTHING",
+    )
+    .bind(new.id)
+    .bind(&new.email)
+    .bind(SqlJson(&new.app_metadata))
+    .bind(SqlJson(&new.user_metadata))
+    .bind(micros(now))
+    .bind(new.banned_until.map(micros))
+    .bind(new.signed_up)
+    .execute(&mut *connection)
+    .await
+    .map_err(failed)?;
+    if inserted.rows_affected() == 0 {
+        return Ok(false);
+    }
+    super::identities::insert(&mut *connection, new.id, EMAIL, &new.email, now).await?;
+    if new.confirmed {
+        confirm(&mut *connection, new.id, now).await.map_err(failed)?;
+    }
+    Ok(true)
+}
+
 /// A user confirmed: the address confirmed.
 pub(super) async fn confirm(
     connection: &mut SqliteConnection,
@@ -136,29 +167,8 @@ impl Users for SqliteStore {
 
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
         let mut tx = self.write().await?;
-        // The address is taken, by a user before or by a request at the same moment: the unique index
-        // decides.
-        let inserted = sqlx::query(
-            "INSERT INTO auth_users (id, email, app_metadata, user_metadata, created_at, updated_at, banned_until, \
-             signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7) ON CONFLICT (email) DO NOTHING",
-        )
-        .bind(new.id)
-        .bind(&new.email)
-        .bind(SqlJson(&new.app_metadata))
-        .bind(SqlJson(&new.user_metadata))
-        .bind(micros(now))
-        .bind(new.banned_until.map(micros))
-        .bind(new.signed_up)
-        .execute(&mut *tx)
-        .await
-        .map_err(failed)?;
-        if inserted.rows_affected() == 0 {
+        if !insert(&mut tx, &new, now).await? {
             return Ok(None);
-        }
-        // Its address is its first way in.
-        super::identities::insert(&mut tx, new.id, EMAIL, &new.email, now).await?;
-        if new.confirmed {
-            confirm(&mut tx, new.id, now).await.map_err(failed)?;
         }
         let created = user(&mut tx, new.id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;

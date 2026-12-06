@@ -49,7 +49,8 @@ pub(crate) fn hash() -> Secret<String> {
     Secret::new(format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()))
 }
 
-fn new_user(email: &str, confirmed: bool, signed_up: bool) -> NewUser {
+/// A user to make.
+pub(crate) fn new_user(email: &str, confirmed: bool, signed_up: bool) -> NewUser {
     NewUser {
         id: Uuid::new_v4(),
         email: email.to_owned(),
@@ -61,7 +62,8 @@ fn new_user(email: &str, confirmed: bool, signed_up: bool) -> NewUser {
     }
 }
 
-fn address() -> String {
+/// An address no other check has.
+pub(crate) fn address() -> String {
     format!("suite-{}@example.test", Uuid::new_v4().simple())
 }
 
@@ -107,6 +109,7 @@ pub(crate) async fn grant<S: Store>(store: &S, user: &User, grant: Grant, now: D
         kind: KIND.to_owned(),
         subject: user.id.to_string(),
         email: Some(user.email.clone()),
+        sign_up: None,
     };
     store.link_identity(link, grant, now).await.unwrap()
 }
@@ -275,6 +278,7 @@ async fn linking<S: Store + 'static>(store: &Arc<S>) {
         kind: "provider".to_owned(),
         subject: subject.to_owned(),
         email: email.map(str::to_owned),
+        sign_up: None,
     };
     // An account is one user's: of two users linking it at once, each by its own address, one has it.
     let (one, other) = (user(&**store).await, user(&**store).await);
@@ -319,6 +323,7 @@ async fn linking<S: Store + 'static>(store: &Arc<S>) {
         kind: KIND.to_owned(),
         subject: theirs,
         email: None,
+        sign_up: None,
     };
     let linked = store.link_identity(link, Grant::Session(before.clone()), at(3)).await;
     assert!(linked.unwrap().is_some_and(|linked| linked.added.is_none()));
@@ -338,6 +343,74 @@ async fn linking<S: Store + 'static>(store: &Arc<S>) {
     let ways = store.identities(user.id).await.unwrap();
     let kinds: Vec<&str> = ways.iter().map(|way| way.kind.as_str()).collect();
     assert_eq!(kinds, [EMAIL, "provider"]);
+    signing_up(store).await;
+}
+
+/// A sign-up by an account at a provider: the user, its two ways in and what is granted, in one step.
+async fn signing_up<S: Store + 'static>(store: &Arc<S>) {
+    let signing_up = |subject: &str, email: &str| {
+        let new = new_user(email, true, true);
+        let link = Link {
+            kind: "provider".to_owned(),
+            subject: subject.to_owned(),
+            email: Some(email.to_owned()),
+            sign_up: Some(new.clone()),
+        };
+        (link, new_session(new.id))
+    };
+    // Of the sign-ups with one account at once, each with a user of its own to make, one makes it.
+    let (subject, email) = (hash().into_inner(), address());
+    let made = at_once(|_| {
+        let (store, (link, session)) = (store.clone(), signing_up(&subject, &email));
+        async move {
+            let linked = store.link_identity(link, Grant::Session(session.clone()), at(5));
+            (session, linked.await.unwrap())
+        }
+    })
+    .await;
+    let users: Vec<&Linked> = made.iter().filter_map(|(_, linked)| linked.as_ref()).collect();
+    assert_eq!(users.len(), 1, "one account signed up {} times at once", users.len());
+    let user = store.user_by_email(&email).await.unwrap().expect("the user made");
+    assert!(users[0].signed_up && users[0].user.id == user.id && users[0].added.is_some());
+    assert_eq!(user.confirmed_at, Some(at(5)), "a provider's address is confirmed");
+    for (session, linked) in &made {
+        assert_eq!(alive(&**store, session.id).await, linked.is_some());
+        let found = store.user_by_id(session.user_id).await.unwrap();
+        assert_eq!(found.is_some(), linked.is_some(), "a sign-up refused left a user");
+    }
+    let ways = store.identities(user.id).await.unwrap();
+    let ways: Vec<(&str, &str)> = ways
+        .iter()
+        .map(|way| (way.kind.as_str(), way.subject.as_str()))
+        .collect();
+    assert_eq!(ways, [(EMAIL, email.as_str()), ("provider", subject.as_str())]);
+    // The account signs the user in from then on, and makes no other.
+    let owner = store.user_by_identity("provider", &subject).await.unwrap();
+    assert_eq!(owner.map(|owner| owner.id), Some(user.id));
+    let again = Link {
+        kind: "provider".to_owned(),
+        subject: subject.clone(),
+        email: None,
+        sign_up: None,
+    };
+    let linked = store
+        .link_identity(again, Grant::Session(new_session(user.id)), at(6))
+        .await;
+    assert!(
+        linked
+            .unwrap()
+            .is_some_and(|linked| !linked.signed_up && linked.added.is_none())
+    );
+
+    // An address a user has is never signed up again, nor an account that is a user's: nothing is made.
+    for (subject, email) in [(hash().into_inner(), email), (subject, address())] {
+        let (link, session) = signing_up(&subject, &email);
+        let linked = store.link_identity(link, Grant::Session(session.clone()), at(7)).await;
+        assert!(linked.unwrap().is_none(), "a second user was signed up");
+        assert!(!alive(&**store, session.id).await);
+        let left = store.user_by_id(session.user_id).await.unwrap();
+        assert!(left.is_none(), "a sign-up refused left a user");
+    }
 }
 
 async fn grants<S: Store + 'static>(store: &Arc<S>) {

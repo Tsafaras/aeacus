@@ -13,7 +13,7 @@ use super::{Account, NewFlow, NewLink, OidcStore};
 use crate::core::model::User;
 use crate::core::secret::Secret;
 use crate::methods::oidc::NAME;
-use crate::store::testing::{alive, at, at_once, hash, long_ago, new_session, signed_in, user};
+use crate::store::testing::{address, alive, at, at_once, hash, long_ago, new_session, new_user, signed_in, user};
 use crate::store::{Grant, Link, Store};
 
 /// A sign-in's flow, its browser sent to the provider: its state's hash.
@@ -45,6 +45,7 @@ fn link(account: &Account) -> Link {
         kind: NAME.to_owned(),
         subject: account.subject.clone(),
         email: account.email.clone(),
+        sign_up: None,
     }
 }
 
@@ -78,6 +79,7 @@ async fn link_answered<S: OidcStore>(store: &S, user: &User, session_id: Uuid) -
 pub async fn suite<S: Store + OidcStore + 'static>(store: Arc<S>) {
     state_used_once(&store).await;
     code_traded_once(&store).await;
+    code_signs_up_once(&store).await;
     start_used_once(&store).await;
     account_added_once(&store).await;
     kinds_apart(&*store).await;
@@ -178,6 +180,43 @@ async fn code_traded_once<S: Store + OidcStore + 'static>(store: &Arc<S>) {
         "a code used again left its session"
     );
     assert_eq!(store.end_reused(&code).await.unwrap(), 0);
+}
+
+/// A code whose account and address no user has: traded at once by requests that each sign a user up,
+/// it is used up in the step that makes one user, and the others make nothing.
+async fn code_signs_up_once<S: Store + OidcStore + 'static>(store: &Arc<S>) {
+    let account = Account {
+        subject: format!("https://provider.example.test {}", Uuid::new_v4()),
+        email: Some(address()),
+        email_verified: true,
+    };
+    let ((_, state), code) = (sent(&**store, at(0)).await, hash());
+    assert!(store.issue_code(&state, &code, &account, at(0)).await.unwrap());
+    let email = account.email.clone().unwrap_or_default();
+    let trades = at_once(|_| {
+        let new = new_user(&email, true, true);
+        let session = new_session(new.id);
+        let link = Link {
+            sign_up: Some(new),
+            ..link(&account)
+        };
+        let (store, code) = (store.clone(), code.clone());
+        async move {
+            let traded = store.redeem(&code, link, Grant::Session(session.clone()), at(1));
+            (session, traded.await.unwrap())
+        }
+    })
+    .await;
+    let traded = trades.iter().filter(|(_, traded)| traded.is_some()).count();
+    assert_eq!(traded, 1, "a provider's code signed up {traded} users at once");
+    for (session, traded) in &trades {
+        assert_eq!(alive(&**store, session.id).await, traded.is_some());
+        let made = store.user_by_id(session.user_id).await.unwrap();
+        assert_eq!(made.is_some(), traded.is_some(), "a user without its code");
+        assert!(traded.as_ref().is_none_or(|linked| linked.signed_up));
+    }
+    let kept = store.answered(&code).await.unwrap().expect("the code");
+    assert!(kept.used, "a code that signed a user up was not used up");
 }
 
 async fn start_used_once<S: Store + OidcStore + 'static>(store: &Arc<S>) {
