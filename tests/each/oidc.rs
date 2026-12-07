@@ -779,9 +779,19 @@ fn cookies(answer: &Answer) -> Vec<(String, String)> {
 /// The browser, having followed the host's link to `start` and signed in at the provider, back from the
 /// callback: the landing it is sent to (a path of the router's) and its verifier's cookie.
 async fn sent_to_landing(h: &Harness, sub: &str, email: &str, redirect_to: &str) -> (String, String) {
-    let sent = h
-        .send("GET", &format!("/oidc/good/start?redirect_to={redirect_to}"), &[], None)
-        .await;
+    let start = format!("/oidc/good/start?redirect_to={redirect_to}");
+    started_to_landing(h, &start, &[], sub, email).await
+}
+
+/// The same, from the link to `start` the host wrote and what the browser sends with it.
+async fn started_to_landing(
+    h: &Harness,
+    start: &str,
+    headers: &[(&str, &str)],
+    sub: &str,
+    email: &str,
+) -> (String, String) {
+    let sent = h.send("GET", start, headers, None).await;
     let started = sent_to(&sent, "good", String::new());
     let set = cookies(&sent);
     assert_eq!(set.len(), 2, "{set:?}");
@@ -907,6 +917,13 @@ async fn a_hosted_sign_in_lands_on_the_site_when_the_page_asked_for_is_not_allow
     let landed = land(&h, &changed, &verifier).await;
     assert_eq!(landed.landing().0, SITE);
     assert_eq!(cookies(&landed)[1].0, "host_session");
+    // None asked for: the site, never the page the link was on, the host's sign-in page, though the
+    // allow list has it.
+    let from = [("referer", "https://app.example.test/sign-in")];
+    let sub = Uuid::new_v4().to_string();
+    let (path, verifier) = started_to_landing(&h, "/oidc/good/start", &from, &sub, &user.email).await;
+    assert!(path.contains(&format!("redirect_to={}", encoded(SITE))), "{path}");
+    assert_eq!(land(&h, &path, &verifier).await.landing().0, SITE);
 }
 
 fn encoded(text: &str) -> String {

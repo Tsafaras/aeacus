@@ -1119,7 +1119,9 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
     mistake in it a security bug. With `Oidc::new(...).landing(hook)` (the `axum` feature) the crate
     has it, as two more routes, and the host writes a link and the hook:
     1. The host links to `GET /oidc/{provider}/start?redirect_to=...`, opened by a navigation (a full
-       page load, never a client-side route). It is `authorize` with the verifier made by the server
+       page load, never a client-side route). Without a `redirect_to` the allow list has, the
+       sign-in lands on the site: never on the page the link was on (the `Referer`), which is the
+       host's sign-in page. It is `authorize` with the verifier made by the server
        (RFC 7636 section 4.1: 256 random bits) and kept in a cookie of its own, `aeacus_oidc_verifier`
        (`HttpOnly`, `Secure`, `SameSite=Lax`, its path the provider routes', gone with the flow's
        lifetime). Only its challenge is kept; the verifier never leaves the server and that cookie.

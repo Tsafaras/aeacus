@@ -3267,7 +3267,7 @@
     },
       "/oidc/{provider}/start": {
         "get": {
-          "summary": "A sign-in with a provider for a host that renders its pages on the server and has no client to hold a PKCE verifier (a route only of a host that gave `Oidc::landing` its answer). As `GET /oidc/{provider}/authorize`, with the verifier made here (RFC 7636 section 4.1, 256 random bits) and kept in a second cookie, `aeacus_oidc_verifier` (`HttpOnly`, `Secure`, `SameSite=Lax`, the providers' routes alone, the flow's lifetime); only its challenge is kept with the flow. The code lands at `GET /oidc/{provider}/landing`, with `redirect_to` if the allow list has it, else the page the request came from, else the site. The host links to it by a navigation, not a script's request.",
+          "summary": "A sign-in with a provider for a host that renders its pages on the server and has no client to hold a PKCE verifier (a route only of a host that gave `Oidc::landing` its answer). As `GET /oidc/{provider}/authorize`, with the verifier made here (RFC 7636 section 4.1, 256 random bits) and kept in a second cookie, `aeacus_oidc_verifier` (`HttpOnly`, `Secure`, `SameSite=Lax`, the providers' routes alone, the flow's lifetime); only its challenge is kept with the flow. The code lands at `GET /oidc/{provider}/landing`, with `redirect_to` if the allow list has it, else the site (never the page the request came from, which is the host's sign-in page). The host links to it by a navigation, not a script's request.",
           "tags": [
             "oidc"
           ],

@@ -202,12 +202,11 @@ async fn callback(
 async fn start(
     State((method, core, landing)): Hosted,
     Path(provider): Path<String>,
-    headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let (redirect_to, referer) = (parameter(&query, "redirect_to"), referer(&headers));
+    let redirect_to = parameter(&query, "redirect_to");
     let role = parameter(&query, "account_role");
-    let started = method.start(&core, &provider, redirect_to.as_deref(), referer, role);
+    let started = method.start(&core, &provider, redirect_to.as_deref(), role);
     let started = started.await;
     no_store(match started {
         Ok((started, verifier)) => {
@@ -219,7 +218,7 @@ async fn start(
             response
         }
         Err(error) => {
-            let page = core.landing_page(redirect_to.as_deref(), referer);
+            let page = core.landing_page(redirect_to.as_deref(), None);
             landing.landed(Err(error), &page).await
         }
     })

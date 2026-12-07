@@ -388,22 +388,21 @@ impl Oidc {
     /// `GET /oidc/{provider}/start`: [`Oidc::authorize`] for a browser with no client of its own. The
     /// PKCE verifier is made here (RFC 7636 section 4.1: 256 random bits) and answered for the browser's
     /// cookie; only its challenge goes on. The browser lands at `GET /oidc/{provider}/landing`, with the
-    /// page asked for (`redirect_to` if it is allowed, else the page the request came from, else the
-    /// site), where the verifier trades the code ([`Oidc::land`]), and with the role the session is
-    /// asked for, if one is named. The answer depends on the request's shape, the settings and the
-    /// provider's discovery document alone.
+    /// page asked for (`redirect_to` if it is allowed, else the site: never the page the request came
+    /// from, which is the host's sign-in page), where the verifier trades the code ([`Oidc::land`]),
+    /// and with the role the session is asked for, if one is named. The answer depends on the
+    /// request's shape, the settings and the provider's discovery document alone.
     #[tracing::instrument(skip_all)]
     pub async fn start(
         &self,
         core: &Core,
         provider: &str,
         redirect_to: Option<&str>,
-        referer: Option<&str>,
         account_role: Option<String>,
     ) -> Result<(Started, Secret<String>), AuthError> {
         let provider = self.provider(provider)?;
         let account_role = input::role(account_role)?;
-        let page = core.landing_page(redirect_to, referer);
+        let page = core.landing_page(redirect_to, None);
         let failed = || AuthError::internal("Error starting a sign-in");
         let verifier = random_hex::<32>().ok_or_else(failed)?;
         // RFC 7636 section 4.2: BASE64URL-ENCODE(SHA256(ASCII(code_verifier))).
