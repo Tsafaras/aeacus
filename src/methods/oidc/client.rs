@@ -31,6 +31,10 @@ use super::{Protocol, Provider};
 use crate::core::secret::Secret;
 use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for};
 
+/// The `claims` parameter that asks for `auth_time` in the ID token as an Essential Claim (OpenID
+/// Connect Core section 5.5).
+const AUTH_TIME_ESSENTIAL: &str = r#"{"id_token":{"auth_time":{"essential":true}}}"#;
+
 /// A call that went wrong, said for the log: never with what the provider answered.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -283,6 +287,9 @@ impl Http {
                     // actively re-authenticate the End-User", and "max_age=0 is equivalent to
                     // prompt=login"; with it "the ID Token returned MUST include an auth_time".
                     request = request.set_max_age(std::time::Duration::ZERO);
+                    // Section 5.5.1: `auth_time` asked for as an Essential Claim too, which section 2
+                    // makes "REQUIRED" as `max_age` does. Some providers answer only this (Google).
+                    request = request.add_extra_param("claims", AUTH_TIME_ESSENTIAL);
                     for (name, value) in &provider.again_parameters {
                         request = request.add_extra_param(name, value);
                     }

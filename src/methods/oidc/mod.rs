@@ -125,6 +125,7 @@ const SENT: &[&str] = &[
     "code_challenge",
     "code_challenge_method",
     "max_age",
+    "claims",
 ];
 
 /// A provider, as the host registered this server with it.
@@ -185,6 +186,11 @@ impl Provider {
     /// `prompt=select_account` (OpenID Connect Core section 3.1.2.1: the provider "SHOULD prompt the
     /// End-User to select a user account"): a browser holds several Google accounts at once, and
     /// without it Google picks the one signed in, with no way to another.
+    ///
+    /// A flow that proves a user again gets `auth_time` from Google only if the app is published,
+    /// verified and has *Session age claims* turned on in the Google Auth Platform's settings; and
+    /// Google makes no one sign in again for it, so its `auth_time` is the user's last sign-in to
+    /// Google on that browser.
     pub fn google(client_id: &str, client_secret: Secret<String>) -> Self {
         Self {
             sign_in_parameters: vec![("prompt".to_owned(), "select_account".to_owned())],

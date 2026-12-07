@@ -21,7 +21,7 @@
     or endpoint not `https://`, two providers of one name, a name not of lower-case letters, digits,
     `-` and `_`, an OpenID Connect provider not asked for `openid`, `weak_proof_again` for a provider
     with an ID token, or an `again_parameters` or `sign_in_parameters` that names what the crate sends itself (`state`,
-    `max_age`, ...; RFC 6749 section 3.1: a parameter "MUST NOT be included more than once"), is
+    `max_age`, `claims`, ...; RFC 6749 section 3.1: a parameter "MUST NOT be included more than once"), is
     refused when the method is made.
   - **The presets**: `Provider::google` (the issuer `https://accounts.google.com`, the scopes `openid
     email`: [Google's OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect)),
@@ -67,7 +67,11 @@
       "the OP MUST attempt to actively re-authenticate the End-User", and "max_age=0 is equivalent
       to prompt=login"). `max_age` is the one sent because of what it lets this server check: with
       it "the ID Token returned MUST include an auth_time Claim Value" (and section 2: the claim is
-      then "REQUIRED"), where `prompt=login` alone promises nothing in the answer. The answer is
+      then "REQUIRED"), where `prompt=login` alone promises nothing in the answer. It is sent with
+      `claims={"id_token":{"auth_time":{"essential":true}}}` too (section 5.5.1: `auth_time` as
+      an Essential Claim, which section 2 makes "REQUIRED" as well): a provider that does not
+      take the parameter "SHOULD return a set of Claims ... it believes would be useful" (section
+      5.5), and one provider answers `auth_time` for it alone (Google, below). The answer is
       taken only if its ID token has an `auth_time` not before the flow was started (section
       3.1.3.7, step 13: "the Client SHOULD check the auth_time Claim value"; a minute between the
       two clocks is allowed, the claim being in whole seconds): without one, or with an older one,
@@ -99,6 +103,15 @@
       `require_fresh_proof` takes it as any proof again: that is what the host turned on.
     - **A provider with an ID token is never held to less.** `weak_proof_again` is refused for it
       when the method is made, and its flow is held to `auth_time` whatever the settings say.
+    - **Google departs from OpenID Connect Core here.** Its discovery document lists no
+      `auth_time` among `claims_supported`, and its ID token has none for `max_age` (sections
+      3.1.2.1 and 15.1 ask both of every provider). It gives `auth_time` only for the `claims`
+      request above, and only to an app that is published, verified, and has *Session age
+      claims* turned on in the Google Auth Platform's settings
+      ([security bundle](https://developers.google.com/identity/siwg/security-bundle#setup)); and
+      it says "Google does not support Google Account reauth requests", so `max_age=0` makes no
+      one sign in again. Its `auth_time` is when the user last signed in to Google on that
+      browser: a proof again with Google is taken only when that is after the flow was started.
     - `again_parameters` is what more the provider is sent for such a flow, when it has a
       parameter that makes the user pick the account or act. `Provider::github` sets
       `prompt=select_account`, which GitHub's documentation says "forces the account picker to
