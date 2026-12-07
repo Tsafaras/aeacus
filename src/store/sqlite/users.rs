@@ -9,13 +9,13 @@ use uuid::Uuid;
 
 use super::{SqliteStore, at, at_or_never, failed, micros};
 use crate::core::error::StoreError;
-use crate::core::model::{Ban, EMAIL, Json, User};
-use crate::store::{EmailClaim, NewUser, UserAfter, UserChange, Users};
+use crate::core::model::{ADMIN, Ban, EMAIL, Json, User};
+use crate::store::{Changed, EmailClaim, NewUser, UserAfter, UserChange, Users};
 
 macro_rules! user_columns {
     () => {
         "id, email, confirmed_at, email_sent_at, last_sign_in_at, app_metadata, user_metadata, created_at, \
-         updated_at, banned, banned_until"
+         updated_at, banned, banned_until, roles"
     };
 }
 
@@ -31,6 +31,7 @@ fn user_of(row: &SqliteRow) -> Result<User, sqlx::Error> {
         created_at: at(row, "created_at")?,
         updated_at: at(row, "updated_at")?,
         ban: Ban::of(row.try_get("banned")?, at(row, "banned_until")?),
+        roles: row.try_get::<SqlJson<Vec<String>>, _>("roles")?.0,
     })
 }
 
@@ -62,7 +63,8 @@ pub(super) async fn insert(
     let (banned, banned_until) = new.ban.kept();
     let inserted = sqlx::query(
         "INSERT INTO auth_users (id, email, app_metadata, user_metadata, created_at, updated_at, banned, \
-         banned_until, signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8) ON CONFLICT (email) DO NOTHING",
+         banned_until, signed_up, roles) VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9) \
+         ON CONFLICT (email) DO NOTHING",
     )
     .bind(new.id)
     .bind(&new.email)
@@ -72,6 +74,7 @@ pub(super) async fn insert(
     .bind(banned)
     .bind(micros(banned_until))
     .bind(new.signed_up)
+    .bind(SqlJson(&new.roles))
     .execute(&mut *connection)
     .await
     .map_err(failed)?;
@@ -113,6 +116,22 @@ pub(super) async fn stamp_email(
         .execute(&mut *connection)
         .await?;
     Ok(())
+}
+
+/// Whether an admin not banned at `now` is there, other than `but`: asked by a step that holds the
+/// write lock ([`SqliteStore::write`]), so the answer holds until the step ends.
+// shortcut: reads every user, in an admin's rare step; index the admins when a host has millions.
+async fn admin_left(connection: &mut SqliteConnection, but: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auth_users WHERE id <> $1 \
+         AND EXISTS (SELECT 1 FROM json_each(auth_users.roles) WHERE json_each.value = $3) \
+         AND NOT (banned AND (banned_until = 0 OR banned_until > $2)))",
+    )
+    .bind(but)
+    .bind(micros(now))
+    .bind(ADMIN)
+    .fetch_one(&mut *connection)
+    .await
 }
 
 /// A metadata change made to what is kept: a key with `null` removed, any other set, at the top level
@@ -189,11 +208,28 @@ impl Users for SqliteStore {
         Ok(created)
     }
 
-    async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Changed<User>, StoreError> {
         let mut tx = self.write().await?;
         let Some(found) = user(&mut tx, id).await.map_err(failed)? else {
-            return Ok(None);
+            return Ok(Changed::NotFound);
         };
+        if change.keep_an_admin
+            && found.is_admin()
+            && !found.is_banned(now)
+            && !change.leaves_admin(&found, now)
+            && !admin_left(&mut tx, id, now).await.map_err(failed)?
+        {
+            return Ok(Changed::LastAdmin);
+        }
+        if let Some(roles) = &change.roles {
+            sqlx::query("UPDATE auth_users SET roles = $2, updated_at = $3 WHERE id = $1")
+                .bind(id)
+                .bind(SqlJson(roles))
+                .bind(micros(now))
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+        }
         // Each part its own statement, naming only its column: a trigger on a column fires when that
         // column is written.
         if change.confirm {
@@ -244,15 +280,45 @@ impl Users for SqliteStore {
         }
         let updated = user(&mut tx, id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
-        Ok(updated)
+        Ok(updated.map_or(Changed::NotFound, Changed::Done))
     }
 
-    async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError> {
+    async fn delete_user(&self, id: Uuid, keep_an_admin: bool, now: DateTime<Utc>) -> Result<Changed<()>, StoreError> {
+        let mut tx = self.write().await?;
+        if keep_an_admin {
+            let found = user(&mut tx, id).await.map_err(failed)?;
+            let last = found.is_some_and(|found| found.is_admin() && !found.is_banned(now));
+            if last && !admin_left(&mut tx, id, now).await.map_err(failed)? {
+                return Ok(Changed::LastAdmin);
+            }
+        }
         let deleted = sqlx::query("DELETE FROM auth_users WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await;
-        Ok(deleted.map_err(failed)?.rows_affected() > 0)
+        let deleted = deleted.map_err(failed)?.rows_affected() > 0;
+        tx.commit().await.map_err(failed)?;
+        Ok(if deleted { Changed::Done(()) } else { Changed::NotFound })
+    }
+
+    async fn make_first_admin(&self, id: Uuid, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        let mut tx = self.write().await?;
+        let Some(mut found) = user(&mut tx, id).await.map_err(failed)? else {
+            return Ok(false);
+        };
+        if found.is_admin() || admin_left(&mut tx, id, now).await.map_err(failed)? {
+            return Ok(false);
+        }
+        found.roles.push(ADMIN.to_owned());
+        sqlx::query("UPDATE auth_users SET roles = $2, updated_at = $3 WHERE id = $1")
+            .bind(id)
+            .bind(SqlJson(&found.roles))
+            .bind(micros(now))
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
     }
 
     async fn claim_email(

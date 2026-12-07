@@ -31,7 +31,7 @@ use crate::core::model::{EMAIL, SignedIn, User};
 use crate::core::ports::{Email, Mailer};
 use crate::core::redirect::{action_link, landing};
 use crate::core::secret::{Secret, random_hex, sha256_hex};
-use crate::core::service::Core;
+use crate::core::service::{Admin, Core};
 use crate::core::template::EmailTemplate;
 use crate::store::Grant;
 
@@ -583,6 +583,7 @@ impl MagicLink {
         &self,
         core: &Core,
         origin: Origin,
+        by: &Admin,
         request: GenerateRequest,
     ) -> Result<GeneratedLink, AuthError> {
         let email = input::email(&text(request.email))?;
@@ -607,8 +608,7 @@ impl MagicLink {
             .map_err(|error| AuthError::from_store(error, failed))?
             .ok_or_else(no_user)?;
         tracing::info!(user_id = %user.id, "link generated");
-        core.record(origin, "link_generated", Trail::of(user.id).with("by", "admin"))
-            .await;
+        core.record(origin, "link_generated", by.trail(user.id)).await;
         Ok(GeneratedLink {
             user,
             token,

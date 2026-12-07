@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
-use crate::core::model::{AmrEntry, Ban, Identity, Json, Ticket, User};
+use crate::core::model::{ADMIN, AmrEntry, Ban, Identity, Json, Ticket, User};
 use crate::core::secret::Secret;
 
 #[cfg(feature = "postgres")]
@@ -163,6 +163,8 @@ pub struct NewUser {
     pub user_metadata: Json,
     pub app_metadata: Json,
     pub ban: Ban,
+    /// The roles it holds from the start ([`User::roles`]).
+    pub roles: Vec<String>,
     /// Made by signing up, not by an admin: deleted if never confirmed ([`Expired::UnconfirmedSignUps`]).
     pub signed_up: bool,
 }
@@ -175,6 +177,39 @@ pub struct UserChange {
     pub confirm: bool,
     /// `Some(Ban::None)` lifts a ban. A ban set ends the user's sessions in the same step.
     pub ban: Option<Ban>,
+    /// The roles the user holds from now on, in place of those it held.
+    pub roles: Option<Vec<String>>,
+    /// Asked by a signed-in admin: a change that would leave no admin is not made
+    /// ([`Changed::LastAdmin`]).
+    pub keep_an_admin: bool,
+}
+
+impl UserChange {
+    /// Whether `user`, an admin not banned, is still one at `now` once the change is made.
+    pub fn leaves_admin(&self, user: &User, now: DateTime<Utc>) -> bool {
+        let holds = |roles: &Vec<String>| roles.iter().any(|role| role == ADMIN);
+        holds(self.roles.as_ref().unwrap_or(&user.roles)) && !self.ban.unwrap_or(user.ban).is_on(now)
+    }
+}
+
+/// What became of a change to a user, or of its deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed<T> {
+    Done(T),
+    /// There is no such user.
+    NotFound,
+    /// The user is the last admin not banned, and would be one no longer: nothing was changed.
+    LastAdmin,
+}
+
+impl<T> Changed<T> {
+    /// What was done, if it was.
+    pub fn done(self) -> Option<T> {
+        match self {
+            Self::Done(done) => Some(done),
+            _ => None,
+        }
+    }
 }
 
 /// Where a page of users starts: after the user made at this time with this id.
@@ -232,9 +267,18 @@ pub trait Users: Send + Sync {
     /// The user made, with its address as its first way in (an identity of kind
     /// [`crate::core::model::EMAIL`]), or None when the address is taken.
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
-    async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
-    /// Whether there was one to delete.
-    async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError>;
+    /// The user changed, in one step under its lock. With [`UserChange::keep_an_admin`], nothing is
+    /// changed when the user is an admin not banned at `now`, the change would make it one no longer
+    /// (its role taken, or a ban set), and no other such admin is left: steps that ask so go one at a
+    /// time, so of two admins removing each other at once, one is refused.
+    async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Changed<User>, StoreError>;
+    /// The user deleted, and everything of it. With `keep_an_admin`, not the last admin not banned at
+    /// `now`, decided as [`Users::update_user`] decides it.
+    async fn delete_user(&self, id: Uuid, keep_an_admin: bool, now: DateTime<Utc>) -> Result<Changed<()>, StoreError>;
+    /// Gives the user the role [`crate::core::model::ADMIN`] if no admin not banned at `now` is
+    /// there, in one step that waits for those that might remove the last: whether it did. Of two at
+    /// once, one makes the first admin.
+    async fn make_first_admin(&self, id: Uuid, now: DateTime<Utc>) -> Result<bool, StoreError>;
     /// Claims the address's interval for an e-mail in one statement: stamps `email_sent_at` with `now`
     /// unless one was sent within `interval`, so of two requests at once one has it. The stamp is kept
     /// only if `allowed` (the hour's allowance) then says so, asked under the row's lock: a request

@@ -3,6 +3,7 @@
 use chrono::{DateTime, Duration, Utc};
 use url::Url;
 
+use crate::core::input;
 use crate::core::redirect::Pattern;
 use crate::store::Outlived;
 
@@ -27,7 +28,12 @@ pub struct AuthConfig {
     /// e-mailed proof confirms. On by default; off, only an admin makes users.
     pub sign_up: bool,
     /// The `role` claims that make an admin key (a token signed with the shared secret) an admin's.
-    pub admin_roles: Vec<String>,
+    /// Nothing of a user's: a user is an admin by its own role ([`crate::core::model::ADMIN`]).
+    pub admin_key_roles: Vec<String>,
+    /// The address of the first admin: its user is given the role [`crate::core::model::ADMIN`] as it
+    /// signs in, its address confirmed, while no admin is there. None, the default: no user becomes
+    /// an admin but by an admin's word, and a host that gives none has no roles at all.
+    pub first_admin: Option<String>,
     pub access_token_lifetime: Duration,
     /// How long a session may go unrenewed (RFC 9700 section 4.14.2: refresh tokens "SHOULD expire if
     /// the client has been inactive for some time"). A renewal is the only use of a session the
@@ -85,7 +91,8 @@ impl AuthConfig {
             audience: audience.to_owned(),
             client_id: site_url.to_owned(),
             sign_up: true,
-            admin_roles: vec!["service_role".to_owned()],
+            admin_key_roles: vec!["service_role".to_owned()],
+            first_admin: None,
             access_token_lifetime: Duration::seconds(3600),
             // "The expiration time is at the discretion of the authorization server" (RFC 9700 section
             // 4.14.2): a week, the figure of OAuth 2.1's own example (draft 17, section 1.3.2).
@@ -134,8 +141,15 @@ impl AuthConfig {
         if self.audience.is_empty() || self.client_id.is_empty() {
             return Err("the audience and the client id must be set".to_owned());
         }
-        if self.admin_roles.iter().any(String::is_empty) {
-            return Err("an admin role must not be empty".to_owned());
+        if self.admin_key_roles.iter().any(String::is_empty) {
+            return Err("an admin key's role must not be empty".to_owned());
+        }
+        if self
+            .first_admin
+            .as_deref()
+            .is_some_and(|first| input::email(first).is_err())
+        {
+            return Err("the first admin is not an e-mail address".to_owned());
         }
         within("access token lifetime", self.access_token_lifetime, 30, DAY)?;
         within(

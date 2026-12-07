@@ -8,13 +8,13 @@ use uuid::Uuid;
 
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
-use crate::core::model::{Ban, EMAIL, Json, User};
-use crate::store::{EmailClaim, NewUser, UserAfter, UserChange, Users};
+use crate::core::model::{ADMIN, Ban, EMAIL, Json, User};
+use crate::store::{Changed, EmailClaim, NewUser, UserAfter, UserChange, Users};
 
 macro_rules! user_columns {
     () => {
         "id, email, confirmed_at, email_sent_at, last_sign_in_at, app_metadata, user_metadata, created_at, \
-         updated_at, banned, banned_until"
+         updated_at, banned, banned_until, roles"
     };
 }
 
@@ -37,6 +37,7 @@ fn user_of(row: &sqlx::postgres::PgRow) -> Result<User, sqlx::Error> {
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         ban: Ban::of(row.try_get("banned")?, row.try_get("banned_until")?),
+        roles: row.try_get("roles")?,
     })
 }
 
@@ -71,7 +72,8 @@ pub(super) async fn insert(
     let (banned, banned_until) = new.ban.kept();
     let inserted = sqlx::query(
         "INSERT INTO users (id, email, app_metadata, user_metadata, created_at, updated_at, banned, \
-         banned_until, signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8) ON CONFLICT (email) DO NOTHING",
+         banned_until, signed_up, roles) VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9) \
+         ON CONFLICT (email) DO NOTHING",
     )
     .bind(new.id)
     .bind(&new.email)
@@ -81,6 +83,7 @@ pub(super) async fn insert(
     .bind(banned)
     .bind(banned_until)
     .bind(new.signed_up)
+    .bind(&new.roles)
     .execute(&mut *connection)
     .await
     .map_err(failed)?;
@@ -118,6 +121,29 @@ pub(super) async fn stamp_email(
         .execute(&mut *connection)
         .await?;
     Ok(())
+}
+
+/// Taken first by a step that might remove the last admin, or makes the first, and held to its end:
+/// such steps go one at a time, each seeing what the one before left. Before the user's row, always.
+async fn lock_admins(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('aeacus admins'))")
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
+}
+
+/// Whether an admin not banned at `now` is there, other than `but`.
+// shortcut: reads every user, in an admin's rare step; index the admins when a host has millions.
+async fn admin_left(connection: &mut PgConnection, but: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE id <> $1 AND $3 = ANY(roles) \
+         AND NOT (banned AND (banned_until = 'epoch' OR banned_until > $2)))",
+    )
+    .bind(but)
+    .bind(now)
+    .bind(ADMIN)
+    .fetch_one(&mut *connection)
+    .await
 }
 
 /// A metadata change as two parts: the keys to set, and the keys (sent as `null`) to remove.
@@ -190,15 +216,39 @@ impl Users for PgStore {
         Ok(created)
     }
 
-    async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Changed<User>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
+        if change.keep_an_admin {
+            lock_admins(&mut tx).await.map_err(failed)?;
+        }
         let found: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(failed)?;
-        if found.is_none() {
-            return Ok(None);
+        let found = match found {
+            Some(_) => user(&mut tx, id).await.map_err(failed)?,
+            None => None,
+        };
+        let Some(found) = found else {
+            return Ok(Changed::NotFound);
+        };
+        if change.keep_an_admin
+            && found.is_admin()
+            && !found.is_banned(now)
+            && !change.leaves_admin(&found, now)
+            && !admin_left(&mut tx, id, now).await.map_err(failed)?
+        {
+            return Ok(Changed::LastAdmin);
+        }
+        if let Some(roles) = &change.roles {
+            sqlx::query("UPDATE users SET roles = $2, updated_at = $3 WHERE id = $1")
+                .bind(id)
+                .bind(roles)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
         }
         // Each part its own statement, naming only its column: a trigger on a column fires when that
         // column is written.
@@ -253,15 +303,55 @@ impl Users for PgStore {
         }
         let updated = user(&mut tx, id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
-        Ok(updated)
+        Ok(updated.map_or(Changed::NotFound, Changed::Done))
     }
 
-    async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError> {
+    async fn delete_user(&self, id: Uuid, keep_an_admin: bool, now: DateTime<Utc>) -> Result<Changed<()>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        if keep_an_admin {
+            lock_admins(&mut tx).await.map_err(failed)?;
+            // The row's lock is the deletion's own: what is read here holds until it.
+            let found: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(failed)?;
+            let found = match found {
+                Some(_) => user(&mut tx, id).await.map_err(failed)?,
+                None => None,
+            };
+            let last = found.is_some_and(|found| found.is_admin() && !found.is_banned(now));
+            if last && !admin_left(&mut tx, id, now).await.map_err(failed)? {
+                return Ok(Changed::LastAdmin);
+            }
+        }
         let deleted = sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await;
-        Ok(deleted.map_err(failed)?.rows_affected() > 0)
+        let deleted = deleted.map_err(failed)?.rows_affected() > 0;
+        tx.commit().await.map_err(failed)?;
+        Ok(if deleted { Changed::Done(()) } else { Changed::NotFound })
+    }
+
+    async fn make_first_admin(&self, id: Uuid, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        lock_admins(&mut tx).await.map_err(failed)?;
+        if admin_left(&mut tx, id, now).await.map_err(failed)? {
+            return Ok(false);
+        }
+        let made = sqlx::query(
+            "UPDATE users SET roles = ARRAY(SELECT unnest(array_append(roles, $2)) ORDER BY 1), updated_at = $3 \
+             WHERE id = $1 AND NOT ($2 = ANY(roles))",
+        )
+        .bind(id)
+        .bind(ADMIN)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        let made = made.map_err(failed)?.rows_affected() > 0;
+        tx.commit().await.map_err(failed)?;
+        Ok(made)
     }
 
     async fn claim_email(

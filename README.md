@@ -219,17 +219,20 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /oidc/{provider}/link` | `{"code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: the caller starts linking an account at the provider, after a fresh proof: `{"url", "expires_in"}`, where to send the browser |
 | `GET /oidc/{provider}/link?start` | the browser sent with a link's start: a 303 to the provider, and the browser's cookie, or the callback's one refusal |
 | `POST /oidc/link` | `{"code", "code_verifier"}`: a link's code, with the token that started it, for the account added as a way in: the identity, after a fresh proof |
-| `GET`, `POST /admin/users` | a page of users (`?email&per_page&after`), `{"users", "total", "next"?}` (below); a user made |
-| `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed (a ban, `banned` and `ban_duration`, ends its sessions; below); deleted (204) |
+| `GET`, `POST /admin/users` | a page of users (`?email&per_page&after`), `{"users", "total", "next"?}` (below); a user made, with its `roles` if given |
+| `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed (a ban, `banned` and `ban_duration`, ends its sessions; `roles` replaces its roles; below); deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
-| `DELETE /admin/users/{id}/identities/{identity}` | one of them removed, never the last; no fresh proof (204) |
+| `DELETE /admin/users/{id}/identities/{identity}` | one of them removed, never the last (204) |
 | `DELETE /admin/users/{id}/sessions` | every session of the user ended: `{"sessions_ended"}` |
 | `DELETE /admin/sessions` | every session of every user ended: `{"sessions_ended"}` |
 | `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link's token for a user, answered and e-mailed to nobody, for `/magic-link/verify` |
 | `POST /clients/token` | a form: a client's proof, its key's assertion (`client_credentials`) or an issuer's token (token exchange), for `{"access_token", "token_type": "bearer", "expires_in", "scope"?}` and no refresh token (below) |
 | `GET`, `POST /clients` | the caller's clients, `{"clients": [...]}`, oldest first; `{"name", "scope"?, "jwk"}` or `{"name", "scope"?, "issuer", "subject"}`, and `"expires_at"?`: a client made, after a fresh proof |
 | `DELETE /clients/{id}` | one of the caller's clients revoked, at once (204) |
-| `GET`, `POST /admin/users/{id}/clients`; `DELETE /admin/users/{id}/clients/{client}` | a user's clients; one made, no fresh proof; one revoked |
+| `GET`, `POST /admin/users/{id}/clients`; `DELETE /admin/users/{id}/clients/{client}` | a user's clients; one made; one revoked |
+
+`/admin/*` take the admin key, or the session of a user who holds the role `admin`; from such a user,
+every route there that is not a `GET` asks a fresh proof first (Roles, below).
 
 A method's routes exist only when the host names the method: `/email-code*` with `EmailCode`,
 `/magic-link*` and `/admin/magic-links` with `MagicLink`, `/passkeys*` with `Passkeys`, `/oidc/*` with `Oidc`, `/totp/*` and
@@ -242,11 +245,10 @@ sign-in, no implicit flow, and no route of sign-up's own (below).
 
 A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at", "refresh_token",
 "user"}`. A user is `{"id", "email", "confirmed_at", "user_metadata", "app_metadata",
-"banned", "ban_seconds_left", "last_sign_in_at", "created_at", "updated_at"}`, the times RFC 3339 or
-`null`. `banned` says whether the user is banned now; `ban_seconds_left` is what a timed ban has
-left, rounded up so that one still on never reads 0, and 0 for a ban with no end or for none. A user
-has no role: a host that wants one in its tokens adds it in its hook (RFC 9068 section 2.2.3.1 names
-the claim `roles`).
+"banned", "ban_seconds_left", "roles", "last_sign_in_at", "created_at", "updated_at"}`, the times RFC
+3339 or `null`. `banned` says whether the user is banned now; `ban_seconds_left` is what a timed ban
+has left, rounded up so that one still on never reads 0, and 0 for a ban with no end or for none.
+`roles` is the list of roles an admin gave the user, empty for most (Roles, below).
 
 `GET /admin/users` lists the users newest first, and by id, highest first, among those made at once:
 the same order on every call. `email` keeps only the users whose address holds it, in any case, as
@@ -282,7 +284,7 @@ one is its `detail`:
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
 `passkey_invalid`, `link_invalid`, `link_without_flow`, `provider_not_found`, `provider_unavailable`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`, `session_not_found`,
-`identity_taken`, `identity_linked`, `last_identity`, `hook_refused`, `too_many_emails`, `too_many_clients`, `client_token`,
+`identity_taken`, `identity_linked`, `last_identity`, `last_admin`, `hook_refused`, `too_many_emails`, `too_many_clients`, `client_token`,
 `client_revoked`, `client_not_found`, `invalid_client`, `invalid_scope`, `invalid_target`,
 `unsupported_grant_type`, `server_error`. A refusal that must not tell its causes apart is the
 same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
@@ -359,6 +361,14 @@ A JWT access token as RFC 9068 profiles it, signed with ES256.
 | claim | `email` | the user's address | OpenID Connect Core section 5.1 |
 | claim | `email_verified` | whether the address is confirmed (`confirmed_at` set); never the user's own metadata | OpenID Connect Core section 5.1 |
 | claim | `app_metadata`, `user_metadata` | the user's, as the hook leaves them | RFC 9068 section 2.2.2: the host's own, for its services alone |
+| claim | `roles` | only when the user holds a role: each as `{"value": <its name>}`, in order | RFC 9068 section 2.2.3.1; RFC 7643 section 4.1.2 |
+
+**`roles`** is the user's own list (Roles, below), which RFC 9068 section 2.2.3.1 has an
+authorization server put in the claim of that name, encoded as RFC 7643 has the attribute: section
+4.1.2's `roles` is a list of values each with a `value`, "a String or label", so `[{"value":
+"admin"}]` and not `["admin"]`. It is absent for a user with none, so a host that gives no role has
+the token it had, and its hook may still write a `roles` of its own. It is as old as the token: a
+service that must know at once reads the user (`AuthService::authorize_admin` does).
 
 A session keeps its steps in `auth.sessions.amr`, newest first, each `{"method", "amr", "at"}`: the
 method's name, its RFC 8176 value, its time; and `"again": true` when it was made while signed in,
@@ -387,7 +397,8 @@ header's to choose, so `none` and HS256 are refused; `typ` is `at+jwt` or `appli
 case; `iss` is exactly the issuer; `aud` holds the audience; `exp`, `sub` and `sid` are present and `exp`
 not passed, or for a client's token (below) `client_id` and `act` in place of `sid`. The crate's own check further finds the user and the session still there and the user not
 banned. An admin key (HS256, the shared secret) is a kind of its own, told apart by its key (RFC 8725
-section 3.12): it is never a user's token, and a user's token is never an admin key, whatever its claims.
+section 3.12): it is never a user's token, and a user's token is never an admin key, whatever its claims
+(a user who is an admin is one by its role in the store, and its token stays a user's).
 It too must have an `exp`, a number (RFC 7519 section 4.1.4: a NumericDate), not passed: a key without
 one would never expire.
 
@@ -401,6 +412,7 @@ and completed by the same hook (told `authentication_method: clients`), with the
 | `act` | `{"sub": <the client's id>}`: the client acting for the user | RFC 8693 section 4.1 |
 | `scope` | the words the client was given, or the part of them asked for; absent when none | RFC 9068 section 2.2.3; RFC 8693 section 4.2 |
 | `sid`, `auth_time`, `amr`, `acr` | absent: no user authenticated, and no session is there to end | RFC 9068 section 2.2.1 ("MAY be issued in the context of authorization grants involving the resource owner") |
+| `roles` | absent, whatever roles the user holds: a client acts within its scope, and is never an admin | RFC 9068 section 2.2.3 |
 
 The hook may change none of `client_id`, `act` or `scope`, nor add `sid`, `auth_time`, `amr` or `acr`.
 The crate's own routes refuse a client's token (`client_token`, 403): a client never makes a client,
@@ -525,8 +537,9 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   RFC 9470 section 3 says: a 401 `insufficient_user_authentication` with `WWW-Authenticate: Bearer
   error="insufficient_user_authentication", error_description="...", max_age="300"`, for the client to
   have the user prove itself and retry. `max_age` there is "the allowable elapsed time in seconds
-  since the last active authentication event"; ours is counted from a proof made while signed in. An
-  admin needs none: the admin key is the proof, and the audit log says who.
+  since the last active authentication event"; ours is counted from a proof made while signed in. The
+  admin key needs none: the key is the proof. A user signed in as an admin needs one for every change
+  (Roles, below).
 - **Proving oneself again by e-mail is never kept waiting.** A user signed in asks for a code or a link
   with its token and its own address (`EmailCode::request_again`, `MagicLink::request_again`), and it is
   sent at once, whatever was sent before: a user who has just signed up adds a passkey or turns its
@@ -570,7 +583,55 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   is where its owner learns of a user made for it.
 - **Asymmetric tokens only.** Access tokens are signed with ES256. A shared secret only verifies an admin
   key, and a token signed with it is nobody's; the algorithm is the key's, never the token's to choose.
-  Only an admin key is an admin's: a user's token is not, whatever role its hook gives it.
+  A user's token is never an admin key, whatever claims its hook gives it.
+- **Roles: three things have the name, and only one is a user's.**
+  - **A user's roles** (`User::roles`, `roles` in the API, the column `users.roles`): a short list of
+    plain words (lower-case letters, digits, `_`; 16 at most, each once, in order), empty for most
+    users and never null. Only an admin sets it (`POST /admin/users`, `PATCH /admin/users/{id}`, the
+    list given taking the place of the one held); a user never changes its own, since `PATCH /me`
+    writes `user_metadata` only. It is in the user's tokens as `roles` (above). The crate knows one
+    name, `admin`; any other is the host's to read. This is who is an admin, not a permission system:
+    there are no permissions, groups or scopes of a role.
+  - **`AuthConfig::admin_key_roles`** is nothing of a user's: the values of the `role` claim that make
+    a token signed with the shared secret an admin key (`service_role` by default).
+  - **`account_role`** is nothing a user holds either: what one session is for, named by the client
+    where the session is made or renewed, kept with the session and told to the hook, which alone
+    says what it means (Behaviour to know).
+- **A user who holds `admin` is an admin with its own session.** `/admin/*` take it beside the admin
+  key, and `AuthService::authorize_admin` answers the same for a host's own routes (who the admin is:
+  `Admin::Key`, or `Admin::User` with the caller), so no host writes the check. The session is checked
+  as any is (never a client's token, an ended session's or a banned user's), and the role is read
+  from the user in the store at the time of the call, never from the token: a role taken away, and a
+  ban, hold at once, with the token the user still has (OWASP ASVS 5.0, 8.3.2: "changes to values on
+  which authorization decisions are made are applied immediately"). Every caller with a token of ours
+  who is not an admin has one refusal, `not_admin`, the same whether or not the user asked about
+  exists, and the audit log says why.
+- **An admin signed in proves itself again before a change.** Reading (`GET`) needs nothing more.
+  Everything else under `/admin/*` (a user made, changed, banned, deleted, its roles, its sessions
+  ended, a way in, a second step or a client removed, a client or a link made) needs a fresh proof
+  (`AuthService::authorize_admin_change`, `Core::require_fresh_proof`), refused without one as RFC
+  9470 section 3 says. No standard asks for it; OWASP ASVS 5.0, 7.5.3, does: "further authentication
+  with at least one factor or secondary verification before performing highly sensitive transactions
+  or operations". The admin key is asked nothing.
+- **The first admin is named in the settings; no admin removes the last.**
+  `AuthConfig::first_admin` is an address. Its user is given `admin` as it signs in, in the step
+  before its session's token is signed, if its address is confirmed (by that proof or one before) and
+  no admin not banned is there. So whoever only claims the address gets nothing: a user made for it
+  by signing up holds no role until the address is proved, and if no user has it yet nothing happens
+  until one signs in. (A user a provider's sign-in has just made is given it at its next sign-in.)
+  Once there is an admin the setting does nothing: the first admin is an admin like any other, which
+  another may make one no longer. With no address named, the default, no user becomes an admin but
+  by an admin's word, and a host that gives none has no roles: its users' `roles` is `[]`, its
+  tokens have no `roles`, and `/admin/*` take the admin key alone, as before.
+  A user signed in as an admin never leaves the host without an admin: taking the role from the
+  last admin not banned, banning it, or deleting it, itself or another, is refused (`last_admin`,
+  409). A banned admin does not count, and a timed ban run out bans no one. The store decides it in
+  the step that would make the change (`store::UserChange::keep_an_admin`): PostgreSQL has such
+  steps, and the one that makes the first admin, take one advisory lock of the transaction first
+  and so go one at a time, each seeing what the one before left; SQLite's steps hold its write lock.
+  Of two admins removing each other at once, one is refused. The first admin named in the settings
+  counts as any admin does, by the role it holds. The admin key is held to none of this: it is the
+  host itself, and it removes the last admin if asked, as a host does that wants its roles gone.
 - **Single use, decided by the database.** A link's token, a code, a link's code and a refresh token are
   each used up by the statement that deletes or locks their row: of two requests at once, one wins. Each
   method keeps its proofs in tables of its own, which no other method's store reads. A
@@ -1073,7 +1134,7 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   `POST /clients/token` for a token (above) and never a session or a refresh token (RFC 6749 section
   4.4.3: one "SHOULD NOT be included").
   - **A client is made by its user, after a fresh proof**, as a way in is added (`POST /clients`), or by
-    an admin with none; its user is told by the notice (`kind` `clients`). It has a name, a scope (of
+    an admin (the admin key with none; an admin signed in after its own); its user is told by the notice (`kind` `clients`). It has a name, a scope (of
     `ClientSettings::scopes`, the host's words, which its services read), when it runs out if it does,
     and what it proves itself by. A user has `ClientSettings::most` clients not revoked at most
     (twenty), counted by the store in the step that adds one, so requests at once add none more: else
@@ -1171,7 +1232,7 @@ a provider's sign-in its provider as `provider`.
 | `sign_in_request_refused` | one was asked for and not sent (the answer was the same, but a 429 for `again: true`) | `no_user` (sign-up off, or the address no longer a way in), `not_confirmed` (sign-up off), `too_soon` (the address's interval), `hourly_limit` (about the address when no user was made), `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
 | `provider_answered` | a provider's answer was taken, and the browser landed with its code: a sign-in's names nobody yet, a link's its user | `method`, `provider`; a link's `by: user`, `kind` |
-| `signed_in` | a session was made | `session_id`, `method` (the second step's, when one was made); `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended |
+| `signed_in` | a session was made | `session_id`, `method` (the second step's, when one was made); `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended; `first_admin: true` when the sign-in made the user the first admin |
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
@@ -1192,11 +1253,15 @@ a provider's sign-in its provider as `provider`.
 | `identity_added`, `identity_removed` | a way in was added to a user or removed | `kind`, `identity_id`, `by`: `user`, `admin`, `sign_in` (a vouched address linked it), `address_confirmed` (removed as a vouched address confirmed the user's) |
 | `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_linked`, `identity_not_found`, `last_identity`; a passkey's answer refused, as a passkey's sign-in (`no_challenge`, `wrong_origin`, ...); a provider's link (`provider`): its start (`no_start`, `no_flow`: unknown, used, run out or another provider's, naming nobody; `provider_unavailable`), its answer as a sign-in's (`other_browser`, `wrong_nonce`, ...), its code (`no_flow`, `other_session`, `wrong_verifier`, `flow_expired`, `code_reused`) |
 | `passkey_renamed`, `passkey_rename_refused` | a user named one of its passkeys again; or did not | `identity_id`; `identity_not_found` |
-| `admin_refused` | the admin API was called without an admin key | the error code; the user, if the bearer was a user's token |
+| `admin_refused` | the admin API was called by no admin, or for a change without a fresh proof | the user, if the bearer was a user's token; the reason: `not_admin`, or what the bearer check refused (`client_token`, `session_ended`, `user_banned`, `user_not_found`, `token_invalid`, `token_missing`), or `insufficient_user_authentication` |
 | `client_added`, `client_add_refused` | a client was made for a user; or was not | `by`: `user`, `admin`; `client_id`, `kind` (`key`, `issuer`); the error code (`insufficient_user_authentication`, `too_many_clients`) |
 | `client_revoked`, `client_revoke_refused` | a client was revoked; or was not | `by`, `client_id`; `client_not_found` |
 | `client_token_issued`, `client_token_refused` | a client got a token; or did not | `method: clients`, `grant`, `client_id`, `issuer` for a token exchange; `no_client`, `wrong_kind`, `revoked`, `expired`, `banned`, `unknown_or_used` (an assertion used, or the client revoked or its user banned meanwhile), `malformed`, `bad_signature`, `wrong_algorithm`, `wrong_type`, `wrong_issuer`, `wrong_audience`, `no_exp`, `expired_assertion`, `assertion_too_long`, `not_yet`, `no_jti`; a subject token's `unknown_issuer`, `wrong_subject`, `expired_token`, `unknown_key`, `discovery_failed`, `keys_failed`; `invalid_scope` |
-| `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name; `ban`: a ban's kind, `timed` or `no_end` |
+| `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name; `ban`: a ban's kind, `timed` or `no_end`; `roles`: the roles given |
+| `user_change_refused`, `user_delete_refused` | an admin signed in would have left no admin | `by: admin`, `admin_id`; `last_admin` |
+
+Every entry with `by: admin` says which admin: `admin_id` is the id of the user signed in who did it,
+and an entry without one was the admin key's.
 
 - **Nothing secret is in an entry**: no token, code, link, hash or e-mail text, and no metadata value.
 - **An e-mail address only for want of an id.** An entry about a user names it by `user_id`. Only where
@@ -1280,7 +1345,8 @@ a provider's sign-in its provider as `provider`.
   refused and ends the session it made (RFC 6749 section 4.1.2: the server "MUST deny the request and
   SHOULD revoke (when possible) all tokens previously issued based on that authorization code"). Of two
   trades of one code at once, one makes a session and the other is that second use.
-- The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only.
+- The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only, never
+  the user's roles.
 - A user's `app_metadata` is the host's: the crate writes nothing in it. Its ways in are its identities.
 - The notice of a way in added or removed (`Notice`) is e-mailed once the request is answered, without
   the address's interval or the hour's allowance: only the user, or an admin, makes it. Its template's
@@ -1315,7 +1381,7 @@ whose numbered steps make it:
 | Owner | Table | Columns |
 |---|---|---|
 | core | `migrations` | `owner`, `step`, `applied_at`: each step applied |
-| core | `users` | `id`, `email` (one user to an address, kept as the crate normalises it, lower-cased, and looked up by equality, never by PostgreSQL's collation-bound `lower()`), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned` and `banned_until` (a timed ban's end; the zero time, the epoch, for a ban with no end), `signed_up` (made by signing up, not by an admin), `created_at`, `updated_at` |
+| core | `users` | `id`, `email` (one user to an address, kept as the crate normalises it, lower-cased, and looked up by equality, never by PostgreSQL's collation-bound `lower()`), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned` and `banned_until` (a timed ban's end; the zero time, the epoch, for a ban with no end), `roles` (a list of texts, never null: PostgreSQL's `text[]`, a JSON list on SQLite), `signed_up` (made by signing up, not by an admin), `created_at`, `updated_at` |
 | core | `identities` | `id`, `user_id`, `kind` (`email`, or the method's name), `subject` (what that method knows it by), `created_at`: a user's ways in, each one user's (`kind`, `subject` unique) |
 | core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, newest first, `{"method", "amr", "at", "again"?, "factor"?}`), `account_role`, `created_at`, `refreshed_at` |
 | core | `ended_sessions` | `session_id`, `user_id`, `tries`, `claimed_at`: the sessions that ended, written by a trigger on `sessions`, kept until the host's back ends are told, then deleted |
@@ -1489,7 +1555,9 @@ written against the traits, with no database, behind the `testing` feature.
   the steps of a session made as granted, or nothing; the rules of refresh token rotation (requests
   racing, the answer lost, reuse detected and the session ended with its tokens); a session past a
   limit of its age ended at its renewal; a sign-in past the limit of sessions making room, and never
-  passing it at once; a ban ending the user's sessions, with none made behind it; a sign-out's scopes;
+  passing it at once; a ban ending the user's sessions, with none made behind it; the first admin
+  made once, and the last never removed by a step asked to keep one, of two at once neither; a
+  sign-out's scopes;
   every session that ended, however it ended, kept to be told of and claimed by one server at a time;
   and `delete_expired`, which deletes what has run out, a batch at a time, and nothing a session needs.
 - `methods::<name>::store::testing::suite(store)`: each method's part, beside its store trait. An

@@ -11,7 +11,13 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "A user's access token (RFC 9068: ES256, typed `at+jwt`, its `iss` this server and its `aud` the configured audience), or for `/admin/*` an admin key: a token signed with the shared secret (HS256) whose `role` is an admin role. Either must have a numeric `exp` that has not passed (RFC 7519 section 4.1.4). A client's token (`/clients/token`) is refused here: `client_token`, 403."
+        "description": "A user's access token (RFC 9068: ES256, typed `at+jwt`, its `iss` this server and its `aud` the configured audience), with a numeric `exp` that has not passed (RFC 7519 section 4.1.4). A client's token (`/clients/token`) is refused here: `client_token`, 403. On `/admin/*` it must be the session of a user who holds the role `admin`, read from the user at the time of the call, never from the token: any other user's, a client's, and one whose session has ended or whose user is banned, is refused the same (`not_admin`, 403). There, a route that changes something further needs the user to have proved itself again within `fresh_proof`, else a 401 `insufficient_user_authentication` with `WWW-Authenticate: Bearer error=\"insufficient_user_authentication\", error_description=\"...\", max_age=\"<seconds>\"` (RFC 9470 section 3)."
+      },
+      "admin_key": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "An admin key, for `/admin/*`: a token signed with the shared secret (HS256) whose `role` is one of the settings' `admin_key_roles`, with a numeric `exp` that has not passed. A kind of its own, told apart by its key (RFC 8725 section 3.12): no user's token is one. It is asked no fresh proof, and is held to no role."
       }
     },
     "responses": {
@@ -143,6 +149,7 @@
           "app_metadata",
           "banned",
           "ban_seconds_left",
+          "roles",
           "last_sign_in_at",
           "created_at",
           "updated_at"
@@ -177,6 +184,9 @@
             "type": "integer",
             "minimum": 0,
             "description": "The seconds a timed ban has left, rounded up; 0 for a ban with no end, and when not banned."
+          },
+          "roles": {
+            "$ref": "#/components/schemas/Roles"
           },
           "last_sign_in_at": {
             "type": [
@@ -314,10 +324,20 @@
           }
         }
       },
-      "Role": {
+      "AccountRole": {
         "type": "string",
         "pattern": "^[a-z0-9_]{1,64}$",
-        "description": "The role the session is for; the claims hook's to accept."
+        "description": "The role the session is for; the claims hook's to accept. Nothing of the user's own roles."
+      },
+      "Roles": {
+        "type": "array",
+        "maxItems": 16,
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "pattern": "^[a-z0-9_]{1,64}$"
+        },
+        "description": "The roles an admin gave the user, each once, in order: `admin` makes the user's own session an admin's; any other is the host's to read. In the user's access tokens as `roles` (RFC 9068 section 2.2.3.1), each as `{\"value\": name}` (RFC 7643 section 4.1.2), absent for a user with none."
       },
       "CodeRequest": {
         "type": "object",
@@ -348,7 +368,7 @@
             "description": "The code is a confirmation's (`/email-code/resend`)."
           },
           "account_role": {
-            "$ref": "#/components/schemas/Role"
+            "$ref": "#/components/schemas/AccountRole"
           }
         }
       },
@@ -391,7 +411,7 @@
             "type": "string"
           },
           "account_role": {
-            "$ref": "#/components/schemas/Role"
+            "$ref": "#/components/schemas/AccountRole"
           }
         }
       },
@@ -408,7 +428,7 @@
             "type": "boolean"
           },
           "account_role": {
-            "$ref": "#/components/schemas/Role"
+            "$ref": "#/components/schemas/AccountRole"
           }
         }
       },
@@ -422,7 +442,7 @@
             "type": "string"
           },
           "account_role": {
-            "$ref": "#/components/schemas/Role"
+            "$ref": "#/components/schemas/AccountRole"
           }
         }
       },
@@ -477,6 +497,10 @@
           "ban_duration": {
             "type": "string",
             "description": "With `banned: true` only, how long the ban lasts, as `1h30m`; without it, or `0s`, the ban has no end."
+          },
+          "roles": {
+            "$ref": "#/components/schemas/Roles",
+            "description": "The roles the user holds from now on, in place of those it held: `[]` for none."
           }
         }
       },
@@ -880,7 +904,7 @@
             "description": "What `navigator.credentials.get()` gave, as `PublicKeyCredential.toJSON()` makes it, `response.userHandle` included."
           },
           "account_role": {
-            "$ref": "#/components/schemas/Role"
+            "$ref": "#/components/schemas/AccountRole"
           }
         }
       },
@@ -1646,6 +1670,9 @@
         "summary": "A page of users, newest first, then by id: the same order on every call.",
         "security": [
           {
+            "admin_key": []
+          },
+          {
             "bearer": []
           }
         ],
@@ -1703,8 +1730,11 @@
         }
       },
       "post": {
-        "summary": "A user made.",
+        "summary": "A user made, with the roles the admin gives it. By a user signed in as an admin: after a fresh proof.",
         "security": [
+          {
+            "admin_key": []
+          },
           {
             "bearer": []
           }
@@ -1764,6 +1794,9 @@
         "summary": "A user.",
         "security": [
           {
+            "admin_key": []
+          },
+          {
             "bearer": []
           }
         ],
@@ -1793,8 +1826,11 @@
         }
       },
       "patch": {
-        "summary": "A user changed: metadata, confirmed, banned.",
+        "summary": "A user changed: metadata, confirmed, banned, its roles replaced. By a user signed in as an admin: after a fresh proof, and never the last admin not banned made one no longer, by its role taken or a ban, itself or another (`last_admin`, 409); the admin key may.",
         "security": [
+          {
+            "admin_key": []
+          },
           {
             "bearer": []
           }
@@ -1832,14 +1868,20 @@
           "404": {
             "$ref": "#/components/responses/Problem"
           },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
           "500": {
             "$ref": "#/components/responses/Problem"
           }
         }
       },
       "delete": {
-        "summary": "A user deleted, with everything of it.",
+        "summary": "A user deleted, with everything of it. By a user signed in as an admin: after a fresh proof, and never the last admin not banned (`last_admin`, 409).",
         "security": [
+          {
+            "admin_key": []
+          },
           {
             "bearer": []
           }
@@ -1855,6 +1897,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
             "$ref": "#/components/responses/Problem"
           },
           "500": {
@@ -1878,6 +1923,9 @@
       "get": {
         "summary": "A user's ways in, oldest first.",
         "security": [
+          {
+            "admin_key": []
+          },
           {
             "bearer": []
           }
@@ -1930,8 +1978,11 @@
         }
       ],
       "delete": {
-        "summary": "A way in of a user's removed, never its last; no fresh proof (the admin key is the proof). The user is e-mailed.",
+        "summary": "A way in of a user's removed, never its last. By a user signed in as an admin: after a fresh proof. The user is e-mailed.",
         "security": [
+          {
+            "admin_key": []
+          },
           {
             "bearer": []
           }
@@ -1971,8 +2022,11 @@
           }
         ],
         "delete": {
-          "summary": "Every session of a user ended, with their refresh tokens (OWASP ASVS 5.0, 7.4.5). The bearer check refuses their access tokens from then on.",
+          "summary": "Every session of a user ended, with their refresh tokens (OWASP ASVS 5.0, 7.4.5). The bearer check refuses their access tokens from then on. By a user signed in as an admin: after a fresh proof.",
           "security": [
+            {
+              "admin_key": []
+            },
             {
               "bearer": []
             }
@@ -2014,8 +2068,11 @@
       },
       "/admin/sessions": {
         "delete": {
-          "summary": "Every session of every user ended, with their refresh tokens (OWASP ASVS 5.0, 7.4.5): those made by the time of the request, a user at a time.",
+          "summary": "Every session of every user ended, with their refresh tokens (OWASP ASVS 5.0, 7.4.5): those made by the time of the request, a user at a time. By a user signed in as an admin: after a fresh proof.",
           "security": [
+            {
+              "admin_key": []
+            },
             {
               "bearer": []
             }
@@ -2411,11 +2468,14 @@
     },
     "/admin/magic-links": {
       "post": {
-        "summary": "A sign-in link's token for a user, answered instead of e-mailed, to be posted to `/magic-link/verify`.",
+        "summary": "A sign-in link's token for a user, answered instead of e-mailed, to be posted to `/magic-link/verify`. By a user signed in as an admin: after a fresh proof.",
         "tags": [
           "magic_link"
         ],
         "security": [
+          {
+            "admin_key": []
+          },
           {
             "bearer": []
           }
@@ -2692,11 +2752,14 @@
         }
       ],
       "delete": {
-        "summary": "A user's second step removed by an admin (a phone lost): an audit entry, and the user is e-mailed.",
+        "summary": "A user's second step removed by an admin (a phone lost): an audit entry, and the user is e-mailed. By a user signed in as an admin: after a fresh proof.",
         "tags": [
           "totp"
         ],
         "security": [
+          {
+            "admin_key": []
+          },
           {
             "bearer": []
           }
@@ -3658,6 +3721,9 @@
         ],
         "security": [
           {
+            "admin_key": []
+          },
+          {
             "bearer": []
           }
         ],
@@ -3687,11 +3753,14 @@
         }
       },
       "post": {
-        "summary": "A client for a user, as `POST /clients`; no fresh proof: the admin key is the proof. The user is e-mailed.",
+        "summary": "A client for a user, as `POST /clients`. By a user signed in as an admin: after a fresh proof. The user is e-mailed.",
         "tags": [
           "clients"
         ],
         "security": [
+          {
+            "admin_key": []
+          },
           {
             "bearer": []
           }
@@ -3760,11 +3829,14 @@
         }
       ],
       "delete": {
-        "summary": "A user's client revoked, as `DELETE /clients/{id}`.",
+        "summary": "A user's client revoked, as `DELETE /clients/{id}`. By a user signed in as an admin: after a fresh proof.",
         "tags": [
           "clients"
         ],
         "security": [
+          {
+            "admin_key": []
+          },
           {
             "bearer": []
           }

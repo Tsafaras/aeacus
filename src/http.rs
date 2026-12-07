@@ -21,7 +21,7 @@ use crate::core::audit::Origin;
 use crate::core::config::AuthConfig;
 use crate::core::error::AuthError;
 use crate::core::secret::Secret;
-use crate::core::service::{AuthService, STALE_PROOF};
+use crate::core::service::{Admin, AuthService, STALE_PROOF};
 use crate::methods::SignInMethod;
 
 type Service = State<Arc<AuthService>>;
@@ -176,19 +176,28 @@ pub fn see_other(location: &str) -> Response {
         .into_response()
 }
 
-/// A 204, or the refusal.
-fn done(result: Result<(), AuthError>) -> Response {
-    match result {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => refuse(error),
-    }
-}
-
 /// A 200 with the body, or the refusal.
 pub fn respond(result: Result<Value, AuthError>) -> Response {
     match result {
         Ok(body) => answer(StatusCode::OK, &body),
         Err(error) => refuse(error),
+    }
+}
+
+/// A 204, or the refusal, with its challenge for want of a fresh proof ([`refuse_stale`]): for a route
+/// that asks one, an admin's that changes something among them.
+pub fn done_fresh(config: &AuthConfig, result: Result<(), AuthError>) -> Response {
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => refuse_stale(config, error),
+    }
+}
+
+/// A 200 with the body, or the refusal, with its challenge for want of a fresh proof.
+pub fn respond_fresh(config: &AuthConfig, result: Result<Value, AuthError>) -> Response {
+    match result {
+        Ok(body) => answer(StatusCode::OK, &body),
+        Err(error) => refuse_stale(config, error),
     }
 }
 
@@ -338,10 +347,22 @@ async fn end_session(State(service): Service, headers: HeaderMap, Path(id): Path
     }
 }
 
+/// The caller of an admin's route that reads.
+async fn admin(service: &AuthService, headers: &HeaderMap) -> Result<(Origin, Admin), AuthError> {
+    let from = origin(service.config(), headers);
+    Ok((from, service.authorize_admin(from, bearer(headers).as_ref()).await?))
+}
+
+/// The caller of an admin's route that changes something: a user signed in has proved itself again.
+async fn admin_change(service: &AuthService, headers: &HeaderMap) -> Result<(Origin, Admin), AuthError> {
+    let from = origin(service.config(), headers);
+    let by = service.authorize_admin_change(from, bearer(headers).as_ref()).await?;
+    Ok((from, by))
+}
+
 async fn admin_list_users(State(service): Service, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
     let listed = async {
-        let from = origin(service.config(), &headers);
-        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
+        admin(&service, &headers).await?;
         service
             .admin_list_users(
                 parameter(&query, "email").as_deref(),
@@ -355,18 +376,16 @@ async fn admin_list_users(State(service): Service, headers: HeaderMap, RawQuery(
 
 async fn admin_create_user(State(service): Service, headers: HeaderMap, body: Bytes) -> Response {
     let created = async {
-        let from = origin(service.config(), &headers);
-        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
-        let user = service.admin_create_user(from, parse(&body)?).await?;
+        let (from, by) = admin_change(&service, &headers).await?;
+        let user = service.admin_create_user(from, &by, parse(&body)?).await?;
         Ok(user.to_json(service.core().clock.now()))
     };
-    respond(created.await)
+    respond_fresh(service.config(), created.await)
 }
 
 async fn admin_get_user(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let found = async {
-        let from = origin(service.config(), &headers);
-        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
+        admin(&service, &headers).await?;
         Ok(service.admin_get_user(&id).await?.to_json(service.core().clock.now()))
     };
     respond(found.await)
@@ -379,39 +398,35 @@ async fn admin_update_user(
     body: Bytes,
 ) -> Response {
     let updated = async {
-        let from = origin(service.config(), &headers);
-        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
-        let user = service.admin_update_user(from, &id, parse(&body)?).await?;
+        let (from, by) = admin_change(&service, &headers).await?;
+        let user = service.admin_update_user(from, &by, &id, parse(&body)?).await?;
         Ok(user.to_json(service.core().clock.now()))
     };
-    respond(updated.await)
+    respond_fresh(service.config(), updated.await)
 }
 
 async fn admin_delete_user(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let deleted = async {
-        let from = origin(service.config(), &headers);
-        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
-        service.admin_delete_user(from, &id).await
+        let (from, by) = admin_change(&service, &headers).await?;
+        service.admin_delete_user(from, &by, &id).await
     };
-    done(deleted.await)
+    done_fresh(service.config(), deleted.await)
 }
 
 async fn admin_end_sessions(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let ended = async {
-        let from = origin(service.config(), &headers);
-        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
-        service.admin_end_sessions(from, &id).await
+        let (from, by) = admin_change(&service, &headers).await?;
+        service.admin_end_sessions(from, &by, &id).await
     };
-    respond(ended.await)
+    respond_fresh(service.config(), ended.await)
 }
 
 async fn admin_end_all_sessions(State(service): Service, headers: HeaderMap) -> Response {
     let ended = async {
-        let from = origin(service.config(), &headers);
-        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
-        service.admin_end_all_sessions(from).await
+        let (from, by) = admin_change(&service, &headers).await?;
+        service.admin_end_all_sessions(from, &by).await
     };
-    respond(ended.await)
+    respond_fresh(service.config(), ended.await)
 }
 
 async fn my_identities(State(service): Service, headers: HeaderMap) -> Response {
@@ -436,8 +451,7 @@ async fn remove_my_identity(State(service): Service, headers: HeaderMap, Path(id
 
 async fn admin_identities(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let listed = async {
-        let from = origin(service.config(), &headers);
-        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
+        admin(&service, &headers).await?;
         service.admin_identities(&id).await
     };
     respond(listed.await)
@@ -449,9 +463,8 @@ async fn admin_remove_identity(
     Path((id, identity)): Path<(String, String)>,
 ) -> Response {
     let removed = async {
-        let from = origin(service.config(), &headers);
-        service.authorize_admin(from, bearer(&headers).as_ref()).await?;
-        service.admin_remove_identity(from, &id, &identity).await
+        let (from, by) = admin_change(&service, &headers).await?;
+        service.admin_remove_identity(from, &by, &id, &identity).await
     };
-    done(removed.await)
+    done_fresh(service.config(), removed.await)
 }

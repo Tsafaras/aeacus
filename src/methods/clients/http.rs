@@ -11,7 +11,9 @@ use axum::routing::{MethodRouter, delete, get, post};
 use super::{Clients, Form};
 use crate::core::error::AuthError;
 use crate::core::service::Core;
-use crate::http::{bearer, no_store, origin, parse, refuse, refuse_stale, refuse_token, respond};
+use crate::http::{
+    bearer, done_fresh, no_store, origin, parse, refuse, refuse_stale, refuse_token, respond, respond_fresh,
+};
 
 type Of = State<(Arc<Clients>, Arc<Core>)>;
 
@@ -84,10 +86,10 @@ async fn admin_list(State((method, core)): Of, headers: HeaderMap, Path(user): P
 async fn admin_add(State((method, core)): Of, headers: HeaderMap, Path(user): Path<String>, body: Bytes) -> Response {
     let added = async {
         let from = origin(&core.config, &headers);
-        core.authorize_admin(from, bearer(&headers).as_ref()).await?;
-        method.admin_add(&core, from, &user, parse(&body)?).await
+        let by = core.authorize_admin_change(from, bearer(&headers).as_ref()).await?;
+        method.admin_add(&core, from, &by, &user, parse(&body)?).await
     };
-    respond(added.await)
+    respond_fresh(&core.config, added.await)
 }
 
 async fn admin_revoke(
@@ -97,8 +99,8 @@ async fn admin_revoke(
 ) -> Response {
     let revoked = async {
         let from = origin(&core.config, &headers);
-        core.authorize_admin(from, bearer(&headers).as_ref()).await?;
-        method.admin_revoke(&core, from, &user, &client).await
+        let by = core.authorize_admin_change(from, bearer(&headers).as_ref()).await?;
+        method.admin_revoke(&core, from, &by, &user, &client).await
     };
-    done(revoked.await)
+    done_fresh(&core.config, revoked.await)
 }

@@ -10,7 +10,7 @@ use axum::routing::{MethodRouter, delete, get, post};
 
 use super::Totp;
 use crate::core::service::Core;
-use crate::http::{bearer, no_store, origin, parse, refuse, refuse_stale, respond};
+use crate::http::{bearer, done_fresh, no_store, origin, parse, refuse, refuse_stale, respond};
 
 type Of = State<(Arc<Totp>, Arc<Core>)>;
 
@@ -79,8 +79,8 @@ async fn disable(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> 
 async fn admin_remove(State((method, core)): Of, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let removed = async {
         let from = origin(&core.config, &headers);
-        core.authorize_admin(from, bearer(&headers).as_ref()).await?;
-        method.admin_remove(&core, from, &id).await
+        let by = core.authorize_admin_change(from, bearer(&headers).as_ref()).await?;
+        method.admin_remove(&core, from, &by, &id).await
     };
-    done(removed.await)
+    done_fresh(&core.config, removed.await)
 }

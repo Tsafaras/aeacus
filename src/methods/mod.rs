@@ -294,6 +294,7 @@ async fn sign_up_user(core: &Core, email: &str, now: DateTime<Utc>) -> Result<Op
         user_metadata: Json::new(),
         app_metadata: Json::new(),
         ban: Ban::None,
+        roles: Vec::new(),
         signed_up: true,
     };
     let made = core.store.create_user(new, now).await;

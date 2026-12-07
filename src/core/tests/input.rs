@@ -45,3 +45,13 @@ fn a_role_is_a_plain_word_or_none() {
         assert!(role(Some(bad.to_owned())).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn roles_are_a_few_plain_words_each_once_in_order() {
+    let given = ["editor", "admin", "editor"].map(str::to_owned).to_vec();
+    assert_eq!(roles(given).unwrap(), ["admin", "editor"]);
+    assert_eq!(roles(Vec::new()).unwrap(), Vec::<String>::new());
+    for bad in [vec![String::new()], vec!["Admin".to_owned()], vec!["a".to_owned(); 17]] {
+        assert!(roles(bad).is_err());
+    }
+}
