@@ -150,10 +150,10 @@ pub struct GeneratedLink {
 }
 
 impl GeneratedLink {
-    /// The answer. Writes the token out.
-    pub fn to_json(&self) -> Value {
+    /// The answer, its user as of `now`. Writes the token out.
+    pub fn to_json(&self, now: DateTime<Utc>) -> Value {
         json!({
-            "user": self.user,
+            "user": self.user.to_json(now),
             "token": self.token.expose(),
             "redirect_to": self.redirect_to,
         })

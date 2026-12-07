@@ -233,7 +233,9 @@ async fn a_method_of_the_host_s_own_is_added_without_changing_the_core() {
         .await
         .refused(401, "fake_refused");
     let path = format!("/admin/users/{}", user.id);
-    h.admin("PATCH", &path, json!({"ban_duration": "1h"})).await.ok();
+    h.admin("PATCH", &path, json!({"banned": true, "ban_duration": "1h"}))
+        .await
+        .ok();
     let wrong = json!({"email": user.email, "user_id": Uuid::nil()});
     h.call("POST", "/fake/sign-in", wrong)
         .await

@@ -287,7 +287,7 @@ async fn every_refusal_of_a_client_s_key_is_the_same() {
     h.admin(
         "PATCH",
         &format!("/admin/users/{}", banned.id),
-        json!({"ban_duration": "1h"}),
+        json!({"banned": true, "ban_duration": "1h"}),
     )
     .await
     .ok();
@@ -704,7 +704,7 @@ async fn every_refusal_of_a_ci_job_s_token_is_the_same() {
     h.admin(
         "PATCH",
         &format!("/admin/users/{}", banned.id),
-        json!({"ban_duration": "1h"}),
+        json!({"banned": true, "ban_duration": "1h"}),
     )
     .await
     .ok();

@@ -9,7 +9,7 @@ use crate::core::secret::Secret;
 
 pub type Json = Map<String, Value>;
 
-/// A user: a row of `users`. The API shows all but one of its fields (its `Serialize`); when an e-mail
+/// A user: a row of `users`. The API shows all but one of its fields ([`User::to_json`]); when an e-mail
 /// was last sent is the store's.
 #[derive(Debug, Clone)]
 pub struct User {
@@ -24,12 +24,45 @@ pub struct User {
     pub user_metadata: Json,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    pub banned_until: Option<DateTime<Utc>>,
+    pub ban: Ban,
 }
 
-impl Serialize for User {
-    /// What a client is shown of a user.
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+/// A user's ban, as an admin set it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Ban {
+    /// None, or lifted.
+    #[default]
+    None,
+    /// Until an admin lifts it.
+    NoEnd,
+    /// Until this time: a timed ban, which bans no one once it has run out.
+    Until(DateTime<Utc>),
+}
+
+impl Ban {
+    /// As a store keeps it: `banned`, and `banned_until`, the zero time (the epoch) for no end.
+    pub fn kept(self) -> (bool, DateTime<Utc>) {
+        match self {
+            Self::None => (false, DateTime::UNIX_EPOCH),
+            Self::NoEnd => (true, DateTime::UNIX_EPOCH),
+            Self::Until(until) => (true, until),
+        }
+    }
+
+    /// The ban a store keeps so.
+    pub fn of(banned: bool, until: DateTime<Utc>) -> Self {
+        match (banned, until == DateTime::UNIX_EPOCH) {
+            (false, _) => Self::None,
+            (true, true) => Self::NoEnd,
+            (true, false) => Self::Until(until),
+        }
+    }
+}
+
+impl User {
+    /// What a client is shown of a user, at `now`: whether it is banned, and how many seconds its ban
+    /// has left, 0 for one with no end.
+    pub fn to_json(&self, now: DateTime<Utc>) -> Value {
         let time = |at: &Option<DateTime<Utc>>| at.as_ref().map(format_time);
         serde_json::json!({
             "id": self.id,
@@ -37,18 +70,32 @@ impl Serialize for User {
             "confirmed_at": time(&self.confirmed_at),
             "user_metadata": self.user_metadata,
             "app_metadata": self.app_metadata,
-            "banned_until": time(&self.banned_until),
+            "banned": self.is_banned(now),
+            "ban_seconds_left": self.ban_seconds_left(now),
             "last_sign_in_at": time(&self.last_sign_in_at),
             "created_at": format_time(&self.created_at),
             "updated_at": format_time(&self.updated_at),
         })
-        .serialize(serializer)
     }
-}
 
-impl User {
     pub fn is_banned(&self, now: DateTime<Utc>) -> bool {
-        self.banned_until.is_some_and(|until| now < until)
+        match self.ban {
+            Ban::None => false,
+            Ban::NoEnd => true,
+            Ban::Until(until) => now < until,
+        }
+    }
+
+    /// The seconds a timed ban has left, rounded up so that one still on never reads 0; 0 for any
+    /// other.
+    pub fn ban_seconds_left(&self, now: DateTime<Utc>) -> i64 {
+        match self.ban {
+            Ban::Until(until) if now < until => {
+                let left = until - now;
+                left.num_seconds() + i64::from(left.subsec_nanos() > 0)
+            }
+            _ => 0,
+        }
     }
 
     pub fn is_confirmed(&self) -> bool {
@@ -198,6 +245,8 @@ pub struct Session {
     pub expires_at: i64,
     pub refresh_token: Secret<String>,
     pub user: User,
+    /// When it was made or renewed: the time its user is shown as of.
+    pub at: DateTime<Utc>,
 }
 
 impl Session {
@@ -209,7 +258,7 @@ impl Session {
             "expires_in": self.expires_in,
             "expires_at": self.expires_at,
             "refresh_token": self.refresh_token.expose(),
-            "user": self.user,
+            "user": self.user.to_json(self.at),
         })
     }
 }

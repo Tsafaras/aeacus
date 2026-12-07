@@ -24,7 +24,7 @@ use super::{
     SignOutScope, Store, UserAfter, UserChange,
 };
 use crate::core::audit::{AuditEntry, Who};
-use crate::core::model::{AmrEntry, EMAIL, Json, Ticket, User};
+use crate::core::model::{AmrEntry, Ban, EMAIL, Json, Ticket, User};
 use crate::core::secret::Secret;
 
 /// How many tasks do at once what must be done once.
@@ -57,7 +57,7 @@ pub(crate) fn new_user(email: &str, confirmed: bool, signed_up: bool) -> NewUser
         confirmed,
         user_metadata: Json::new(),
         app_metadata: Json::new(),
-        banned_until: None,
+        ban: Ban::None,
         signed_up,
     }
 }
@@ -196,7 +196,7 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     store.update_user(user.id, change, at(1)).await.unwrap();
     let change = UserChange {
         user_metadata: object(json!({"removed": null, "added": 3})),
-        banned_until: Some(Some(at(100))),
+        ban: Some(Ban::Until(at(100))),
         ..UserChange::default()
     };
     // A ban ends the user's sessions in its step, and no session is made behind it: a proof checked
@@ -204,7 +204,7 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     let before = signed_in(&**store, &user, at(1)).await;
     let changed = store.update_user(user.id, change, at(2)).await.unwrap().unwrap();
     assert_eq!(object(json!({"kept": 1, "added": 3})), Some(changed.user_metadata));
-    assert_eq!((changed.banned_until, changed.updated_at), (Some(at(100)), at(2)));
+    assert_eq!((changed.ban, changed.updated_at), (Ban::Until(at(100)), at(2)));
     assert!(!alive(&**store, before.id).await, "a session outlived its user's ban");
     let owner = store.refresh_token_owner(&before.refresh_token_hash).await.unwrap();
     assert!(owner.is_none(), "a refresh token outlived its user's ban");
@@ -217,11 +217,20 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     // Once the ban has run out, a session is made again.
     signed_in(&**store, &user, at(100)).await;
     let change = UserChange {
-        banned_until: Some(None),
+        ban: Some(Ban::NoEnd),
+        ..UserChange::default()
+    };
+    // A ban with no end ends the sessions too, and is kept as one.
+    let before = signed_in(&**store, &user, at(101)).await;
+    let changed = store.update_user(user.id, change, at(3)).await.unwrap().unwrap();
+    assert_eq!(changed.ban, Ban::NoEnd, "a ban with no end was not kept");
+    assert!(!alive(&**store, before.id).await, "a session outlived its user's ban");
+    let change = UserChange {
+        ban: Some(Ban::None),
         ..UserChange::default()
     };
     let changed = store.update_user(user.id, change, at(3)).await.unwrap().unwrap();
-    assert_eq!(changed.banned_until, None, "a ban was not lifted");
+    assert_eq!(changed.ban, Ban::None, "a ban was not lifted");
 
     // What is a user's goes with it.
     let session = signed_in(&**store, &user, at(4)).await;

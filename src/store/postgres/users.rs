@@ -8,13 +8,13 @@ use uuid::Uuid;
 
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
-use crate::core::model::{EMAIL, Json, User};
+use crate::core::model::{Ban, EMAIL, Json, User};
 use crate::store::{EmailClaim, NewUser, UserAfter, UserChange, Users};
 
 macro_rules! user_columns {
     () => {
         "id, email, confirmed_at, email_sent_at, last_sign_in_at, app_metadata, user_metadata, created_at, \
-         updated_at, banned_until"
+         updated_at, banned, banned_until"
     };
 }
 
@@ -36,7 +36,7 @@ fn user_of(row: &sqlx::postgres::PgRow) -> Result<User, sqlx::Error> {
         user_metadata: object(row.try_get("user_metadata")?),
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
-        banned_until: row.try_get("banned_until")?,
+        ban: Ban::of(row.try_get("banned")?, row.try_get("banned_until")?),
     })
 }
 
@@ -68,16 +68,18 @@ pub(super) async fn insert(
     new: &NewUser,
     now: DateTime<Utc>,
 ) -> Result<bool, StoreError> {
+    let (banned, banned_until) = new.ban.kept();
     let inserted = sqlx::query(
-        "INSERT INTO users (id, email, app_metadata, user_metadata, created_at, updated_at, banned_until, \
-         signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7) ON CONFLICT (email) DO NOTHING",
+        "INSERT INTO users (id, email, app_metadata, user_metadata, created_at, updated_at, banned, \
+         banned_until, signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8) ON CONFLICT (email) DO NOTHING",
     )
     .bind(new.id)
     .bind(&new.email)
     .bind(Value::Object(new.app_metadata.clone()))
     .bind(Value::Object(new.user_metadata.clone()))
     .bind(now)
-    .bind(new.banned_until)
+    .bind(banned)
+    .bind(banned_until)
     .bind(new.signed_up)
     .execute(&mut *connection)
     .await
@@ -229,9 +231,11 @@ impl Users for PgStore {
             .await
             .map_err(failed)?;
         }
-        if let Some(banned_until) = change.banned_until {
-            sqlx::query("UPDATE users SET banned_until = $2, updated_at = $3 WHERE id = $1")
+        if let Some(ban) = change.ban {
+            let (banned, banned_until) = ban.kept();
+            sqlx::query("UPDATE users SET banned = $2, banned_until = $3, updated_at = $4 WHERE id = $1")
                 .bind(id)
+                .bind(banned)
                 .bind(banned_until)
                 .bind(now)
                 .execute(&mut *tx)
@@ -239,7 +243,7 @@ impl Users for PgStore {
                 .map_err(failed)?;
             // A ban ends the user's sessions, their refresh tokens with them, in the same step (OWASP
             // ASVS 5.0, 7.4.2): none is left to work again when the ban is over.
-            if banned_until.is_some() {
+            if banned {
                 sqlx::query("DELETE FROM sessions WHERE user_id = $1")
                     .bind(id)
                     .execute(&mut *tx)

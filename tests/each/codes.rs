@@ -379,7 +379,7 @@ async fn a_banned_user_gets_no_session_for_the_right_code() {
     h.admin(
         "PATCH",
         &format!("/admin/users/{}", user.id),
-        json!({"ban_duration": "1h"}),
+        json!({"banned": true, "ban_duration": "1h"}),
     )
     .await
     .ok();
@@ -402,13 +402,9 @@ async fn a_banned_user_gets_no_session_for_the_right_code() {
     assert_eq!(sessions, 0);
     assert!(h.audited(&user.id).await.contains(&"sign_in_refused:banned".to_owned()));
     // The ban lifted, the code is as good as it was (it has tries left).
-    h.admin(
-        "PATCH",
-        &format!("/admin/users/{}", user.id),
-        json!({"ban_duration": "none"}),
-    )
-    .await
-    .ok();
+    h.admin("PATCH", &format!("/admin/users/{}", user.id), json!({"banned": false}))
+        .await
+        .ok();
     h.verify_code(&user.email, &code).await.ok();
 }
 

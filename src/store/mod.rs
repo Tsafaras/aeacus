@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
-use crate::core::model::{AmrEntry, Identity, Json, Ticket, User};
+use crate::core::model::{AmrEntry, Ban, Identity, Json, Ticket, User};
 use crate::core::secret::Secret;
 
 #[cfg(feature = "postgres")]
@@ -162,7 +162,7 @@ pub struct NewUser {
     pub confirmed: bool,
     pub user_metadata: Json,
     pub app_metadata: Json,
-    pub banned_until: Option<DateTime<Utc>>,
+    pub ban: Ban,
     /// Made by signing up, not by an admin: deleted if never confirmed ([`Expired::UnconfirmedSignUps`]).
     pub signed_up: bool,
 }
@@ -173,8 +173,8 @@ pub struct UserChange {
     pub user_metadata: Option<Json>,
     pub app_metadata: Option<Json>,
     pub confirm: bool,
-    /// `Some(None)` lifts a ban. A ban set ends the user's sessions in the same step.
-    pub banned_until: Option<Option<DateTime<Utc>>>,
+    /// `Some(Ban::None)` lifts a ban. A ban set ends the user's sessions in the same step.
+    pub ban: Option<Ban>,
 }
 
 /// Where a page of users starts: after the user made at this time with this id.

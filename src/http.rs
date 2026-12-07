@@ -299,7 +299,7 @@ async fn update_me(State(service): Service, headers: HeaderMap, body: Bytes) -> 
         let caller = service.authenticate(bearer(&headers).as_ref()).await?;
         let from = origin(service.config(), &headers);
         let user = service.update_me(from, &caller, parse(&body)?).await?;
-        Ok(serde_json::to_value(user).unwrap_or_default())
+        Ok(user.to_json(service.core().clock.now()))
     };
     respond(updated.await)
 }
@@ -358,7 +358,7 @@ async fn admin_create_user(State(service): Service, headers: HeaderMap, body: By
         let from = origin(service.config(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         let user = service.admin_create_user(from, parse(&body)?).await?;
-        Ok(serde_json::to_value(user).unwrap_or_default())
+        Ok(user.to_json(service.core().clock.now()))
     };
     respond(created.await)
 }
@@ -367,7 +367,7 @@ async fn admin_get_user(State(service): Service, headers: HeaderMap, Path(id): P
     let found = async {
         let from = origin(service.config(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
-        Ok(serde_json::to_value(service.admin_get_user(&id).await?).unwrap_or_default())
+        Ok(service.admin_get_user(&id).await?.to_json(service.core().clock.now()))
     };
     respond(found.await)
 }
@@ -382,7 +382,7 @@ async fn admin_update_user(
         let from = origin(service.config(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         let user = service.admin_update_user(from, &id, parse(&body)?).await?;
-        Ok(serde_json::to_value(user).unwrap_or_default())
+        Ok(user.to_json(service.core().clock.now()))
     };
     respond(updated.await)
 }

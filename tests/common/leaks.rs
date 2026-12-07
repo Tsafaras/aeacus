@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use aeacus::core::audit::AuditEntry;
 use aeacus::core::error::StoreError;
-use aeacus::core::model::{Identity, Json, Ticket, User as Account};
+use aeacus::core::model::{Ban, Identity, Json, Ticket, User as Account};
 use aeacus::core::ports::Mailer;
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code::store::{EmailCodeStore, Tried};
@@ -46,7 +46,10 @@ pub enum Situation {
     NoUser,
     User,
     Unconfirmed,
+    /// Banned until a time.
     Banned,
+    /// Banned until an admin lifts it.
+    BannedNoEnd,
     /// The user's proof has had all its tries (for a method that counts them).
     OutOfTries,
     /// An e-mail went to the address within its interval.
@@ -56,11 +59,12 @@ pub enum Situation {
     MailerFailing,
 }
 
-pub const SITUATIONS: [Situation; 8] = [
+pub const SITUATIONS: [Situation; 9] = [
     Situation::NoUser,
     Situation::User,
     Situation::Unconfirmed,
     Situation::Banned,
+    Situation::BannedNoEnd,
     Situation::OutOfTries,
     Situation::InInterval,
     Situation::AllowanceSpent,
@@ -500,7 +504,11 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
                 confirmed: situation != Situation::Unconfirmed,
                 user_metadata: Json::new(),
                 app_metadata: Json::new(),
-                banned_until: (situation == Situation::Banned).then(|| now + Duration::hours(1)),
+                ban: match situation {
+                    Situation::Banned => Ban::Until(now + Duration::hours(1)),
+                    Situation::BannedNoEnd => Ban::NoEnd,
+                    _ => Ban::None,
+                },
                 signed_up: false,
             };
             base.create_user(new, now).await.unwrap()

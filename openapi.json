@@ -141,7 +141,8 @@
           "confirmed_at",
           "user_metadata",
           "app_metadata",
-          "banned_until",
+          "banned",
+          "ban_seconds_left",
           "last_sign_in_at",
           "created_at",
           "updated_at"
@@ -168,12 +169,14 @@
           "app_metadata": {
             "type": "object"
           },
-          "banned_until": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "date-time"
+          "banned": {
+            "type": "boolean",
+            "description": "Whether the user is banned now; false once a timed ban has run out."
+          },
+          "ban_seconds_left": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The seconds a timed ban has left, rounded up; 0 for a ban with no end, and when not banned."
           },
           "last_sign_in_at": {
             "type": [
@@ -467,9 +470,13 @@
           "app_metadata": {
             "type": "object"
           },
+          "banned": {
+            "type": "boolean",
+            "description": "`true` bans the user, `false` lifts a ban of either kind. A ban ends the user's sessions at once: they stay ended when it is over."
+          },
           "ban_duration": {
             "type": "string",
-            "description": "As `1h30m`; `none` lifts a ban. A ban ends the user's sessions at once: they stay ended when it is over."
+            "description": "With `banned: true` only, how long the ban lasts, as `1h30m`; without it, or `0s`, the ban has no end."
           }
         }
       },

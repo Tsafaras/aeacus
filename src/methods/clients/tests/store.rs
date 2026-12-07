@@ -14,7 +14,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{Added, Assertion, Client, ClientStore, Credential, NewClient};
-use crate::core::model::User;
+use crate::core::model::{Ban, User};
 use crate::store::testing::{at, at_once, hash, long_ago, user};
 use crate::store::{Store, UserChange};
 
@@ -219,13 +219,13 @@ async fn good_only<S: Store + ClientStore>(store: &S) {
     // A client nobody has gets nothing.
     assert!(!used(store, Uuid::new_v4(), Some(&assertion(at(60))), at(1)).await);
     // Nor one of a user banned at the time, and its assertion is good once the ban is over.
-    let ban = |until| UserChange {
-        banned_until: Some(until),
+    let ban = UserChange {
+        ban: Some(Ban::Until(at(3))),
         ..UserChange::default()
     };
     let banned = user(store).await;
     let held = client(store, &banned, true, at(0)).await;
-    store.update_user(banned.id, ban(Some(at(3))), at(1)).await.unwrap();
+    store.update_user(banned.id, ban, at(1)).await.unwrap();
     let kept = assertion(at(60));
     assert!(
         !used(store, held.id, Some(&kept), at(2)).await,

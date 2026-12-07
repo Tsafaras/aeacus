@@ -117,7 +117,10 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<SqlitePool, sqlx
 /// The core's tables: always applied.
 pub const CORE: Migrations = Migrations {
     owner: "core",
-    steps: &[include_str!("../../../migrations/sqlite/core/0001_core.sql")],
+    steps: &[
+        include_str!("../../../migrations/sqlite/core/0001_core.sql"),
+        include_str!("../../../migrations/sqlite/core/0002_ban_without_end.sql"),
+    ],
 };
 
 /// The tables of e-mailed codes ([`crate::methods::email_code`]).

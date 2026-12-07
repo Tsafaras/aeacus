@@ -220,7 +220,7 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET /oidc/{provider}/link?start` | the browser sent with a link's start: a 303 to the provider, and the browser's cookie, or the callback's one refusal |
 | `POST /oidc/link` | `{"code", "code_verifier"}`: a link's code, with the token that started it, for the account added as a way in: the identity, after a fresh proof |
 | `GET`, `POST /admin/users` | a page of users (`?email&per_page&after`), `{"users", "total", "next"?}` (below); a user made |
-| `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed (a ban, `ban_duration`, ends its sessions); deleted (204) |
+| `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed (a ban, `banned` and `ban_duration`, ends its sessions; below); deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
 | `DELETE /admin/users/{id}/identities/{identity}` | one of them removed, never the last; no fresh proof (204) |
 | `DELETE /admin/users/{id}/sessions` | every session of the user ended: `{"sessions_ended"}` |
@@ -242,7 +242,9 @@ sign-in, no implicit flow, and no route of sign-up's own (below).
 
 A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at", "refresh_token",
 "user"}`. A user is `{"id", "email", "confirmed_at", "user_metadata", "app_metadata",
-"banned_until", "last_sign_in_at", "created_at", "updated_at"}`, the times RFC 3339 or `null`. A user
+"banned", "ban_seconds_left", "last_sign_in_at", "created_at", "updated_at"}`, the times RFC 3339 or
+`null`. `banned` says whether the user is banned now; `ban_seconds_left` is what a timed ban has
+left, rounded up so that one still on never reads 0, and 0 for a ban with no end or for none. A user
 has no role: a host that wants one in its tokens adds it in its hook (RFC 9068 section 2.2.3.1 names
 the claim `roles`).
 
@@ -691,11 +693,14 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   back ends are told (above).
 - **A ban ends the user's sessions.** OWASP ASVS 5.0, 7.4.2: "the application terminates all active
   sessions when a user account is disabled or deleted". A ban set (`PATCH /admin/users/{id}`,
-  `ban_duration`) deletes the user's sessions and their refresh tokens in the step that sets it, as a
+  `"banned": true`) deletes the user's sessions and their refresh tokens in the step that sets it, as a
   deletion does, so none works again when the ban is over: the user signs in again. No session is
   made behind a ban either: the store's step that uses a proof up makes none for a user banned since
-  the proof was checked, and uses nothing up. The audit entry is the ban's (`user_changed`,
-  `banned`).
+  the proof was checked, and uses nothing up. A ban is timed, with `ban_duration` (`1h30m`), or has
+  no end, without one (or with `0s`): it lasts until an admin lifts it (`"banned": false`, which
+  lifts either kind), and no host has to make one up out of a very long time. `ban_duration` without
+  `"banned": true` is refused. Either kind is refused at sign-in the same way. The audit entry is the
+  ban's (`user_changed`, `banned` and `ban: timed` or `no_end`; `ban_lifted`).
 - **A user may have any number of sessions at once, unless the host sets a limit.** OWASP ASVS 5.0,
   7.1.2, asks that this be decided and written down, with what happens at the maximum. The default is
   no limit: a phone, a laptop and a tablet are three sessions already, a limit set too low signs
@@ -1191,7 +1196,7 @@ a provider's sign-in its provider as `provider`.
 | `client_added`, `client_add_refused` | a client was made for a user; or was not | `by`: `user`, `admin`; `client_id`, `kind` (`key`, `issuer`); the error code (`insufficient_user_authentication`, `too_many_clients`) |
 | `client_revoked`, `client_revoke_refused` | a client was revoked; or was not | `by`, `client_id`; `client_not_found` |
 | `client_token_issued`, `client_token_refused` | a client got a token; or did not | `method: clients`, `grant`, `client_id`, `issuer` for a token exchange; `no_client`, `wrong_kind`, `revoked`, `expired`, `banned`, `unknown_or_used` (an assertion used, or the client revoked or its user banned meanwhile), `malformed`, `bad_signature`, `wrong_algorithm`, `wrong_type`, `wrong_issuer`, `wrong_audience`, `no_exp`, `expired_assertion`, `assertion_too_long`, `not_yet`, `no_jti`; a subject token's `unknown_issuer`, `wrong_subject`, `expired_token`, `unknown_key`, `discovery_failed`, `keys_failed`; `invalid_scope` |
-| `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name |
+| `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name; `ban`: a ban's kind, `timed` or `no_end` |
 
 - **Nothing secret is in an entry**: no token, code, link, hash or e-mail text, and no metadata value.
 - **An e-mail address only for want of an id.** An entry about a user names it by `user_id`. Only where
@@ -1310,7 +1315,7 @@ whose numbered steps make it:
 | Owner | Table | Columns |
 |---|---|---|
 | core | `migrations` | `owner`, `step`, `applied_at`: each step applied |
-| core | `users` | `id`, `email` (one user to an address, kept as the crate normalises it, lower-cased, and looked up by equality, never by PostgreSQL's collation-bound `lower()`), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned_until`, `signed_up` (made by signing up, not by an admin), `created_at`, `updated_at` |
+| core | `users` | `id`, `email` (one user to an address, kept as the crate normalises it, lower-cased, and looked up by equality, never by PostgreSQL's collation-bound `lower()`), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned` and `banned_until` (a timed ban's end; the zero time, the epoch, for a ban with no end), `signed_up` (made by signing up, not by an admin), `created_at`, `updated_at` |
 | core | `identities` | `id`, `user_id`, `kind` (`email`, or the method's name), `subject` (what that method knows it by), `created_at`: a user's ways in, each one user's (`kind`, `subject` unique) |
 | core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, newest first, `{"method", "amr", "at", "again"?, "factor"?}`), `account_role`, `created_at`, `refreshed_at` |
 | core | `ended_sessions` | `session_id`, `user_id`, `tries`, `claimed_at`: the sessions that ended, written by a trigger on `sessions`, kept until the host's back ends are told, then deleted |

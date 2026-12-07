@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::common::leaks::{EmailCodePart, MagicLinkPart, Part, Probe, Recording, Rule, check};
+use crate::common::leaks::{EmailCodePart, MagicLinkPart, Part, Probe, Recording, Rule, SITUATIONS, check};
 use aeacus::core::ports::Mailer;
 use aeacus::core::service::Core;
 use aeacus::http::{parse, respond};
@@ -137,13 +137,13 @@ async fn the_harness_fails_a_method_that_asks_the_store_before_answering() {
     };
     // Answered the same, and the same calls in each situation, but made before the answer: with
     // sign-up on and off.
-    assert_eq!(failed.lines().count(), 16, "{failed}");
+    assert_eq!(failed.lines().count(), 2 * SITUATIONS.len(), "{failed}");
     for sign_up in ["on", "off"] {
         let said =
             format!(r#"POST /leaky/early (sign-up {sign_up}): the store was asked ["user_by_email"] before answering"#);
         assert_eq!(
             failed.lines().filter(|line| line.starts_with(&said)).count(),
-            8,
+            SITUATIONS.len(),
             "{failed}"
         );
     }

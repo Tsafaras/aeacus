@@ -9,13 +9,13 @@ use uuid::Uuid;
 
 use super::{SqliteStore, at, at_or_never, failed, micros};
 use crate::core::error::StoreError;
-use crate::core::model::{EMAIL, Json, User};
+use crate::core::model::{Ban, EMAIL, Json, User};
 use crate::store::{EmailClaim, NewUser, UserAfter, UserChange, Users};
 
 macro_rules! user_columns {
     () => {
         "id, email, confirmed_at, email_sent_at, last_sign_in_at, app_metadata, user_metadata, created_at, \
-         updated_at, banned_until"
+         updated_at, banned, banned_until"
     };
 }
 
@@ -30,7 +30,7 @@ fn user_of(row: &SqliteRow) -> Result<User, sqlx::Error> {
         user_metadata: row.try_get::<SqlJson<Json>, _>("user_metadata")?.0,
         created_at: at(row, "created_at")?,
         updated_at: at(row, "updated_at")?,
-        banned_until: at_or_never(row, "banned_until")?,
+        ban: Ban::of(row.try_get("banned")?, at(row, "banned_until")?),
     })
 }
 
@@ -59,16 +59,18 @@ pub(super) async fn insert(
     new: &NewUser,
     now: DateTime<Utc>,
 ) -> Result<bool, StoreError> {
+    let (banned, banned_until) = new.ban.kept();
     let inserted = sqlx::query(
-        "INSERT INTO auth_users (id, email, app_metadata, user_metadata, created_at, updated_at, banned_until, \
-         signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7) ON CONFLICT (email) DO NOTHING",
+        "INSERT INTO auth_users (id, email, app_metadata, user_metadata, created_at, updated_at, banned, \
+         banned_until, signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8) ON CONFLICT (email) DO NOTHING",
     )
     .bind(new.id)
     .bind(&new.email)
     .bind(SqlJson(&new.app_metadata))
     .bind(SqlJson(&new.user_metadata))
     .bind(micros(now))
-    .bind(new.banned_until.map(micros))
+    .bind(banned)
+    .bind(micros(banned_until))
     .bind(new.signed_up)
     .execute(&mut *connection)
     .await
@@ -220,17 +222,19 @@ impl Users for SqliteStore {
                     .map_err(failed)?;
             }
         }
-        if let Some(banned_until) = change.banned_until {
-            sqlx::query("UPDATE auth_users SET banned_until = $2, updated_at = $3 WHERE id = $1")
+        if let Some(ban) = change.ban {
+            let (banned, banned_until) = ban.kept();
+            sqlx::query("UPDATE auth_users SET banned = $2, banned_until = $3, updated_at = $4 WHERE id = $1")
                 .bind(id)
-                .bind(banned_until.map(micros))
+                .bind(banned)
+                .bind(micros(banned_until))
                 .bind(micros(now))
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
             // A ban ends the user's sessions, their refresh tokens with them, in the same step (OWASP
             // ASVS 5.0, 7.4.2): none is left to work again when the ban is over.
-            if banned_until.is_some() {
+            if banned {
                 sqlx::query("DELETE FROM auth_sessions WHERE user_id = $1")
                     .bind(id)
                     .execute(&mut *tx)

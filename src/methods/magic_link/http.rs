@@ -104,7 +104,10 @@ async fn generate(State((method, core)): Of, headers: HeaderMap, body: Bytes) ->
     let generated = async {
         let from = origin(&core.config, &headers);
         core.authorize_admin(from, bearer(&headers).as_ref()).await?;
-        Ok(method.generate(&core, from, parse(&body)?).await?.to_json())
+        Ok(method
+            .generate(&core, from, parse(&body)?)
+            .await?
+            .to_json(core.clock.now()))
     };
     no_store(respond(generated.await))
 }

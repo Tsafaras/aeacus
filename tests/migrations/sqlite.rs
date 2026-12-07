@@ -28,14 +28,17 @@ async fn recorded(pool: &SqlitePool) -> Vec<(String, i64)> {
         .unwrap()
 }
 
-fn steps(owners: &[&str]) -> Vec<(String, i64)> {
-    owners.iter().map(|owner| ((*owner).to_owned(), 1)).collect()
+fn steps(owners: &[(&str, i64)]) -> Vec<(String, i64)> {
+    owners
+        .iter()
+        .map(|(owner, step)| ((*owner).to_owned(), *step))
+        .collect()
 }
 
 #[tokio::test]
 async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_does_nothing() {
     let pool = empty().await;
-    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 3);
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 4);
     assert_eq!(
         tables(&pool).await,
         [
@@ -53,7 +56,7 @@ async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_
             "auth_users"
         ]
     );
-    let all = steps(&["core", "email_code", "magic_link"]);
+    let all = steps(&[("core", 1), ("core", 2), ("email_code", 1), ("magic_link", 1)]);
     assert_eq!(recorded(&pool).await, all);
     // Again: nothing to do, nothing done.
     assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 0);
@@ -68,7 +71,7 @@ async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_ow
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(migrate(&pool, &[]).await.unwrap(), 1);
+    assert_eq!(migrate(&pool, &[]).await.unwrap(), 2);
     assert!(!tables(&pool).await.contains(&"auth_email_codes".to_owned()));
     // Codes later, then links beside them.
     assert_eq!(migrate(&pool, &[EMAIL_CODE]).await.unwrap(), 1);
@@ -92,8 +95,14 @@ async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_ow
         .await
         .unwrap();
     assert_eq!(columns, 2);
-    let mut all = steps(&["core", "email_code", "fake", "fake", "magic_link"]);
-    all[3].1 = 2;
+    let all = steps(&[
+        ("core", 1),
+        ("core", 2),
+        ("email_code", 1),
+        ("fake", 1),
+        ("fake", 2),
+        ("magic_link", 1),
+    ]);
     assert_eq!(recorded(&pool).await, all);
 }
 
@@ -120,7 +129,7 @@ async fn a_step_that_fails_applies_none_of_the_run() {
     };
     assert!(migrate(&pool, &[EMAIL_CODE, broken]).await.is_err());
     assert!(tables(&pool).await.is_empty());
-    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 3);
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 4);
 }
 
 /// Two servers starting at once: each step is applied once, by one of them.
@@ -129,6 +138,45 @@ async fn two_migrations_at_once_apply_each_step_once() {
     let pool = empty().await;
     let (one, other) = tokio::join!(migrate(&pool, &BOTH), migrate(&pool, &BOTH));
     let (one, other) = (one.unwrap(), other.unwrap());
-    assert_eq!((one + other, one.min(other)), (3, 0));
-    assert_eq!(recorded(&pool).await, steps(&["core", "email_code", "magic_link"]));
+    assert_eq!((one + other, one.min(other)), (4, 0));
+    let all = steps(&[("core", 1), ("core", 2), ("email_code", 1), ("magic_link", 1)]);
+    assert_eq!(recorded(&pool).await, all);
+}
+
+/// The step that adds a ban with no end carries the users over: a timed ban stays one, run out or
+/// not, and a user never banned is not banned.
+#[tokio::test]
+async fn a_ban_is_carried_over_to_the_ban_without_end() {
+    let pool = empty().await;
+    sqlx::raw_sql(include_str!("../../migrations/sqlite/core/0001_core.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO auth_migrations (owner, step, applied_at) VALUES ('core', 1, 0); \
+         INSERT INTO auth_users (id, email, banned_until, created_at, updated_at) VALUES \
+         (x'01', 'never@example.test', NULL, 0, 0), (x'02', 'ahead@example.test', 4000000000000000, 0, 0), \
+         (x'03', 'over@example.test', 1000000, 0, 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(migrate(&pool, &[]).await.unwrap(), 1);
+    let users: Vec<(String, bool, i64)> =
+        sqlx::query_as("SELECT email, banned, banned_until FROM auth_users ORDER BY email")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let carried = [
+        ("ahead@example.test".to_owned(), true, 4_000_000_000_000_000),
+        ("never@example.test".to_owned(), false, 0),
+        ("over@example.test".to_owned(), true, 1_000_000),
+    ];
+    assert_eq!(users, carried);
+    let not_null: i64 =
+        sqlx::query_scalar("SELECT \"notnull\" FROM pragma_table_info('auth_users') WHERE name = 'banned_until'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(not_null, 1);
 }

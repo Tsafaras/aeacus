@@ -169,9 +169,11 @@ async fn every_session_that_ends_is_told_of_however_it_ended() {
     h.admin("DELETE", &format!("{path}/sessions"), Value::Null).await.ok();
     assert_eq!(told(&h), set([&g, &i]));
     let j = h.sign_in(&user).await;
-    h.admin("PATCH", &path, json!({"ban_duration": "1h"})).await.ok();
+    h.admin("PATCH", &path, json!({"banned": true, "ban_duration": "1h"}))
+        .await
+        .ok();
     assert_eq!(told(&h), set([&j]));
-    h.admin("PATCH", &path, json!({"ban_duration": "none"})).await.ok();
+    h.admin("PATCH", &path, json!({"banned": false})).await.ok();
     let k = h.sign_in(&user).await;
     assert_eq!(h.admin("DELETE", &path, Value::Null).await.status, 204);
     assert_eq!(told(&h), set([&k]));

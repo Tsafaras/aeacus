@@ -17,7 +17,7 @@ use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::{self, Deleted};
 use crate::core::input::{self, text};
 use crate::core::logout::Teller;
-use crate::core::model::{AmrEntry, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User, format_time};
+use crate::core::model::{AmrEntry, Ban, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User, format_time};
 use crate::core::ports::{
     Background, ClaimsHook, Clock, Email, HookInput, Keys, LogoutReceiver, Mailer, NoHook, SystemClock, VerifiedToken,
 };
@@ -802,7 +802,7 @@ impl Core {
             confirmed: true,
             user_metadata: Json::new(),
             app_metadata: Json::new(),
-            banned_until: None,
+            ban: Ban::None,
             signed_up: true,
         };
         let user = User {
@@ -815,7 +815,7 @@ impl Core {
             user_metadata: Json::new(),
             created_at: now,
             updated_at: now,
-            banned_until: None,
+            ban: Ban::None,
         };
         (user, new)
     }
@@ -982,6 +982,7 @@ impl Core {
             expires_at,
             refresh_token,
             user,
+            at: now,
         }
     }
 
@@ -1343,7 +1344,9 @@ pub struct AdminUserRequest {
     pub confirmed: Option<bool>,
     pub user_metadata: Option<Json>,
     pub app_metadata: Option<Json>,
-    /// How long the user is banned for, as `1h30m`; `none` lifts a ban.
+    /// `true` bans the user, `false` lifts a ban of either kind.
+    pub banned: Option<bool>,
+    /// With `banned: true`, how long the ban lasts, as `1h30m`; without it, or `0s`, it has no end.
     pub ban_duration: Option<String>,
 }
 
@@ -1764,34 +1767,40 @@ impl AuthService {
 
     // --- the admin's calls ----------------------------------------------------------------------------
 
-    fn ban(&self, duration: Option<&str>) -> Result<Option<Option<DateTime<Utc>>>, AuthError> {
-        match duration.filter(|duration| !duration.is_empty()) {
-            None => Ok(None),
-            Some("none") => Ok(Some(None)),
-            Some(duration) => match parse_duration(duration) {
-                Some(length) if length.is_zero() => Ok(Some(None)),
+    /// The ban a request asks for, if any: `banned: true`, for a time or with no end; `banned: false`,
+    /// lifted. A length without `banned: true` is refused, not guessed at.
+    fn ban(&self, request: &AdminUserRequest) -> Result<Option<Ban>, AuthError> {
+        let duration = request.ban_duration.as_deref().filter(|duration| !duration.is_empty());
+        match (request.banned, duration) {
+            (None, None) => Ok(None),
+            (Some(false), None) => Ok(Some(Ban::None)),
+            (Some(true), None) => Ok(Some(Ban::NoEnd)),
+            (Some(true), Some(duration)) => match parse_duration(duration) {
+                Some(length) if length.is_zero() => Ok(Some(Ban::NoEnd)),
                 // Checked: a length past the calendar's end is refused, not a panic.
                 Some(length) => match self.core.clock.now().checked_add_signed(length) {
-                    Some(until) => Ok(Some(Some(until))),
+                    Some(until) => Ok(Some(Ban::Until(until))),
                     None => Err(AuthError::validation(format!("ban_duration {duration:?} is too long"))),
                 },
                 None => Err(AuthError::validation(format!(
                     "ban_duration {duration:?} is not a duration such as 1h30m"
                 ))),
             },
+            (_, Some(_)) => Err(AuthError::validation("ban_duration is given with banned: true only")),
         }
     }
 
     /// `POST /admin/users`: a user for an address, confirmed if the admin says so.
     #[tracing::instrument(skip_all)]
     pub async fn admin_create_user(&self, origin: Origin, request: AdminUserRequest) -> Result<User, AuthError> {
+        let ban = self.ban(&request)?.unwrap_or_default();
         let new = NewUser {
             id: Uuid::new_v4(),
             email: input::email(&text(request.email))?,
             confirmed: request.confirmed.unwrap_or(false),
             user_metadata: request.user_metadata.unwrap_or_default(),
             app_metadata: request.app_metadata.unwrap_or_default(),
-            banned_until: self.ban(request.ban_duration.as_deref())?.flatten(),
+            ban,
             signed_up: false,
         };
         let created = self.core.store.create_user(new, self.core.clock.now()).await;
@@ -1833,28 +1842,35 @@ impl AuthService {
             return Err(AuthError::validation("A user's email cannot be changed"));
         }
         let change = UserChange {
+            ban: self.ban(&request)?,
             user_metadata: request.user_metadata,
             app_metadata: request.app_metadata,
             confirm: request.confirmed.unwrap_or(false),
-            banned_until: self.ban(request.ban_duration.as_deref())?,
         };
         // What was changed, by name: never the values.
         let changed: Vec<Value> = [
             ("user_metadata", change.user_metadata.is_some()),
             ("app_metadata", change.app_metadata.is_some()),
             ("confirmed", change.confirm),
-            ("banned", matches!(change.banned_until, Some(Some(_)))),
-            ("ban_lifted", matches!(change.banned_until, Some(None))),
+            ("banned", matches!(change.ban, Some(Ban::NoEnd | Ban::Until(_)))),
+            ("ban_lifted", change.ban == Some(Ban::None)),
         ]
         .into_iter()
         .filter(|(_, changed)| *changed)
         .map(|(name, _)| name.into())
         .collect();
+        let change_ban = change.ban;
         let updated = self.core.store.update_user(id, change, self.core.clock.now()).await;
         let user = updated
             .map_err(store_failed("Error updating user"))?
             .ok_or_else(Self::no_user)?;
-        let trail = by_admin(id).with("changed", changed);
+        let mut trail = by_admin(id).with("changed", changed);
+        // Which kind of ban it is.
+        match change_ban {
+            Some(Ban::NoEnd) => trail.set("ban", "no_end"),
+            Some(Ban::Until(_)) => trail.set("ban", "timed"),
+            _ => {}
+        }
         self.core.record(origin, "user_changed", trail).await;
         // A ban ended the user's sessions.
         self.core.tell_ended();
@@ -1970,7 +1986,8 @@ impl AuthService {
                 answer["next"] = format!("{}.{}", last.created_at.timestamp_micros(), last.id.simple()).into();
             }
         }
-        answer["users"] = json!(users);
+        let now = self.core.clock.now();
+        answer["users"] = users.iter().map(|user| user.to_json(now)).collect();
         Ok(answer)
     }
 }

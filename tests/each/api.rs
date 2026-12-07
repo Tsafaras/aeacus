@@ -32,9 +32,10 @@ const BACKEND: Backend = Backend::of(module_path!());
 const LINK_REFUSED: &str = "The link is wrong, used or has run out";
 const CODE_REFUSED: &str = "The code is wrong, used or has run out";
 /// What a user is shown by, in order.
-const USER_FIELDS: [&str; 9] = [
+const USER_FIELDS: [&str; 10] = [
     "app_metadata",
-    "banned_until",
+    "ban_seconds_left",
+    "banned",
     "confirmed_at",
     "created_at",
     "email",
@@ -486,7 +487,7 @@ async fn asking_for_an_e_mail_is_answered_the_same_whatever_becomes_of_it() {
         let h = harness!(|config| config.emails_per_hour = 4, None);
         let nobody = format!("nobody-{}@example.test", Uuid::new_v4().simple());
         let unconfirmed = h.user(json!({"confirmed": false})).await;
-        let banned = h.user(json!({"ban_duration": "1h"})).await;
+        let banned = h.user(json!({"banned": true, "ban_duration": "1h"})).await;
         let (fine, hurried, unlucky, late) = (
             h.user(json!({})).await,
             h.user(json!({})).await,
@@ -1082,12 +1083,15 @@ async fn a_banned_user_keeps_no_session_and_gets_no_new_one() {
         .admin(
             "PATCH",
             &format!("/admin/users/{}", user.id),
-            json!({"ban_duration": "1h"}),
+            json!({"banned": true, "ban_duration": "1h"}),
         )
         .await
         .ok()
         .clone();
-    assert!(banned["banned_until"].is_string());
+    assert_eq!(
+        (&banned["banned"], &banned["ban_seconds_left"]),
+        (&json!(true), &json!(3600))
+    );
 
     // The ban ended its sessions in the same step (OWASP ASVS 5.0, 7.4.2): their tokens are those
     // of a session that has ended, and stay so when the ban is over.
@@ -1131,13 +1135,9 @@ async fn a_banned_user_keeps_no_session_and_gets_no_new_one() {
     assert_eq!(sessions, 0);
 
     // The ban over, or lifted, it signs in again: the sessions it had are gone for good.
-    h.admin(
-        "PATCH",
-        &format!("/admin/users/{}", user.id),
-        json!({"ban_duration": "none"}),
-    )
-    .await
-    .ok();
+    h.admin("PATCH", &format!("/admin/users/{}", user.id), json!({"banned": false}))
+        .await
+        .ok();
     h.refresh(&session["refresh_token"])
         .await
         .refused(401, "refresh_token_invalid");
@@ -1145,12 +1145,97 @@ async fn a_banned_user_keeps_no_session_and_gets_no_new_one() {
     h.admin(
         "PATCH",
         &format!("/admin/users/{}", user.id),
-        json!({"ban_duration": "1h"}),
+        json!({"banned": true, "ban_duration": "1h"}),
     )
     .await
     .ok();
     h.advance(3601);
+    let over = h.admin("GET", &format!("/admin/users/{}", user.id), Value::Null).await;
+    assert_eq!(
+        (&over.ok()["banned"], &over.ok()["ban_seconds_left"]),
+        (&json!(false), &json!(0))
+    );
     h.sign_in(&user).await;
+}
+
+#[tokio::test]
+async fn a_ban_with_no_end_lasts_until_an_admin_lifts_it() {
+    let h = harness!();
+    let (user, timed) = (h.user(json!({})).await, h.user(json!({})).await);
+    let session = h.sign_in(&user).await;
+    let path = format!("/admin/users/{}", user.id);
+    let shown = |user: &Value| (user["banned"].clone(), user["ban_seconds_left"].clone());
+
+    // No length, or a length of nothing: no end. It ends the user's sessions at once.
+    for ban in [json!({"banned": true}), json!({"banned": true, "ban_duration": "0s"})] {
+        let banned = h.admin("PATCH", &path, ban).await.ok().clone();
+        assert_eq!(shown(&banned), (json!(true), json!(0)));
+    }
+    assert_eq!(h.db.count("sessions", "user_id", &user.id).await, 0);
+    h.as_user(
+        session["access_token"].as_str().unwrap(),
+        "PATCH",
+        "/me",
+        json!({"user_metadata": {}}),
+    )
+    .await
+    .refused(401, "session_ended");
+    // A timed ban's seconds are rounded up: one still on never reads 0.
+    let timed_path = format!("/admin/users/{}", timed.id);
+    let banned = h
+        .admin("PATCH", &timed_path, json!({"banned": true, "ban_duration": "1h0.5s"}))
+        .await
+        .ok()
+        .clone();
+    assert_eq!(shown(&banned), (json!(true), json!(3601)));
+
+    // A sign-in is refused as for a timed ban, to the byte.
+    let mut refusals = Vec::new();
+    for banned in [&user, &timed] {
+        let link = h.generate(banned).await;
+        let refused = h.verify_link(&link["token"]).await;
+        refused.refused(403, "user_banned");
+        refusals.push(refused.text.clone());
+    }
+    assert_eq!(refusals[0], refusals[1]);
+
+    // The timed ban runs out; the other holds, years later.
+    h.advance(3601);
+    assert_eq!(
+        shown(h.admin("GET", &timed_path, Value::Null).await.ok()),
+        (json!(false), json!(0))
+    );
+    h.sign_in(&timed).await;
+    h.advance(10 * 365 * 24 * 3600);
+    assert_eq!(
+        shown(h.admin("GET", &path, Value::Null).await.ok()),
+        (json!(true), json!(0))
+    );
+    let link = h.generate(&user).await;
+    h.verify_link(&link["token"]).await.refused(403, "user_banned");
+
+    // A length alone is no ban, nor is one with a lift: refused, not guessed at.
+    for unclear in [
+        json!({"ban_duration": "1h"}),
+        json!({"banned": false, "ban_duration": "1h"}),
+    ] {
+        h.admin("PATCH", &path, unclear).await.refused(400, "invalid_request");
+    }
+    // Lifted, it signs in again.
+    let lifted = h.admin("PATCH", &path, json!({"banned": false})).await.ok().clone();
+    assert_eq!(shown(&lifted), (json!(false), json!(0)));
+    h.sign_in(&user).await;
+
+    // The audit log says which kind of ban, and its lifting.
+    let changes: Vec<(Value, Value)> = h
+        .audit(&user.id)
+        .await
+        .iter()
+        .filter(|entry| entry["action"] == "user_changed")
+        .map(|entry| (entry["changed"].clone(), entry["ban"].clone()))
+        .collect();
+    let no_end = (json!(["banned"]), json!("no_end"));
+    assert_eq!(changes, [no_end.clone(), no_end, (json!(["ban_lifted"]), Value::Null)]);
 }
 
 /// No user has a password: one given to the admin API is not kept, and there is no route to try one.
@@ -1971,7 +2056,11 @@ async fn an_admin_makes_changes_and_deletes_users() {
     fields.sort_unstable();
     assert_eq!(fields, USER_FIELDS);
     assert!(created["confirmed_at"].is_string());
-    assert!(created["banned_until"].is_null() && created["last_sign_in_at"].is_null());
+    assert!(created["last_sign_in_at"].is_null());
+    assert_eq!(
+        (&created["banned"], &created["ban_seconds_left"]),
+        (&json!(false), &json!(0))
+    );
     assert_eq!(created["user_metadata"], json!({"first_name": "Maria"}));
     assert_eq!(created["app_metadata"], json!({}));
 
@@ -1991,7 +2080,7 @@ async fn an_admin_makes_changes_and_deletes_users() {
     h.admin(
         "POST",
         "/admin/users",
-        json!({"email": "x@example.test", "ban_duration": "a while"}),
+        json!({"email": "x@example.test", "banned": true, "ban_duration": "a while"}),
     )
     .await
     .refused(400, "invalid_request");
@@ -2024,7 +2113,7 @@ async fn an_admin_makes_changes_and_deletes_users() {
     h.admin("PATCH", &path, json!({"email": "other@example.test"}))
         .await
         .refused(400, "invalid_request");
-    h.admin("PATCH", &path, json!({"ban_duration": "soon"}))
+    h.admin("PATCH", &path, json!({"banned": true, "ban_duration": "soon"}))
         .await
         .refused(400, "invalid_request");
     let long = h
@@ -2038,7 +2127,7 @@ async fn an_admin_makes_changes_and_deletes_users() {
     assert_eq!(long.body["database"]["code"], "P0001");
     // A ban past the calendar's end is refused, not a panic.
     for huge in ["100000000000h", "9999999999999999999999h"] {
-        h.admin("PATCH", &path, json!({"ban_duration": huge}))
+        h.admin("PATCH", &path, json!({"banned": true, "ban_duration": huge}))
             .await
             .refused(400, "invalid_request");
     }
@@ -2158,7 +2247,7 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
     h.admin(
         "PATCH",
         &path,
-        json!({"ban_duration": "1h", "app_metadata": {"plan": "x"}}),
+        json!({"banned": true, "ban_duration": "1h", "app_metadata": {"plan": "x"}}),
     )
     .await
     .ok();
@@ -2230,6 +2319,7 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
     );
     assert!(!entries.iter().any(|entry| entry.to_string().contains("Maria")));
     assert_eq!(of("user_changed")["changed"], json!(["app_metadata", "banned"]));
+    assert_eq!(of("user_changed")["ban"], "timed");
     assert_eq!(of("user_created")["by"], "admin");
     assert_eq!(of("sign_in_requested")["method"], "magic_link");
     assert_eq!(of("link_opened")["method"], "magic_link");

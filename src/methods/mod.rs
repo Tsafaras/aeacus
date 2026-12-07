@@ -49,7 +49,7 @@ use serde_json::Value;
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
-use crate::core::model::{EMAIL, Factor, Json, Ticket, User};
+use crate::core::model::{Ban, EMAIL, Factor, Json, Ticket, User};
 use crate::core::secret::Secret;
 use crate::core::service::Core;
 use crate::store::{EmailClaim, Grant, NewUser};
@@ -293,7 +293,7 @@ async fn sign_up_user(core: &Core, email: &str, now: DateTime<Utc>) -> Result<Op
         confirmed: false,
         user_metadata: Json::new(),
         app_metadata: Json::new(),
-        banned_until: None,
+        ban: Ban::None,
         signed_up: true,
     };
     let made = core.store.create_user(new, now).await;
