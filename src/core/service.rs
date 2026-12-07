@@ -17,9 +17,7 @@ use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::{self, Deleted};
 use crate::core::input::{self, text};
 use crate::core::logout::Teller;
-use crate::core::model::{
-    ADMIN, AmrEntry, Ban, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User, format_time,
-};
+use crate::core::model::{AmrEntry, Ban, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User, format_time};
 use crate::core::ports::{
     Background, ClaimsHook, Clock, Email, HookInput, Keys, LogoutReceiver, Mailer, NoHook, SystemClock, VerifiedToken,
 };
@@ -29,8 +27,8 @@ use crate::core::secret::{Secret, random_hex, sha256_hex};
 use crate::core::template::EmailTemplate;
 use crate::methods::{Asked, Proof, SecondStep, SignInMethod, fits};
 use crate::store::{
-    Changed, Expired, Grant, Kept, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, SignOutScope,
-    Store, UserAfter, UserChange,
+    Expired, Grant, Kept, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, SignOutScope, Store,
+    UserAfter, UserChange,
 };
 
 /// What the service and its sign-in methods work with.
@@ -63,39 +61,6 @@ pub struct Authenticated {
     pub session_id: Uuid,
     /// The session's steps, newest first.
     pub steps: Vec<AmrEntry>,
-}
-
-/// The caller of an admin's route ([`Core::authorize_admin`]), which the audit log names with what it
-/// did.
-#[derive(Debug, Clone)]
-pub enum Admin {
-    /// The admin key: the host itself, held to no role and asked no proof.
-    Key,
-    /// A user signed in who held the role [`ADMIN`] when the store was asked.
-    User(Box<Authenticated>),
-}
-
-impl Admin {
-    /// The trail of what the admin did to a user.
-    pub fn trail(&self, user: Uuid) -> Trail {
-        self.mark(Trail::of(user))
-    }
-
-    /// The trail with who did it: `by: admin`, and for a user signed in its id, as `admin_id`. With
-    /// no `admin_id`, it was the admin key.
-    pub fn mark(&self, trail: Trail) -> Trail {
-        let trail = trail.with("by", "admin");
-        match self {
-            Self::Key => trail,
-            Self::User(caller) => trail.with("admin_id", caller.user.id.to_string()),
-        }
-    }
-
-    /// Whether it is a user, whom the store keeps from removing the last admin; the key is kept
-    /// from nothing.
-    fn is_user(&self) -> bool {
-        matches!(self, Self::User(_))
-    }
 }
 
 /// What a service is made of, named piece by piece: see [`AuthService::builder`].
@@ -305,9 +270,6 @@ struct Step<'a> {
     follows: Option<&'a Ticket>,
     /// When the user authenticated, if the method says ([`Vouched::authenticated_at`]): else now.
     at: Option<DateTime<Utc>>,
-    /// The user is made by the store's step, which then decides whether it is the first admin
-    /// ([`Link::first_admin`]): it has no row to make one of before.
-    signs_up: bool,
 }
 
 /// What a store's step is to make as it uses a proof up, and the answer once it has: a session's
@@ -316,8 +278,6 @@ struct Planned {
     grant: Grant,
     signed_in: SignedIn,
     now: DateTime<Utc>,
-    /// The session is the first admin's, made one by this proof.
-    first_admin: bool,
 }
 
 /// The audit actions of a proof: what it got, or that it was refused, signing in or signed in already.
@@ -382,10 +342,6 @@ pub const ACR_SECOND_STEP: &str = "/acr/second-step";
 /// RFC 9470 section 3's error: "The authentication event associated with the access token presented
 /// with the request does not meet the authentication requirements".
 pub const STALE_PROOF: &str = "insufficient_user_authentication";
-
-fn last_admin() -> AuthError {
-    AuthError::new(409, "last_admin", "The last admin stays one")
-}
 
 fn no_identity() -> AuthError {
     AuthError::not_found("identity_not_found", "No such way in")
@@ -543,11 +499,8 @@ impl Core {
             factor: proof.factor(),
             follows: proof.follows(),
             at: None,
-            signs_up: false,
         };
-        let Planned {
-            grant, signed_in, now, ..
-        } = self.plan(step, account_role, bearer, trail).await?;
+        let Planned { grant, signed_in, now } = self.plan(step, account_role, bearer, trail).await?;
         let redeemed = proof.redeem(grant, now).await;
         match redeemed.map_err(store_failed("Database error granting user"))? {
             Some(user) => {
@@ -577,7 +530,6 @@ impl Core {
             factor,
             follows,
             at,
-            signs_up,
         } = step;
         let mut user = user.clone();
         trail.who = Who::User(user.id);
@@ -661,7 +613,6 @@ impl Core {
                     grant: Grant::Ticket(new),
                     signed_in,
                     now,
-                    first_admin: false,
                 });
             }
         }
@@ -677,34 +628,12 @@ impl Core {
             let signed_in = SignedIn::Step {
                 auth_time: at.timestamp(),
             };
-            return Ok(Planned {
-                grant,
-                signed_in,
-                now,
-                first_admin: false,
-            });
+            return Ok(Planned { grant, signed_in, now });
         }
         // The role the first step's client named, when there was a first step before this one.
         let account_role = follows.map_or(account_role, |ticket| ticket.account_role.clone());
         if let Some(role) = &account_role {
             trail.set("account_role", role.as_str());
-        }
-        // The first admin, named in the settings, is made one here: where a session is about to be
-        // made for a proof its method checked, of a user whose address is confirmed (by this proof
-        // or one before), so never for an address only claimed; and only while no admin is there. A
-        // user signing up is made one by the step that makes it, which decides that.
-        let named = |first: &String| first.to_lowercase() == user.email;
-        let mut first_admin = false;
-        if self.config.first_admin.as_ref().is_some_and(named) && user.is_confirmed() && !user.is_admin() {
-            first_admin = signs_up || {
-                let made = self.store.make_first_admin(user.id, now).await;
-                made.map_err(store_failed("Database error making the first admin"))?
-            };
-            if first_admin {
-                user.roles.push(ADMIN.to_owned());
-                user.roles.sort();
-                trail.set("first_admin", true);
-            }
         }
         let refresh_token = new_refresh_token()?;
         let session = NewSession {
@@ -724,7 +653,6 @@ impl Core {
             grant: Grant::Session(session),
             signed_in: SignedIn::Session(Box::new(signed_in)),
             now,
-            first_admin,
         })
     }
 
@@ -876,35 +804,20 @@ impl Core {
                 factor: Factor::First,
                 follows: None,
                 at: vouched.authenticated_at,
-                // Once a step made nothing, as an admin was there by then, the user is made no admin.
-                signs_up: sign_up.is_some() && !raced,
             };
             let planned = self.plan(step, account_role.clone(), bearer, trail).await?;
-            let Planned {
-                grant,
-                signed_in,
-                now,
-                first_admin,
-            } = planned;
+            let Planned { grant, signed_in, now } = planned;
             let signing_up = sign_up.is_some();
-            let first_admin = first_admin && signing_up;
-            let mut sign_up = sign_up;
-            if let Some(new) = sign_up.as_mut().filter(|_| first_admin) {
-                new.roles.push(ADMIN.to_owned());
-            }
             let link = Link {
                 kind: kind.to_owned(),
                 subject: vouched.subject.clone(),
                 email,
                 sign_up,
-                first_admin,
             };
             let linked = store_step(link, grant, now).await;
             let Some(linked) = linked.map_err(store_failed("Database error granting user"))? else {
                 if signing_up && !raced {
-                    // A sign-up at the same moment made the user, or an admin is there by now: this one
-                    // finds it, or makes it again, and only signs in.
-                    trail.details.remove("first_admin");
+                    // A sign-up at the same moment made the user: this one finds it, and only signs in.
                     raced = true;
                     continue;
                 }
@@ -930,7 +843,6 @@ impl Core {
             user_metadata: Json::new(),
             app_metadata: Json::new(),
             ban: Ban::None,
-            roles: Vec::new(),
             signed_up: true,
         };
         let user = User {
@@ -944,7 +856,6 @@ impl Core {
             created_at: now,
             updated_at: now,
             ban: Ban::None,
-            roles: Vec::new(),
         };
         (user, new)
     }
@@ -1021,8 +932,15 @@ impl Core {
     }
 
     /// Removes a way in of a user's, never its last: the store decides under the user's lock. Who asks
-    /// is the caller's to check first (a fresh proof, or an admin); the trail names it.
-    async fn remove_identity(&self, origin: Origin, user_id: Uuid, id: &str, trail: Trail) -> Result<(), AuthError> {
+    /// is the caller's to check first (a fresh proof, or an admin key); `by` names it.
+    async fn remove_identity(
+        &self,
+        origin: Origin,
+        user_id: Uuid,
+        id: &str,
+        by: &'static str,
+    ) -> Result<(), AuthError> {
+        let trail = Trail::of(user_id).with("by", by);
         let removed = async {
             let id: Uuid = id.parse().map_err(|_| no_identity())?;
             let removal = self.store.remove_identity(user_id, id).await;
@@ -1149,12 +1067,6 @@ impl Core {
         // absolute URI". Ours is the issuer's: a second step was made, or a way in that is two factors.
         if steps.iter().any(|step| step.factor != Factor::First) {
             claims["acr"] = format!("{}{ACR_SECOND_STEP}", self.config.issuer).into();
-        }
-        // RFC 9068 section 2.2.3.1: the user's roles as `roles`, encoded as RFC 7643 has the "User"
-        // resource's attribute of that name (section 4.1.2: a list, each role's name its `value`).
-        // Absent for a user with none. A client's token has none: it is never an admin's.
-        if !user.roles.is_empty() {
-            claims["roles"] = user.roles.iter().map(|role| json!({ "value": role })).collect();
         }
         let Value::Object(claims) = claims else {
             return Err(AuthError::internal("error generating jwt token"));
@@ -1399,72 +1311,29 @@ impl Core {
         Ok(verified.claims)
     }
 
-    /// Whether a bearer is an admin's, and whose, for an admin's route that reads. Two kinds are:
-    ///
-    /// - an admin key, signed with the shared secret, whose `role` is one of
-    ///   [`AuthConfig::admin_key_roles`]. A user's access token never is one, whatever claims its hook
-    ///   gave it (RFC 8725 section 3.12: the two kinds are told apart by their keys);
-    /// - the session of a user who holds the role [`ADMIN`], checked as [`Core::authenticate`] checks
-    ///   any (so never a client's token, an ended session's, or a banned user's), and the role read
-    ///   from the user in the store now, never from the token: a role taken away, and a ban, hold
-    ///   at once (OWASP ASVS 5.0, 8.3.2: "changes to values on which authorization decisions are made
-    ///   are applied immediately").
-    ///
-    /// Every other caller with a token of ours has one refusal (`not_admin`), and leaves an audit
-    /// entry that says why, with the user if the bearer was a user's token.
-    pub async fn authorize_admin(&self, origin: Origin, bearer: Option<&Secret<String>>) -> Result<Admin, AuthError> {
-        self.admin(origin, bearer, false).await
-    }
-
-    /// The same, for an admin's route that changes something: a user signed in must have proved
-    /// itself again ([`Core::require_fresh_proof`]) first. No standard asks it; OWASP ASVS 5.0, 7.5.3,
-    /// does: "further authentication with at least one factor or secondary verification before
-    /// performing highly sensitive transactions or operations". The admin key is asked nothing.
-    pub async fn authorize_admin_change(
-        &self,
-        origin: Origin,
-        bearer: Option<&Secret<String>>,
-    ) -> Result<Admin, AuthError> {
-        self.admin(origin, bearer, true).await
-    }
-
-    async fn admin(&self, origin: Origin, bearer: Option<&Secret<String>>, change: bool) -> Result<Admin, AuthError> {
+    /// Whether a bearer is an admin's: an admin key, signed with the shared secret, whose `role` is one
+    /// of [`AuthConfig::admin_key_roles`]. The key is the host itself, and no user is an admin: whom a
+    /// host lets act as one is the host's to decide, before it uses the key or calls here. A user's
+    /// access token never is one, whatever claims its hook gave it (RFC 8725 section 3.12: the two
+    /// kinds are told apart by their keys). A caller who is not one leaves an audit entry, with the
+    /// user if the bearer was a user's token.
+    pub async fn authorize_admin(&self, origin: Origin, bearer: Option<&Secret<String>>) -> Result<(), AuthError> {
         let mut trail = Trail::default();
-        let allowed = self.admin_of(bearer, change, &mut trail).await;
+        let allowed = self.bearer_claims(bearer).and_then(|verified| {
+            let claim = |name: &str| verified.claims.get(name).and_then(Value::as_str).unwrap_or_default();
+            if verified.symmetric && self.config.admin_key_roles.iter().any(|admin| admin == claim("role")) {
+                return Ok(());
+            }
+            if let Ok(user) = claim("sub").parse() {
+                trail.who = Who::User(user);
+            }
+            Err(AuthError::forbidden("not_admin", "Only an admin may do this"))
+        });
         if let Err(error) = &allowed {
-            trail.reason = trail.reason.or(error.code);
+            trail.reason = error.code;
             self.record(origin, "admin_refused", trail).await;
         }
         allowed
-    }
-
-    async fn admin_of(
-        &self,
-        bearer: Option<&Secret<String>>,
-        change: bool,
-        trail: &mut Trail,
-    ) -> Result<Admin, AuthError> {
-        let verified = self.bearer_claims(bearer)?;
-        let claim = |name: &str| verified.claims.get(name).and_then(Value::as_str).unwrap_or_default();
-        let not_admin = || AuthError::forbidden("not_admin", "Only an admin may do this");
-        if let Ok(user) = claim("sub").parse() {
-            trail.who = Who::User(user);
-        }
-        if verified.symmetric {
-            let key = self.config.admin_key_roles.iter().any(|role| role == claim("role"));
-            return if key { Ok(Admin::Key) } else { Err(not_admin()) };
-        }
-        let caller = match self.authenticate(bearer).await {
-            Ok(caller) if caller.user.is_admin() => caller,
-            Ok(_) => return Err(not_admin()),
-            Err(failed) if failed.status >= 500 => return Err(failed),
-            // The same refusal as a user who is no admin: the audit log says which it was.
-            Err(refused) => return Err(trail.refuse(refused.code.unwrap_or("refused"), not_admin())),
-        };
-        if change {
-            self.require_fresh_proof(&caller)?;
-        }
-        Ok(Admin::User(Box::new(caller)))
     }
 
     /// The user and session of an access token of ours, checked as the bearer check checks one: its
@@ -1529,8 +1398,6 @@ pub struct AdminUserRequest {
     pub user_metadata: Option<Json>,
     /// The host's metadata of the user, changed as `user_metadata` is.
     pub app_metadata: Option<Json>,
-    /// The roles the user holds from now on, in place of those it held: `[]` for none.
-    pub roles: Option<Vec<String>>,
     /// `true` bans the user, `false` lifts a ban of either kind.
     pub banned: Option<bool>,
     /// With `banned: true`, how long the ban lasts, as `1h30m`; without it, or `0s`, it has no end.
@@ -1562,6 +1429,11 @@ fn parse_duration(text: &str) -> Option<Duration> {
         rest = &rest[unit..];
     }
     Duration::try_milliseconds((total * 1000.0) as i64)
+}
+
+/// The trail of what an admin did to a user.
+fn by_admin(user: Uuid) -> Trail {
+    Trail::of(user).with("by", "admin")
 }
 
 impl AuthService {
@@ -1692,21 +1564,9 @@ impl AuthService {
         self.core.authenticate(bearer).await
     }
 
-    /// Whether a bearer is an admin's, and whose: the admin key, or the session of a user who holds
-    /// the role `admin` now ([`Core::authorize_admin`]). What a host's own route asks before it reads
-    /// as an admin.
-    pub async fn authorize_admin(&self, origin: Origin, bearer: Option<&Secret<String>>) -> Result<Admin, AuthError> {
+    /// Whether a bearer is an admin's ([`Core::authorize_admin`]).
+    pub async fn authorize_admin(&self, origin: Origin, bearer: Option<&Secret<String>>) -> Result<(), AuthError> {
         self.core.authorize_admin(origin, bearer).await
-    }
-
-    /// The same, before a host's own route changes something as an admin: a user signed in must
-    /// have proved itself again ([`Core::authorize_admin_change`]).
-    pub async fn authorize_admin_change(
-        &self,
-        origin: Origin,
-        bearer: Option<&Secret<String>>,
-    ) -> Result<Admin, AuthError> {
-        self.core.authorize_admin_change(origin, bearer).await
     }
 
     /// `POST /session/revoke`: RFC 7009's revocation, the way to sign out. A refresh token or an access
@@ -1863,7 +1723,6 @@ impl AuthService {
             .await;
         let user = updated
             .map_err(store_failed("Error updating user"))?
-            .done()
             .ok_or_else(|| AuthError::new(401, "user_not_found", "The token's user no longer exists"))?;
         let trail = Trail::of(user.id).with("keys", keys);
         self.core.record(origin, "user_metadata_changed", trail).await;
@@ -1890,8 +1749,7 @@ impl AuthService {
                 .await;
             return refused;
         }
-        let trail = Trail::of(caller.user.id).with("by", "user");
-        self.core.remove_identity(origin, caller.user.id, id, trail).await
+        self.core.remove_identity(origin, caller.user.id, id, "user").await
     }
 
     // --- what a host calls on a schedule ---------------------------------------------------------------
@@ -1994,18 +1852,11 @@ impl AuthService {
         }
     }
 
-    /// `POST /admin/users`: a user for an address, confirmed if the admin says so, with the roles
-    /// the admin gives it.
+    /// `POST /admin/users`: a user for an address, confirmed if the admin says so.
     #[tracing::instrument(skip_all)]
-    pub async fn admin_create_user(
-        &self,
-        origin: Origin,
-        by: &Admin,
-        request: AdminUserRequest,
-    ) -> Result<User, AuthError> {
+    pub async fn admin_create_user(&self, origin: Origin, request: AdminUserRequest) -> Result<User, AuthError> {
         let ban = self.ban(&request)?.unwrap_or_default();
         let new = NewUser {
-            roles: input::roles(request.roles.unwrap_or_default())?,
             id: Uuid::new_v4(),
             email: input::email(&text(request.email))?,
             confirmed: request.confirmed.unwrap_or(false),
@@ -2019,11 +1870,7 @@ impl AuthService {
             .map_err(store_failed("Database error creating new user"))?
             .ok_or_else(|| AuthError::new(409, "email_taken", "A user has this address already"))?;
         tracing::info!(user_id = %user.id, "user created");
-        let mut trail = by.trail(user.id);
-        if !user.roles.is_empty() {
-            trail.set("roles", user.roles.clone());
-        }
-        self.core.record(origin, "user_created", trail).await;
+        self.core.record(origin, "user_created", by_admin(user.id)).await;
         Ok(user)
     }
 
@@ -2044,15 +1891,11 @@ impl AuthService {
             .ok_or_else(Self::no_user)
     }
 
-    /// `PATCH /admin/users/{id}`: metadata saved over the keys held, a ban set or lifted, an address
-    /// confirmed, the roles replaced. A user signed in as an admin never removes the last admin, by
-    /// taking its role or banning it, itself or another (`last_admin`): the store decides, in the step
-    /// that would make the change. The admin key may.
+    /// `PATCH /admin/users/{id}`: metadata saved over the keys held, a ban set or lifted, an address confirmed.
     #[tracing::instrument(skip_all, fields(user_id = id))]
     pub async fn admin_update_user(
         &self,
         origin: Origin,
-        by: &Admin,
         id: &str,
         request: AdminUserRequest,
     ) -> Result<User, AuthError> {
@@ -2065,33 +1908,25 @@ impl AuthService {
             user_metadata: request.user_metadata,
             app_metadata: request.app_metadata,
             confirm: request.confirmed.unwrap_or(false),
-            roles: request.roles.map(input::roles).transpose()?,
-            keep_an_admin: by.is_user(),
         };
-        // What was changed, by name: never the values, but for the roles.
+        // What was changed, by name: never the values.
         let changed: Vec<Value> = [
             ("user_metadata", change.user_metadata.is_some()),
             ("app_metadata", change.app_metadata.is_some()),
             ("confirmed", change.confirm),
             ("banned", matches!(change.ban, Some(Ban::NoEnd | Ban::Until(_)))),
             ("ban_lifted", change.ban == Some(Ban::None)),
-            ("roles", change.roles.is_some()),
         ]
         .into_iter()
         .filter(|(_, changed)| *changed)
         .map(|(name, _)| name.into())
         .collect();
-        let (change_ban, roles) = (change.ban, change.roles.clone());
+        let change_ban = change.ban;
         let updated = self.core.store.update_user(id, change, self.core.clock.now()).await;
-        let user = match updated.map_err(store_failed("Error updating user"))? {
-            Changed::Done(user) => user,
-            Changed::NotFound => return Err(Self::no_user()),
-            Changed::LastAdmin => return Err(self.kept_last_admin(origin, by, id, "user_change_refused").await),
-        };
-        let mut trail = by.trail(id).with("changed", changed);
-        if let Some(roles) = roles {
-            trail.set("roles", roles);
-        }
+        let user = updated
+            .map_err(store_failed("Error updating user"))?
+            .ok_or_else(Self::no_user)?;
+        let mut trail = by_admin(id).with("changed", changed);
         // Which kind of ban it is.
         match change_ban {
             Some(Ban::NoEnd) => trail.set("ban", "no_end"),
@@ -2104,26 +1939,20 @@ impl AuthService {
         Ok(user)
     }
 
-    /// The refusal of a change that would leave no admin, and its audit entry.
-    async fn kept_last_admin(&self, origin: Origin, by: &Admin, id: Uuid, action: &'static str) -> AuthError {
-        let mut trail = by.trail(id);
-        let refusal = trail.refuse("last_admin", last_admin());
-        self.core.record(origin, action, trail).await;
-        refusal
-    }
-
-    /// `DELETE /admin/users/{id}`: the user and everything of it, unless the database holds on to it;
-    /// by a user signed in as an admin, never the last admin (`last_admin`).
+    /// `DELETE /admin/users/{id}`: the user and everything of it, unless the database holds on to it.
     #[tracing::instrument(skip_all, fields(user_id = id))]
-    pub async fn admin_delete_user(&self, origin: Origin, by: &Admin, id: &str) -> Result<(), AuthError> {
+    pub async fn admin_delete_user(&self, origin: Origin, id: &str) -> Result<(), AuthError> {
         let id = Self::user_id(id)?;
-        let deleted = self.core.store.delete_user(id, by.is_user(), self.core.clock.now());
-        match deleted.await.map_err(store_failed("Database error deleting user"))? {
-            Changed::Done(()) => {}
-            Changed::NotFound => return Err(Self::no_user()),
-            Changed::LastAdmin => return Err(self.kept_last_admin(origin, by, id, "user_delete_refused").await),
+        let deleted = self
+            .core
+            .store
+            .delete_user(id)
+            .await
+            .map_err(store_failed("Database error deleting user"))?;
+        if !deleted {
+            return Err(Self::no_user());
         }
-        self.core.record(origin, "user_deleted", by.trail(id)).await;
+        self.core.record(origin, "user_deleted", by_admin(id)).await;
         self.core.tell_ended();
         Ok(())
     }
@@ -2132,7 +1961,7 @@ impl AuthService {
     /// tokens: how many. OWASP ASVS 5.0, 7.4.5: "application administrators are able to terminate
     /// active sessions for an individual user or for all users".
     #[tracing::instrument(skip_all, fields(user_id = id))]
-    pub async fn admin_end_sessions(&self, origin: Origin, by: &Admin, id: &str) -> Result<Value, AuthError> {
+    pub async fn admin_end_sessions(&self, origin: Origin, id: &str) -> Result<Value, AuthError> {
         let user = self.admin_get_user(id).await?;
         let ended = self
             .core
@@ -2140,34 +1969,24 @@ impl AuthService {
             .sign_out(user.id, Uuid::nil(), SignOutScope::Global)
             .await;
         let ended = ended.map_err(store_failed("Error signing out user"))?;
-        let trail = by.trail(user.id).with("scope", "all").with("sessions_ended", ended);
+        let trail = by_admin(user.id).with("scope", "all").with("sessions_ended", ended);
         self.core.record(origin, "signed_out", trail).await;
         self.core.tell_ended();
         Ok(json!({ "sessions_ended": ended }))
     }
 
-    /// `GET /admin/users/{id}/sessions`: the user's sessions, as `GET /session` answers them; `current`
-    /// marks the admin's own, when it lists its own.
-    pub async fn admin_sessions(&self, by: &Admin, id: &str) -> Result<Value, AuthError> {
+    /// `GET /admin/users/{id}/sessions`: the user's sessions, as `GET /session` answers them, none
+    /// of them `current`.
+    pub async fn admin_sessions(&self, id: &str) -> Result<Value, AuthError> {
         let user = self.admin_get_user(id).await?;
-        let current = match by {
-            Admin::Key => Uuid::nil(),
-            Admin::User(caller) => caller.session_id,
-        };
-        self.sessions_of(user.id, current).await
+        self.sessions_of(user.id, Uuid::nil()).await
     }
 
     /// `DELETE /admin/users/{id}/sessions/{session}`: one session of the user ended, in the step
     /// `DELETE /session/{id}` takes, so a stolen laptop's ends and the phone's does not (OWASP ASVS
     /// 5.0, 7.4.5). Another user's session is no session at all.
     #[tracing::instrument(skip_all, fields(user_id = id))]
-    pub async fn admin_end_session(
-        &self,
-        origin: Origin,
-        by: &Admin,
-        id: &str,
-        session: &str,
-    ) -> Result<(), AuthError> {
+    pub async fn admin_end_session(&self, origin: Origin, id: &str, session: &str) -> Result<(), AuthError> {
         let user = self.admin_get_user(id).await?;
         let core = &self.core;
         let no_session = || AuthError::not_found("session_not_found", "No such session");
@@ -2181,8 +2000,8 @@ impl AuthService {
         }
         .await;
         let trail = match &ended {
-            Ok(session) => by.trail(user.id).with("session_id", session.to_string()),
-            Err(_) => by.trail(user.id),
+            Ok(session) => by_admin(user.id).with("session_id", session.to_string()),
+            Err(_) => by_admin(user.id),
         };
         core.outcome(origin, "signed_out", "sign_out_refused", trail, &ended)
             .await;
@@ -2194,7 +2013,7 @@ impl AuthService {
     /// by now, a user at a time, each under the user's lock as any sign-out is, so none is skipped
     /// for being renewed just then, and no request waits long or fails for it.
     #[tracing::instrument(skip_all)]
-    pub async fn admin_end_all_sessions(&self, origin: Origin, by: &Admin) -> Result<Value, AuthError> {
+    pub async fn admin_end_all_sessions(&self, origin: Origin) -> Result<Value, AuthError> {
         let (store, now) = (&self.core.store, self.core.clock.now());
         let failed = "Error signing out users";
         let (mut users, mut ended) = (0_u64, 0_u64);
@@ -2211,8 +2030,8 @@ impl AuthService {
                 break;
             }
         }
-        let trail = by
-            .mark(Trail::default())
+        let trail = Trail::default()
+            .with("by", "admin")
             .with("users", users)
             .with("sessions_ended", ended);
         self.core.record(origin, "all_signed_out", trail).await;
@@ -2226,19 +2045,12 @@ impl AuthService {
         self.identities(user.id).await
     }
 
-    /// `DELETE /admin/users/{id}/identities/{identity}`: a way in of a user's removed, never its last.
-    /// The admin's proof is the route's to ask ([`Core::authorize_admin_change`]); the audit log says
-    /// who.
+    /// `DELETE /admin/users/{id}/identities/{identity}`: a way in of a user's removed, never its last. An
+    /// admin needs no fresh proof: the admin key is the proof, and the audit log says who.
     #[tracing::instrument(skip_all, fields(user_id = id))]
-    pub async fn admin_remove_identity(
-        &self,
-        origin: Origin,
-        by: &Admin,
-        id: &str,
-        identity: &str,
-    ) -> Result<(), AuthError> {
+    pub async fn admin_remove_identity(&self, origin: Origin, id: &str, identity: &str) -> Result<(), AuthError> {
         let user = Self::user_id(id)?;
-        self.core.remove_identity(origin, user, identity, by.trail(user)).await
+        self.core.remove_identity(origin, user, identity, "admin").await
     }
 
     /// `GET /admin/users`: a page of users whose address holds `email`, any case, newest first and by

@@ -20,11 +20,11 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    Changed, EmailClaim, Expired, Grant, Link, Linked, NewSession, NewTicket, NewUser, Outlived, Removal, Rotation,
+    EmailClaim, Expired, Grant, Link, Linked, NewSession, NewTicket, NewUser, Outlived, Removal, Rotation,
     SignOutScope, Store, UserAfter, UserChange,
 };
 use crate::core::audit::{AuditEntry, Who};
-use crate::core::model::{ADMIN, AmrEntry, Ban, EMAIL, Json, Ticket, User};
+use crate::core::model::{AmrEntry, Ban, EMAIL, Json, Ticket, User};
 use crate::core::secret::Secret;
 
 /// How many tasks do at once what must be done once.
@@ -58,7 +58,6 @@ pub(crate) fn new_user(email: &str, confirmed: bool, signed_up: bool) -> NewUser
         user_metadata: Json::new(),
         app_metadata: Json::new(),
         ban: Ban::None,
-        roles: Vec::new(),
         signed_up,
     }
 }
@@ -112,7 +111,6 @@ pub(crate) async fn grant<S: Store>(store: &S, user: &User, grant: Grant, now: D
         subject: user.id.to_string(),
         email: Some(user.email.clone()),
         sign_up: None,
-        first_admin: false,
     };
     store.link_identity(link, grant, now).await.unwrap()
 }
@@ -158,7 +156,6 @@ where
 /// The core's part: users, ways in, sessions and their refresh tokens, and what has run out.
 pub async fn suite<S: Store + 'static>(store: Arc<S>) {
     users(&store).await;
-    admins(&store).await;
     listing(&store).await;
     email_claimed_once(&store).await;
     ways_in(&store).await;
@@ -205,7 +202,7 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     // A ban ends the user's sessions in its step, and no session is made behind it: a proof checked
     // before the ban makes nothing.
     let before = signed_in(&**store, &user, at(1)).await;
-    let changed = store.update_user(user.id, change, at(2)).await.unwrap().done().unwrap();
+    let changed = store.update_user(user.id, change, at(2)).await.unwrap().unwrap();
     assert_eq!(object(json!({"kept": 1, "added": 3})), Some(changed.user_metadata));
     assert_eq!((changed.ban, changed.updated_at), (Ban::Until(at(100)), at(2)));
     assert!(!alive(&**store, before.id).await, "a session outlived its user's ban");
@@ -225,174 +222,26 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     };
     // A ban with no end ends the sessions too, and is kept as one.
     let before = signed_in(&**store, &user, at(101)).await;
-    let changed = store.update_user(user.id, change, at(3)).await.unwrap().done().unwrap();
+    let changed = store.update_user(user.id, change, at(3)).await.unwrap().unwrap();
     assert_eq!(changed.ban, Ban::NoEnd, "a ban with no end was not kept");
     assert!(!alive(&**store, before.id).await, "a session outlived its user's ban");
     let change = UserChange {
         ban: Some(Ban::None),
         ..UserChange::default()
     };
-    let changed = store.update_user(user.id, change, at(3)).await.unwrap().done().unwrap();
+    let changed = store.update_user(user.id, change, at(3)).await.unwrap().unwrap();
     assert_eq!(changed.ban, Ban::None, "a ban was not lifted");
 
     // What is a user's goes with it.
     let session = signed_in(&**store, &user, at(4)).await;
-    assert_eq!(
-        store.delete_user(user.id, false, at(4)).await.unwrap(),
-        Changed::Done(())
-    );
-    let again = store.delete_user(user.id, true, at(4)).await.unwrap();
-    assert_eq!(again, Changed::NotFound, "a user was deleted twice");
+    assert!(store.delete_user(user.id).await.unwrap());
+    assert!(!store.delete_user(user.id).await.unwrap(), "a user was deleted twice");
     assert!(store.user_by_id(user.id).await.unwrap().is_none());
     assert!(!alive(&**store, session.id).await, "a session outlived its user");
     let owner = store.refresh_token_owner(&session.refresh_token_hash).await.unwrap();
     assert!(owner.is_none(), "a refresh token outlived its user");
     let change = UserChange::default();
-    assert!(
-        store
-            .update_user(user.id, change, at(5))
-            .await
-            .unwrap()
-            .done()
-            .is_none()
-    );
-}
-
-/// A user's roles, the first admin, and the last, which a step asked to keep one never removes. The
-/// part leaves no admin behind it.
-async fn admins<S: Store + 'static>(store: &Arc<S>) {
-    let roles = |roles: &[&str]| UserChange {
-        roles: Some(roles.iter().map(|role| (*role).to_owned()).collect()),
-        ..UserChange::default()
-    };
-    let kept = |change: UserChange| UserChange {
-        keep_an_admin: true,
-        ..change
-    };
-    let banned = |ban| UserChange {
-        ban: Some(ban),
-        ..UserChange::default()
-    };
-    let is_admin = |id| async move { store.user_by_id(id).await.unwrap().unwrap().is_admin() };
-    let last = |changed: Result<Changed<User>, _>| matches!(changed, Ok(Changed::LastAdmin));
-
-    // While no admin is there, of many asked at once to be the first, one is made.
-    let mut users = Vec::new();
-    for _ in 0..TASKS {
-        users.push(user(&**store).await.id);
-    }
-    let asked = users.clone();
-    let made = at_once(move |task| {
-        let (store, id) = (store.clone(), asked[task]);
-        async move { store.make_first_admin(id, at(0)).await.unwrap() }
-    })
-    .await;
-    assert_eq!(
-        made.iter().filter(|made| **made).count(),
-        1,
-        "the first admin was made more than once"
-    );
-    let first = users[made.iter().position(|made| *made).unwrap()];
-    let found = store.user_by_id(first).await.unwrap().unwrap();
-    assert_eq!(
-        (found.roles.as_slice(), found.ban),
-        ([ADMIN.to_owned()].as_slice(), Ban::None)
-    );
-    let other = users.iter().copied().find(|id| *id != first).unwrap();
-    assert!(
-        !store.make_first_admin(other, at(0)).await.unwrap(),
-        "a first admin was made beside one"
-    );
-    assert!(!store.make_first_admin(Uuid::new_v4(), at(0)).await.unwrap());
-
-    // The last admin stays one for a step asked to keep one: its role, a ban and its deletion are not made.
-    assert!(last(store.update_user(first, kept(roles(&[])), at(1)).await));
-    assert!(last(store.update_user(first, kept(banned(Ban::NoEnd)), at(1)).await));
-    assert!(last(
-        store.update_user(first, kept(banned(Ban::Until(at(9)))), at(1)).await
-    ));
-    assert_eq!(store.delete_user(first, true, at(1)).await.unwrap(), Changed::LastAdmin);
-    let found = store.user_by_id(first).await.unwrap().unwrap();
-    assert_eq!(
-        (found.is_admin(), found.ban, found.updated_at),
-        (true, Ban::None, at(0))
-    );
-    // A change that leaves it an admin is made, and one to a user who is none.
-    let changed = store.update_user(first, kept(roles(&[ADMIN, "editor"])), at(1)).await;
-    assert_eq!(changed.unwrap().done().unwrap().roles, [ADMIN, "editor"]);
-    let changed = store.update_user(other, kept(roles(&["editor"])), at(1)).await;
-    assert_eq!(changed.unwrap().done().unwrap().roles, ["editor"]);
-
-    // Of two admins removing each other at once, one stays.
-    store.update_user(other, roles(&[ADMIN]), at(1)).await.unwrap();
-    at_once(move |task| {
-        let (store, id) = (store.clone(), if task % 2 == 0 { first } else { other });
-        async move {
-            if task % 4 < 2 {
-                store
-                    .update_user(id, kept(roles(&[])), at(2))
-                    .await
-                    .unwrap()
-                    .done()
-                    .map(|_| ())
-            } else {
-                store.delete_user(id, true, at(2)).await.unwrap().done()
-            }
-        }
-    })
-    .await;
-    let found = [
-        store.user_by_id(first).await.unwrap(),
-        store.user_by_id(other).await.unwrap(),
-    ];
-    let left: Vec<User> = found.into_iter().flatten().filter(User::is_admin).collect();
-    assert_eq!(left.len(), 1, "two admins removed each other at once");
-    let stays = left[0].id;
-
-    // A banned admin is none to keep: beside one, the other is still the last. A ban run out bans no one.
-    let beside = users.iter().copied().find(|id| *id != first && *id != other).unwrap();
-    store.update_user(beside, roles(&[ADMIN]), at(3)).await.unwrap();
-    store
-        .update_user(beside, banned(Ban::Until(at(5))), at(3))
-        .await
-        .unwrap();
-    assert!(last(store.update_user(stays, kept(roles(&[])), at(4)).await));
-    let changed = store.update_user(stays, kept(roles(&[])), at(5)).await.unwrap();
-    assert!(changed.done().is_some(), "a ban run out kept its admin from counting");
-    assert!(last(store.update_user(beside, kept(banned(Ban::NoEnd)), at(5)).await));
-
-    // A step not asked to keep one removes the last: the admin key's.
-    store.update_user(beside, roles(&[]), at(6)).await.unwrap();
-    assert!(!is_admin(beside).await);
-    let gone = user(&**store).await.id;
-    assert!(
-        store.make_first_admin(gone, at(6)).await.unwrap(),
-        "no first admin was made with none left"
-    );
-    assert_eq!(store.delete_user(gone, false, at(6)).await.unwrap(), Changed::Done(()));
-
-    // A sign-up as the first admin is made while no admin is there, and makes nothing beside one.
-    let first_admin = || {
-        let mut new = new_user(&address(), true, true);
-        new.roles = vec![ADMIN.to_owned()];
-        let link = Link {
-            kind: "provider".to_owned(),
-            subject: hash().into_inner(),
-            email: Some(new.email.clone()),
-            sign_up: Some(new.clone()),
-            first_admin: true,
-        };
-        (link, new_session(new.id))
-    };
-    let (link, session) = first_admin();
-    let linked = store.link_identity(link, Grant::Session(session.clone()), at(7)).await;
-    assert!(linked.unwrap().is_some_and(|linked| linked.user.is_admin()));
-    let (link, other) = first_admin();
-    let linked = store.link_identity(link, Grant::Session(other.clone()), at(7)).await;
-    assert!(linked.unwrap().is_none(), "a first admin was signed up beside one");
-    assert!(store.user_by_id(other.user_id).await.unwrap().is_none());
-    let deleted = store.delete_user(session.user_id, false, at(7)).await.unwrap();
-    assert_eq!(deleted, Changed::Done(()));
+    assert!(store.update_user(user.id, change, at(5)).await.unwrap().is_none());
 }
 
 async fn listing<S: Store + 'static>(store: &Arc<S>) {
@@ -502,7 +351,6 @@ async fn linking<S: Store + 'static>(store: &Arc<S>) {
         subject: subject.to_owned(),
         email: email.map(str::to_owned),
         sign_up: None,
-        first_admin: false,
     };
     // An account is one user's: of two users linking it at once, each by its own address, one has it.
     let (one, other) = (user(&**store).await, user(&**store).await);
@@ -548,7 +396,6 @@ async fn linking<S: Store + 'static>(store: &Arc<S>) {
         subject: theirs,
         email: None,
         sign_up: None,
-        first_admin: false,
     };
     let linked = store.link_identity(link, Grant::Session(before.clone()), at(3)).await;
     assert!(linked.unwrap().is_some_and(|linked| linked.added.is_none()));
@@ -580,7 +427,6 @@ async fn signing_up<S: Store + 'static>(store: &Arc<S>) {
             subject: subject.to_owned(),
             email: Some(email.to_owned()),
             sign_up: Some(new.clone()),
-            first_admin: false,
         };
         (link, new_session(new.id))
     };
@@ -618,7 +464,6 @@ async fn signing_up<S: Store + 'static>(store: &Arc<S>) {
         subject: subject.clone(),
         email: None,
         sign_up: None,
-        first_admin: false,
     };
     let linked = store
         .link_identity(again, Grant::Session(new_session(user.id)), at(6))
@@ -972,7 +817,7 @@ async fn ended<S: Store + 'static>(store: &Arc<S>) {
     assert!(matches!(aged.await.unwrap(), Rotation::Ended(_)));
     // The rest, at a run: whatever was made that long ago is the check's own.
     assert_eq!(store.delete_expired(Expired::Sessions(old), 10).await.unwrap(), 4);
-    assert!(store.delete_user(gone.id, false, at(0)).await.unwrap().done().is_some());
+    assert!(store.delete_user(gone.id).await.unwrap());
     let told = claimed(1000, 1000, ids.clone()).await;
     let owners: Vec<Uuid> = ids
         .iter()

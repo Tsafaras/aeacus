@@ -45,7 +45,7 @@ use crate::core::expiry::in_batches;
 use crate::core::input::text;
 use crate::core::model::{Json, User, format_time};
 use crate::core::secret::{Secret, sha256_hex};
-use crate::core::service::{Admin, ClientToken, Core, Delegated};
+use crate::core::service::{ClientToken, Core, Delegated};
 
 #[cfg(feature = "axum")]
 mod http;
@@ -772,17 +772,17 @@ impl Clients {
         })
     }
 
-    /// Makes a client for a user, with the audit entry and the notice: the trail says by whom, the
-    /// user or an admin.
+    /// Makes a client for a user, with the audit entry and the notice: `by` the user or an admin.
     async fn make(
         &self,
         core: &Core,
         origin: Origin,
         user: &User,
-        mut trail: Trail,
+        by: &'static str,
         request: AddRequest,
         stale: Option<AuthError>,
     ) -> Result<Value, AuthError> {
+        let mut trail = Trail::of(user.id).with("by", by);
         let made = async {
             if let Some(stale) = stale {
                 return Err(stale);
@@ -818,8 +818,8 @@ impl Clients {
     }
 
     /// Revokes a user's client, with the audit entry and the notice.
-    async fn end(&self, core: &Core, origin: Origin, user: &User, trail: Trail, id: &str) -> Result<(), AuthError> {
-        let trail = trail.with("client_id", id);
+    async fn end(&self, core: &Core, origin: Origin, user: &User, by: &'static str, id: &str) -> Result<(), AuthError> {
+        let trail = Trail::of(user.id).with("by", by).with("client_id", id);
         let revoked = async {
             let id: Uuid = id.parse().map_err(|_| no_client())?;
             let revoked = self.store.revoke_client(user.id, id, core.clock.now()).await;
@@ -846,8 +846,7 @@ impl Clients {
     ) -> Result<Value, AuthError> {
         let caller = core.authenticate(bearer).await?;
         let stale = core.require_fresh_proof(&caller).err();
-        let trail = Trail::of(caller.user.id).with("by", "user");
-        self.make(core, origin, &caller.user, trail, request, stale).await
+        self.make(core, origin, &caller.user, "user", request, stale).await
     }
 
     /// `GET /clients`: the caller's clients not revoked, oldest first: `{"clients": [...]}`.
@@ -872,8 +871,7 @@ impl Clients {
         bearer: Option<&Secret<String>>,
     ) -> Result<(), AuthError> {
         let caller = core.authenticate(bearer).await?;
-        let trail = Trail::of(caller.user.id).with("by", "user");
-        self.end(core, origin, &caller.user, trail, id).await
+        self.end(core, origin, &caller.user, "user", id).await
     }
 
     async fn admins_user(&self, core: &Core, id: &str) -> Result<User, AuthError> {
@@ -891,33 +889,25 @@ impl Clients {
         self.listed(user.id).await
     }
 
-    /// `POST /admin/users/{id}/clients`: a client for a user. The admin's proof is the route's to ask
-    /// ([`Core::authorize_admin_change`]); the audit log says who.
+    /// `POST /admin/users/{id}/clients`: a client for a user. An admin needs no fresh proof: the admin key
+    /// is the proof, and the audit log says who.
     #[tracing::instrument(skip_all)]
     pub async fn admin_add(
         &self,
         core: &Core,
         origin: Origin,
-        by: &Admin,
         user: &str,
         request: AddRequest,
     ) -> Result<Value, AuthError> {
         let user = self.admins_user(core, user).await?;
-        self.make(core, origin, &user, by.trail(user.id), request, None).await
+        self.make(core, origin, &user, "admin", request, None).await
     }
 
     /// `DELETE /admin/users/{id}/clients/{client}`: a user's client revoked.
     #[tracing::instrument(skip_all)]
-    pub async fn admin_revoke(
-        &self,
-        core: &Core,
-        origin: Origin,
-        by: &Admin,
-        user: &str,
-        id: &str,
-    ) -> Result<(), AuthError> {
+    pub async fn admin_revoke(&self, core: &Core, origin: Origin, user: &str, id: &str) -> Result<(), AuthError> {
         let user = self.admins_user(core, user).await?;
-        self.end(core, origin, &user, by.trail(user.id), id).await
+        self.end(core, origin, &user, "admin", id).await
     }
 }
 

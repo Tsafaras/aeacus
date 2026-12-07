@@ -12,8 +12,7 @@ written against the traits, with no database, behind the `testing` feature.
   the steps of a session made as granted, or nothing; the rules of refresh token rotation (requests
   racing, the answer lost, reuse detected and the session ended with its tokens); a session past a
   limit of its age ended at its renewal; a sign-in past the limit of sessions making room, and never
-  passing it at once; a ban ending the user's sessions, with none made behind it; the first admin
-  made once, and the last never removed by a step asked to keep one, of two at once neither; a
+  passing it at once; a ban ending the user's sessions, with none made behind it; a
   sign-out's scopes;
   every session that ended, however it ended, kept to be told of and claimed by one server at a time;
   and `delete_expired`, which deletes what has run out, a batch at a time, and nothing a session needs.

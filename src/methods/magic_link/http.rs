@@ -12,7 +12,7 @@ use super::MagicLink;
 use crate::core::error::AuthError;
 use crate::core::secret::Secret;
 use crate::core::service::Core;
-use crate::http::{bearer, no_store, origin, parameter, parse, referer, refuse, respond, respond_fresh, see_other};
+use crate::http::{bearer, no_store, origin, parameter, parse, referer, refuse, respond, see_other};
 
 type Of = State<(Arc<MagicLink>, Arc<Core>)>;
 
@@ -103,11 +103,11 @@ async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> R
 async fn generate(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let generated = async {
         let from = origin(&core.config, &headers);
-        let by = core.authorize_admin_change(from, bearer(&headers).as_ref()).await?;
+        core.authorize_admin(from, bearer(&headers).as_ref()).await?;
         Ok(method
-            .generate(&core, from, &by, parse(&body)?)
+            .generate(&core, from, parse(&body)?)
             .await?
             .to_json(core.clock.now()))
     };
-    no_store(respond_fresh(&core.config, generated.await))
+    no_store(respond(generated.await))
 }

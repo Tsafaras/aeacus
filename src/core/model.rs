@@ -34,14 +34,7 @@ pub struct User {
     pub updated_at: DateTime<Utc>,
     /// Its ban, if an admin set one.
     pub ban: Ban,
-    /// The roles an admin gave it, each once, in order: [`ADMIN`] is the crate's, any other is the
-    /// host's to read. None for most users.
-    pub roles: Vec<String>,
 }
-
-/// The role that makes a user an admin: its own session is taken where the admin key is
-/// ([`crate::core::service::Core::authorize_admin`]).
-pub const ADMIN: &str = "admin";
 
 /// A user's ban, as an admin set it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -73,15 +66,6 @@ impl Ban {
             (true, false) => Self::Until(until),
         }
     }
-
-    /// Whether it bans at `now`: a timed ban run out bans no one.
-    pub fn is_on(self, now: DateTime<Utc>) -> bool {
-        match self {
-            Self::None => false,
-            Self::NoEnd => true,
-            Self::Until(until) => now < until,
-        }
-    }
 }
 
 impl User {
@@ -97,7 +81,6 @@ impl User {
             "app_metadata": self.app_metadata,
             "banned": self.is_banned(now),
             "ban_seconds_left": self.ban_seconds_left(now),
-            "roles": self.roles,
             "last_sign_in_at": time(&self.last_sign_in_at),
             "created_at": format_time(&self.created_at),
             "updated_at": format_time(&self.updated_at),
@@ -106,12 +89,11 @@ impl User {
 
     /// Whether its ban is on at `now`.
     pub fn is_banned(&self, now: DateTime<Utc>) -> bool {
-        self.ban.is_on(now)
-    }
-
-    /// Whether it holds the role [`ADMIN`]. A banned admin is refused as any banned user is.
-    pub fn is_admin(&self) -> bool {
-        self.roles.iter().any(|role| role == ADMIN)
+        match self.ban {
+            Ban::None => false,
+            Ban::NoEnd => true,
+            Ban::Until(until) => now < until,
+        }
     }
 
     /// The seconds a timed ban has left, rounded up so that one still on never reads 0; 0 for any

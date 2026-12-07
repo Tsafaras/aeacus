@@ -34,15 +34,14 @@ a provider's sign-in its provider as `provider`.
 | `identity_added`, `identity_removed` | a way in was added to a user or removed | `kind`, `identity_id`, `by`: `user`, `admin`, `sign_in` (a vouched address linked it), `address_confirmed` (removed as a vouched address confirmed the user's) |
 | `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_linked`, `identity_not_found`, `last_identity`; a passkey's answer refused, as a passkey's sign-in (`no_challenge`, `wrong_origin`, ...); a provider's link (`provider`): its start (`no_start`, `no_flow`: unknown, used, run out or another provider's, naming nobody; `provider_unavailable`), its answer as a sign-in's (`other_browser`, `wrong_nonce`, ...), its code (`no_flow`, `other_session`, `wrong_verifier`, `flow_expired`, `code_reused`; `no_code` and `no_verifier` for a landing without its code or its cookie) |
 | `passkey_renamed`, `passkey_rename_refused` | a user named one of its passkeys again; or did not | `identity_id`; `identity_not_found` |
-| `admin_refused` | the admin API was called by no admin, or for a change without a fresh proof | the user, if the bearer was a user's token; the reason: `not_admin`, or what the bearer check refused (`client_token`, `session_ended`, `user_banned`, `user_not_found`, `token_invalid`, `token_missing`), or `insufficient_user_authentication` |
+| `admin_refused` | the admin API was called without an admin key | the user, if the bearer was a user's token; the reason: `not_admin`, or `token_invalid`, `token_missing` |
 | `client_added`, `client_add_refused` | a client was made for a user; or was not | `by`: `user`, `admin`; `client_id`, `kind` (`key`, `issuer`); the error code (`insufficient_user_authentication`, `too_many_clients`) |
 | `client_revoked`, `client_revoke_refused` | a client was revoked; or was not | `by`, `client_id`; `client_not_found` |
 | `client_token_issued`, `client_token_refused` | a client got a token; or did not | `method: clients`, `grant`, `client_id`, `issuer` for a token exchange; `no_client`, `wrong_kind`, `revoked`, `expired`, `banned`, `unknown_or_used` (an assertion used, or the client revoked or its user banned meanwhile), `malformed`, `bad_signature`, `wrong_algorithm`, `wrong_type`, `wrong_issuer`, `wrong_audience`, `no_exp`, `expired_assertion`, `assertion_too_long`, `not_yet`, `no_jti`; a subject token's `unknown_issuer`, `wrong_subject`, `expired_token`, `unknown_key`, `discovery_failed`, `keys_failed`; `invalid_scope` |
-| `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name; `ban`: a ban's kind, `timed` or `no_end`; `roles`: the roles given |
-| `user_change_refused`, `user_delete_refused` | an admin signed in would have left no admin | `by: admin`, `admin_id`; `last_admin` |
+| `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name; `ban`: a ban's kind, `timed` or `no_end` |
 
-Every entry with `by: admin` says which admin: `admin_id` is the id of the user signed in who did it,
-and an entry without one was the admin key's.
+An entry with `by: admin` was the admin key's, so the host's: which person of the host's it was for,
+if any, is the host's to record.
 
 - **Nothing secret is in an entry**: no token, code, link, hash or e-mail text, and no metadata value.
 - **An e-mail address only for want of an id.** An entry about a user names it by `user_id`. Only where

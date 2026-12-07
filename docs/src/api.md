@@ -42,8 +42,8 @@
 | `POST /oidc/{provider}/link` | `{"code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: the caller starts linking an account at the provider, after a fresh proof: `{"url", "expires_in"}`, where to send the browser |
 | `GET /oidc/{provider}/link?start` | the browser sent with a link's start: a 303 to the provider, and the browser's cookie, or the callback's one refusal |
 | `POST /oidc/link` | `{"code", "code_verifier"}`: a link's code, with the token that started it, for the account added as a way in: the identity, after a fresh proof |
-| `GET`, `POST /admin/users` | a page of users (`?email&per_page&after`), `{"users", "total", "next"?}` (below); a user made, with its `roles` if given |
-| `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed (a ban, `banned` and `ban_duration`, ends its sessions; `roles` replaces its roles; below); deleted (204) |
+| `GET`, `POST /admin/users` | a page of users (`?email&per_page&after`), `{"users", "total", "next"?}` (below); a user made |
+| `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed (a ban, `banned` and `ban_duration`, ends its sessions; below); deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
 | `DELETE /admin/users/{id}/identities/{identity}` | one of them removed, never the last (204) |
 | `GET`, `DELETE /admin/users/{id}/sessions` | a user's sessions, as `GET /session`; every one of them ended: `{"sessions_ended"}` |
@@ -55,8 +55,7 @@
 | `DELETE /clients/{id}` | one of the caller's clients revoked, at once (204) |
 | `GET`, `POST /admin/users/{id}/clients`; `DELETE /admin/users/{id}/clients/{client}` | a user's clients; one made; one revoked |
 
-`/admin/*` take the admin key, or the session of a user who holds the role `admin`; from such a user,
-every route there that is not a `GET` asks a fresh proof first (Roles, below).
+`/admin/*` take the admin key alone: the host itself, since no user is an admin (Tokens and admins).
 
 Every route that takes a bearer takes the session's cookie in its place, for a host that serves
 the routes with `SessionCookies::api` and for no other ("A session can be kept in the browser's
@@ -73,10 +72,9 @@ sign-in, no implicit flow, and no route of sign-up's own (below).
 
 A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at", "refresh_token",
 "user"}`. A user is `{"id", "email", "confirmed_at", "user_metadata", "app_metadata",
-"banned", "ban_seconds_left", "roles", "last_sign_in_at", "created_at", "updated_at"}`, the times RFC
+"banned", "ban_seconds_left", "last_sign_in_at", "created_at", "updated_at"}`, the times RFC
 3339 or `null`. `banned` says whether the user is banned now; `ban_seconds_left` is what a timed ban
 has left, rounded up so that one still on never reads 0, and 0 for a ban with no end or for none.
-`roles` is the list of roles an admin gave the user, empty for most (Roles, below).
 
 `GET /admin/users` lists the users newest first, and by id, highest first, among those made at once:
 the same order on every call. `email` keeps only the users whose address holds it, in any case, as
@@ -116,7 +114,7 @@ one is its `detail`:
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
 `passkey_invalid`, `link_invalid`, `link_without_flow`, `provider_not_found`, `provider_unavailable`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`, `session_not_found`,
-`identity_taken`, `identity_linked`, `last_identity`, `last_admin`, `hook_refused`, `too_many_emails`, `too_many_clients`, `client_token`,
+`identity_taken`, `identity_linked`, `last_identity`, `hook_refused`, `too_many_emails`, `too_many_clients`, `client_token`,
 `client_revoked`, `client_not_found`, `invalid_client`, `invalid_scope`, `invalid_target`,
 `unsupported_grant_type`, `server_error`. A refusal that must not tell its causes apart is the
 same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body

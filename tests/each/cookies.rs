@@ -486,14 +486,9 @@ async fn the_crate_s_routes_take_the_cookies_only_for_a_host_that_turned_them_on
         .await;
     fresh.refused(401, "insufficient_user_authentication");
     assert!(fresh.headers.contains_key("www-authenticate"));
-    // An admin's routes, for a user signed in who is one, and for no other.
+    // An admin's routes take the admin key alone: never a user's cookie.
     let users = h.send("GET", "/auth/v1/admin/users", &by_cookie, None).await;
     users.refused(403, "not_admin");
-    let roles = json!({"roles": ["admin"]});
-    h.admin("PATCH", &format!("/auth/v1/admin/users/{}", session.user.id), roles)
-        .await
-        .ok();
-    h.send("GET", "/auth/v1/admin/users", &by_cookie, None).await.ok();
     // A bearer comes first: the cookie beside a bad one changes nothing.
     let both = [("cookie", cookie.as_str()), ("authorization", "Bearer forged")];
     let refused = h.send("GET", "/auth/v1/session", &both, None).await;

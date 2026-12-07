@@ -32,7 +32,7 @@ const BACKEND: Backend = Backend::of(module_path!());
 const LINK_REFUSED: &str = "The link is wrong, used or has run out";
 const CODE_REFUSED: &str = "The code is wrong, used or has run out";
 /// What a user is shown by, in order.
-const USER_FIELDS: [&str; 11] = [
+const USER_FIELDS: [&str; 10] = [
     "app_metadata",
     "ban_seconds_left",
     "banned",
@@ -41,7 +41,6 @@ const USER_FIELDS: [&str; 11] = [
     "email",
     "id",
     "last_sign_in_at",
-    "roles",
     "updated_at",
     "user_metadata",
 ];

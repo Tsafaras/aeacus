@@ -26,8 +26,7 @@ fn unsafe_or_unworkable_settings_are_refused() {
     );
     assert!(refused(|c| c.site_url = "javascript:alert(1)".to_owned()).contains("site URL"));
     assert!(refused(|c| c.issuer.push_str("?x=1")).contains("query"));
-    assert!(refused(|c| c.admin_key_roles = vec![String::new()]).contains("admin key"));
-    assert!(refused(|c| c.first_admin = Some("no address".to_owned())).contains("first admin"));
+    assert!(refused(|c| c.admin_key_roles = vec![String::new()]).contains("admin key's role"));
     assert!(refused(|c| c.client_id.clear()).contains("client id"));
     assert!(refused(|c| c.access_token_lifetime = Duration::days(30)).contains("access token"));
     // A session unrenewed no longer than its access token lasts would end at its first renewal.

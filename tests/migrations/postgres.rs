@@ -43,7 +43,7 @@ fn steps(owners: &[(&str, i32)]) -> Vec<(String, i32)> {
 #[tokio::test]
 async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_does_nothing() {
     let pool = empty!();
-    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 8);
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 9);
     assert_eq!(
         tables(&pool).await,
         [
@@ -66,6 +66,7 @@ async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_
         ("core", 2),
         ("core", 3),
         ("core", 4),
+        ("core", 5),
         ("email_code", 1),
         ("email_code", 2),
         ("magic_link", 1),
@@ -81,7 +82,7 @@ async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_
 async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_own_too() {
     let pool = empty!();
     // The core's alone: no method's table.
-    assert_eq!(migrate(&pool, &[]).await.unwrap(), 4);
+    assert_eq!(migrate(&pool, &[]).await.unwrap(), 5);
     assert!(!tables(&pool).await.contains(&"email_codes".to_owned()));
     // Codes later, then links beside them.
     assert_eq!(migrate(&pool, &[EMAIL_CODE]).await.unwrap(), 2);
@@ -114,6 +115,7 @@ async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_ow
             ("core", 2),
             ("core", 3),
             ("core", 4),
+            ("core", 5),
             ("email_code", 1),
             ("email_code", 2),
             ("fake", 1),
@@ -171,7 +173,7 @@ async fn two_migrations_at_once_apply_each_step_once() {
     let pool = empty!();
     let (one, other) = tokio::join!(migrate(&pool, &BOTH), migrate(&pool, &BOTH));
     let (one, other) = (one.unwrap(), other.unwrap());
-    assert_eq!((one + other, one.min(other)), (8, 0));
+    assert_eq!((one + other, one.min(other)), (9, 0));
     assert_eq!(
         recorded(&pool).await,
         steps(&[
@@ -179,6 +181,7 @@ async fn two_migrations_at_once_apply_each_step_once() {
             ("core", 2),
             ("core", 3),
             ("core", 4),
+            ("core", 5),
             ("email_code", 1),
             ("email_code", 2),
             ("magic_link", 1),
@@ -233,7 +236,7 @@ async fn a_ban_is_carried_over_to_the_ban_without_end() {
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(migrate(&pool, &[]).await.unwrap(), 2);
+    assert_eq!(migrate(&pool, &[]).await.unwrap(), 3);
     let users: Vec<(String, bool, String)> = sqlx::query_as(
         "SELECT email, banned, to_char(banned_until AT TIME ZONE 'UTC', 'YYYY-MM-DD') FROM auth.users ORDER BY email",
     )
@@ -246,12 +249,15 @@ async fn a_ban_is_carried_over_to_the_ban_without_end() {
         ("over@example.test".to_owned(), true, "2001-01-01".to_owned()),
     ];
     assert_eq!(users, carried);
-    // And the step after it gives each no role: an empty list, never null.
-    let without: i64 = sqlx::query_scalar("SELECT count(*) FROM auth.users WHERE roles = '{}'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(without, 3);
+    // And the steps after it give each a list of roles, then take the list away again.
+    let roles: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns \
+         WHERE table_schema = 'auth' AND table_name = 'users' AND column_name = 'roles'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(roles, 0);
     let nullable: String = sqlx::query_scalar(
         "SELECT is_nullable FROM information_schema.columns \
          WHERE table_schema = 'auth' AND table_name = 'users' AND column_name = 'banned_until'",

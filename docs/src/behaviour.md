@@ -61,8 +61,7 @@
   refused and ends the session it made (RFC 6749 section 4.1.2: the server "MUST deny the request and
   SHOULD revoke (when possible) all tokens previously issued based on that authorization code"). Of two
   trades of one code at once, one makes a session and the other is that second use.
-- The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only, never
-  the user's roles.
+- The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only.
 - A user's `app_metadata` is the host's: the crate writes nothing in it. Its ways in are its identities.
 - The notice of a way in added or removed (`Notice`) is e-mailed once the request is answered, without
   the address's interval or the hour's allowance: only the user, or an admin, makes it. Its template's

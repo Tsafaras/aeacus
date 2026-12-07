@@ -21,14 +21,10 @@ A JWT access token as RFC 9068 profiles it, signed with ES256.
 | claim | `email` | the user's address | OpenID Connect Core section 5.1 |
 | claim | `email_verified` | whether the address is confirmed (`confirmed_at` set); never the user's own metadata | OpenID Connect Core section 5.1 |
 | claim | `app_metadata`, `user_metadata` | the user's, as the hook leaves them | RFC 9068 section 2.2.2: the host's own, for its services alone |
-| claim | `roles` | only when the user holds a role: each as `{"value": <its name>}`, in order | RFC 9068 section 2.2.3.1; RFC 7643 section 4.1.2 |
 
-**`roles`** is the user's own list (Roles, below), which RFC 9068 section 2.2.3.1 has an
-authorization server put in the claim of that name, encoded as RFC 7643 has the attribute: section
-4.1.2's `roles` is a list of values each with a `value`, "a String or label", so `[{"value":
-"admin"}]` and not `["admin"]`. It is absent for a user with none, so a host that gives no role has
-the token it had, and its hook may still write a `roles` of its own. It is as old as the token: a
-service that must know at once reads the user (`AuthService::authorize_admin` does).
+The crate writes no `roles`, `groups` or `entitlements`: a user holds none here (Tokens and
+admins). A host's hook may write them, encoded as RFC 7643 section 4.1.2 has them (RFC 9068 section
+2.2.3.1).
 
 A session keeps its steps in `auth.sessions.amr`, newest first, each `{"method", "amr", "at"}`: the
 method's name, its RFC 8176 value, its time; and `"again": true` when it was made while signed in,
@@ -57,8 +53,7 @@ header's to choose, so `none` and HS256 are refused; `typ` is `at+jwt` or `appli
 case; `iss` is exactly the issuer; `aud` holds the audience; `exp`, `sub` and `sid` are present and `exp`
 not passed, or for a client's token (below) `client_id` and `act` in place of `sid`. The crate's own check further finds the user and the session still there and the user not
 banned. An admin key (HS256, the shared secret) is a kind of its own, told apart by its key (RFC 8725
-section 3.12): it is never a user's token, and a user's token is never an admin key, whatever its claims
-(a user who is an admin is one by its role in the store, and its token stays a user's).
+section 3.12): it is never a user's token, and a user's token is never an admin key, whatever its claims.
 It too must have an `exp`, a number (RFC 7519 section 4.1.4: a NumericDate), not passed: a key without
 one would never expire.
 
@@ -72,7 +67,6 @@ and completed by the same hook (told `authentication_method: clients`), with the
 | `act` | `{"sub": <the client's id>}`: the client acting for the user | RFC 8693 section 4.1 |
 | `scope` | the words the client was given, or the part of them asked for; absent when none | RFC 9068 section 2.2.3; RFC 8693 section 4.2 |
 | `sid`, `auth_time`, `amr`, `acr` | absent: no user authenticated, and no session is there to end | RFC 9068 section 2.2.1 ("MAY be issued in the context of authorization grants involving the resource owner") |
-| `roles` | absent, whatever roles the user holds: a client acts within its scope, and is never an admin | RFC 9068 section 2.2.3 |
 
 The hook may change none of `client_id`, `act` or `scope`, nor add `sid`, `auth_time`, `amr` or `acr`.
 The crate's own routes refuse a client's token (`client_token`, 403): a client never makes a client,

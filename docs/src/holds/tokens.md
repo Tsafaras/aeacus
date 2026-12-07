@@ -1,57 +1,33 @@
-# What it holds to: tokens, roles and admins
+# What it holds to: tokens and admins
 
 - **Asymmetric tokens only.** Access tokens are signed with ES256. A shared secret only verifies an admin
   key, and a token signed with it is nobody's; the algorithm is the key's, never the token's to choose.
   A user's token is never an admin key, whatever claims its hook gives it.
-- **Roles: three things have the name, and only one is a user's.**
-  - **A user's roles** (`User::roles`, `roles` in the API, the column `users.roles`): a short list of
-    plain words (lower-case letters, digits, `_`; 16 at most, each once, in order), empty for most
-    users and never null. Only an admin sets it (`POST /admin/users`, `PATCH /admin/users/{id}`, the
-    list given taking the place of the one held); a user never changes its own, since `PATCH /me`
-    writes `user_metadata` only. It is in the user's tokens as `roles` (above). The crate knows one
-    name, `admin`; any other is the host's to read. This is who is an admin, not a permission system:
-    there are no permissions, groups or scopes of a role.
-  - **`AuthConfig::admin_key_roles`** is nothing of a user's: the values of the `role` claim that make
-    a token signed with the shared secret an admin key (`service_role` by default).
-  - **`account_role`** is nothing a user holds either: what one session is for, named by the client
-    where the session is made or renewed, kept with the session and told to the hook, which alone
-    says what it means (Behaviour to know).
-- **A user who holds `admin` is an admin with its own session.** `/admin/*` take it beside the admin
-  key, and `AuthService::authorize_admin` answers the same for a host's own routes (who the admin is:
-  `Admin::Key`, or `Admin::User` with the caller), so no host writes the check. The session is checked
-  as any is (never a client's token, an ended session's or a banned user's), and the role is read
-  from the user in the store at the time of the call, never from the token: a role taken away, and a
-  ban, hold at once, with the token the user still has (OWASP ASVS 5.0, 8.3.2: "changes to values on
-  which authorization decisions are made are applied immediately"). Every caller with a token of ours
-  who is not an admin has one refusal, `not_admin`, the same whether or not the user asked about
-  exists, and the audit log says why.
-- **An admin signed in proves itself again before a change.** Reading (`GET`) needs nothing more.
-  Everything else under `/admin/*` (a user made, changed, banned, deleted, its roles, its sessions
-  ended, a way in, a second step or a client removed, a client or a link made) needs a fresh proof
-  (`AuthService::authorize_admin_change`, `Core::require_fresh_proof`), refused without one as RFC
-  9470 section 3 says. No standard asks for it; OWASP ASVS 5.0, 7.5.3, does: "further authentication
-  with at least one factor or secondary verification before performing highly sensitive transactions
-  or operations". The admin key is asked nothing.
-- **The first admin is named in the settings; no admin removes the last.**
-  `AuthConfig::first_admin` is an address. Its user is given `admin` as it signs in, in the step
-  before its session's token is signed, if its address is confirmed (by that proof or one before) and
-  no admin not banned is there. So whoever only claims the address gets nothing: a user made for it
-  by signing up holds no role until the address is proved, and if no user has it yet nothing happens
-  until one signs in. A user a provider's sign-in makes is given it by the step that makes it, on the
-  same terms, so from that first sign-in.
-  Once there is an admin the setting does nothing: the first admin is an admin like any other, which
-  another may make one no longer. With no address named, the default, no user becomes an admin but
-  by an admin's word, and a host that gives none has no roles: its users' `roles` is `[]`, its
-  tokens have no `roles`, and `/admin/*` take the admin key alone, as before.
-  A user signed in as an admin never leaves the host without an admin: taking the role from the
-  last admin not banned, banning it, or deleting it, itself or another, is refused (`last_admin`,
-  409). A banned admin does not count, and a timed ban run out bans no one. The store decides it in
-  the step that would make the change (`store::UserChange::keep_an_admin`): PostgreSQL has such
-  steps, and the one that makes the first admin, take one advisory lock of the transaction first
-  and so go one at a time, each seeing what the one before left; SQLite's steps hold its write lock.
-  Of two admins removing each other at once, one is refused. The first admin named in the settings
-  counts as any admin does, by the role it holds. The admin key is held to none of this: it is the
-  host itself, and it removes the last admin if asked, as a host does that wants its roles gone.
+- **A user holds no roles, and no user is an admin.** Who may do what in a host's app (an owner,
+  a doctor, a secretary) is the host's to keep in its own tables, where it can be of a clinic or a
+  team and not only of a user: the crate would store names it cannot give a meaning. A host that
+  wants them in its tokens writes them with its claims hook, as `roles`, `groups` or `entitlements`
+  encoded as RFC 7643 section 4.1.2 has them (RFC 9068 section 2.2.3.1, which asks so of a server
+  "wanting to include such attributes", and of no other). Two things keep the word, neither a
+  user's:
+  - **`AuthConfig::admin_key_roles`**: the values of the `role` claim that make a token signed with
+    the shared secret an admin key (`service_role` by default).
+  - **`account_role`**: what one session is for, named by the client where the session is made or
+    renewed, kept with the session and told to the hook, which alone says what it means (Behaviour
+    to know).
+- **The admin is the host, by its admin key.** `/admin/*` take the admin key and nothing else, and
+  `AuthService::authorize_admin` answers the same for a host's own routes. Whoever holds the key
+  runs the host: it is asked no fresh proof and kept from nothing. A person the host lets manage
+  its users (its support desk, an owner) is the host's to know and to check, by its own rule, before
+  its back end uses the key or calls the service's `admin_*` functions; the host asks a fresh proof
+  of that person with `Core::require_fresh_proof` where it wants one (OWASP ASVS 5.0, 7.5.3). Every
+  caller with a token of ours that is no admin key has one refusal, `not_admin`, whoever its user
+  is, and the audit log keeps it. A host that calls the service in its own process need not serve
+  `/admin/*` at all: `http::routes` gives each route with its path, for the host to leave those out.
+- **A user is changed through the admin API, never in the database by hand.** Whoever runs the host
+  can reach its tables, but a ban, a deletion, a session ended or a way in removed there skips what
+  the step does with it: the sessions it ends, the back ends it tells, the notice to the user and
+  the audit entry.
 - **A key the crate makes is as good as one brought.** `JwkKeys::generate()` gives a JWKS of one new
   key, to keep and load with `from_json`: P-256 from the operating system's generator (RFC 8725
   section 3.5, by RFC 7515 section 10.1), `x`, `y` and `d` each its full 32 bytes (RFC 7518 sections

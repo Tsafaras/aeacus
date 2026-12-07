@@ -6,7 +6,7 @@
   `POST /clients/token` for a token (above) and never a session or a refresh token (RFC 6749 section
   4.4.3: one "SHOULD NOT be included").
   - **A client is made by its user, after a fresh proof**, as a way in is added (`POST /clients`), or by
-    an admin (the admin key with none; an admin signed in after its own); its user is told by the notice (`kind` `clients`). It has a name, a scope (of
+    an admin (the admin key, with none); its user is told by the notice (`kind` `clients`). It has a name, a scope (of
     `ClientSettings::scopes`, the host's words, which its services read), when it runs out if it does,
     and what it proves itself by. A user has `ClientSettings::most` clients not revoked at most
     (twenty), counted by the store in the step that adds one, so requests at once add none more: else

@@ -70,8 +70,7 @@
   error="insufficient_user_authentication", error_description="...", max_age="300"`, for the client to
   have the user prove itself and retry. `max_age` there is "the allowable elapsed time in seconds
   since the last active authentication event"; ours is counted from a proof made while signed in. The
-  admin key needs none: the key is the proof. A user signed in as an admin needs one for every change
-  (Roles, below).
+  admin key needs none: the key is the proof.
 - **Proving oneself again by e-mail is never kept waiting.** A user signed in asks for a code or a link
   with its token and its own address (`EmailCode::request_again`, `MagicLink::request_again`), and it is
   sent at once, whatever was sent before: a user who has just signed up adds a passkey or turns its

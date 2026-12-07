@@ -79,6 +79,7 @@ pub const CORE: Migrations = Migrations {
         include_str!("../../../migrations/postgres/core/0002_second_step.sql"),
         include_str!("../../../migrations/postgres/core/0003_ban_without_end.sql"),
         include_str!("../../../migrations/postgres/core/0004_roles.sql"),
+        include_str!("../../../migrations/postgres/core/0005_no_roles.sql"),
     ],
 };
 

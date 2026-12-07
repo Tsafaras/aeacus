@@ -175,11 +175,9 @@ pub(super) async fn linked(
     now: DateTime<Utc>,
 ) -> Result<Option<Linked>, StoreError> {
     let user_id = grant.user_id();
-    // A sign-up: the user is made here, or, its address taken by now, nothing is; nor, an admin there
-    // by now, the first admin.
+    // A sign-up: the user is made here, or, its address taken by now, nothing is.
     if let Some(new) = &link.sign_up
-        && ((link.first_admin && super::users::admin_there(&mut *tx, new.id, now).await?)
-            || !super::users::insert(&mut *tx, new, now).await?)
+        && !super::users::insert(&mut *tx, new, now).await?
     {
         return Ok(None);
     }

@@ -36,7 +36,6 @@ pub async fn sign_in(service: &AuthService, email: &str) -> Result<Session, Auth
                 user_metadata: Json::new(),
                 app_metadata: Json::new(),
                 ban: Ban::None,
-                roles: Vec::new(),
                 signed_up: false,
             };
             let made = core.store.create_user(new, core.clock.now()).await.map_err(failed)?;
@@ -116,7 +115,6 @@ impl Proof for Vouched {
             subject: self.user.email.clone(),
             email: None,
             sign_up: None,
-            first_admin: false,
         };
         let linked = self.store.link_identity(link, grant, now).await?;
         Ok(linked.map(|linked| linked.user))

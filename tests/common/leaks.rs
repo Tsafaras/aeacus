@@ -23,7 +23,7 @@ use aeacus::methods::email_code::store::{EmailCodeStore, Tried};
 use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed};
 use aeacus::methods::{NotUsed, email_code, magic_link};
 use aeacus::store::{
-    AuditLog, Changed, EmailClaim, Ended, Expired, Expiry, Grant, Identities, Kept, Link, Linked, NewUser, Outlived,
+    AuditLog, EmailClaim, Ended, Expired, Expiry, Grant, Identities, Kept, Link, Linked, NewUser, Outlived,
     RefreshTokenOwner, Removal, Rotation, Sessions, SignOutScope, UserAfter, UserChange, Users,
 };
 use aeacus::{
@@ -205,9 +205,8 @@ recorded! {
         fn user_by_email(email: &str) -> Result<Option<Account>, StoreError>;
         fn list_users(email: &str, after: Option<UserAfter>, limit: u64) -> Result<(Vec<Account>, u64), StoreError>;
         fn create_user(new: NewUser, now: DateTime<Utc>) -> Result<Option<Account>, StoreError>;
-        fn update_user(id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Changed<Account>, StoreError>;
-        fn delete_user(id: Uuid, keep_an_admin: bool, now: DateTime<Utc>) -> Result<Changed<()>, StoreError>;
-        fn make_first_admin(id: Uuid, now: DateTime<Utc>) -> Result<bool, StoreError>;
+        fn update_user(id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<Account>, StoreError>;
+        fn delete_user(id: Uuid) -> Result<bool, StoreError>;
         fn claim_email(
             id: Uuid,
             now: DateTime<Utc>,
@@ -496,7 +495,7 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
     let store = Arc::new(Recording::new(db.store()));
     let base = &store.inner;
     if let Some(before) = base.user_by_email(email).await.unwrap() {
-        base.delete_user(before.id, false, Utc::now()).await.unwrap();
+        base.delete_user(before.id).await.unwrap();
     }
     let now = Utc::now();
     let user = match situation {
@@ -513,7 +512,6 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
                     Situation::BannedNoEnd => Ban::NoEnd,
                     _ => Ban::None,
                 },
-                roles: Vec::new(),
                 signed_up: false,
             };
             base.create_user(new, now).await.unwrap()

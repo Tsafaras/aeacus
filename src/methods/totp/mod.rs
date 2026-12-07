@@ -47,7 +47,7 @@ use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::model::{Factor, Ticket, User};
 use crate::core::secret::{Secret, sha256_hex};
-use crate::core::service::{Admin, Core};
+use crate::core::service::Core;
 use crate::store::Grant;
 
 #[cfg(feature = "axum")]
@@ -648,7 +648,7 @@ impl Totp {
     /// the audit log keeps and the user is told. The user signs in by its first step alone from then on,
     /// or turns a second step on again where one is required.
     #[tracing::instrument(skip_all, fields(user_id = id))]
-    pub async fn admin_remove(&self, core: &Core, origin: Origin, by: &Admin, id: &str) -> Result<(), AuthError> {
+    pub async fn admin_remove(&self, core: &Core, origin: Origin, id: &str) -> Result<(), AuthError> {
         let no_user = || AuthError::not_found("user_not_found", "No such user");
         let id: Uuid = id.parse().map_err(|_| no_user())?;
         let user = core.store.user_by_id(id).await.map_err(store_failed)?;
@@ -661,7 +661,7 @@ impl Totp {
                 "The user has no second step",
             )),
         };
-        let trail = by.trail(user.id);
+        let trail = Trail::of(user.id).with("by", "admin");
         let (done, refused) = ("second_step_removed", "second_step_remove_refused");
         core.outcome(origin, done, refused, trail, &removed).await;
         if removed.is_ok() {

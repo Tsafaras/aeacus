@@ -108,7 +108,7 @@ async fn one_users<S: Store + ClientStore>(store: &S) {
     let new = new_client(true, None);
     let nobody = store.add_client(Uuid::new_v4(), &new, MOST, at(1)).await;
     assert_eq!(nobody.unwrap(), Added::NoUser);
-    store.delete_user(owner.id, false, at(1)).await.unwrap();
+    store.delete_user(owner.id).await.unwrap();
     assert!(
         store.client(new.id).await.unwrap().is_none(),
         "a client outlived its user"

@@ -42,31 +42,15 @@ pub fn role(role: Option<String>) -> Result<Option<String>, AuthError> {
     let Some(role) = role.filter(|role| !role.is_empty()) else {
         return Ok(None);
     };
-    if is_role(&role) {
+    let plain = role.len() <= 64
+        && role
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if plain {
         Ok(Some(role))
     } else {
         Err(AuthError::validation("account_role is not a role's name"))
     }
-}
-
-/// A role's name: a short plain word.
-fn is_role(role: &str) -> bool {
-    (1..=64).contains(&role.len())
-        && role
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-/// The roles an admin gives a user: a few names, each once, in order.
-pub fn roles(mut roles: Vec<String>) -> Result<Vec<String>, AuthError> {
-    if roles.len() > 16 || !roles.iter().all(|role| is_role(role)) {
-        return Err(AuthError::validation(
-            "roles are at most 16 names of lower-case letters, digits and underscores",
-        ));
-    }
-    roles.sort();
-    roles.dedup();
-    Ok(roles)
 }
 
 /// The PKCE parameters of a request: a challenge, with `S256` as its method. Both are required: a link

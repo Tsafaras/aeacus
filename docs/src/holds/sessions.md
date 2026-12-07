@@ -111,15 +111,15 @@
   that token's session alone.
 - **An admin sees a user's sessions, ends one, all, or everyone's.** OWASP ASVS 5.0, 7.4.5:
   "application administrators are able to terminate active sessions for an individual user or for all
-  users". `GET /admin/users/{id}/sessions` lists a user's sessions as `GET /session` does (`current`
-  marks the admin's own, when it lists its own), and `DELETE /admin/users/{id}/sessions/{session}`
+  users". `GET /admin/users/{id}/sessions` lists a user's sessions as `GET /session` does (none
+  of them `current`), and `DELETE /admin/users/{id}/sessions/{session}`
   ends one of them, with its refresh tokens, in the step `DELETE /session/{id}` takes: the laptop
   stolen, the phone's session stays. A session of another user's is no session
   (`session_not_found`), as one that never was, so no id guessed says anything of another user, and
   none is ended through the wrong user's path. Its audit entry says which (`signed_out`:
-  `session_id`, `by: admin`, `admin_id`), or why nothing ended (`sign_out_refused`). A host's own
-  routes call `AuthService::admin_sessions` and `AuthService::admin_end_session` with the `Admin`
-  that `authorize_admin` (the list) or `authorize_admin_change` (the end) answered.
+  `session_id`, `by: admin`), or why nothing ended (`sign_out_refused`). A host's own
+  routes call `AuthService::admin_sessions` and `AuthService::admin_end_session`, after
+  `authorize_admin` or a check of their own.
   `DELETE /admin/users/{id}/sessions` ends every session of one user, with their refresh tokens, and
   leaves the user and its ways in as they were: for a device lost, when a ban or a deletion is too
   much. `DELETE /admin/sessions` ends every session of every user, for a signing key or a database
@@ -178,8 +178,8 @@
     (`refusing`: a redirect to its sign-in page, for pages; by default the 401 problem a bearer's
     route answers). `cookies.open(service, routes)` is the same for routes anyone may ask: nobody
     signed in passes, with no caller. `cookies.api(service)` is the crate's own routes
-    (`http::router`) taking the cookie beside the bearer: `/session`, `/me`, `/totp/*`,
-    `/admin/*` for a signed-in admin, and every method's route that takes a bearer, each judging
+    (`http::router`) taking the cookie beside the bearer: `/session`, `/me`, `/totp/*`
+    and every method's route that takes a bearer, each judging
     the cookie's token exactly as it judges a bearer's.
   - **A bearer comes first.** A request with an `Authorization` header is judged by it alone, as
     without the layer: its cookies are not read, renewed or cleared. A good cookie does not
