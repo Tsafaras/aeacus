@@ -1689,8 +1689,13 @@ impl AuthService {
     /// (having authenticated again with at least one factor) terminate any or all currently active
     /// sessions".
     pub async fn sessions(&self, caller: &Authenticated) -> Result<Value, AuthError> {
+        self.sessions_of(caller.user.id, caller.session_id).await
+    }
+
+    /// A user's sessions as `GET /session` answers them, `current` the one the caller is in.
+    async fn sessions_of(&self, user: Uuid, current: Uuid) -> Result<Value, AuthError> {
         let core = &self.core;
-        let kept = core.store.sessions(caller.user.id).await;
+        let kept = core.store.sessions(user).await;
         let kept = kept.map_err(store_failed("Database error finding sessions"))?;
         let outlived = core.config.outlived(core.clock.now());
         let live = kept
@@ -1705,7 +1710,7 @@ impl AuthService {
                 "refreshed_at": kept.refreshed_at.as_ref().map(format_time),
                 "auth_time": kept.steps.iter().map(|step| step.at).max(),
                 "amr": amr,
-                "current": kept.id == caller.session_id,
+                "current": kept.id == current,
             })
         };
         Ok(json!({ "sessions": live.map(shown).collect::<Vec<_>>() }))
@@ -2048,6 +2053,50 @@ impl AuthService {
         self.core.record(origin, "signed_out", trail).await;
         self.core.tell_ended();
         Ok(json!({ "sessions_ended": ended }))
+    }
+
+    /// `GET /admin/users/{id}/sessions`: the user's sessions, as `GET /session` answers them; `current`
+    /// marks the admin's own, when it lists its own.
+    pub async fn admin_sessions(&self, by: &Admin, id: &str) -> Result<Value, AuthError> {
+        let user = self.admin_get_user(id).await?;
+        let current = match by {
+            Admin::Key => Uuid::nil(),
+            Admin::User(caller) => caller.session_id,
+        };
+        self.sessions_of(user.id, current).await
+    }
+
+    /// `DELETE /admin/users/{id}/sessions/{session}`: one session of the user ended, in the step
+    /// `DELETE /session/{id}` takes, so a stolen laptop's ends and the phone's does not (OWASP ASVS
+    /// 5.0, 7.4.5). Another user's session is no session at all.
+    #[tracing::instrument(skip_all, fields(user_id = id))]
+    pub async fn admin_end_session(
+        &self,
+        origin: Origin,
+        by: &Admin,
+        id: &str,
+        session: &str,
+    ) -> Result<(), AuthError> {
+        let user = self.admin_get_user(id).await?;
+        let core = &self.core;
+        let no_session = || AuthError::not_found("session_not_found", "No such session");
+        let ended = async {
+            let session: Uuid = session.parse().map_err(|_| no_session())?;
+            let ended = core.store.sign_out(user.id, session, SignOutScope::Local).await;
+            match ended.map_err(store_failed("Error signing out user"))? {
+                0 => Err(no_session()),
+                _ => Ok(session),
+            }
+        }
+        .await;
+        let trail = match &ended {
+            Ok(session) => by.trail(user.id).with("session_id", session.to_string()),
+            Err(_) => by.trail(user.id),
+        };
+        core.outcome(origin, "signed_out", "sign_out_refused", trail, &ended)
+            .await;
+        core.tell_ended();
+        ended.map(|_| ())
     }
 
     /// `DELETE /admin/sessions`: every session of every user ended (OWASP ASVS 5.0, 7.4.5): those made

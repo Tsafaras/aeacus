@@ -368,7 +368,10 @@ fn core_probes() -> Vec<Probe> {
         Probe::new(Rule::Admin, "GET", "/admin/users/{id}/identities", None).at(format!("{user}/identities")),
         Probe::new(Rule::Admin, "DELETE", "/admin/users/{id}/identities/{identity}", None)
             .at(format!("{user}/identities/{identity}")),
+        Probe::new(Rule::Admin, "GET", "/admin/users/{id}/sessions", None).at(format!("{user}/sessions")),
         Probe::new(Rule::Admin, "DELETE", "/admin/users/{id}/sessions", None).at(format!("{user}/sessions")),
+        Probe::new(Rule::Admin, "DELETE", "/admin/users/{id}/sessions/{session}", None)
+            .at(format!("{user}/sessions/{identity}")),
         Probe::new(Rule::Admin, "DELETE", "/admin/sessions", None),
     ]
 }

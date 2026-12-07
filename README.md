@@ -223,7 +223,8 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed (a ban, `banned` and `ban_duration`, ends its sessions; `roles` replaces its roles; below); deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
 | `DELETE /admin/users/{id}/identities/{identity}` | one of them removed, never the last (204) |
-| `DELETE /admin/users/{id}/sessions` | every session of the user ended: `{"sessions_ended"}` |
+| `GET`, `DELETE /admin/users/{id}/sessions` | a user's sessions, as `GET /session`; every one of them ended: `{"sessions_ended"}` |
+| `DELETE /admin/users/{id}/sessions/{session}` | one of them ended (204) |
 | `DELETE /admin/sessions` | every session of every user ended: `{"sessions_ended"}` |
 | `POST /admin/magic-links` | `{"email", "redirect_to"?}`: a link's token for a user, answered and e-mailed to nobody, for `/magic-link/verify` |
 | `POST /clients/token` | a form: a client's proof, its key's assertion (`client_credentials`) or an issuer's token (token exchange), for `{"access_token", "token_type": "bearer", "expires_in", "scope"?}` and no refresh token (below) |
@@ -741,8 +742,17 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   after another within it, from the session the proof was made in, and is asked again after. Only
   `POST /session/revoke` needs none: whoever holds a token may give it up (RFC 7009), and it ends
   that token's session alone.
-- **An admin ends a user's sessions, or everyone's.** OWASP ASVS 5.0, 7.4.5: "application
-  administrators are able to terminate active sessions for an individual user or for all users".
+- **An admin sees a user's sessions, ends one, all, or everyone's.** OWASP ASVS 5.0, 7.4.5:
+  "application administrators are able to terminate active sessions for an individual user or for all
+  users". `GET /admin/users/{id}/sessions` lists a user's sessions as `GET /session` does (`current`
+  marks the admin's own, when it lists its own), and `DELETE /admin/users/{id}/sessions/{session}`
+  ends one of them, with its refresh tokens, in the step `DELETE /session/{id}` takes: the laptop
+  stolen, the phone's session stays. A session of another user's is no session
+  (`session_not_found`), as one that never was, so no id guessed says anything of another user, and
+  none is ended through the wrong user's path. Its audit entry says which (`signed_out`:
+  `session_id`, `by: admin`, `admin_id`), or why nothing ended (`sign_out_refused`). A host's own
+  routes call `AuthService::admin_sessions` and `AuthService::admin_end_session` with the `Admin`
+  that `authorize_admin` (the list) or `authorize_admin_change` (the end) answered.
   `DELETE /admin/users/{id}/sessions` ends every session of one user, with their refresh tokens, and
   leaves the user and its ways in as they were: for a device lost, when a ban or a deletion is too
   much. `DELETE /admin/sessions` ends every session of every user, for a signing key or a database
@@ -1242,8 +1252,8 @@ a provider's sign-in its provider as `provider`.
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
 | `user_metadata_changed` | a user saved metadata | `keys`: the names of the keys, not their values |
 | `session_ended` | a session was ended by the store to make room for a new one | `too_many_sessions`; `session_id`, and `for_session`, the one it gave way to |
-| `signed_out` | a session ended: revoked, or by `DELETE /session`, or by `DELETE /session/{id}`; or an admin ended a user's | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session`, `by_session` (the caller's) for `DELETE /session/{id}`; an admin's: `by: admin`, `scope: all`, `sessions_ended` (how many) |
-| `sign_out_refused` | `DELETE /session` or `DELETE /session/{id}` ended nothing | `session_id` and `scope`, or `by_session`; `insufficient_user_authentication` (no fresh proof), `session_not_found` |
+| `signed_out` | a session ended: revoked, or by `DELETE /session`, or by `DELETE /session/{id}`; or an admin ended a user's | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session`, `by_session` (the caller's) for `DELETE /session/{id}`; an admin's: `by: admin`, `admin_id` if a user, and `session_id` for one session, or `scope: all` and `sessions_ended` (how many) |
+| `sign_out_refused` | `DELETE /session`, `DELETE /session/{id}` or `DELETE /admin/users/{id}/sessions/{session}` ended nothing | `session_id` and `scope`, `by_session`, or `by: admin`; `insufficient_user_authentication` (no fresh proof), `session_not_found` |
 | `all_signed_out` | an admin ended every session of every user | `by: admin`, `users`, `sessions_ended` (how many of each) |
 | `logout_not_told` | a back end of the host's was not told that a session ended | `session_id`; `refused` (it answered so; `receiver` names it), `unreachable` (given up after five tries) |
 | `second_step_added` | a user turned its second step on: the first code of a secret was right | `by: user` |

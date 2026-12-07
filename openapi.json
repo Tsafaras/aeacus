@@ -2021,6 +2021,41 @@
             }
           }
         ],
+        "get": {
+          "summary": "A user's sessions, as `GET /session` answers them, the newest made first (OWASP ASVS 5.0, 7.4.5). `current` marks the admin's own, when it lists its own.",
+          "security": [
+            {
+              "admin_key": []
+            },
+            {
+              "bearer": []
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "OK",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SessionList"
+                  }
+                }
+              }
+            },
+            "401": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "403": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "404": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "500": {
+              "$ref": "#/components/responses/Problem"
+            }
+          }
+        },
         "delete": {
           "summary": "Every session of a user ended, with their refresh tokens (OWASP ASVS 5.0, 7.4.5). The bearer check refuses their access tokens from then on. By a user signed in as an admin: after a fresh proof.",
           "security": [
@@ -2050,6 +2085,56 @@
                   }
                 }
               }
+            },
+            "401": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "403": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "404": {
+              "$ref": "#/components/responses/Problem"
+            },
+            "500": {
+              "$ref": "#/components/responses/Problem"
+            }
+          }
+        }
+      },
+      "/admin/users/{id}/sessions/{session}": {
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "session",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "delete": {
+          "summary": "One session of a user ended, with its refresh tokens, as `DELETE /session/{id}` ends it (OWASP ASVS 5.0, 7.4.5). A session that is not that user's is a 404, as one that does not exist. By a user signed in as an admin: after a fresh proof.",
+          "security": [
+            {
+              "admin_key": []
+            },
+            {
+              "bearer": []
+            }
+          ],
+          "responses": {
+            "204": {
+              "description": "Ended."
             },
             "401": {
               "$ref": "#/components/responses/Problem"

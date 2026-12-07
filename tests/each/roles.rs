@@ -297,3 +297,129 @@ async fn the_first_admin_is_the_one_the_settings_name_once_its_address_is_proved
     assert_eq!(session["user"]["roles"], json!(["admin"]));
     assert_eq!(roles_of(&h, &unnamed).await, json!([]));
 }
+
+/// OWASP ASVS 5.0, 7.4.5: an admin, by the key or signed in, sees a user's sessions and ends one, the
+/// laptop's and not the phone's; signed in, it lists with its session alone and ends after a fresh
+/// proof. Another user's session is no session, by whichever path, and stays.
+#[tokio::test]
+async fn an_admin_sees_a_user_s_sessions_and_ends_one() {
+    let Some((_alone, h)) = alone(|_| {}, Methods::BOTH).await else {
+        return;
+    };
+    let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
+    let laptop = h.sign_in(&user).await;
+    // Made a minute apart, so the newest is first whatever the ids.
+    h.advance(60);
+    let (phone, theirs) = (h.sign_in(&user).await, h.sign_in(&other).await);
+    let token = |session: &Value| session["access_token"].as_str().unwrap().to_owned();
+    let sid = |session: &Value| claims_of(&token(session))["sid"].as_str().unwrap().to_owned();
+    let list = format!("{}/sessions", path(&user));
+    let one = |user: &User, session: &str| format!("{}/sessions/{session}", path(user));
+
+    // Not an admin: refused, the user's own sessions too.
+    for (method, path) in [("GET", list.clone()), ("DELETE", one(&user, &sid(&phone)))] {
+        h.as_user(&token(&laptop), method, &path, Value::Null)
+            .await
+            .refused(403, "not_admin");
+    }
+
+    // As `GET /session` answers them, the newest made first; none is the admin key's.
+    let listed = h.admin("GET", &list, Value::Null).await.ok()["sessions"].clone();
+    let ids: Vec<&Value> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| &session["id"])
+        .collect();
+    assert_eq!(ids, [&json!(sid(&phone)), &json!(sid(&laptop))]);
+    let own = h.as_user(&token(&laptop), "GET", "/session", Value::Null).await;
+    let mut own = own.ok()["sessions"].clone();
+    own[1]["current"] = json!(false);
+    assert_eq!(listed, own);
+
+    // Another user's session, or none, is the same 404 by the wrong user's path; nothing ends.
+    let refusals = [
+        h.admin("DELETE", &one(&user, &sid(&theirs)), Value::Null).await,
+        h.admin("DELETE", &one(&other, &sid(&laptop)), Value::Null).await,
+        h.admin("DELETE", &one(&user, &Uuid::new_v4().to_string()), Value::Null)
+            .await,
+        h.admin("DELETE", &one(&user, "not-an-id"), Value::Null).await,
+    ];
+    for refusal in &refusals {
+        refusal.refused(404, "session_not_found");
+        assert_eq!(refusal.text, refusals[0].text);
+    }
+    for session in [&laptop, &phone, &theirs] {
+        h.as_user(&token(session), "PATCH", "/me", json!({})).await.ok();
+    }
+    let nobody = format!("/admin/users/{}/sessions", Uuid::new_v4());
+    h.admin("GET", &nobody, Value::Null)
+        .await
+        .refused(404, "user_not_found");
+
+    // A user signed in as an admin lists with its session alone, and ends one after a fresh proof.
+    let (admin_user, admin_token) = admin(&h).await;
+    let seen = h.as_user(&admin_token, "GET", &list, Value::Null).await;
+    assert_eq!(seen.ok()["sessions"], listed);
+    let stale = h
+        .as_user(&admin_token, "DELETE", &one(&user, &sid(&laptop)), Value::Null)
+        .await;
+    stale.refused(401, "insufficient_user_authentication");
+    assert!(
+        stale.headers["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .contains("max_age=\"300\"")
+    );
+    h.prove_again(&admin_token, &admin_user).await;
+    let ended = h
+        .as_user(&admin_token, "DELETE", &one(&user, &sid(&laptop)), Value::Null)
+        .await;
+    assert_eq!(ended.status, 204, "{}", ended.text);
+
+    // The laptop's tokens are what `DELETE /session/{id}` leaves of them; the phone's stay good.
+    h.as_user(&token(&laptop), "PATCH", "/me", json!({}))
+        .await
+        .refused(401, "session_ended");
+    h.refresh(&laptop["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+    h.as_user(&token(&phone), "PATCH", "/me", json!({})).await.ok();
+    h.admin("DELETE", &one(&user, &sid(&laptop)), Value::Null)
+        .await
+        .refused(404, "session_not_found");
+
+    // The key ends the phone's.
+    assert_eq!(
+        h.admin("DELETE", &one(&user, &sid(&phone)), Value::Null).await.status,
+        204
+    );
+    let left = h.admin("GET", &list, Value::Null).await;
+    assert_eq!(left.ok()["sessions"], json!([]));
+    h.as_user(&token(&theirs), "PATCH", "/me", json!({})).await.ok();
+
+    // The audit log says which session, whose, and by whom; never a token.
+    let entries = h.audit(&user.id).await;
+    let ended = |session: &Value| {
+        let entry = entries
+            .iter()
+            .find(|entry| entry["action"] == "signed_out" && entry["session_id"] == sid(session));
+        entry.unwrap().clone()
+    };
+    assert_eq!(
+        (&ended(&laptop)["by"], &ended(&laptop)["admin_id"]),
+        (&json!("admin"), &json!(admin_user.id))
+    );
+    assert_eq!(ended(&phone)["by"], "admin");
+    assert_eq!(ended(&phone).get("admin_id"), None);
+    let refused = entries
+        .iter()
+        .filter(|entry| entry["action"] == "sign_out_refused")
+        .count();
+    assert!(refused >= 3, "{entries:?}");
+    let written = serde_json::to_string(&entries).unwrap();
+    for session in [&laptop, &phone] {
+        assert!(!written.contains(&token(session)));
+        assert!(!written.contains(session["refresh_token"].as_str().unwrap()));
+    }
+}

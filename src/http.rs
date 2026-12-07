@@ -44,7 +44,11 @@ pub fn routes(service: Arc<AuthService>) -> Vec<(&'static str, MethodRouter)> {
             "/admin/users/{id}",
             get(admin_get_user).patch(admin_update_user).delete(admin_delete_user),
         ),
-        ("/admin/users/{id}/sessions", delete(admin_end_sessions)),
+        (
+            "/admin/users/{id}/sessions",
+            get(admin_sessions).delete(admin_end_sessions),
+        ),
+        ("/admin/users/{id}/sessions/{session}", delete(admin_end_session)),
         ("/admin/sessions", delete(admin_end_all_sessions)),
         ("/admin/users/{id}/identities", get(admin_identities)),
         ("/admin/users/{id}/identities/{identity}", delete(admin_remove_identity)),
@@ -419,6 +423,26 @@ async fn admin_end_sessions(State(service): Service, headers: HeaderMap, Path(id
         service.admin_end_sessions(from, &by, &id).await
     };
     respond_fresh(service.config(), ended.await)
+}
+
+async fn admin_sessions(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let listed = async {
+        let (_, by) = admin(&service, &headers).await?;
+        service.admin_sessions(&by, &id).await
+    };
+    respond(listed.await)
+}
+
+async fn admin_end_session(
+    State(service): Service,
+    headers: HeaderMap,
+    Path((id, session)): Path<(String, String)>,
+) -> Response {
+    let ended = async {
+        let (from, by) = admin_change(&service, &headers).await?;
+        service.admin_end_session(from, &by, &id, &session).await
+    };
+    done_fresh(service.config(), ended.await)
 }
 
 async fn admin_end_all_sessions(State(service): Service, headers: HeaderMap) -> Response {
