@@ -34,6 +34,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use p256::pkcs8::EncodePrivateKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "postgres")]
@@ -62,7 +63,13 @@ pub const PRIVATE_PART: &str = "pXfD-pIgKMJ-Gk8LFNLVaD5h1FN2URD2Muie43OC5is";
 pub const STRANGER_JWKS: &str = r#"[{"kty":"EC","crv":"P-256","alg":"ES256","key_ops":["sign"],"kid":"test-key",
     "x":"DPU9aAv_WagO-i9PYJkZkkAGe7mN_hgOSFACamj-2is","y":"A1SwoRdwSDeyHhZxDH6MPFwK1vdFlFfVKyzgnZBWawE",
     "d":"ONSDjAM98yh2A6uSmgELHQVbMLun9cbdb0Dx2WDnku8"}]"#;
-pub const ADMIN_SECRET: &str = "the-admin-secret-of-these-tests-0123456789";
+/// The host's own key, which signs its admin keys: the server is given its public half alone.
+pub const ADMIN_JWKS: &str = r#"[{"kty":"EC","crv":"P-256","alg":"ES256","key_ops":["sign"],"kid":"admin-key",
+    "x":"9dHXiKjvLo3junUSPmPdzMsfWOxHXmB3WcMJddlIMA4","y":"brdsD4-vDG9Drs7hWMQykJaCAS4Q6cD-PBA2XUn4fT0",
+    "d":"m8no4Js-kT5UuWJ-2JPhUXNjGBz6F1M2ubqIbJsh9VI"}]"#;
+pub const ADMIN_PRIVATE_PART: &str = "m8no4Js-kT5UuWJ-2JPhUXNjGBz6F1M2ubqIbJsh9VI";
+/// Its private part.
+pub const STRANGER_PART: &str = "ONSDjAM98yh2A6uSmgELHQVbMLun9cbdb0Dx2WDnku8";
 pub const ISSUER: &str = "https://auth.example.test/auth/v1";
 pub const SITE: &str = "http://localhost:8080";
 /// What the host's services call themselves: the tokens' `aud`.
@@ -631,6 +638,31 @@ pub fn claims_of(token: &str) -> Value {
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
 }
 
+/// The host's key, as the host holds it.
+pub fn admin_keys() -> JwkKeys {
+    JwkKeys::from_json(&Secret::new(ADMIN_JWKS.to_owned()), None).unwrap()
+}
+
+/// Its public half, as the server is given it: a JWK Set.
+pub fn admin_public() -> String {
+    aeacus::core::ports::Keys::jwks(&admin_keys()).to_string()
+}
+
+/// A token of these claims signed with ES256 by a key's private part, under a name and a type.
+pub fn signed_by(private_part: &str, kid: &str, typ: Option<&str>, claims: &Value) -> String {
+    let private = URL_SAFE_NO_PAD.decode(private_part).unwrap();
+    let der = p256::SecretKey::from_slice(&private).unwrap().to_pkcs8_der().unwrap();
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some(kid.to_owned());
+    header.typ = typ.map(str::to_owned);
+    jsonwebtoken::encode(&header, claims, &EncodingKey::from_ec_der(der.as_bytes())).unwrap()
+}
+
+/// A token of these claims typed as an admin key and signed by the host's key.
+pub fn admin_signed(claims: &Value) -> String {
+    signed_by(ADMIN_PRIVATE_PART, "admin-key", Some("admin+jwt"), claims)
+}
+
 pub fn hs256(secret: &str, claims: &Value) -> String {
     jsonwebtoken::encode(
         &Header::new(Algorithm::HS256),
@@ -720,13 +752,7 @@ impl Harness {
         configure(&mut config);
         let clock = Arc::new(TestClock(Mutex::new(Utc::now())));
         let outbox = Arc::new(Outbox::default());
-        let keys = Arc::new(
-            JwkKeys::from_json(
-                &Secret::new(JWKS.to_owned()),
-                Some(&Secret::new(ADMIN_SECRET.to_owned())),
-            )
-            .unwrap(),
-        );
+        let keys = Arc::new(JwkKeys::from_json(&Secret::new(JWKS.to_owned()), Some(&admin_public())).unwrap());
         let hook: Arc<dyn ClaimsHook> = match hook {
             Some(function) => db.hook(function),
             None => Arc::new(NoHook),
@@ -801,10 +827,8 @@ impl Harness {
     }
 
     pub fn admin_key(&self) -> String {
-        hs256(
-            ADMIN_SECRET,
-            &json!({"role": "service_role", "exp": self.clock.now().timestamp() + 86_400}),
-        )
+        let day = self.clock.now() + Duration::days(1);
+        admin_keys().admin_key(ISSUER, day).unwrap().into_inner()
     }
 
     pub async fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&str>) -> Answer {

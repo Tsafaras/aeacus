@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{ADMIN_SECRET, AUDIENCE, Backend, Db, ISSUER, JWKS, Later, Outbox, SITE, TestStore, notice};
+use super::{AUDIENCE, Backend, Db, ISSUER, JWKS, Later, Outbox, SITE, TestStore, notice};
 
 /// What the address a probe names is, or what is true of the server, when the probe is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,11 +468,7 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation, sig
         .broken
         .store(situation == Situation::MailerFailing, Ordering::SeqCst);
     let mailer: Arc<dyn Mailer> = Arc::new(outbox);
-    let keys = JwkKeys::from_json(
-        &Secret::new(JWKS.to_owned()),
-        Some(&Secret::new(ADMIN_SECRET.to_owned())),
-    )
-    .unwrap();
+    let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), Some(&super::admin_public())).unwrap();
     let mut config = AuthConfig::new(ISSUER, SITE, AUDIENCE);
     config.sign_up = sign_up;
     let mut builder = AuthService::builder(config);

@@ -115,7 +115,9 @@ let service = AuthService::builder(config)
     .method(Arc::new(link))
     // A JWKS of private ES256 keys, kept where the host's other secrets are: `JwkKeys::generate()` makes
     // one. On one server, `JwkKeys::from_file(path, None)` keeps it in a file, made the first time.
-    .keys(Arc::new(JwkKeys::from_json(&jwks, Some(&admin_secret))?))
+    // `admin_keys`: the public half of the host's own key, which signs its admin keys; None for a
+    // host that calls the admin's functions in its own process, and serves no `/admin/*`.
+    .keys(Arc::new(JwkKeys::from_json(&jwks, Some(&admin_keys))?))
     // A `core::ports::Background`: on tokio, `runtime::Spawn` (the `tokio` feature), or the host's own.
     .background(Arc::new(Spawn))
     // The e-mail that tells a user a way in was added or removed: not optional.

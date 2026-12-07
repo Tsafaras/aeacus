@@ -20,7 +20,7 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
     let captured = captured_log();
 
     let h = harness!();
-    let mut secrets: Vec<String> = vec![ADMIN_SECRET.to_owned(), PRIVATE_PART.to_owned(), h.admin_key()];
+    let mut secrets: Vec<String> = vec![ADMIN_PRIVATE_PART.to_owned(), PRIVATE_PART.to_owned(), h.admin_key()];
     let user = h.user(json!({"password": "the-password-of-this-test"})).await;
     secrets.push("the-password-of-this-test".to_owned());
 
@@ -83,7 +83,7 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         json!({"user_metadata": {"first_name": "x".repeat(201)}}),
     )
     .await;
-    let forged = hs256(ADMIN_SECRET, &claims_of(&token));
+    let forged = admin_signed(&claims_of(&token));
     h.as_user(&forged, "PATCH", "/me", json!({}))
         .await
         .refused(401, "token_invalid");

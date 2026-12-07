@@ -31,7 +31,7 @@
   which print as `[redacted]`; spans record ids and outcomes. `tests/logs.rs` listens to a whole run,
   the second step's and a provider's routes included, and looks for them.
 - **An unsafe configuration is refused** (`AuthConfig::validate`, each method's settings when it is
-  made, `JwkKeys::from_json`): no ES256 signing key, a short shared secret, an issuer over plain HTTP
+  made, `JwkKeys::from_json`): no ES256 signing key, an admin key given with its private part, an issuer over plain HTTP
   that isn't local, lifetimes and tries out of range, no method named, two methods of one name, a
   method named `email`, a template with a variable its e-mail does not have, a method's template without
   its `{{ code }}` or `{{ link }}`.

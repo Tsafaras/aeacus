@@ -26,9 +26,6 @@ pub struct AuthConfig {
     /// Whether asking for an e-mail with an address no user has makes one, unconfirmed, which the
     /// e-mailed proof confirms. On by default; off, only an admin makes users.
     pub sign_up: bool,
-    /// The `role` claims that make a token signed with the shared secret an admin key: the host
-    /// itself, the only admin there is. Nothing of a user's.
-    pub admin_key_roles: Vec<String>,
     /// How long an access token is good for.
     pub access_token_lifetime: Duration,
     /// How long a session may go unrenewed (RFC 9700 section 4.14.2: refresh tokens "SHOULD expire if
@@ -87,7 +84,6 @@ impl AuthConfig {
             audience: audience.to_owned(),
             client_id: site_url.to_owned(),
             sign_up: true,
-            admin_key_roles: vec!["service_role".to_owned()],
             access_token_lifetime: Duration::seconds(3600),
             // "The expiration time is at the discretion of the authorization server" (RFC 9700 section
             // 4.14.2): a week, the figure of OAuth 2.1's own example (draft 17, section 1.3.2).
@@ -135,9 +131,6 @@ impl AuthConfig {
         }
         if self.audience.is_empty() || self.client_id.is_empty() {
             return Err("the audience and the client id must be set".to_owned());
-        }
-        if self.admin_key_roles.iter().any(String::is_empty) {
-            return Err("an admin key's role must not be empty".to_owned());
         }
         within("access token lifetime", self.access_token_lifetime, 30, DAY)?;
         within(

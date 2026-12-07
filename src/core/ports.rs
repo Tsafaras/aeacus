@@ -42,8 +42,8 @@ pub trait Background: Send + Sync {
 pub struct VerifiedToken {
     /// The token's claims, as its payload had them.
     pub claims: Json,
-    /// Signed with the shared secret (HS256), which only an admin key is.
-    pub symmetric: bool,
+    /// An admin key: typed as one, and signed by a key of the host's own.
+    pub admin: bool,
 }
 
 /// The signing keys: access tokens are signed asymmetrically, and the public halves published.
@@ -56,8 +56,8 @@ pub trait Keys: Send + Sync {
     fn sign_logout(&self, claims: &Json) -> Result<Secret<String>, AuthError>;
     /// Checks a token's signature by the algorithm of the key that made it, and, for an access token,
     /// its `typ`, that `iss` is `issuer` and that `aud` holds `audience` (RFC 9068 section 4); not its
-    /// `exp`. An admin key, signed with the shared secret, is checked for its signature alone. The
-    /// error says what was wrong, in words that hold nothing of the token.
+    /// `exp`. An admin key is checked for its `typ`, its signature by a key of the host's, and that
+    /// `issuer` is its sole `aud`. The error says what was wrong, in words that hold nothing of the token.
     fn verify(&self, token: &Secret<String>, issuer: &str, audience: &str) -> Result<VerifiedToken, String>;
     /// The JWKS document.
     fn jwks(&self) -> serde_json::Value;

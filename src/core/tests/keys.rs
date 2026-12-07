@@ -5,14 +5,18 @@ pub(crate) const TEST_JWKS: &str = r#"[{"kty":"EC","crv":"P-256","alg":"ES256","
     "key_ops":["sign","verify"],"kid":"test-key",
     "x":"HCkVNR7H6BAdImSpnd73A1TFPisSYhrgQPwwVN8nR-g","y":"AGOWOW9RctX_7OvRkQ1xESoGauEwa9dVuC8M8br1910",
     "d":"pXfD-pIgKMJ-Gk8LFNLVaD5h1FN2URD2Muie43OC5is"}]"#;
-pub(crate) const TEST_SECRET: &str = "a-shared-secret-of-thirty-two-bytes-at-least";
+// The host's own key, for its admin keys: the server is given its public half alone.
+const ADMIN_JWKS: &str = r#"[{"kty":"EC","crv":"P-256","alg":"ES256","key_ops":["sign"],"kid":"admin-key",
+    "x":"9dHXiKjvLo3junUSPmPdzMsfWOxHXmB3WcMJddlIMA4","y":"brdsD4-vDG9Drs7hWMQykJaCAS4Q6cD-PBA2XUn4fT0",
+    "d":"m8no4Js-kT5UuWJ-2JPhUXNjGBz6F1M2ubqIbJsh9VI"}]"#;
+
+fn admin_keys() -> JwkKeys {
+    JwkKeys::from_json(&Secret::new(ADMIN_JWKS.to_owned()), None).unwrap()
+}
 
 pub(crate) fn test_keys() -> JwkKeys {
-    JwkKeys::from_json(
-        &Secret::new(TEST_JWKS.to_owned()),
-        Some(&Secret::new(TEST_SECRET.to_owned())),
-    )
-    .unwrap()
+    let admin = admin_keys().jwks().to_string();
+    JwkKeys::from_json(&Secret::new(TEST_JWKS.to_owned()), Some(&admin)).unwrap()
 }
 
 const ISS: &str = "https://auth.example/auth/v1";
@@ -32,7 +36,7 @@ fn signs_with_es256_and_verifies_its_own_tokens() {
         (Algorithm::ES256, Some("test-key"), Some("at+jwt"))
     );
     let verified = keys.verify(&token, ISS, AUD).unwrap();
-    assert_eq!((verified.claims, verified.symmetric), (claims(), false));
+    assert_eq!((verified.claims, verified.admin), (claims(), false));
 }
 
 /// RFC 9068 section 4, what a resource server checks: the type, the issuer, the audience.
@@ -82,30 +86,83 @@ fn publishes_public_halves_only() {
     );
 }
 
+/// RFC 8725 sections 3.9, 3.11 and 3.12: an admin key has a type of its own, is made for this server
+/// alone, and is signed by the host's key and no other.
 #[test]
-fn a_shared_secret_signs_only_tokens_that_say_so() {
+fn an_admin_key_is_typed_signed_by_the_host_and_for_this_server_alone() {
+    let (keys, host) = (test_keys(), admin_keys());
+    let expires_at = DateTime::from_timestamp(1, 0).unwrap();
+    let key = host.admin_key(ISS, expires_at).unwrap();
+    let header = jsonwebtoken::decode_header(key.expose()).unwrap();
+    assert_eq!(
+        (header.alg, header.kid.as_deref(), header.typ.as_deref()),
+        (Algorithm::ES256, Some("admin-key"), Some("admin+jwt"))
+    );
+    let verified = keys.verify(&key, ISS, AUD).unwrap();
+    assert!(verified.admin);
+    assert_eq!(verified.claims["aud"], ISS);
+    // Made for another server, or for more than this one.
+    let other = host.admin_key("https://other.example", expires_at).unwrap();
+    assert!(keys.verify(&other, ISS, AUD).unwrap_err().contains("aud"));
+    let signed = |keys: &JwkKeys, kid: &str, typ: &str, claims: serde_json::Value| {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(kid.to_owned());
+        header.typ = Some(typ.to_owned());
+        Secret::new(jsonwebtoken::encode(&header, &claims, &keys.signing).unwrap())
+    };
+    let good = serde_json::json!({"aud": ISS, "exp": 1});
+    assert!(
+        keys.verify(
+            &signed(&host, "admin-key", "application/ADMIN+JWT", good.clone()),
+            ISS,
+            AUD
+        )
+        .unwrap()
+        .admin
+    );
+    let two = serde_json::json!({"aud": [ISS, "https://other.example"], "exp": 1});
+    let refused = keys.verify(&signed(&host, "admin-key", "admin+jwt", two), ISS, AUD);
+    assert!(refused.unwrap_err().contains("alone"));
+    for missing in ["aud", "exp"] {
+        let mut without = good.clone();
+        without.as_object_mut().unwrap().remove(missing);
+        let refused = keys.verify(&signed(&host, "admin-key", "admin+jwt", without), ISS, AUD);
+        assert_eq!(refused.unwrap_err(), format!("missing {missing} claim"));
+    }
+    // The server's own key signs no admin key; the host's signs no access token, even if it claims
+    // everything one has; and a server given no admin keys takes none.
+    for forged in [
+        signed(&keys, "test-key", "admin+jwt", good.clone()),
+        signed(&keys, "admin-key", "admin+jwt", good.clone()),
+        signed(&host, "admin-key", "at+jwt", serde_json::json!(claims())),
+        signed(&host, "test-key", "at+jwt", serde_json::json!(claims())),
+    ] {
+        assert!(keys.verify(&forged, ISS, AUD).is_err());
+    }
+    let without = JwkKeys::from_json(&Secret::new(TEST_JWKS.to_owned()), None).unwrap();
+    assert_eq!(without.verify(&key, ISS, AUD).unwrap_err(), "token is unverifiable");
+}
+
+/// No shared secret: HS256 is never taken, the classic confusion least of all (HS256 under the
+/// published key's name, with that key as the secret).
+#[test]
+fn no_token_signed_with_a_secret_is_taken() {
     let keys = test_keys();
-    let hs256 = |secret: &[u8], kid: Option<&str>| {
+    let hs256 = |secret: &[u8], kid: Option<&str>, typ: &str| {
         let mut header = Header::new(Algorithm::HS256);
         header.kid = kid.map(str::to_owned);
+        header.typ = Some(typ.to_owned());
         Secret::new(jsonwebtoken::encode(&header, &claims(), &EncodingKey::from_secret(secret).unwrap()).unwrap())
     };
-    assert!(
-        keys.verify(&hs256(TEST_SECRET.as_bytes(), None), ISS, AUD)
-            .unwrap()
-            .symmetric
-    );
-    assert_eq!(
-        keys.verify(&hs256(b"another-secret-of-thirty-two-bytes-at-least", None), ISS, AUD)
-            .unwrap_err(),
-        "token signature is invalid"
-    );
-    // The classic confusion: HS256 under the published key's name, with that key as the secret.
     let published = serde_json::to_vec(&keys.jwks()["keys"][0]).unwrap();
-    assert_eq!(
-        keys.verify(&hs256(&published, Some("test-key")), ISS, AUD).unwrap_err(),
-        "token is unverifiable"
-    );
+    let host = serde_json::to_vec(&admin_keys().jwks()["keys"][0]).unwrap();
+    for forged in [
+        hs256(&published, Some("test-key"), "at+jwt"),
+        hs256(&host, Some("admin-key"), "admin+jwt"),
+        hs256(b"a-shared-secret-of-thirty-two-bytes-at-least", None, "admin+jwt"),
+    ] {
+        assert_eq!(keys.verify(&forged, ISS, AUD).unwrap_err(), "token is unverifiable");
+    }
 }
 
 #[test]
@@ -127,28 +184,33 @@ fn tokens_nobody_signed_are_refused() {
     ] {
         assert!(keys.verify(&Secret::new(forged), ISS, AUD).is_err());
     }
-    let without = JwkKeys::from_json(&Secret::new(TEST_JWKS.to_owned()), None).unwrap();
-    let mut header = Header::new(Algorithm::HS256);
-    header.kid = None;
-    let hs256 = jsonwebtoken::encode(
-        &header,
-        &claims(),
-        &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
-    );
-    assert!(without.verify(&Secret::new(hs256.unwrap()), ISS, AUD).is_err());
 }
 
 #[test]
 fn unsafe_keys_are_refused_without_being_quoted() {
-    let refuse = |jwks: &str, secret: Option<&str>| {
-        let secret = secret.map(|secret| Secret::new(secret.to_owned()));
-        JwkKeys::from_json(&Secret::new(jwks.to_owned()), secret.as_ref()).unwrap_err()
-    };
+    let refuse =
+        |jwks: &str, admin: Option<&str>| JwkKeys::from_json(&Secret::new(jwks.to_owned()), admin).unwrap_err();
     assert!(refuse("not json", None).contains("JSON"));
     assert!(refuse(r#"[{"kty":"oct","kid":"shared","k":"c2VjcmV0"}]"#, None).contains("ES256 only"));
     assert!(refuse(&TEST_JWKS.replace(r#""sign","verify""#, r#""verify""#), None).contains("no signing key"));
     assert!(refuse(&TEST_JWKS.replace("HCkV", "ICkV"), None).contains("public half"));
-    assert!(refuse(TEST_JWKS, Some("short")).contains("shorter"));
+    // The admin keys: a JWK Set of public EC P-256 keys, each named, none with its private part.
+    let public = admin_keys().jwks();
+    let set = |key: serde_json::Value| serde_json::json!({ "keys": [key] }).to_string();
+    let with = |name: &str, value: serde_json::Value| {
+        let mut key = public["keys"][0].clone();
+        key[name] = value;
+        refuse(TEST_JWKS, Some(&set(key)))
+    };
+    assert!(refuse(TEST_JWKS, Some("a-shared-secret")).contains("JWK Set"));
+    assert!(refuse(TEST_JWKS, Some(&public["keys"].to_string())).contains("JWK Set"));
+    assert!(with("kid", "".into()).contains("no kid"));
+    assert!(with("kty", "oct".into()).contains("EC P-256"));
+    assert!(with("x", "!".into()).contains("public part"));
+    let private = with("d", "m8no4Js-kT5UuWJ-2JPhUXNjGBz6F1M2ubqIbJsh9VI".into());
+    assert!(private.contains("public half only") && !private.contains("m8no4Js"));
+    let twice = serde_json::json!({ "keys": [public["keys"][0], public["keys"][0]] }).to_string();
+    assert!(refuse(TEST_JWKS, Some(&twice)).contains("two admin keys"));
     let leaked = refuse(&TEST_JWKS.replace("HCkV", "ICkV"), None);
     assert!(!leaked.contains("pXfD-pIg"));
 }

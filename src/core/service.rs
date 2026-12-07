@@ -1248,9 +1248,9 @@ impl Core {
     #[tracing::instrument(skip_all)]
     pub async fn authenticate(&self, bearer: Option<&Secret<String>>) -> Result<Authenticated, AuthError> {
         let verified = self.bearer_claims(bearer)?;
-        if verified.symmetric {
-            // A user's token is signed asymmetrically, always: the shared secret makes admins only.
-            return Err(token_invalid("signing method HS256 is invalid"));
+        if verified.admin {
+            // The host's key, and nobody's token: no user, no session.
+            return Err(token_invalid("an admin key is not an access token"));
         }
         // A client's token is no session's: it acts for its user within its scope, and never changes
         // the user's ways in, second step or sessions.
@@ -1304,23 +1304,24 @@ impl Core {
     /// (its signature, type, issuer, audience, an `exp` not passed), and a client's: one with `act`.
     pub fn client_claims(&self, bearer: Option<&Secret<String>>) -> Result<Json, AuthError> {
         let verified = self.bearer_claims(bearer)?;
-        if verified.symmetric || !verified.claims.contains_key("act") {
+        if verified.admin || !verified.claims.contains_key("act") {
             return Err(token_invalid("not a client's token"));
         }
         Ok(verified.claims)
     }
 
-    /// Whether a bearer is an admin's: an admin key, signed with the shared secret, whose `role` is one
-    /// of [`AuthConfig::admin_key_roles`]. The key is the host itself, and no user is an admin: whom a
-    /// host lets act as one is the host's to decide, before it uses the key or calls here. A user's
-    /// access token never is one, whatever claims its hook gave it (RFC 8725 section 3.12: the two
-    /// kinds are told apart by their keys). A caller who is not one leaves an audit entry, with the
+    /// Whether a bearer is an admin's: an admin key, typed `admin+jwt`, made for this server alone and
+    /// signed by a key of the host's own, whose public half the keys were given
+    /// ([`crate::core::keys::JwkKeys::from_json`]). The key is the host itself, and no user is an admin:
+    /// whom a host lets act as one is the host's to decide, before it uses the key or calls here. A
+    /// user's access token never is one, whatever claims its hook gave it (RFC 8725 section 3.12: the
+    /// two kinds are told apart by their types and their keys). A caller who is not one leaves an audit entry, with the
     /// user if the bearer was a user's token.
     pub async fn authorize_admin(&self, origin: Origin, bearer: Option<&Secret<String>>) -> Result<(), AuthError> {
         let mut trail = Trail::default();
         let allowed = self.bearer_claims(bearer).and_then(|verified| {
             let claim = |name: &str| verified.claims.get(name).and_then(Value::as_str).unwrap_or_default();
-            if verified.symmetric && self.config.admin_key_roles.iter().any(|admin| admin == claim("role")) {
+            if verified.admin {
                 return Ok(());
             }
             if let Ok(user) = claim("sub").parse() {
@@ -1341,7 +1342,7 @@ impl Core {
         let verified = self
             .bearer_claims(Some(token))
             .ok()
-            .filter(|verified| !verified.symmetric)?;
+            .filter(|verified| !verified.admin)?;
         let claim = |name: &str| verified.claims.get(name)?.as_str()?.parse().ok();
         Some((claim("sub")?, claim("sid")?))
     }

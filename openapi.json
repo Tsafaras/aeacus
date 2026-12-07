@@ -23,7 +23,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "An admin key, for `/admin/*`: a token signed with the shared secret (HS256) whose `role` is one of the settings' `admin_key_roles`, with a numeric `exp` that has not passed. A kind of its own, told apart by its key (RFC 8725 section 3.12): no user's token is one. It is the host itself: no user is an admin, and whom a host lets act as one is the host's to decide before it uses the key. It is asked no fresh proof."
+        "description": "An admin key, for `/admin/*`: a JWT signed with ES256 by a key of the host's own, whose public half the server was given, under that key's `kid`; its `typ` `admin+jwt`, its `aud` this server's issuer and nothing else, with a numeric `exp` that has not passed. A kind of its own, told apart by its type and its key (RFC 8725 sections 3.11 and 3.12): no user's token is one. It is the host itself: no user is an admin, and whom a host lets act as one is the host's to decide before it uses the key. It is asked no fresh proof."
       }
     },
     "responses": {

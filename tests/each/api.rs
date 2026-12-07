@@ -143,7 +143,7 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
         (Algorithm::ES256, Some("test-key"), Some("at+jwt"))
     );
     let verified = h.keys.verify(&Secret::new(token.to_owned()), ISSUER, AUDIENCE);
-    assert!(!verified.unwrap().symmetric);
+    assert!(!verified.unwrap().admin);
 
     // The code is used up. Used again, it is refused and the session it made is ended (RFC 6749
     // section 4.1.2): its refresh token and its access token with it.
@@ -1295,14 +1295,14 @@ async fn a_token_nobody_signed_is_nobody_s() {
         garbage.refused(401, "token_invalid"),
         "The bearer token is invalid: token is malformed: token contains an invalid number of segments"
     );
-    // The user's own claims: signed with the shared secret, with the published key as a secret, unsigned,
+    // The user's own claims: signed by the host's admin key, with the published key as a secret, unsigned,
     // signed by another key under ours' name, or changed after signing.
     let published = h.keys.jwks()["keys"][0].to_string();
     let stranger = JwkKeys::from_json(&Secret::new(STRANGER_JWKS.to_owned()), None).unwrap();
     let mut longer = claims.clone();
     longer["exp"] = json!(claims["exp"].as_i64().unwrap() + 86_400);
     let forgeries = [
-        hs256(ADMIN_SECRET, &claims),
+        admin_signed(&claims),
         hs256(&published, &claims),
         format!(
             "{}.{}.",
@@ -1857,7 +1857,7 @@ async fn every_token_revoked_is_answered_the_same() {
     let expiring = h.sign_in(&user).await;
     let expired = expiring["access_token"].as_str().unwrap();
     h.advance(3601);
-    let forged = hs256(ADMIN_SECRET, &claims_of(expired));
+    let forged = admin_signed(&claims_of(expired));
     let admin_key = h.admin_key();
     for form in [
         format!("token={refresh}"),
@@ -1928,27 +1928,36 @@ async fn only_an_admin_key_is_an_admin() {
             .refused(403, "not_admin"),
         "Only an admin may do this"
     );
-    // Nor whatever role a hook gives it: only the shared secret makes an admin key.
+    // Nor whatever its claims say: only the host's own key makes an admin key.
     let mut claims = claims_of(renewed["access_token"].as_str().unwrap());
     claims["role"] = json!("service_role");
     let token_with_role = h.keys.sign(claims.as_object().unwrap()).unwrap().into_inner();
     list(token_with_role).await.refused(403, "not_admin");
-    // The role without the secret, the secret without the role, a key past its time.
-    list(hs256(
-        "another-secret-of-thirty-two-bytes-or-more",
-        &json!({"role": "service_role", "exp": far}),
-    ))
-    .await
-    .refused(401, "token_invalid");
-    list(hs256(ADMIN_SECRET, &json!({"role": "authenticated", "exp": far})))
-        .await
-        .refused(403, "not_admin");
-    list(hs256(ADMIN_SECRET, &json!({"exp": far})))
-        .await
-        .refused(403, "not_admin");
-    list(hs256(ADMIN_SECRET, &json!({"role": "service_role", "exp": far - 7200})))
-        .await
-        .refused(401, "token_invalid");
+    // An admin key is typed as one, signed by the host's key, made for this server alone, and not
+    // past its time: each without the others is no key.
+    let good = json!({"aud": ISSUER, "exp": far});
+    list(admin_signed(&good)).await.ok();
+    for forged in [
+        // The server's own key signs no admin key, and a stranger's none under the host's name.
+        es256(Some("admin+jwt"), &good),
+        signed_by(STRANGER_PART, "admin-key", Some("admin+jwt"), &good),
+        // The host's key under another type, or none.
+        signed_by(ADMIN_PRIVATE_PART, "admin-key", Some("at+jwt"), &good),
+        signed_by(ADMIN_PRIVATE_PART, "admin-key", None, &good),
+        // Another server's, two servers', nobody's.
+        admin_signed(&json!({"aud": "https://other.example.test", "exp": far})),
+        admin_signed(&json!({"aud": [ISSUER, "https://other.example.test"], "exp": far})),
+        admin_signed(&json!({"exp": far})),
+        // Past its time.
+        admin_signed(&json!({"aud": ISSUER, "exp": far - 7200})),
+        // A shared secret makes nothing: no HS256 token is taken.
+        hs256(
+            "a-secret-of-thirty-two-bytes-or-more-",
+            &json!({"role": "service_role", "exp": far}),
+        ),
+    ] {
+        list(forged).await.refused(401, "token_invalid");
+    }
     for (method, path) in [
         ("POST", "/admin/users"),
         ("POST", "/admin/magic-links"),
@@ -1967,13 +1976,13 @@ async fn only_an_admin_key_is_an_admin() {
     assert_eq!(listed["users"][0].as_object().unwrap().len(), USER_FIELDS.len());
     // A key with no `exp`, or one that is no NumericDate (RFC 7519 section 4.1.4), would never expire.
     assert_eq!(
-        list(hs256(ADMIN_SECRET, &json!({"role": "service_role"})))
+        list(admin_signed(&json!({"aud": ISSUER})))
             .await
             .refused(401, "token_invalid"),
         "The bearer token is invalid: missing exp claim"
     );
     for exp in [json!("never"), json!(null), json!({"at": far})] {
-        list(hs256(ADMIN_SECRET, &json!({"role": "service_role", "exp": exp})))
+        list(admin_signed(&json!({"aud": ISSUER, "exp": exp})))
             .await
             .refused(401, "token_invalid");
     }

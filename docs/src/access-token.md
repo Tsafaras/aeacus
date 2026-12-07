@@ -52,10 +52,9 @@ bearer check does: the key is the JWKS's by `kid`, and the algorithm the key's (
 header's to choose, so `none` and HS256 are refused; `typ` is `at+jwt` or `application/at+jwt`, in any
 case; `iss` is exactly the issuer; `aud` holds the audience; `exp`, `sub` and `sid` are present and `exp`
 not passed, or for a client's token (below) `client_id` and `act` in place of `sid`. The crate's own check further finds the user and the session still there and the user not
-banned. An admin key (HS256, the shared secret) is a kind of its own, told apart by its key (RFC 8725
-section 3.12): it is never a user's token, and a user's token is never an admin key, whatever its claims.
-It too must have an `exp`, a number (RFC 7519 section 4.1.4: a NumericDate), not passed: a key without
-one would never expire.
+banned. An admin key (typed `admin+jwt`, signed by a key of the host's own) is a kind of its own, told apart
+by its type and its key (RFC 8725 section 3.12): it is never a user's token, and a user's token is
+never an admin key, whatever its claims (Tokens and admins).
 
 **A client's token** (`POST /clients/token`) is the same kind of token, signed and checked the same way
 and completed by the same hook (told `authentication_method: clients`), with these differences:
