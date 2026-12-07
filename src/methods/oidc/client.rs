@@ -282,7 +282,9 @@ impl Http {
                     )
                     .add_scopes(scopes)
                     .set_pkce_challenge(challenge);
-                if start.again.is_some() {
+                // A provider taken at the weaker proof is asked for no `auth_time`: it is not checked.
+                let held = provider.held_to_auth_time();
+                if start.again.is_some() && held {
                     // OpenID Connect Core section 3.1.2.1: past `max_age` "the OP MUST attempt to
                     // actively re-authenticate the End-User"; with it "the ID Token returned MUST
                     // include an auth_time". It is the minute the check below allows, not 0: GitLab
@@ -291,6 +293,8 @@ impl Http {
                     // Section 5.5.1: `auth_time` asked for as an Essential Claim too, which section 2
                     // makes "REQUIRED" as `max_age` does. Some providers answer only this (Google).
                     request = request.add_extra_param("claims", AUTH_TIME_ESSENTIAL);
+                }
+                if start.again.is_some() {
                     for (name, value) in &provider.again_parameters {
                         request = request.add_extra_param(name, value);
                     }
@@ -393,7 +397,7 @@ impl Http {
                 // Step 13: `max_age` was sent for a flow that proves a user again, so `auth_time` is
                 // checked: there (section 2: "REQUIRED" then), and not before the flow was started. A
                 // session still open at the provider is no proof made again.
-                let since = start.again;
+                let since = start.again.filter(|_| provider.held_to_auth_time());
                 let fresh = move |at: Option<DateTime<Utc>>| match (since, at) {
                     (None, _) => Ok(()),
                     (Some(since), Some(at)) if at >= since - Duration::seconds(CLOCKS_APART) => Ok(()),

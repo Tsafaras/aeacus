@@ -1364,6 +1364,31 @@ async fn a_host_takes_a_weaker_proof_again_from_a_provider_with_no_id_token_if_i
     assert_eq!(refused.headers["location"], refused_landing().as_str());
 }
 
+/// Issue 44: a provider with an ID token that gives no `auth_time` (Google, for an app not verified)
+/// is taken at the weaker proof too, when the host says so, and is then asked for no `auth_time`.
+#[tokio::test]
+async fn a_host_takes_the_weaker_proof_from_a_provider_with_an_id_token_if_it_says_so() {
+    let h = harness!(|_| {}, None, WEAK_ID_TOKEN);
+    let user = h.user(json!({})).await;
+    let sub = Uuid::new_v4().to_string();
+    let mine = token(sign_in(&h, &sub, &user.email, true).await.ok());
+
+    let started = start_for(&h, "good", APP_AGAIN).await;
+    assert!(!started.asked.contains_key("max_age"));
+    assert!(!started.asked.contains_key("claims"));
+    assert_eq!(started.asked["prompt"], "select_account");
+    let code = at_provider(&started, "good", &sub, &[(&user.email, true, true)], Twist::None);
+    authenticated_at(&code, None);
+    let landed = callback(&h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+    let (page, query, _) = landed.landing();
+    assert_eq!(page, LANDING, "{query:?}");
+    let proved = trade_as(&h, &mine, &query["code"], &started.verifier).await;
+    assert!(proved.ok()["auth_time"].is_number(), "{}", proved.text);
+    let entries = h.audit(&user.id).await;
+    let entry = entries.iter().find(|entry| entry["action"] == "proved_again").unwrap();
+    assert_eq!((&entry["weak"], &entry["provider"]), (&json!(true), &json!("good")));
+}
+
 #[tokio::test]
 async fn a_hosted_user_links_an_account_through_start_and_landing_once_it_proved_itself_again() {
     let h = harness!(|_| {}, None, HOSTED);

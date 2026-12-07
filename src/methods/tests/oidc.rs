@@ -127,11 +127,6 @@ fn unsafe_settings_are_refused() {
             scopes: vec!["email".to_owned()],
             ..Provider::google("id", secret())
         }]),
-        // An ID token says when the user authenticated: nothing lowers that.
-        made(vec![Provider {
-            weak_proof_again: true,
-            ..Provider::google("id", secret())
-        }]),
         // What the crate sends is not the host's to send again.
         made(vec![Provider {
             again_parameters: vec![("state".to_owned(), "fixed".to_owned())],

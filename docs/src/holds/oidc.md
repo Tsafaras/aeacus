@@ -12,15 +12,14 @@
     provider (`timeout`, ten seconds; one to sixty); and `roots`, the root certificates (PEM) a
     provider's certificate is checked against in place of the system's, for a provider under the host's
     own authority. A provider has two more settings, for a flow that proves a user again (below):
-    `weak_proof_again` (off), by which a host takes a weaker proof from a provider with no ID token,
-    and `again_parameters`, what more its authorization endpoint is sent for such a flow;
+    `weak_proof_again` (off), by which a host takes a weaker proof from a provider that cannot or
+    does not say when the user authenticated, and `again_parameters`, what more its authorization endpoint is sent for such a flow;
     `sign_in_parameters` is what more it is sent for every other flow (a sign-in, a link), and
-    `Provider::google` sets `prompt=select_account` there (OpenID Connect Core section 3.1.2.1: the
+    `Provider::google` sets `prompt=select_account` in both (OpenID Connect Core section 3.1.2.1: the
     provider "SHOULD prompt the End-User to select a user account"), since a browser holds several
     Google accounts at once and Google otherwise picks one with no way to another. An issuer
     or endpoint not `https://`, two providers of one name, a name not of lower-case letters, digits,
-    `-` and `_`, an OpenID Connect provider not asked for `openid`, `weak_proof_again` for a provider
-    with an ID token, or an `again_parameters` or `sign_in_parameters` that names what the crate sends itself (`state`,
+    `-` and `_`, an OpenID Connect provider not asked for `openid`, or an `again_parameters` or `sign_in_parameters` that names what the crate sends itself (`state`,
     `max_age`, `claims`, ...; RFC 6749 section 3.1: a parameter "MUST NOT be included more than once"), is
     refused when the method is made.
   - **The presets**: `Provider::google` (the issuer `https://accounts.google.com`, the scopes `openid
@@ -87,7 +86,8 @@
       authenticating again (OWASP ASVS 5.0 requirements 7.5.1, "full re-authentication", and
       7.5.2, "having authenticated again with at least one factor", as guidance). The users of
       such a provider prove themselves again another way (a passkey, an e-mailed code).
-    - **A host whose users have no other way may take a weaker proof from such a provider**:
+    - **A host whose users have no other way may take a weaker proof from such a provider**, or
+      from one whose ID token has no `auth_time` (Google, below):
       `Provider { weak_proof_again: true, ..Provider::github(id, secret) }`, for each provider,
       off unless set. **A deliberate deviation from guidance**, the host's to choose and named for
       what it is. The flow is the same one, started with `intent=again`, bound to its browser,
@@ -100,12 +100,14 @@
       show: that the user typed anything. Someone at a browser left signed in at both passes, which
       is what ASVS 7.5.1 and 7.5.2 ask a proof again to stop; a host that follows them leaves the
       setting off and gives its users a passkey or an e-mailed code. No standard is departed from:
-      OpenID Connect's `max_age` and `auth_time` are an ID token's, and the provider has none.
+      OpenID Connect's `max_age` and `auth_time` are an ID token's, and a provider with an ID token
+      is then sent no `max_age` and no `claims`, so no `auth_time` is asked for that would go
+      unchecked.
       The proof is told apart wherever it is recorded: its step's `amr` is
       `oidc:{provider}:session` (above), and its audit entry (`proved_again`) has `"weak": true`.
       `require_fresh_proof` takes it as any proof again: that is what the host turned on.
-    - **A provider with an ID token is never held to less.** `weak_proof_again` is refused for it
-      when the method is made, and its flow is held to `auth_time` whatever the settings say.
+    - **A provider with an ID token is held to its `auth_time`** unless the host names
+      `weak_proof_again` for it: nothing else lowers that.
     - **Google departs from OpenID Connect Core here.** Its discovery document lists no
       `auth_time` among `claims_supported`, and its ID token has none for `max_age` (sections
       3.1.2.1 and 15.1 ask both of every provider). It gives `auth_time` only for the `claims`
@@ -115,6 +117,8 @@
       it says "Google does not support Google Account reauth requests", so `max_age` makes no
       one sign in again. Its `auth_time` is when the user last signed in to Google on that
       browser: a proof again with Google is taken only when that is after the flow was started.
+      A host whose app gives no `auth_time` takes the weaker proof from Google, if it chooses to
+      (`Provider { weak_proof_again: true, ..Provider::google(id, secret) }`).
     - `again_parameters` is what more the provider is sent for such a flow, when it has a
       parameter that makes the user pick the account or act. `Provider::github` sets
       `prompt=select_account`, which GitHub's documentation says "forces the account picker to

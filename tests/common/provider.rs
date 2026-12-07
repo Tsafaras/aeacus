@@ -494,6 +494,20 @@ pub const WEAK: Methods = Methods {
     ..Methods::BOTH
 };
 
+/// The same, for the provider with an ID token, which asks for the account to be picked as Google's does.
+pub fn weak_id_token(store: &Arc<TestStore>) -> Vec<Arc<dyn SignInMethod>> {
+    let mut settings = settings();
+    settings.providers[0].weak_proof_again = true;
+    settings.providers[0].again_parameters = vec![("prompt".to_owned(), "select_account".to_owned())];
+    let method = Oidc::new(store.clone(), settings).unwrap();
+    vec![Arc::new(method.landing(Arc::new(Host)))]
+}
+
+pub const WEAK_ID_TOKEN: Methods = Methods {
+    others: weak_id_token,
+    ..Methods::BOTH
+};
+
 /// A host that keeps its sessions in the crate's cookies: all it writes of a landing is where the
 /// browser goes. Who is signed in is the trait's own to say, from the cookies the routes take.
 pub struct CookieHost(pub aeacus::cookies::SessionCookies);

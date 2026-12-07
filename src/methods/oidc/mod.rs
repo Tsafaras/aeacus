@@ -142,9 +142,11 @@ pub struct Provider {
     pub client_secret: Secret<String>,
     /// What is asked of the provider: for OpenID Connect `openid` and `email` at least.
     pub scopes: Vec<String>,
-    /// Off unless the host turns it on, and only for a provider whose protocol has no ID token, which
-    /// cannot say when the user authenticated: a flow started to prove a user again
-    /// ([`AuthorizeRequest::again`], [`Oidc::start`]) is then taken, where it is otherwise refused.
+    /// Off unless the host turns it on: a flow started to prove a user again ([`AuthorizeRequest::again`],
+    /// [`Oidc::start`]) is then taken by the round trip alone. For a provider whose protocol has no ID
+    /// token, which cannot say when the user authenticated, such a flow is otherwise refused; for one
+    /// with an ID token, held to its `auth_time`, which a provider may not give (Google, unless the
+    /// app is verified and asks for it in its settings: [`Provider::google`]).
     ///
     /// **It is a weaker proof than every other.** What it shows is a new round trip through the
     /// provider, by the browser that started it, that came back as an account the signed-in user
@@ -153,8 +155,9 @@ pub struct Provider {
     /// typed anything, as OWASP ASVS 5.0 requirements 7.5.1 and 7.5.2 ask of a proof made again. Its
     /// step's `amr` is `oidc:{provider}:session`, and its audit entry says `"weak": true`.
     ///
-    /// Refused when the method is made for a provider with an ID token: there `auth_time` is required,
-    /// and nothing lowers that.
+    /// For a provider with an ID token, the flow is then sent no `max_age` and no `claims`, and its
+    /// `auth_time` is not looked at: what is not asked for is not checked (OpenID Connect Core section
+    /// 3.1.2.1).
     pub weak_proof_again: bool,
     /// What more the provider's authorization endpoint is sent for a flow that proves a user again,
     /// if it has a parameter that makes the user pick the account or act: names and values, as the
@@ -190,10 +193,13 @@ impl Provider {
     /// A flow that proves a user again gets `auth_time` from Google only if the app is published,
     /// verified and has *Session age claims* turned on in the Google Auth Platform's settings; and
     /// Google makes no one sign in again for it, so its `auth_time` is the user's last sign-in to
-    /// Google on that browser.
+    /// Google on that browser. A host whose app gives none takes the weaker proof from it, if it
+    /// chooses to ([`Provider::weak_proof_again`]). Such a flow asks for the account to be picked too.
     pub fn google(client_id: &str, client_secret: Secret<String>) -> Self {
+        let pick = || vec![("prompt".to_owned(), "select_account".to_owned())];
         Self {
-            sign_in_parameters: vec![("prompt".to_owned(), "select_account".to_owned())],
+            sign_in_parameters: pick(),
+            again_parameters: pick(),
             ..Self::openid_connect("google", "https://accounts.google.com", client_id, client_secret)
         }
     }
@@ -225,6 +231,12 @@ impl Provider {
         }
     }
 
+    /// Whether a flow that proves a user again is held to the ID token's `auth_time`: unless the host
+    /// takes the weaker proof from the provider, or it has no ID token.
+    pub(super) fn held_to_auth_time(&self) -> bool {
+        self.protocol.has_id_token() && !self.weak_proof_again
+    }
+
     fn check(&self) -> Result<(), String> {
         let name = &self.name;
         let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
@@ -249,12 +261,6 @@ impl Provider {
                 api,
             } => vec![authorization, token, api],
         };
-        if self.weak_proof_again && self.protocol.has_id_token() {
-            // No downgrade: an ID token says when the user authenticated, and is always held to it.
-            return Err(format!(
-                "the provider {name} has an ID token, whose auth_time proves a user again: weak_proof_again is not for it"
-            ));
-        }
         let more = self.again_parameters.iter().chain(&self.sign_in_parameters);
         if let Some((sent, _)) = more.into_iter().find(|(sent, _)| SENT.contains(&sent.as_str())) {
             return Err(format!(
@@ -926,8 +932,9 @@ impl Oidc {
             return Err(trail.refuse("code_reused", invalid_grant()));
         }
         self.good_code(core, &answered, verifier, trail)?;
-        // A flow to prove a user again whose provider has no ID token: no `auth_time` was checked.
-        let said_when = |provider: &Provider| provider.name == answered.provider && provider.protocol.has_id_token();
+        // A flow to prove a user again whose provider is taken at the weaker proof: no `auth_time` was
+        // checked.
+        let said_when = |provider: &Provider| provider.name == answered.provider && provider.held_to_auth_time();
         let weak = answered.again && !self.settings.providers.iter().any(said_when);
         let Account {
             subject,
