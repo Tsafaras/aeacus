@@ -344,7 +344,8 @@ async fn admin_list_users(State(service): Service, headers: HeaderMap, RawQuery(
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         service
             .admin_list_users(
-                parameter(&query, "page").as_deref(),
+                parameter(&query, "email").as_deref(),
+                parameter(&query, "after").as_deref(),
                 parameter(&query, "per_page").as_deref(),
             )
             .await

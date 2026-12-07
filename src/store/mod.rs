@@ -177,6 +177,13 @@ pub struct UserChange {
     pub banned_until: Option<Option<DateTime<Utc>>>,
 }
 
+/// Where a page of users starts: after the user made at this time with this id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserAfter {
+    pub created_at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
 /// Which of a user's sessions a sign-out ends: all, the one named, or all but it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignOutScope {
@@ -212,8 +219,16 @@ pub trait Users: Send + Sync {
     /// vouches for an address matches by. A method that signs in by the address finds its user by its
     /// identity ([`Identities::user_by_identity`]).
     async fn user_by_email(&self, email: &str) -> Result<Option<User>, StoreError>;
-    /// A page of users, newest first.
-    async fn list_users(&self, page: u64, per_page: u64) -> Result<Vec<User>, StoreError>;
+    /// Up to `limit` users whose address holds `email` as written, its `%` and `_` no wildcards (`""`
+    /// holds in every address), in one order on every call: newest first, then by id, highest first.
+    /// With `after`, those that come after that user in the order. And how many users hold `email`, in
+    /// all.
+    async fn list_users(
+        &self,
+        email: &str,
+        after: Option<UserAfter>,
+        limit: u64,
+    ) -> Result<(Vec<User>, u64), StoreError>;
     /// The user made, with its address as its first way in (an identity of kind
     /// [`crate::core::model::EMAIL`]), or None when the address is taken.
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;

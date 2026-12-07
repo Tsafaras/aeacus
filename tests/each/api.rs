@@ -1877,8 +1877,8 @@ async fn only_an_admin_key_is_an_admin() {
     }
 
     let listed = list(h.admin_key()).await.ok().clone();
-    let fields: Vec<&str> = listed.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!((fields, listed["users"].as_array().unwrap().len()), (vec!["users"], 1));
+    assert_eq!(listed["users"].as_array().unwrap().len(), 1);
+    assert!(listed["total"].as_u64().unwrap() >= 1, "{listed}");
     assert_eq!(listed["users"][0].as_object().unwrap().len(), USER_FIELDS.len());
     // A key with no `exp`, or one that is no NumericDate (RFC 7519 section 4.1.4), would never expire.
     assert_eq!(
@@ -1895,9 +1895,66 @@ async fn only_an_admin_key_is_an_admin() {
     h.admin("GET", "/admin/users?per_page=many", Value::Null)
         .await
         .refused(400, "invalid_request");
-    h.admin("GET", "/admin/users?page=2&per_page=100000", Value::Null)
+    h.admin("GET", "/admin/users?per_page=100000", Value::Null).await.ok();
+}
+
+#[tokio::test]
+async fn an_admin_counts_users_and_pages_through_them() {
+    let h = harness!();
+    let h = &h;
+    let mark = Uuid::new_v4().simple().to_string();
+    // Made at once: only the order's second key, the id, tells them apart.
+    for name in ["a", "b", "c", "d"] {
+        let email = format!("List-{mark}-{name}@Example.Test");
+        h.admin("POST", "/admin/users", json!({ "email": email })).await.ok();
+    }
+    let list = |query: String| async move { h.admin("GET", &format!("/admin/users?{query}"), Value::Null).await };
+    let ids = |page: &Value| -> Vec<Value> {
+        page["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|user| user["id"].clone())
+            .collect()
+    };
+
+    // The filter is a part of the address, in any case, and the total counts what it holds.
+    let all = list(format!("email={}&per_page=10", mark.to_uppercase()))
         .await
-        .ok();
+        .ok()
+        .clone();
+    assert_eq!((all["total"].clone(), ids(&all).len()), (json!(4), 4));
+    assert!(all.get("next").is_none(), "{all}");
+    assert_eq!(
+        list(format!("email={mark}")).await.ok()["users"],
+        all["users"],
+        "the order changed"
+    );
+    // Four users, two to a page: the second page is the last, and says so.
+    let first = list(format!("email={mark}&per_page=2")).await.ok().clone();
+    assert_eq!(first["total"], 4);
+    let next = first["next"].as_str().unwrap().to_owned();
+    let second = list(format!("email={mark}&per_page=2&after={next}")).await.ok().clone();
+    assert!(second.get("next").is_none(), "{second}");
+    assert_eq!([ids(&first), ids(&second)].concat(), ids(&all));
+    // A user made while an admin reads moves no one onto the next page twice.
+    h.advance(1);
+    h.admin(
+        "POST",
+        "/admin/users",
+        json!({ "email": format!("list-{mark}-e@example.test") }),
+    )
+    .await
+    .ok();
+    let again = list(format!("email={mark}&per_page=2&after={next}")).await.ok().clone();
+    assert_eq!((ids(&again), again["total"].clone()), (ids(&second), json!(5)));
+    // `%` and `_` are no wildcards.
+    for wild in ["%25", "_"] {
+        assert_eq!(list(format!("email={mark}{wild}")).await.ok()["total"], 0, "{wild}");
+    }
+    for bad in ["x", "1.x", "x.0000", "99999999999999999999.0"] {
+        list(format!("after={bad}")).await.refused(400, "invalid_request");
+    }
 }
 
 #[tokio::test]

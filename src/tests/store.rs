@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::{
     EmailClaim, Expired, Grant, Link, Linked, NewSession, NewTicket, NewUser, Outlived, Removal, Rotation,
-    SignOutScope, Store, UserChange,
+    SignOutScope, Store, UserAfter, UserChange,
 };
 use crate::core::audit::{AuditEntry, Who};
 use crate::core::model::{AmrEntry, EMAIL, Json, Ticket, User};
@@ -156,6 +156,7 @@ where
 /// The core's part: users, ways in, sessions and their refresh tokens, and what has run out.
 pub async fn suite<S: Store + 'static>(store: Arc<S>) {
     users(&store).await;
+    listing(&store).await;
     email_claimed_once(&store).await;
     ways_in(&store).await;
     linking(&store).await;
@@ -232,6 +233,39 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     assert!(owner.is_none(), "a refresh token outlived its user");
     let change = UserChange::default();
     assert!(store.update_user(user.id, change, at(5)).await.unwrap().is_none());
+}
+
+async fn listing<S: Store + 'static>(store: &Arc<S>) {
+    // Two made at once, one after them, and one whose address holds `_` as written.
+    let mark = Uuid::new_v4().simple().to_string();
+    let mut made = Vec::new();
+    for (name, seconds) in [("a", 0), ("b", 0), ("c", 1), ("_d", 1)] {
+        let new = new_user(&format!("list-{mark}-{name}@example.test"), true, false);
+        made.push(store.create_user(new, at(seconds)).await.unwrap().unwrap());
+    }
+    // Newest first, then by id, highest first.
+    made.sort_by_key(|user| std::cmp::Reverse((user.created_at, user.id)));
+    let ids = |users: &[User]| users.iter().map(|user| user.id).collect::<Vec<_>>();
+    let (all, total) = store.list_users(&mark, None, 10).await.unwrap();
+    assert_eq!((ids(&all), total), (ids(&made), 4), "the list is out of order");
+    // A page starts after the last user of the one before, and the total is all of them still.
+    let (first, total) = store.list_users(&mark, None, 3).await.unwrap();
+    assert_eq!((ids(&first), total), (ids(&made[..3]), 4));
+    let after = first.last().map(|last| UserAfter {
+        created_at: last.created_at,
+        id: last.id,
+    });
+    let (rest, total) = store.list_users(&mark, after, 3).await.unwrap();
+    assert_eq!(
+        (ids(&rest), total),
+        (ids(&made[3..]), 4),
+        "a page did not go on from the last"
+    );
+    // `_` and `%` are no wildcards.
+    let (found, total) = store.list_users(&format!("{mark}-_"), None, 10).await.unwrap();
+    assert_eq!((found.len(), total), (1, 1), "`_` was taken for a wildcard");
+    let (found, total) = store.list_users(&format!("{mark}%"), None, 10).await.unwrap();
+    assert_eq!((found.len(), total), (0, 0), "`%` was taken for a wildcard");
 }
 
 async fn email_claimed_once<S: Store + 'static>(store: &Arc<S>) {

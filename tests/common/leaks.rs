@@ -24,7 +24,7 @@ use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLin
 use aeacus::methods::{NotUsed, email_code, magic_link};
 use aeacus::store::{
     AuditLog, EmailClaim, Ended, Expired, Expiry, Grant, Identities, Kept, Link, Linked, NewUser, Outlived,
-    RefreshTokenOwner, Removal, Rotation, Sessions, SignOutScope, UserChange, Users,
+    RefreshTokenOwner, Removal, Rotation, Sessions, SignOutScope, UserAfter, UserChange, Users,
 };
 use aeacus::{
     AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, SecondStep, Secret,
@@ -199,7 +199,7 @@ recorded! {
     Users {
         fn user_by_id(id: Uuid) -> Result<Option<Account>, StoreError>;
         fn user_by_email(email: &str) -> Result<Option<Account>, StoreError>;
-        fn list_users(page: u64, per_page: u64) -> Result<Vec<Account>, StoreError>;
+        fn list_users(email: &str, after: Option<UserAfter>, limit: u64) -> Result<(Vec<Account>, u64), StoreError>;
         fn create_user(new: NewUser, now: DateTime<Utc>) -> Result<Option<Account>, StoreError>;
         fn update_user(id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<Account>, StoreError>;
         fn delete_user(id: Uuid) -> Result<bool, StoreError>;

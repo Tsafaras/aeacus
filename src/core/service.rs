@@ -28,7 +28,7 @@ use crate::core::template::EmailTemplate;
 use crate::methods::{Asked, Proof, SecondStep, SignInMethod, fits};
 use crate::store::{
     Expired, Grant, Kept, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, SignOutScope, Store,
-    UserChange,
+    UserAfter, UserChange,
 };
 
 /// What the service and its sign-in methods work with.
@@ -1941,18 +1941,50 @@ impl AuthService {
         self.core.remove_identity(origin, user, identity, "admin").await
     }
 
-    /// `GET /admin/users`: a page of users, newest first.
-    pub async fn admin_list_users(&self, page: Option<&str>, per_page: Option<&str>) -> Result<Value, AuthError> {
-        let number = |value: Option<&str>, default: u64| match value.filter(|value| !value.is_empty()) {
-            None => Ok(default),
+    /// `GET /admin/users`: a page of users whose address holds `email`, any case, newest first and by
+    /// id among those made at once, from where `after` (a page's `next`) says: `{"users", "total"}`,
+    /// how many hold `email` in all, and `next` unless this page is the last.
+    pub async fn admin_list_users(
+        &self,
+        email: Option<&str>,
+        after: Option<&str>,
+        per_page: Option<&str>,
+    ) -> Result<Value, AuthError> {
+        let per_page = match per_page.filter(|value| !value.is_empty()) {
+            None => 50,
             Some(value) => value
                 .parse::<u64>()
-                .map_err(|_| AuthError::validation(format!("{value:?} is not a page number"))),
+                .map_err(|_| AuthError::validation(format!("per_page {value:?} is not a number")))?
+                .clamp(1, 1000),
         };
-        let (page, per_page) = (number(page, 1)?.max(1), number(per_page, 50)?.min(1000));
-        let users = self.core.store.list_users(page, per_page).await;
-        Ok(json!({ "users": users.map_err(store_failed("Database error finding users"))? }))
+        let after = after.filter(|after| !after.is_empty()).map(cursor).transpose()?;
+        // Stored lower-cased (`input::email`): so the filter is.
+        let email = email.unwrap_or_default().to_lowercase();
+        // One more than the page: whether there is a next page is known without asking for it.
+        let listed = self.core.store.list_users(&email, after, per_page + 1).await;
+        let (mut users, total) = listed.map_err(store_failed("Database error finding users"))?;
+        let mut answer = json!({ "total": total });
+        if users.len() as u64 > per_page {
+            users.truncate(per_page as usize);
+            if let Some(last) = users.last() {
+                answer["next"] = format!("{}.{}", last.created_at.timestamp_micros(), last.id.simple()).into();
+            }
+        }
+        answer["users"] = json!(users);
+        Ok(answer)
     }
+}
+
+/// Where a page of users starts, as a page's `next` writes it: the last user's creation, in
+/// microseconds since the epoch, and its id.
+fn cursor(text: &str) -> Result<UserAfter, AuthError> {
+    let after = text.split_once('.').and_then(|(micros, id)| {
+        Some(UserAfter {
+            created_at: DateTime::from_timestamp_micros(micros.parse().ok()?)?,
+            id: id.parse().ok()?,
+        })
+    });
+    after.ok_or_else(|| AuthError::validation(format!("after {text:?} is not a page's next")))
 }
 
 #[cfg(test)]

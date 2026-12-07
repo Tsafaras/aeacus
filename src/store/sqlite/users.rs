@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::{SqliteStore, at, at_or_never, failed, micros};
 use crate::core::error::StoreError;
 use crate::core::model::{EMAIL, Json, User};
-use crate::store::{EmailClaim, NewUser, UserChange, Users};
+use crate::store::{EmailClaim, NewUser, UserAfter, UserChange, Users};
 
 macro_rules! user_columns {
     () => {
@@ -147,22 +147,34 @@ impl Users for SqliteStore {
         row.as_ref().map(user_of).transpose().map_err(failed)
     }
 
-    async fn list_users(&self, page: u64, per_page: u64) -> Result<Vec<User>, StoreError> {
-        let (limit, offset) = (
-            per_page.min(i64::MAX as u64) as i64,
-            (page.saturating_sub(1)).saturating_mul(per_page),
-        );
+    async fn list_users(
+        &self,
+        email: &str,
+        after: Option<UserAfter>,
+        limit: u64,
+    ) -> Result<(Vec<User>, u64), StoreError> {
+        // `instr` finds the text as written: no character of it is a wildcard. The id is a blob, and
+        // compares by its bytes, as PostgreSQL's `uuid` does.
         let rows = sqlx::query(concat!(
             "SELECT ",
             user_columns!(),
-            " FROM auth_users ORDER BY created_at DESC LIMIT $1 OFFSET $2"
+            " FROM auth_users WHERE instr(email, $1) > 0 AND ($2 IS NULL OR (created_at, id) < ($2, $3)) \
+             ORDER BY created_at DESC, id DESC LIMIT $4"
         ))
-        .bind(limit)
-        .bind(offset.min(i64::MAX as u64) as i64)
+        .bind(email)
+        .bind(after.map(|after| micros(after.created_at)))
+        .bind(after.map(|after| after.id))
+        .bind(limit.min(i64::MAX as u64) as i64)
         .fetch_all(&self.pool)
         .await
         .map_err(failed)?;
-        rows.iter().map(user_of).collect::<Result<_, _>>().map_err(failed)
+        let users = rows.iter().map(user_of).collect::<Result<_, _>>().map_err(failed)?;
+        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_users WHERE instr(email, $1) > 0")
+            .bind(email)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(failed)?;
+        Ok((users, total as u64))
     }
 
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {

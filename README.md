@@ -219,7 +219,7 @@ let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service))
 | `POST /oidc/{provider}/link` | `{"code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: the caller starts linking an account at the provider, after a fresh proof: `{"url", "expires_in"}`, where to send the browser |
 | `GET /oidc/{provider}/link?start` | the browser sent with a link's start: a 303 to the provider, and the browser's cookie, or the callback's one refusal |
 | `POST /oidc/link` | `{"code", "code_verifier"}`: a link's code, with the token that started it, for the account added as a way in: the identity, after a fresh proof |
-| `GET`, `POST /admin/users` | a page of users (`?page&per_page`); a user made |
+| `GET`, `POST /admin/users` | a page of users (`?email&per_page&after`), `{"users", "total", "next"?}` (below); a user made |
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | a user; changed (a ban, `ban_duration`, ends its sessions); deleted (204) |
 | `GET /admin/users/{id}/identities` | a user's ways in, as `/me/identities` |
 | `DELETE /admin/users/{id}/identities/{identity}` | one of them removed, never the last; no fresh proof (204) |
@@ -245,6 +245,14 @@ A session is `{"access_token", "token_type": "bearer", "expires_in", "expires_at
 "banned_until", "last_sign_in_at", "created_at", "updated_at"}`, the times RFC 3339 or `null`. A user
 has no role: a host that wants one in its tokens adds it in its hook (RFC 9068 section 2.2.3.1 names
 the claim `roles`).
+
+`GET /admin/users` lists the users newest first, and by id, highest first, among those made at once:
+the same order on every call. `email` keeps only the users whose address holds it, in any case, as
+written (`%` and `_` are no wildcards). `per_page` is 1 to 1000, 50 if not given. The answer has
+`total`, how many users the filter holds in all, and `next` unless the page is the last: given back
+as `after`, it asks for the page that follows, from the last user of this one, so a user made while
+an admin reads neither repeats one nor hides one, and a host never asks for an empty page. There
+are no page numbers: a host counts pages from `total` and `per_page`, and goes from one to the next.
 
 A route that takes a proof (`/email-code/verify`, `/magic-link/session`, `/magic-link/verify`, a
 method's own) answers one of three things, each a 200:

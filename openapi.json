@@ -476,7 +476,8 @@
       "UserList": {
         "type": "object",
         "required": [
-          "users"
+          "users",
+          "total"
         ],
         "properties": {
           "users": {
@@ -484,6 +485,15 @@
             "items": {
               "$ref": "#/components/schemas/User"
             }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "How many users the filter holds, on every page."
+          },
+          "next": {
+            "type": "string",
+            "description": "Where the next page starts, given back as `after`; left out on the last page."
           }
         }
       },
@@ -1626,7 +1636,7 @@
     },
     "/admin/users": {
       "get": {
-        "summary": "A page of users, newest first.",
+        "summary": "A page of users, newest first, then by id: the same order on every call.",
         "security": [
           {
             "bearer": []
@@ -1634,11 +1644,19 @@
         ],
         "parameters": [
           {
-            "name": "page",
+            "name": "email",
             "in": "query",
+            "description": "Only the users whose address holds this, in any case; `%` and `_` are no wildcards.",
             "schema": {
-              "type": "integer",
-              "minimum": 1
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "A page's `next`: the page that follows it.",
+            "schema": {
+              "type": "string"
             }
           },
           {
@@ -1646,7 +1664,9 @@
             "in": "query",
             "schema": {
               "type": "integer",
-              "maximum": 1000
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 50
             }
           }
         ],
