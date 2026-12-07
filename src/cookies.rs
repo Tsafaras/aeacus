@@ -1,0 +1,345 @@
+//! A session kept in the browser's cookies, for a host that renders its pages on the server or whose
+//! pages' script must never hold a token: the two cookies, a layer in front of the host's routes, the
+//! crate's own routes taking the cookies beside a bearer, and signing out. A host that keeps tokens
+//! its own way names none of it, and nothing here runs.
+//!
+//! The cookies' attributes are RFC 6265's (`HttpOnly`, `Secure`, `Path`, `Max-Age`) and, for
+//! `SameSite` and the `__Host-` prefix, those of the draft that is to replace it
+//! (draft-ietf-httpbis-rfc6265bis-22, in the RFC Editor's queue), which browsers follow.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::Response;
+
+use crate::core::audit::Origin;
+use crate::core::config::AuthConfig;
+use crate::core::error::AuthError;
+use crate::core::model::Session;
+use crate::core::secret::Secret;
+use crate::core::service::{AuthService, Authenticated, RefreshRequest};
+use crate::http::{bearer, cookie, from_the_host, no_store, origin, refuse};
+
+/// What a browser takes for one cookie, name and value together (RFC 6265 section 6.1: "at least
+/// 4096 bytes per cookie"; OWASP ASVS 5.0, 3.3.5, as guidance).
+const LARGEST: usize = 4096;
+
+/// The session's two cookies, as a host names them once and uses them everywhere.
+///
+/// Both are `HttpOnly` (RFC 6265 section 4.1.2.6: no script reads them), `SameSite=Lax` (draft
+/// section 4.1.2.7: sent with the host's own requests and with a navigation from elsewhere, as a
+/// provider's redirect back is, never with another site's `POST`), and host-only with `Path=/`.
+/// Over `https` they are `Secure` and named with the `__Host-` prefix (draft section 4.1.3.2: a
+/// browser then takes them only with `Secure`, `Path=/` and no `Domain`, so no other host and no
+/// page in the clear sets them). An issuer in the clear is this machine's (the settings allow no
+/// other): there they are neither, since a browser may refuse a `Secure` cookie from `http`
+/// (section 4.1.2.5: what is secure "is defined by the user agent").
+///
+/// The access token's cookie lasts as its token does, the refresh token's as long as a session may
+/// go unrenewed ([`AuthConfig::session_inactivity`]).
+#[derive(Clone)]
+pub struct SessionCookies {
+    access: String,
+    refresh: String,
+    secure: bool,
+    refresh_age: i64,
+    refusal: Arc<dyn Fn(AuthError) -> Response + Send + Sync>,
+}
+
+/// What a layer does with a request nobody is signed in on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The host's routes for users signed in: refused.
+    Guard,
+    /// The host's routes for anyone: passed, with nobody named.
+    Open,
+    /// The crate's routes: passed as it came, for the route to judge.
+    Api,
+}
+
+type Layered = State<(SessionCookies, Arc<AuthService>, Mode)>;
+
+impl SessionCookies {
+    /// The cookies of a service with these settings, named `aeacus_access` and `aeacus_refresh`
+    /// (`__Host-aeacus_access` and `__Host-aeacus_refresh` over `https`). Made from the settings,
+    /// not the service, so that a method's hook ([`crate::methods::oidc::Landing`]) holds them
+    /// before the service is built.
+    pub fn new(config: &AuthConfig) -> Self {
+        let secure = !config.issuer.starts_with("http:");
+        let name = |name: &str| {
+            if secure {
+                format!("__Host-{name}")
+            } else {
+                name.to_owned()
+            }
+        };
+        Self {
+            access: name("aeacus_access"),
+            refresh: name("aeacus_refresh"),
+            secure,
+            refresh_age: config.session_inactivity.num_seconds(),
+            refusal: Arc::new(refuse),
+        }
+    }
+
+    /// The same, named by the host: two different names of letters, digits, `-` and `_`. The prefix
+    /// is still added over `https`.
+    pub fn named(mut self, access: &str, refresh: &str) -> Result<Self, String> {
+        let name = |name: &str| {
+            let fits = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            // A prefix of the host's own would promise what these cookies may not have.
+            if !fits || name.starts_with("__") {
+                return Err(format!("{name:?} is not a cookie's name"));
+            }
+            Ok(if self.secure {
+                format!("__Host-{name}")
+            } else {
+                name.to_owned()
+            })
+        };
+        if access == refresh {
+            return Err("the two cookies must have different names".to_owned());
+        }
+        (self.access, self.refresh) = (name(access)?, name(refresh)?);
+        Ok(self)
+    }
+
+    /// How [`SessionCookies::guard`] refuses a request with nobody signed in: by default the problem
+    /// a bearer's route answers (a 401), for an API; for pages, a redirect to the host's sign-in
+    /// page. It is never asked when the store could not be asked: that is no sign-out.
+    pub fn refusing(mut self, refusal: impl Fn(AuthError) -> Response + Send + Sync + 'static) -> Self {
+        self.refusal = Arc::new(refusal);
+        self
+    }
+
+    fn cookie(&self, name: &str, value: &str, max_age: i64) -> Option<HeaderValue> {
+        if name.len() + value.len() > LARGEST {
+            tracing::warn!(
+                name,
+                "a session's cookie is larger than a browser takes: it will not be kept"
+            );
+        }
+        let secure = if self.secure { "; Secure" } else { "" };
+        let cookie = format!("{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}");
+        let mut cookie = HeaderValue::from_str(&cookie).ok()?;
+        cookie.set_sensitive(true);
+        Some(cookie)
+    }
+
+    /// Keeps a session in the cookies of an answer: for [`crate::methods::oidc::Landing::landed`],
+    /// and for a host's own sign-in routes.
+    pub fn set(&self, answer: &mut HeaderMap, session: &Session) {
+        self.set_tokens(
+            answer,
+            &session.access_token,
+            session.expires_in,
+            &session.refresh_token,
+        );
+    }
+
+    /// The same, for a session a host was answered as JSON: its `access_token`, `expires_in` and
+    /// `refresh_token`.
+    pub fn set_tokens(
+        &self,
+        answer: &mut HeaderMap,
+        access: &Secret<String>,
+        expires_in: i64,
+        refresh: &Secret<String>,
+    ) {
+        let access = self.cookie(&self.access, access.expose(), expires_in);
+        let refresh = self.cookie(&self.refresh, refresh.expose(), self.refresh_age);
+        answer.extend(access.into_iter().chain(refresh).map(|cookie| (SET_COOKIE, cookie)));
+    }
+
+    /// Clears both cookies with an answer (RFC 6265 section 5.2.2: a `Max-Age` of zero is a time
+    /// already past).
+    pub fn clear(&self, answer: &mut HeaderMap) {
+        let cleared = [&self.access, &self.refresh].map(|name| self.cookie(name, "", 0));
+        answer.extend(cleared.into_iter().flatten().map(|cookie| (SET_COOKIE, cookie)));
+    }
+
+    /// Signs out the browser a request came from: its session ended as `POST /session/revoke` ends
+    /// one (RFC 7009), and both cookies cleared with the answer. When the session could not be
+    /// ended the cookies are kept, for signing out to be tried again. For a route of the host's
+    /// behind [`SessionCookies::guard`] or [`SessionCookies::open`], whose check of where a request
+    /// came from it relies on.
+    pub async fn sign_out(
+        &self,
+        service: &AuthService,
+        request: &HeaderMap,
+        answer: &mut HeaderMap,
+    ) -> Result<(), AuthError> {
+        let kept = |name| cookie(request, name).filter(|token| !token.expose().is_empty());
+        // The refresh token names its session whether it was renewed since or not.
+        if let Some(token) = kept(&self.refresh).or_else(|| kept(&self.access)) {
+            let from = origin(service.config(), request);
+            service.revoke(from, &token).await?;
+        }
+        self.clear(answer);
+        Ok(())
+    }
+
+    /// The host's routes for users signed in. A request passes with its caller in its extensions
+    /// ([`Authenticated`]) and its access token as its bearer (`Authorization`, for what the host
+    /// calls with one); any other is refused ([`SessionCookies::refusing`]). See
+    /// [`SessionCookies::open`] for the rules both share.
+    pub fn guard<S>(&self, service: Arc<AuthService>, routes: Router<S>) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
+        routes.layer(from_fn_with_state((self.clone(), service, Mode::Guard), layer))
+    }
+
+    /// The host's routes for anyone: as [`SessionCookies::guard`], but a request with nobody signed
+    /// in passes, with no [`Authenticated`] and no bearer. The rules of the three layers:
+    ///
+    /// - **A bearer comes first.** A request with an `Authorization` header is judged by it alone,
+    ///   as it is without this layer: its cookies are not read, renewed or cleared.
+    /// - **A request that changes something comes from the host's own pages.** One that carries a
+    ///   session's cookie with a method that is not safe (RFC 9110 section 9.2.1: any but `GET`,
+    ///   `HEAD`, `OPTIONS` and `TRACE`) and does not pass [`from_the_host`] is a 403
+    ///   (`cross_site_request`), its cookies left as they are.
+    /// - **A session is renewed when its access token ran out** (or its cookie did), as
+    ///   `POST /session/refresh` renews one: the refresh token rotated, its reuse detected. The new
+    ///   pair is set on the answer. Two requests racing with one refresh token are each given a
+    ///   pair that is good, within [`AuthConfig::refresh_reuse_interval`]; past it, the rules of
+    ///   reuse hold, as for any client.
+    /// - **Cookies that are no good are cleared**, both: a forged token, a client's (`act`), a
+    ///   session that ended, a refresh token reused or unknown, a user banned or gone.
+    /// - **A request that could not be checked is refused**: when the store cannot be asked the
+    ///   answer is the server's failure (a 500), the cookies kept, whichever layer.
+    /// - **An answer to a caller its cookies named is not stored**: `Cache-Control: no-store`
+    ///   unless the route says otherwise (RFC 9111 section 3.5 keeps a shared cache from reusing an
+    ///   answer to a request with `Authorization`, and says nothing of a cookie).
+    pub fn open<S>(&self, service: Arc<AuthService>, routes: Router<S>) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
+        routes.layer(from_fn_with_state((self.clone(), service, Mode::Open), layer))
+    }
+
+    /// The crate's routes ([`crate::http::router`]) taking the session's cookies beside a bearer,
+    /// by the rules of [`SessionCookies::open`]: the cookie's access token is the request's bearer,
+    /// and each route judges it as it judges any. With cookies that are no good the route is given
+    /// the access token it came with, to say why, and the cookies are cleared.
+    pub fn api(&self, service: Arc<AuthService>) -> Router {
+        let routes = crate::http::router(service.clone());
+        routes.layer(from_fn_with_state((self.clone(), service, Mode::Api), layer))
+    }
+
+    /// Who the cookies name: the caller, its access token, and the session when it was renewed.
+    async fn caller(
+        &self,
+        service: &AuthService,
+        from: Origin,
+        access: Option<&Secret<String>>,
+        refresh: Option<Secret<String>>,
+    ) -> Result<(Authenticated, Secret<String>, Option<Session>), AuthError> {
+        let refused = match (service.authenticate(access).await, access) {
+            (Ok(caller), Some(token)) => return Ok((caller, token.clone(), None)),
+            (Ok(_), None) => AuthError::internal("Nobody was authenticated"),
+            (Err(refused), _) => refused,
+        };
+        // Renewed only for a token that is missing, has run out, or is not this server's: a
+        // client's token, an ended session and a banned user stay refused.
+        let renews = matches!(refused.code, Some("token_missing" | "token_invalid"));
+        let (true, Some(refresh_token)) = (renews, refresh) else {
+            return Err(refused);
+        };
+        let request = RefreshRequest {
+            refresh_token: Some(refresh_token),
+            account_role: None,
+        };
+        let session = service.refresh(from, request).await?;
+        let caller = service.authenticate(Some(&session.access_token)).await?;
+        Ok((caller, session.access_token.clone(), Some(session)))
+    }
+}
+
+/// `request` with `token` as its bearer.
+fn with_bearer(request: &mut Request, token: &Secret<String>) {
+    if let Ok(mut bearer) = HeaderValue::from_str(&format!("Bearer {}", token.expose())) {
+        bearer.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, bearer);
+    }
+}
+
+async fn layer(State((cookies, service, mode)): Layered, mut request: Request, next: Next) -> Response {
+    let config = service.config();
+    if request.headers().contains_key(AUTHORIZATION) {
+        if mode == Mode::Api {
+            return next.run(request).await;
+        }
+        return match service.authenticate(bearer(request.headers()).as_ref()).await {
+            Ok(caller) => {
+                request.extensions_mut().insert(caller);
+                next.run(request).await
+            }
+            Err(failed) if failed.status >= 500 => refuse(failed),
+            Err(refused) if mode == Mode::Guard => (cookies.refusal)(refused),
+            // Nobody's: the route is not handed a bearer that names no one.
+            Err(_) => {
+                request.headers_mut().remove(AUTHORIZATION);
+                next.run(request).await
+            }
+        };
+    }
+    let headers = request.headers();
+    let [access, refresh] = [&cookies.access, &cookies.refresh]
+        .map(|name| cookie(headers, name).filter(|token| !token.expose().is_empty()));
+    if access.is_none() && refresh.is_none() {
+        return match service.authenticate(None).await {
+            Err(nobody) if mode == Mode::Guard => (cookies.refusal)(nobody),
+            _ => next.run(request).await,
+        };
+    }
+    if !request.method().is_safe() && !from_the_host(config, request.headers()) {
+        return refuse(AuthError::forbidden(
+            "cross_site_request",
+            "A request that changes something with the session's cookies comes from the site's own pages",
+        ));
+    }
+    let from = origin(config, request.headers());
+    // What becomes of the cookies: left (None), set anew (a session), or cleared (no session).
+    let (response, renewed) = match cookies.caller(&service, from, access.as_ref(), refresh).await {
+        Ok((caller, token, renewed)) => {
+            with_bearer(&mut request, &token);
+            if mode != Mode::Api {
+                request.extensions_mut().insert(caller);
+            }
+            (next.run(request).await, renewed.map(Some))
+        }
+        // Not checked: never passed, and never taken for a sign-out.
+        Err(failed) if failed.status >= 500 => return refuse(failed),
+        Err(refused) if mode == Mode::Guard => ((cookies.refusal)(refused), Some(None)),
+        Err(_) => {
+            if let (Mode::Api, Some(token)) = (mode, &access) {
+                with_bearer(&mut request, token);
+            }
+            (next.run(request).await, Some(None))
+        }
+    };
+    let mut response = response;
+    // What the route itself did with the cookies stands: a sign-in's new session, a sign-out.
+    let named = format!("{}=", cookies.access);
+    let set = |value: &HeaderValue| value.as_bytes().starts_with(named.as_bytes());
+    if !response.headers().get_all(SET_COOKIE).iter().any(set) {
+        match renewed {
+            Some(Some(session)) => cookies.set(response.headers_mut(), &session),
+            Some(None) => cookies.clear(response.headers_mut()),
+            None => {}
+        }
+    }
+    if response.headers().contains_key(CACHE_CONTROL) {
+        response
+    } else {
+        no_store(response)
+    }
+}

@@ -13,6 +13,12 @@
         "bearerFormat": "JWT",
         "description": "A user's access token (RFC 9068: ES256, typed `at+jwt`, its `iss` this server and its `aud` the configured audience), with a numeric `exp` that has not passed (RFC 7519 section 4.1.4). A client's token (`/clients/token`) is refused here: `client_token`, 403. On `/admin/*` it must be the session of a user who holds the role `admin`, read from the user at the time of the call, never from the token: any other user's, a client's, and one whose session has ended or whose user is banned, is refused the same (`not_admin`, 403). There, a route that changes something further needs the user to have proved itself again within `fresh_proof`, else a 401 `insufficient_user_authentication` with `WWW-Authenticate: Bearer error=\"insufficient_user_authentication\", error_description=\"...\", max_age=\"<seconds>\"` (RFC 9470 section 3)."
       },
+      "session_cookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-aeacus_access",
+        "description": "Only for a host that serves these routes with `cookies::SessionCookies::api`; any other never reads a cookie. The same access token, kept by the host in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` and named with the `__Host-` prefix over `https`; `aeacus_access` on `http://localhost`; the host may name it otherwise), with the refresh token in a second (`__Host-aeacus_refresh`). The route judges it as it judges a bearer. A request with an `Authorization` header is judged by that alone, its cookies not read. A request that carries either cookie with a method other than `GET`, `HEAD`, `OPTIONS` and `TRACE` must come from a page of the host's own: an `Origin` that is the site's or the issuer's, or without one `Sec-Fetch-Site: same-origin` or `same-site`; else 403 `cross_site_request`. When the access token ran out (or its cookie did) the session is renewed first as `POST /session/refresh` renews it, and the new pair set with the answer; cookies that are no good are cleared with it. An answer to a caller its cookies named has `Cache-Control: no-store` unless the route sets another."
+      },
       "admin_key": {
         "type": "http",
         "scheme": "bearer",
@@ -1448,6 +1454,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -1477,6 +1486,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "parameters": [
@@ -1528,6 +1540,9 @@
           "security": [
             {
               "bearer": []
+            },
+            {
+              "session_cookie": []
             }
           ],
           "responses": {
@@ -1555,6 +1570,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -1599,6 +1617,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -1641,6 +1662,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -1674,6 +1698,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "parameters": [
@@ -1737,6 +1764,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -1798,6 +1828,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -1833,6 +1866,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -1884,6 +1920,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -1928,6 +1967,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -1985,6 +2027,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -2029,6 +2074,9 @@
             },
             {
               "bearer": []
+            },
+            {
+              "session_cookie": []
             }
           ],
           "responses": {
@@ -2064,6 +2112,9 @@
             },
             {
               "bearer": []
+            },
+            {
+              "session_cookie": []
             }
           ],
           "responses": {
@@ -2130,6 +2181,9 @@
             },
             {
               "bearer": []
+            },
+            {
+              "session_cookie": []
             }
           ],
           "responses": {
@@ -2160,6 +2214,9 @@
             },
             {
               "bearer": []
+            },
+            {
+              "session_cookie": []
             }
           ],
           "responses": {
@@ -2235,6 +2292,9 @@
           {},
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ]
       }
@@ -2316,6 +2376,9 @@
           {},
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ]
       }
@@ -2361,6 +2424,9 @@
           {},
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ]
       }
@@ -2499,6 +2565,9 @@
           {},
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ]
       }
@@ -2547,6 +2616,9 @@
           {},
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ]
       }
@@ -2563,6 +2635,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -2613,6 +2688,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -2647,6 +2725,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -2695,6 +2776,9 @@
           {},
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -2746,6 +2830,9 @@
           {},
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -2793,6 +2880,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -2847,6 +2937,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -2901,6 +2994,9 @@
           {},
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -2948,6 +3044,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -2982,6 +3081,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -3014,6 +3116,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -3075,6 +3180,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -3464,6 +3572,9 @@
           {},
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ]
       }
@@ -3477,6 +3588,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "parameters": [
@@ -3590,6 +3704,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -3689,6 +3806,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -3721,6 +3841,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -3782,6 +3905,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -3826,6 +3952,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {
@@ -3864,6 +3993,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "requestBody": {
@@ -3940,6 +4072,9 @@
           },
           {
             "bearer": []
+          },
+          {
+            "session_cookie": []
           }
         ],
         "responses": {

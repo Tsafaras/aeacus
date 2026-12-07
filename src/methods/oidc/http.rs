@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::header::{COOKIE, SET_COOKIE};
+use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
@@ -15,7 +15,10 @@ use crate::core::error::AuthError;
 use crate::core::model::{Identity, SignedIn};
 use crate::core::secret::Secret;
 use crate::core::service::Core;
-use crate::http::{bearer, no_store, origin, parameter, parse, referer, refuse, refuse_stale, respond, see_other};
+use crate::http::{
+    bearer, cookie as kept, from_the_host, no_store, origin, parameter, parse, referer, refuse, refuse_stale, respond,
+    see_other,
+};
 
 type Of = State<(Arc<Oidc>, Arc<Core>)>;
 
@@ -35,16 +38,18 @@ pub trait Landing: Send + Sync {
     async fn landed(&self, outcome: Result<SignedIn, AuthError>, redirect_to: &str) -> Response;
 
     /// The access token of the user signed in on this browser, if any, read from the request as the
-    /// host keeps it (its cookies; renewed first if it ran out). Named by default: nobody, and then
-    /// every sign-in is a new one.
+    /// host keeps it. By default the request's bearer: nobody for a browser's navigation, and then
+    /// every sign-in is a new one; the user its cookies name for a host that serves these routes
+    /// with [`crate::cookies::SessionCookies::api`], which renews the session first if its access
+    /// token ran out, and so such a host writes nothing here.
     ///
     /// It is asked at every landing, and at the start of a flow with `intent=link`. What it names is
     /// looked at only for a flow started with `intent=again`, whose proof is then added to that
     /// user's session as a step (`landed` is given [`SignedIn::Step`]), and for one started with
     /// `intent=link`; a plain sign-in stays a new sign-in whoever's cookie the browser still has. A
     /// token that is no good is refused as a bearer's is everywhere.
-    async fn signed_in(&self, _headers: &HeaderMap) -> Option<Secret<String>> {
-        None
+    async fn signed_in(&self, headers: &HeaderMap) -> Option<Secret<String>> {
+        bearer(headers)
     }
 
     /// Answers the browser of a link started with `intent=link`: the account added to the user signed
@@ -56,16 +61,6 @@ pub trait Landing: Send + Sync {
             Err(refused) => self.landed(Err(refused), redirect_to).await,
         }
     }
-}
-
-/// Whether a navigation came from a page of the host's own, by `Sec-Fetch-Site` (Fetch Metadata
-/// Request Headers section 2.3). A `GET` that changes something for whoever the browser's cookies
-/// name is taken from nowhere else: OWASP ASVS 5.0 requirement 3.5.3 asks, of a safe method used so,
-/// for "strict validation of the Sec-Fetch-* request header fields". A request without the header,
-/// or one the user's own tools made (`none`: a bookmark, or a link in another program), is not one.
-fn from_the_host(headers: &HeaderMap) -> bool {
-    let site = headers.get("sec-fetch-site").and_then(|value| value.to_str().ok());
-    matches!(site, Some("same-origin" | "same-site"))
 }
 
 type Hosted = State<(Arc<Oidc>, Arc<Core>, Arc<dyn Landing>)>;
@@ -193,17 +188,6 @@ fn key(headers: &HeaderMap) -> Option<Secret<String>> {
     kept(headers, NAME)
 }
 
-/// What a cookie of the request keeps.
-fn kept(headers: &HeaderMap, name: &str) -> Option<Secret<String>> {
-    headers
-        .get_all(COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
-        .map(|value| Secret::new(value.to_owned()))
-}
-
 /// The 303 to the landing page carries a code: never cached. The cookie is cleared, whatever the answer.
 async fn callback(
     State((method, core)): Of,
@@ -249,7 +233,7 @@ async fn start(
         None => method.start(&core, &provider, page, role, false).await,
         Some("again") => method.start(&core, &provider, page, role, true).await,
         // The one start that acts for whoever the browser's cookies name: from the host's pages only.
-        Some("link") if from_the_host(&headers) => {
+        Some("link") if from_the_host(&core.config, &headers) => {
             let (from, signed_in) = (origin(&core.config, &headers), landing.signed_in(&headers).await);
             let started = method.start_linking(&core, from, &provider, page, signed_in.as_ref());
             started.await

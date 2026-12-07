@@ -10,7 +10,9 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, PRAGMA, REFERER, RETRY_AFTER, WWW_AUTHENTICATE};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, PRAGMA, REFERER, RETRY_AFTER, WWW_AUTHENTICATE,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, post};
@@ -262,6 +264,45 @@ pub fn origin(config: &AuthConfig, headers: &HeaderMap) -> Origin {
 
 pub fn referer(headers: &HeaderMap) -> Option<&str> {
     headers.get(REFERER)?.to_str().ok()
+}
+
+/// What a cookie of the request keeps.
+pub fn cookie(headers: &HeaderMap, name: &str) -> Option<Secret<String>> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
+        .map(|value| Secret::new(value.to_owned()))
+}
+
+/// Whether a request came from a page of the host's own: the one check of a request that acts for
+/// whoever the browser's cookies name, which another site's page can make the browser send.
+///
+/// - With an `Origin` header (RFC 6454 section 7; Fetch section 3.2 has a browser send it with every
+///   request whose method is neither `GET` nor `HEAD`), it is the origin of the site or of the issuer,
+///   exactly. `null`, and any other, is not.
+/// - Without one, a navigation or a `GET`, `Sec-Fetch-Site` says `same-origin` or `same-site` (Fetch
+///   Metadata Request Headers section 2.3, which a browser sends to a URL it trusts: `https`, or
+///   this machine). `none` (a bookmark, a link in another program) and `cross-site` are not.
+/// - With neither header it is not: a browser too old to send them, or no browser, whose requests
+///   carry a bearer.
+///
+/// No standard asks for the check. The cookie draft does (draft-ietf-httpbis-rfc6265bis-22 section
+/// 8.8.1: `SameSite` should not be "the extent of a site's defense against CSRF"), and OWASP ASVS
+/// 5.0, as guidance: requirement 3.5.1 (a request to sensitive functionality is validated as
+/// originating from the application) and 3.5.3 (`Sec-Fetch-*` validated strictly for a safe method
+/// that acts).
+pub fn from_the_host(config: &AuthConfig, headers: &HeaderMap) -> bool {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    match header(ORIGIN.as_str()) {
+        Some(origin) => [&config.site_url, &config.issuer].into_iter().any(|own| {
+            // RFC 6454 section 6.2: the scheme, the host, and the port when it is not the scheme's.
+            url::Url::parse(own).is_ok_and(|own| own.origin().ascii_serialization() == origin)
+        }),
+        None => matches!(header("sec-fetch-site"), Some("same-origin" | "same-site")),
+    }
 }
 
 async fn health(State(service): Service) -> Response {

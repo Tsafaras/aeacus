@@ -479,6 +479,41 @@ pub const HOSTED: Methods = Methods {
     ..Methods::BOTH
 };
 
+/// A host that keeps its sessions in the crate's cookies: all it writes of a landing is where the
+/// browser goes. Who is signed in is the trait's own to say, from the cookies the routes take.
+pub struct CookieHost(pub aeacus::cookies::SessionCookies);
+
+#[async_trait::async_trait]
+impl aeacus::methods::oidc::Landing for CookieHost {
+    async fn landed(
+        &self,
+        outcome: Result<aeacus::core::model::SignedIn, aeacus::AuthError>,
+        redirect_to: &str,
+    ) -> Response {
+        use aeacus::core::model::SignedIn;
+        let mut response = aeacus::http::see_other(redirect_to);
+        match outcome {
+            Ok(SignedIn::Session(session)) => self.0.set(response.headers_mut(), &session),
+            Ok(SignedIn::Step { .. }) => {}
+            Ok(SignedIn::SecondStep { .. }) => return StatusCode::NOT_IMPLEMENTED.into_response(),
+            Err(error) => return aeacus::http::refuse(error),
+        }
+        response
+    }
+}
+
+pub fn cookie_hosted(store: &Arc<TestStore>) -> Vec<Arc<dyn SignInMethod>> {
+    let config = aeacus::AuthConfig::new(ISSUER, SITE, super::AUDIENCE);
+    let host = CookieHost(aeacus::cookies::SessionCookies::new(&config));
+    let method = Oidc::new(store.clone(), settings()).unwrap();
+    vec![Arc::new(method.landing(Arc::new(host)))]
+}
+
+pub const COOKIE_HOSTED: Methods = Methods {
+    others: cookie_hosted,
+    ..Methods::BOTH
+};
+
 /// A sign-in started by the app: where the provider was asked, with what, the browser's cookie, and the
 /// app's verifier.
 pub struct Started {

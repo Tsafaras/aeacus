@@ -60,6 +60,8 @@ store                             the core's store traits: Users, Identities, Se
  └─ sqlite::SqliteStore           the same on SQLite, in a file and with no server: tables named
                                   `auth_`, migrate, and each owner's steps (migrations/sqlite/)
 http                              the core's routes and each named method's, as an axum Router
+cookies::SessionCookies           a session kept in the browser's cookies: a layer for the host's
+                                  routes, the crate's routes taking the cookies, signing out
 smtp::SmtpMailer                  the mailer
 logout::HttpLogoutReceiver        a back end told over HTTPS that a session ended
 ```
@@ -78,7 +80,7 @@ The core has no feature. What a server is made of is optional:
 | `sqlite` | `store::sqlite`: `SqliteStore` on tables named `auth_`, in a file and with no server (SQLite is built in); `connect` (WAL mode, a busy timeout) and `migrate` ("The schema"). The claims hook is a `ClaimsHook` the host writes in Rust |
 | `smtp` | `SmtpMailer`: sends each e-mail as HTML |
 | `logout` | `logout::HttpLogoutReceiver`: tells a back end of the host's over HTTPS that a session ended (OpenID Connect Back-Channel Logout 1.0), by `reqwest` with rustls |
-| `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`) |
+| `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`); `cookies::SessionCookies`: a session kept in cookies, for a host that renders its pages on the server (below) |
 | `totp` | `methods::totp`: the second step by an authenticator app (`Totp`), with the crates that compute its codes (`hmac`, `sha1`) and encrypt its secrets (`chacha20poly1305`) |
 | `passkeys` | `methods::passkeys`: signing in with a passkey (`Passkeys`), its WebAuthn ceremonies the `webauthn-rs` crate's (below) |
 | `oidc` | `methods::oidc`: signing in with an account at a provider (`Oidc`), by the `openidconnect` and `oauth2` crates over `reqwest` with rustls (below) |
@@ -225,6 +227,73 @@ tokio::spawn(delete_expired_every(service.clone(), Duration::from_secs(3600)));
 let app = Router::new().nest("/auth/v1", aeacus::http::router(service));
 ```
 
+The same server rendering its own pages, its session in cookies: no script holds a token, and the
+host writes no cookie and no token code. It names the cookies once, gives the provider a `Landing`
+that says where a browser goes, serves the crate's routes with the cookies, and puts its own routes
+behind the guard ("A session can be kept in the browser's cookies", below).
+
+```rust
+use aeacus::cookies::SessionCookies;
+use aeacus::core::model::SignedIn;
+use aeacus::core::service::Authenticated;
+use aeacus::http::see_other;
+use aeacus::methods::oidc::Landing;
+use axum::extract::{Extension, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use axum::routing::{get, post};
+
+struct Landed(SessionCookies);
+
+#[async_trait::async_trait]
+impl Landing for Landed {
+    async fn landed(&self, outcome: Result<SignedIn, aeacus::AuthError>, redirect_to: &str) -> Response {
+        match outcome {
+            // Signed in: the session kept in the cookies, and on to the page asked for.
+            Ok(SignedIn::Session(session)) => {
+                let mut response = see_other(redirect_to);
+                self.0.set(response.headers_mut(), &session);
+                response
+            }
+            // Proved again (`start?intent=again`): the session is the one the cookies hold.
+            Ok(SignedIn::Step { .. }) => see_other(redirect_to),
+            // A ticket, only for a host that names a second step; and a refusal: the host's page.
+            Ok(SignedIn::SecondStep { .. }) | Err(_) => see_other("/sign-in?refused"),
+        }
+    }
+}
+
+// Made from the settings, before the service: the provider's hook holds them.
+let cookies = SessionCookies::new(&config)
+    // A page's refusal: to the sign-in page. Without it, a 401 problem, for an API.
+    .refusing(|_| see_other("/sign-in"));
+let oidc = Oidc::new(store.clone(), OidcSettings::new(vec![google]))?.landing(Arc::new(Landed(cookies.clone())));
+// ... the service built as above, with `.method(Arc::new(oidc))`.
+
+async fn home(Extension(caller): Extension<Authenticated>) -> String {
+    format!("Signed in as {}", caller.user.email)
+}
+
+async fn sign_out(State((cookies, service)): State<(SessionCookies, Arc<AuthService>)>, headers: HeaderMap) -> Response {
+    let mut response = see_other("/sign-in");
+    match cookies.sign_out(&service, &headers, response.headers_mut()).await {
+        Ok(()) => response,
+        // The store could not be asked: still signed in, and told so.
+        Err(error) => aeacus::http::refuse(error),
+    }
+}
+
+let pages = Router::new()
+    .route("/", get(home))
+    .route("/sign-out", post(sign_out))
+    .with_state((cookies.clone(), service.clone()));
+let app = Router::new()
+    // `<a href="/auth/v1/oidc/google/start">` signs in; `?intent=again` proves the user again.
+    .route("/sign-in", get(|| async { "..." }))
+    .merge(cookies.guard(service.clone(), pages))
+    .nest("/auth/v1", cookies.api(service));
+```
+
 A host's own tests sign a user in with one call, with the `testing` feature (in `[dev-dependencies]`,
 never in a server's build): `aeacus::testing::sign_in(&service, "ann@example.com")` gives a `Session`
 for the address, as any sign-in makes it (the ban check, the claims hook, the tokens, an audit entry
@@ -291,6 +360,10 @@ alone: without the feature it does not exist, and a server must never be built w
 
 `/admin/*` take the admin key, or the session of a user who holds the role `admin`; from such a user,
 every route there that is not a `GET` asks a fresh proof first (Roles, below).
+
+Every route that takes a bearer takes the session's cookie in its place, for a host that serves
+the routes with `SessionCookies::api` and for no other ("A session can be kept in the browser's
+cookies", below).
 
 A method's routes exist only when the host names the method: `/email-code*` with `EmailCode`,
 `/magic-link*` and `/admin/magic-links` with `MagicLink`, `/passkeys*` with `Passkeys`, `/oidc/*` with `Oidc`, `/totp/*` and
@@ -876,6 +949,99 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   under the user's lock, so sign-ins at once never pass the limit together. Each is an audit entry
   (`session_ended`, `too_many_sessions`), written in the same step by the store, which alone knows
   which they were.
+- **A session can be kept in the browser's cookies** (`cookies.rs`, the `axum` feature), for a host
+  that renders its pages on the server, or whose pages' script must never hold a token. The glue is
+  the same in every host and each mistake in it a security bug, so the crate has it:
+  `cookies::SessionCookies`, made from the settings (`SessionCookies::new(&config)`). A host that
+  keeps tokens its own way names none of it, and nothing of it runs: `http::router` never reads a
+  cookie.
+  - **The two cookies**, one for the access token and one for the refresh token: `aeacus_access`
+    and `aeacus_refresh`, or the host's names (`named`). Nothing else is the host's to set. Both
+    are `HttpOnly` (RFC 6265 section 4.1.2.6: no script reads them), `SameSite=Lax`, host-only,
+    with `Path=/`. Over `https` they are `Secure` and carry the `__Host-` prefix
+    (`__Host-aeacus_access`), which has a browser take them only with `Secure`, `Path=/` and no
+    `Domain`: no other host, and no page in the clear, sets them. With an issuer in the clear,
+    which the settings allow on this machine alone (`http://localhost`), they are neither: what
+    is a secure channel "is defined by the user agent", and not every browser takes a `Secure`
+    cookie there. `SameSite` and the prefix are not RFC 6265's but those of the draft that is to
+    replace it (draft-ietf-httpbis-rfc6265bis-22 sections 4.1.2.7 and 4.1.3.2, in the RFC Editor's
+    queue and not yet an RFC), which browsers follow. `Lax`, not `Strict`: a provider's redirect
+    back is a navigation from another site, and must carry them. The access token's cookie lasts
+    as its token does, the refresh token's as long as a session may go unrenewed
+    (`session_inactivity`). OWASP ASVS 5.0 asks the same as guidance (3.3.1 to 3.3.4). A token
+    with so many claims that its cookie passes 4096 bytes is not kept by a browser (RFC 6265
+    section 6.1; ASVS 3.3.5): that is logged, and such a session renews at every request.
+  - **Three layers, one set of rules.** `cookies.guard(service, routes)` is for the host's routes
+    for users signed in: a request passes with its caller in its extensions
+    (`core::service::Authenticated`, so the route authenticates nothing) and its access token as
+    its bearer, for what the host calls with one; anyone else gets the host's refusal
+    (`refusing`: a redirect to its sign-in page, for pages; by default the 401 problem a bearer's
+    route answers). `cookies.open(service, routes)` is the same for routes anyone may ask: nobody
+    signed in passes, with no caller. `cookies.api(service)` is the crate's own routes
+    (`http::router`) taking the cookie beside the bearer: `/session`, `/me`, `/totp/*`,
+    `/admin/*` for a signed-in admin, and every method's route that takes a bearer, each judging
+    the cookie's token exactly as it judges a bearer's.
+  - **A bearer comes first.** A request with an `Authorization` header is judged by it alone, as
+    without the layer: its cookies are not read, renewed or cleared. A good cookie does not
+    rescue a bad bearer.
+  - **A request that changes something comes from the host's own pages.** `SameSite=Lax` keeps
+    another site's `POST` from carrying the cookies, and the draft itself says not to stop there
+    (section 8.8.1: it should not be "the extent of a site's defense against CSRF"; a sibling
+    host of the same site is not another site). So a request that carries either cookie with a
+    method that is not safe (RFC 9110 section 9.2.1: any but `GET`, `HEAD`, `OPTIONS`, `TRACE`)
+    must pass one check, `http::from_the_host`, the same on the host's routes and the crate's:
+    its `Origin` (RFC 6454 section 7; Fetch section 3.2 has a browser send it with every request
+    whose method is neither `GET` nor `HEAD`) is exactly the origin of `site_url` or of the
+    issuer; or, with no `Origin`, its `Sec-Fetch-Site` is `same-origin` or `same-site` (Fetch
+    Metadata Request Headers section 2.3). Anything else is a 403 `cross_site_request`, the
+    cookies left as they are: `null`, another origin, `cross-site`, `none`, and **neither header
+    at all**, which is a browser too old to send them or no browser, and a client that is no
+    browser sends a bearer. A request with a bearer is not checked: no other site's page can
+    make a browser send one. `GET /oidc/{provider}/start?intent=link`, a safe method that acts,
+    is held to the same check. No standard asks for it; OWASP ASVS 5.0 does, as guidance (3.5.1,
+    3.5.3). **No answer is readable from another origin**: the crate sets no CORS header
+    anywhere, and a host must not add one that allows credentials to these routes (ASVS 3.4.2).
+  - **A session is renewed when its access token ran out**, or its cookie did, by any of the
+    three layers, exactly as `POST /session/refresh` renews one: the refresh token rotated, its
+    reuse detected, the audit entry written. The new pair is set with the answer and the route
+    is handed the new token. Only a token that is missing, has run out or is not this server's
+    is renewed: a client's token (`act`) is refused as everywhere (`client_token`), whatever
+    refresh token is beside it.
+  - **Two requests racing with one run-out token are each renewed.** A browser sends them with
+    the same refresh token; within `refresh_reuse_interval` (ten seconds) each is given a pair
+    that is good, the browser keeps whichever answer came last, and nothing is revoked ("Refresh
+    token reuse is detected", above). A request that arrives with the old token after the
+    interval, once the new one was used, is reuse as for any client (RFC 9700 section 4.14.2):
+    the session ends and the cookies are cleared. An answer lost on the way costs nothing: the
+    old token renews again.
+  - **Cookies that are no good are cleared, both**, with the refusal: a forged token, a client's,
+    a session ended (a ban ends them), a refresh token reused or unknown. `guard` answers the
+    host's refusal; `open` passes the request as nobody's; `api` hands the route the access
+    token it came with, so that the route says why, as of a bearer.
+  - **A request that could not be checked is never passed, and never taken for a sign-out.**
+    When the store cannot be asked, every layer answers the server's failure (a 500 problem),
+    keeps the cookies, and does not ask the host's refusal: a database that is down sends
+    nobody to the sign-in page, and signs nobody out.
+  - **An answer to a caller its cookies named is not stored**: `Cache-Control: no-store`, unless
+    the route set a `Cache-Control` of its own. RFC 9111 section 3.5 keeps a shared cache from
+    reusing an answer to a request with `Authorization`, and says nothing of a cookie.
+  - **Signing in** is the host's route, on its server: it calls the method (`EmailCode::verify`,
+    ...) or is given the session by `Landing::landed`, and keeps it with
+    `cookies.set(response.headers_mut(), &session)`, so no token is in a body a script reads, or
+    in a URL. **Signing out** is `cookies.sign_out(&service, &request_headers,
+    response.headers_mut())` in a route of the host's behind `guard` or `open` (a `POST`, so
+    held to the check above): the session ended as `POST /session/revoke` ends one, both cookies
+    cleared. If the session could not be ended the cookies stay, and signing out is tried again.
+  - **Proving a user again, and linking an account, need no token code** (below, "A host that
+    renders its pages on the server"): the provider's two routes are among those `api` serves,
+    so they know who is signed in, renewed if need be; `Landing::signed_in` is the trait's own.
+    A code or a link to prove the user again is asked for and traded by the page's own requests
+    to the crate's routes, which the cookie authenticates.
+  - **What the host still decides**: its pages and its sign-in routes; how a refusal looks;
+    where a second step's ticket is kept between the two steps; that its pages and the API are
+    on one host (the cookies are host-only), the API's routes reached through `api`; and its
+    own `Content-Security-Policy`, since a script injected into a page cannot read the cookies
+    but can still ask with them.
 - **A user's account is the hook's to name.** The hook is told the token's claims (above). It may add
   claims and change the user's own; it may not change `sub`, `iss`, `exp`, `iat`, `jti`, `sid`, `amr`
   or `auth_time`, nor add a `typ` (the header's) or an `act`, which marks a client's token; it may name more audiences in `aud` but not drop
@@ -1130,8 +1296,8 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
        cookie's verifier exactly as `POST /oidc/session` does (the linking rules, sign-up, the second
        step; the code used up in the step that makes the session), clears the cookie whatever the
        answer, and gives what it came to to the host's `methods::oidc::Landing`:
-       `landed(outcome, redirect_to)`. For `Ok(SignedIn::Session)` the host typically sets its own
-       session cookies and answers a 303 to `redirect_to`; for `Ok(SignedIn::SecondStep)` it keeps the
+       `landed(outcome, redirect_to)`. For `Ok(SignedIn::Session)` the host keeps the session in
+       cookies (`SessionCookies::set`, above) and answers a 303 to `redirect_to`; for `Ok(SignedIn::SecondStep)` it keeps the
        ticket and shows the page that asks for the step; for `Err` it shows its own page.
        `redirect_to` is held to the allow list at the start and again at the landing (its query is
        the browser's to change): a page not allowed is the site.
@@ -1149,8 +1315,11 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
 
     **A user signed in on such a host proves itself again, and links an account, by the same two
     routes.** Its browser holds no token to send, so the hook says who is signed in on it:
-    `Landing::signed_in(&headers)`, the user's access token as the host keeps it (its cookies), and
-    by default nobody. What a flow is for is said at the start, in `intent`, and **kept with the
+    `Landing::signed_in(&headers)`, the user's access token as the host keeps it. By default it
+    is the request's bearer: nobody, for a browser's navigation; and, for a host that serves the
+    routes with `SessionCookies::api` (above), the user its cookies name, the session renewed
+    first if its access token ran out. Such a host writes nothing here. One that keeps its
+    session another way reads it there. What a flow is for is said at the start, in `intent`, and **kept with the
     flow on the server**, beside the state and the challenge: the landing's query does not decide
     it. A host that names nobody, and sends no `intent`, gets what it got before.
     - `start?intent=again` **proves the user again.** At the landing its code is added as a step to
@@ -1189,7 +1358,8 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
       `landed`'s page for a refusal, the start's too. So a host takes its user through two
       navigations: `start?intent=again` at a provider the user has, then, within the fresh
       proof's window, `start?intent=link` at the other. This start acts for whoever the browser's
-      cookies name, by a `GET`, so it is taken only by a navigation from a page of the host's own:
+      cookies name, by a `GET`, so it is taken only by a navigation from a page of the host's own
+      (`http::from_the_host`, the check of every request that acts by a cookie, above):
       `Sec-Fetch-Site: same-origin` or `same-site` (Fetch Metadata Request Headers, section 2.3),
       and `invalid_request` without the header, from another site, or from a link outside the
       browser (`none`). That is what OWASP ASVS 5.0 requirement 3.5.3 asks, as guidance, of a
@@ -1646,8 +1816,8 @@ documentation when there is one.
   again, `POST /oidc/{provider}/link` with its token and a PKCE challenge kept in the app; send the
   browser to the `url` answered by a navigation; post the `?code=` it lands with to `POST /oidc/link`
   with the verifier and the same token, within the fresh proof's window (five minutes by default).
-  A host that renders its pages on the server says who is signed in (`Landing::signed_in`) and
-  links, from its own pages, to `/oidc/{provider}/start?intent=again` to prove the user again, then
+  A host that renders its pages on the server keeps its session in cookies (`SessionCookies`), or
+  says who is signed in (`Landing::signed_in`), and links, from its own pages, to `/oidc/{provider}/start?intent=again` to prove the user again, then
   to `/oidc/{provider}/start?intent=link` at the other provider, within the same window.
 - **Count the tries**: `GET /settings` says how many a user has. After them the right code is refused
   too, for five minutes after the last try; for codes asked for to prove the user again, the tries are
@@ -1663,6 +1833,10 @@ documentation when there is one.
   token (in GitLab, `id_tokens` with `aud` the issuer), at `POST /clients/token`. Ask for a new token as
   the last runs out: there is no refresh token. A client's token is for the host's services, not the
   API's own routes.
+- **A page whose host keeps the session in cookies sends no token**: it asks the API's routes from
+  the host's own origin, and the browser sends the cookies. A 403 `cross_site_request` is a
+  request that changes something from an origin the host did not name (`site_url`, the issuer).
+  It never renews: the server does, and sets the new cookies with any answer.
 - **A refusal is switched on by its `code`**, never by its `title` or `detail`.
 
 ## Writing a method

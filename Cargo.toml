@@ -90,6 +90,10 @@ name = "clients"
 required-features = ["axum", "sqlite", "clients"]
 
 [[test]]
+name = "cookies"
+required-features = ["axum", "sqlite", "testing"]
+
+[[test]]
 name = "codes"
 required-features = ["axum", "sqlite"]
 

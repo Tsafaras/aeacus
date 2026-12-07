@@ -1211,6 +1211,71 @@ async fn a_hosted_user_links_an_account_through_start_and_landing_once_it_proved
     assert!(as_link.text.starts_with("invalid_grant: "), "{}", as_link.text);
 }
 
+/// Issue 40: a host that keeps its sessions in the crate's cookies writes where a landing goes and
+/// nothing else. Its user is signed in, proves itself again and links an account by navigations,
+/// with no token code of the host's: the routes take the cookies, and say who is signed in.
+#[tokio::test]
+async fn a_host_with_the_crate_s_cookies_signs_in_proves_again_and_links_with_no_token_code() {
+    let short = |config: &mut aeacus::AuthConfig| config.access_token_lifetime = chrono::Duration::seconds(30);
+    let mut h = harness!(short, None, COOKIE_HOSTED);
+    h.app = aeacus::cookies::SessionCookies::new(h.service.config()).api(h.service.clone());
+    let user = h.user(json!({})).await;
+    let sub = Uuid::new_v4().to_string();
+    // What an answer sets the session's cookies to, as a browser sends them back.
+    let session = |answer: &Answer| {
+        let set = cookies(answer).into_iter();
+        let kept: Vec<_> = set
+            .filter(|(name, _)| name.starts_with("__Host-aeacus_"))
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        kept.join("; ")
+    };
+    let (path, verifier) = sent_to_landing(&h, &sub, &user.email, LANDING).await;
+    let landed = land(&h, &path, &verifier).await;
+    assert_eq!(landed.landing().0, LANDING);
+    // No token is in the URL the browser is sent to.
+    assert!(!landed.headers["location"].to_str().unwrap().contains("ey"));
+    let cookie = session(&landed);
+    let own = [("cookie", cookie.as_str()), ("origin", SITE)];
+    let ending = "/session?scope=others";
+    let refused = h.send("DELETE", ending, &own, None).await;
+    refused.refused(401, "insufficient_user_authentication");
+
+    // Proved again by the provider: the access token ran out meanwhile, and the landing renews
+    // the session before it adds the step to it.
+    let (path, verifier) = again_to_landing(&h, &sub, &user.email).await;
+    h.advance(31);
+    let proved = land(&h, &path, &format!("{verifier}; {cookie}")).await;
+    assert_eq!(proved.landing().0, LANDING);
+    let cookie = session(&proved);
+    assert_eq!(h.db.count("sessions", "user_id", &user.id).await, 1);
+    let own = [("cookie", cookie.as_str()), ("origin", SITE)];
+    let ended = h.send("DELETE", ending, &own, None).await;
+    assert_eq!(ended.status.as_u16(), 204, "{}", ended.text);
+
+    // And an account linked, within the fresh proof, from a page of the host's own.
+    let start = format!("/oidc/other/start?intent=link&redirect_to={LANDING}");
+    let elsewhere = h.send("GET", &start, &[("cookie", &cookie)], None).await;
+    elsewhere.refused(400, "invalid_request");
+    let from_own = [("sec-fetch-site", "same-origin"), ("cookie", cookie.as_str())];
+    let (started, verifier) = hosted_start(&h, &start, &from_own, "other").await;
+    let theirs = Uuid::new_v4().to_string();
+    let code = at_provider(
+        &started,
+        "other",
+        &theirs,
+        &[("elsewhere@example.test", true, false)],
+        Twist::None,
+    );
+    let (path, verifier) = hosted_back(&h, "other", &started, &verifier, &code).await;
+    let linked = land(&h, &path, &format!("{verifier}; {cookie}")).await;
+    assert_eq!(linked.landing().0, LANDING);
+    let ways = h.send("GET", "/me/identities", &[("cookie", &cookie)], None).await;
+    let account = format!("{} {theirs}", issuer("other"));
+    assert!(ways.text.contains(&account), "{}", ways.text);
+}
+
 // --- the no-leak harness ---------------------------------------------------------------------------------
 
 struct OidcPart;
