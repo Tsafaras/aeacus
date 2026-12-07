@@ -79,6 +79,14 @@
       two clocks is allowed, the claim being in whole seconds): without one, or with an older one,
       it is refused as any answer of the provider's (`provider_invalid`; the audit log says
       `not_authenticated_again`). RFC 9700 says nothing of authenticating again.
+    - **Asked to authenticate the user, a provider may end its own session first.** How it
+      re-authenticates is the provider's (section 3.1.2.1 says only that it "MUST attempt to
+      actively re-authenticate"), and some sign the user out before asking again: GitLab does
+      (its `reauthenticate_resource_owner` signs the user out, then shows its sign-in page). From
+      then the user is signed out of the provider in that whole browser, every tab, until it signs
+      in there again; one who leaves the flow unfinished stays signed out there. Its session here
+      is not touched: nothing here ends a session at a provider. A host that sends its users to
+      prove themselves again says so where it sends them.
     - **The proof is a sign-in at the provider after the session's.** The `auth_time` is kept with
       the account until the code is traded, and the trade refuses it if it is not after the sign-in
       that opened the caller's session (401 `insufficient_user_authentication`, the code not used
