@@ -106,20 +106,29 @@ fn cookie(core: &Core, name: &str, value: &str, max_age: i64) -> Option<HeaderVa
     HeaderValue::from_str(&cookie).ok()
 }
 
-/// The 303 to the provider carries the state, and the cookie the browser's key: never cached.
+/// The 303 to the provider carries the state, and the cookie the browser's key: never cached. `intent`
+/// says what the flow is for, as `start`'s, and is kept with it: `again` to prove a user again.
 async fn authorize(
     State((method, core)): Of,
     Path(provider): Path<String>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let request = AuthorizeRequest {
-        code_challenge: parameter(&query, "code_challenge").map(Secret::new),
-        code_challenge_method: parameter(&query, "code_challenge_method"),
-        redirect_to: parameter(&query, "redirect_to"),
+    let started = async {
+        let request = AuthorizeRequest {
+            code_challenge: parameter(&query, "code_challenge").map(Secret::new),
+            code_challenge_method: parameter(&query, "code_challenge_method"),
+            redirect_to: parameter(&query, "redirect_to"),
+            again: match parameter(&query, "intent").as_deref() {
+                None => false,
+                Some("again") => true,
+                // A link is started with the user's token, by `POST /oidc/{provider}/link`.
+                Some(_) => return Err(AuthError::validation("intent is again")),
+            },
+        };
+        method.authorize(&core, &provider, request, referer(&headers)).await
     };
-    let started = method.authorize(&core, &provider, request, referer(&headers)).await;
-    no_store(match started {
+    no_store(match started.await {
         Ok(started) => to_provider(&method, &core, started),
         Err(error) => refuse(error),
     })

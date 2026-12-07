@@ -385,9 +385,7 @@ pub fn settings() -> OidcSettings {
             token: format!("{}/github/login/oauth/access_token", server.base),
             api: format!("{}/github/api", server.base),
         },
-        client_id: CLIENT_ID.to_owned(),
-        client_secret: secret(),
-        scopes: vec!["user:email".to_owned()],
+        ..Provider::github(CLIENT_ID, secret())
     };
     let mut settings = OidcSettings::new(vec![
         Provider::openid_connect("good", &issuer("good"), CLIENT_ID, secret()),
@@ -479,6 +477,19 @@ pub const HOSTED: Methods = Methods {
     ..Methods::BOTH
 };
 
+/// The same, of a host that takes the weaker proof again from GitHub, which has no ID token.
+pub fn weak(store: &Arc<TestStore>) -> Vec<Arc<dyn SignInMethod>> {
+    let mut settings = settings();
+    settings.providers[2].weak_proof_again = true;
+    let method = Oidc::new(store.clone(), settings).unwrap();
+    vec![Arc::new(method.landing(Arc::new(Host)))]
+}
+
+pub const WEAK: Methods = Methods {
+    others: weak,
+    ..Methods::BOTH
+};
+
 /// A host that keeps its sessions in the crate's cookies: all it writes of a landing is where the
 /// browser goes. Who is signed in is the trait's own to say, from the cookies the routes take.
 pub struct CookieHost(pub aeacus::cookies::SessionCookies);
@@ -523,9 +534,14 @@ pub struct Started {
 }
 
 pub async fn start(h: &Harness, provider: &str) -> Started {
+    start_for(h, provider, "").await
+}
+
+/// The same, with what else the app asks for in the query (`&intent=again`).
+pub async fn start_for(h: &Harness, provider: &str, more: &str) -> Started {
     let (verifier, challenge) = pkce();
     let uri = format!(
-        "/oidc/{provider}/authorize?code_challenge={challenge}&code_challenge_method=S256&redirect_to={LANDING}"
+        "/oidc/{provider}/authorize?code_challenge={challenge}&code_challenge_method=S256&redirect_to={LANDING}{more}"
     );
     let started = h.send("GET", &uri, &[], None).await;
     sent_to(&started, provider, verifier)
@@ -596,6 +612,12 @@ pub fn answer(started: &Started, code: &str, tenant: &str) -> String {
 pub async fn trade(h: &Harness, code: &str, verifier: &str) -> Answer {
     let body = json!({"code": code, "code_verifier": verifier});
     h.call("POST", "/oidc/session", body).await
+}
+
+/// A code traded with the token of a user signed in.
+pub async fn trade_as(h: &Harness, token: &str, code: &str, verifier: &str) -> Answer {
+    let body = json!({"code": code, "code_verifier": verifier});
+    h.as_user(token, "POST", "/oidc/session", body).await
 }
 
 /// A whole sign-in at an OpenID Connect provider: the session's answer.

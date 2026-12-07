@@ -7,6 +7,8 @@
 //! challenge), `GET /oidc/{provider}/callback` (the provider's answer: the browser lands on the app with a
 //! code) and `POST /oidc/session` (the code traded with the app's verifier). The provider vouches for an
 //! account and an address; the core's linking rules ([`Core::sign_in_vouched`]) decide whose it is.
+//! A flow started with `intent=again` proves again the user whose token its code is traded with, and
+//! no other flow's code does ([`Oidc::start`] states the rule).
 //!
 //! What holds:
 //! - `state` is 256 random bits, good once and for [`OidcSettings::lifetime`], used up by the store in
@@ -99,6 +101,29 @@ pub enum Protocol {
     },
 }
 
+impl Protocol {
+    /// Whether its answer has an ID token, the one thing that says when the user authenticated
+    /// (`auth_time`, OpenID Connect Core section 2). Plain OAuth 2.0 has none.
+    fn has_id_token(&self) -> bool {
+        matches!(self, Self::OpenIdConnect { .. })
+    }
+}
+
+/// What the crate itself sends a provider's authorization endpoint (RFC 6749 section 4.1.1, RFC 7636
+/// section 4.3, OpenID Connect Core section 3.1.2.1): never a host's to send too, since a parameter
+/// "MUST NOT be included more than once" (RFC 6749 section 3.1).
+const SENT: &[&str] = &[
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "scope",
+    "state",
+    "nonce",
+    "code_challenge",
+    "code_challenge_method",
+    "max_age",
+];
+
 /// A provider, as the host registered this server with it.
 #[derive(Debug, Clone)]
 pub struct Provider {
@@ -110,6 +135,24 @@ pub struct Provider {
     pub client_secret: Secret<String>,
     /// What is asked of the provider: for OpenID Connect `openid` and `email` at least.
     pub scopes: Vec<String>,
+    /// Off unless the host turns it on, and only for a provider whose protocol has no ID token, which
+    /// cannot say when the user authenticated: a flow started to prove a user again
+    /// ([`AuthorizeRequest::again`], [`Oidc::start`]) is then taken, where it is otherwise refused.
+    ///
+    /// **It is a weaker proof than every other.** What it shows is a new round trip through the
+    /// provider, by the browser that started it, that came back as an account the signed-in user
+    /// already has as a way in: the browser still holds a session at the provider for that account, so
+    /// a stolen token or cookie of this server's alone does not pass. It does not show that the user
+    /// typed anything, as OWASP ASVS 5.0 requirements 7.5.1 and 7.5.2 ask of a proof made again. Its
+    /// step's `amr` is `oidc:{provider}:session`, and its audit entry says `"weak": true`.
+    ///
+    /// Refused when the method is made for a provider with an ID token: there `auth_time` is required,
+    /// and nothing lowers that.
+    pub weak_proof_again: bool,
+    /// What more the provider's authorization endpoint is sent for a flow that proves a user again,
+    /// if it has a parameter that makes the user pick the account or act: names and values, as the
+    /// provider documents them. None that the crate sends itself.
+    pub again_parameters: Vec<(String, String)>,
 }
 
 impl Provider {
@@ -123,6 +166,8 @@ impl Provider {
             client_id: client_id.to_owned(),
             client_secret,
             scopes: vec!["openid".to_owned(), "email".to_owned()],
+            weak_proof_again: false,
+            again_parameters: Vec::new(),
         }
     }
 
@@ -137,7 +182,10 @@ impl Provider {
         Self::openid_connect("gitlab", "https://gitlab.com", client_id, client_secret)
     }
 
-    /// GitHub, by OAuth 2.0 and its API, with the scope `user:email`.
+    /// GitHub, by OAuth 2.0 and its API, with the scope `user:email`. A flow that proves a user again,
+    /// for a host that takes one from it ([`Provider::weak_proof_again`]), is sent with
+    /// `prompt=select_account`, which its documentation says "forces the account picker to appear":
+    /// it has no parameter that makes the user authenticate.
     pub fn github(client_id: &str, client_secret: Secret<String>) -> Self {
         Self {
             name: "github".to_owned(),
@@ -149,6 +197,8 @@ impl Provider {
             client_id: client_id.to_owned(),
             client_secret,
             scopes: vec!["user:email".to_owned()],
+            weak_proof_again: false,
+            again_parameters: vec![("prompt".to_owned(), "select_account".to_owned())],
         }
     }
 
@@ -176,6 +226,21 @@ impl Provider {
                 api,
             } => vec![authorization, token, api],
         };
+        if self.weak_proof_again && self.protocol.has_id_token() {
+            // No downgrade: an ID token says when the user authenticated, and is always held to it.
+            return Err(format!(
+                "the provider {name} has an ID token, whose auth_time proves a user again: weak_proof_again is not for it"
+            ));
+        }
+        if let Some((sent, _)) = self
+            .again_parameters
+            .iter()
+            .find(|(sent, _)| SENT.contains(&sent.as_str()))
+        {
+            return Err(format!(
+                "the provider {name}'s again_parameters has {sent}, which is not the host's to send"
+            ));
+        }
         for url in urls {
             // Calls to a provider are over HTTPS only.
             let parsed = Url::parse(url).map_err(|_| format!("the provider {name}'s URL {url:?} is no URL"))?;
@@ -262,6 +327,8 @@ pub struct AuthorizeRequest {
     pub code_challenge: Option<Secret<String>>,
     pub code_challenge_method: Option<String>,
     pub redirect_to: Option<String>,
+    /// `intent=again`: the flow is to prove again the user whose token its code is traded with.
+    pub again: bool,
 }
 
 /// `GET /oidc/{provider}/callback`'s query (RFC 6749 sections 4.1.2 and 4.1.2.1, RFC 9207 section 2).
@@ -372,7 +439,8 @@ impl Oidc {
 
     /// `GET /oidc/{provider}/authorize`: where to send the browser, at the provider, and the key it keeps.
     /// The flow is kept for anyone who asks, about no user; the answer depends on nothing else but the
-    /// provider's discovery document.
+    /// provider's discovery document. With [`AuthorizeRequest::again`] the flow is to prove a user
+    /// again, by the rule [`Oidc::start`] has: a route's choice changes nothing of it.
     #[tracing::instrument(skip_all)]
     pub async fn authorize(
         &self,
@@ -384,7 +452,7 @@ impl Oidc {
         let provider = self.provider(provider)?;
         let challenge = input::pkce(request.code_challenge, request.code_challenge_method)?;
         let page = core.landing_page(request.redirect_to.as_deref(), referer);
-        self.begin(core, provider, challenge, page, false).await
+        self.begin(core, provider, challenge, page, request.again).await
     }
 
     /// The verifier a browser with no client keeps in its cookie (RFC 7636 section 4.1: 256 random
@@ -423,9 +491,10 @@ impl Oidc {
     /// such: its code adds a step to that user's session at the landing and never makes a session.
     /// The provider is asked to authenticate the user (`max_age=0`, OpenID Connect Core section
     /// 3.1.2.1) and its answer taken only with an `auth_time` since the start (section 3.1.3.7, step
-    /// 13). A provider with no ID token (GitHub's OAuth 2.0) cannot say when the user authenticated,
-    /// so a flow to prove a user again is refused for it: a session still open there would pass for
-    /// a proof (OWASP ASVS 5.0 requirements 7.5.1 and 7.5.2 ask that the user authenticate again).
+    /// 13). A provider with no ID token cannot say when the user authenticated, so a flow to prove a
+    /// user again is refused for it, from the settings: a session still open there would pass for a
+    /// proof (OWASP ASVS 5.0 requirements 7.5.1 and 7.5.2 ask that the user authenticate again).
+    /// Unless the host takes the weaker proof from it ([`Provider::weak_proof_again`]).
     #[tracing::instrument(skip_all)]
     pub async fn start(
         &self,
@@ -437,11 +506,6 @@ impl Oidc {
     ) -> Result<(Started, Secret<String>), AuthError> {
         let provider = self.provider(provider)?;
         let account_role = input::role(account_role)?;
-        if again && matches!(provider.protocol, Protocol::GitHub { .. }) {
-            return Err(AuthError::validation(
-                "This provider does not say when the user authenticated: it cannot prove a user again",
-            ));
-        }
         // A role is the client's to name, and the claims hook's to grant.
         let told = account_role.as_deref().map(|role| ("account_role", role));
         let (verifier, challenge, landing) = Self::held(core, provider, redirect_to, told)?;
@@ -547,7 +611,10 @@ impl Oidc {
     }
 
     /// A sign-in's flow kept, with the app's challenge and the page its code lands on: where to send the
-    /// browser, and its key. `again`: the flow is to prove a user again ([`Oidc::start`]).
+    /// browser, and its key.
+    ///
+    /// `again`: the flow is to prove a user again, by the one rule of both routes that start one
+    /// ([`Oidc::authorize`], [`Oidc::start`], which states it).
     async fn begin(
         &self,
         core: &Core,
@@ -556,6 +623,11 @@ impl Oidc {
         page: String,
         again: bool,
     ) -> Result<Started, AuthError> {
+        if again && !provider.protocol.has_id_token() && !provider.weak_proof_again {
+            return Err(AuthError::validation(
+                "This provider does not say when the user authenticated: it cannot prove a user again",
+            ));
+        }
         let failed = || AuthError::internal("Error starting a sign-in");
         // RFC 7636 section 4.1: a verifier of unreserved characters, 43 to 128, of high entropy: 256 bits,
         // in hex.
@@ -719,9 +791,15 @@ impl Oidc {
         Ok((flow.redirect_to, code))
     }
 
-    /// `POST /oidc/session`: a code and the verifier of the app's challenge, for a session; with `bearer`,
-    /// the account proves the caller again. Linking is the core's ([`Core::sign_in_vouched_with`]); the
-    /// code is used up in its step.
+    /// `POST /oidc/session`: a code and the verifier of the app's challenge, for a session; or, for a
+    /// flow started to prove a user again ([`AuthorizeRequest::again`]), with `bearer`, the account
+    /// proves the caller again. Linking is the core's ([`Core::sign_in_vouched_with`]); the code is used
+    /// up in its step.
+    ///
+    /// What the code is for is its flow's to say, never the request's. A bearer with the code of a
+    /// flow not started for it is refused (`invalid_request`), the code left for a sign-in: the
+    /// provider was not asked to authenticate the user, so its answer is no proof made again, and a
+    /// session in its place is not what the app asked for.
     #[tracing::instrument(skip_all)]
     pub async fn trade(
         &self,
@@ -733,9 +811,10 @@ impl Oidc {
         self.traded(core, origin, request, bearer, false).await
     }
 
-    /// [`Oidc::trade`], for an app (its bearer says whether the proof is made again) or, `hosted`, for
-    /// a browser whose code the server lands, where only the flow says so: a cookie is there at any
-    /// sign-in, so the token it names is looked at for a flow started to prove a user again alone.
+    /// [`Oidc::trade`], for an app or, `hosted`, for a browser whose code the server lands. The flow
+    /// says whether the proof is made again, on both. They differ in one thing: an app sends a bearer
+    /// on purpose, so one sent with a sign-in's code is refused; a browser's cookie is there at any
+    /// sign-in, so the token it names is not looked at for one.
     async fn traded(
         &self,
         core: &Core,
@@ -770,6 +849,14 @@ impl Oidc {
                 )
             }
             (false, Some(_)) if hosted => (vouched, None),
+            (false, Some(_)) => {
+                let sign_in = "The code is a sign-in's: a flow to prove a user again is started with intent=again";
+                let refusal = || AuthError::validation(sign_in);
+                (
+                    vouched.and_then(|_| Err(trail.refuse("not_started_again", refusal()))),
+                    bearer,
+                )
+            }
             _ => (vouched, bearer),
         };
         let store = &self.store;
@@ -803,16 +890,31 @@ impl Oidc {
             return Err(trail.refuse("code_reused", invalid_grant()));
         }
         self.good_code(core, &answered, verifier, trail)?;
+        // A flow to prove a user again whose provider has no ID token: no `auth_time` was checked.
+        let said_when = |provider: &Provider| provider.name == answered.provider && provider.protocol.has_id_token();
+        let weak = answered.again && !self.settings.providers.iter().any(said_when);
         let Account {
             subject,
             email,
             email_verified,
         } = answered.account;
+        if !weak {
+            return Ok(Vouched {
+                subject,
+                email,
+                email_verified,
+                amr: Some(format!("{NAME}:{}", answered.provider)),
+            });
+        }
+        // The weaker proof ([`Provider::weak_proof_again`]) is the same account coming back: one the
+        // user has as a way in already. Its address is not looked at, so it links nothing. The step
+        // and the audit entry say which proof it was.
+        trail.set("weak", true);
         Ok(Vouched {
             subject,
-            email,
-            email_verified,
-            amr: Some(format!("{NAME}:{}", answered.provider)),
+            email: None,
+            email_verified: false,
+            amr: Some(format!("{NAME}:{}:session", answered.provider)),
         })
     }
 

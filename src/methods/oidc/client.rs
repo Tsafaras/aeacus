@@ -283,6 +283,9 @@ impl Http {
                     // actively re-authenticate the End-User", and "max_age=0 is equivalent to
                     // prompt=login"; with it "the ID Token returned MUST include an auth_time".
                     request = request.set_max_age(std::time::Duration::ZERO);
+                    for (name, value) in &provider.again_parameters {
+                        request = request.add_extra_param(name, value);
+                    }
                 }
                 let (url, _, _) = request.url();
                 Ok(url)
@@ -292,11 +295,18 @@ impl Http {
                 let client = BasicClient::new(client_id(provider))
                     .set_auth_uri(auth)
                     .set_redirect_uri(redirect);
-                let (url, _) = client
+                let mut request = client
                     .authorize_url(move || CsrfToken::new(state))
                     .add_scopes(scopes)
-                    .set_pkce_challenge(challenge)
-                    .url();
+                    .set_pkce_challenge(challenge);
+                if start.again.is_some() {
+                    // No ID token will say when the user authenticated. What the provider has to make
+                    // the user pick the account or act, the host named.
+                    for (name, value) in &provider.again_parameters {
+                        request = request.add_extra_param(name, value);
+                    }
+                }
+                let (url, _) = request.url();
                 Ok(url)
             }
         }

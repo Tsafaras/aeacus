@@ -337,9 +337,9 @@ alone: without the feature it does not exist, and a server must never be built w
 | `POST /passkeys/register` | a registration's challenge for the caller, after a fresh proof: `{"challenge_id", "options"}` |
 | `GET`, `POST /passkeys` | the caller's passkeys, `{"passkeys": [{"id", "name", "created_at"}]}`, oldest first; `{"challenge_id", "credential", "name"}`, the device's answer to a registration: the passkey added, after a fresh proof |
 | `PATCH /passkeys/{id}` | `{"name"}`: one of the caller's passkeys named again (204); removed as any way in (`DELETE /me/identities/{id}`) |
-| `GET /oidc/{provider}/authorize?code_challenge&code_challenge_method=S256&redirect_to?` | a sign-in at the provider: a 303 there, and the browser's cookie |
+| `GET /oidc/{provider}/authorize?code_challenge&code_challenge_method=S256&redirect_to?&intent?` | a sign-in at the provider: a 303 there, and the browser's cookie; with `intent=again`, a flow to prove again the user whose token its code is traded with |
 | `GET /oidc/{provider}/callback` | the provider's answer: a 303 to the landing page with a code, or the one refusal |
-| `POST /oidc/session` | `{"code", "code_verifier", "account_role"?}`: the code traded for a session, or the caller proved again |
+| `POST /oidc/session` | `{"code", "code_verifier", "account_role"?}`: the code traded for a session, or, the code of a flow started with `intent=again`, the caller proved again |
 | `GET /oidc/{provider}/start?redirect_to?&account_role?&intent?` | for a host that renders its pages on the server (with `Oidc::landing`): as `authorize`, the PKCE verifier made by the server and kept in a second cookie of the browser's; with `intent=again` to prove again the user signed in on the browser, with `intent=link` to link an account to it |
 | `GET /oidc/{provider}/landing?code&redirect_to?&account_role?&intent?` | where such a flow lands: the code traded with the cookie's verifier, and the session, the step added, the account linked, or the refusal, given to the host's `Landing`, which answers |
 | `POST /oidc/{provider}/link` | `{"code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: the caller starts linking an account at the provider, after a fresh proof: `{"url", "expires_in"}`, where to send the browser |
@@ -402,7 +402,9 @@ method's own) answers one of three things, each a 200:
   issued: the session's next renewal gives a token whose `auth_time` and `amr` say so, and the crate's
   own check reads the session, so the token already held is good for what needed the proof. A proof
   that is another user's is refused (`other_user`, 403), and a token that is no good as any bearer's
-  is (`token_invalid` and the rest); neither uses the proof up.
+  is (`token_invalid` and the rest); neither uses the proof up. A provider's code is one only if its
+  flow was started for it (`intent=again`, below): what a provider answers to a sign-in may be a
+  session still open there, where a code e-mailed or a passkey's answer is made as it is given.
 
 A refusal is an RFC 9457 problem, `Content-Type: application/problem+json`, of type `about:blank`:
 its `title` is the HTTP status phrase, the same at every occurrence (RFC 9457 sections 3.1.3 and
@@ -488,7 +490,7 @@ A JWT access token as RFC 9068 profiles it, signed with ES256.
 | claim | `iat` | when the token was signed | RFC 9068 section 2.2; RFC 7519 section 4.1.6 |
 | claim | `jti` | a random UUID, new to each token | RFC 9068 section 2.2; RFC 7519 section 4.1.7 |
 | claim | `auth_time` | when the user last proved itself: the session's newest step, the same at every renewal | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 9470 section 6.1 |
-| claim | `amr` | the RFC 8176 value of each step of the session, in the order they were made: `otp` for a code and for a link, `pop` for a passkey; `oidc:{provider}` for an account at a provider (below) | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2; OpenID Connect EAP ACR Values 1.0 section 3 |
+| claim | `amr` | the RFC 8176 value of each step of the session, in the order they were made: `otp` for a code and for a link, `pop` for a passkey; `oidc:{provider}` for an account at a provider, `oidc:{provider}:session` for the weaker proof again a host may take from a provider with no ID token (below) | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2; OpenID Connect EAP ACR Values 1.0 section 3 |
 | claim | `acr` | only when the session has a second step, or a passkey's: the issuer followed by `/acr/second-step` | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 9470 section 6.1 |
 | claim | `sid` | the session's id | OpenID Connect Front-Channel Logout 1.0 section 3 (IANA JWT claims registry) |
 | claim | `email` | the user's address | OpenID Connect Core section 5.1 |
@@ -581,7 +583,12 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   section 6.1, last updated 2024-10-04) has none for a sign-in vouched for by another server: its
   values say how a user proved itself (`pwd`, `otp`, `hwk`, `pop`, ...), which the provider knows and
   does not say. Naming the method and the provider is what the server knows; the `:` keeps the value
-  from ever being a registered one, none of which has it.
+  from ever being a registered one, none of which has it. RFC 8176 section 1 leaves room for it: its
+  values "are not intended to be an exhaustive set", and those who use the claim "will need to
+  agree upon the meanings of the values used, which may be context-specific". The weaker proof again
+  of a provider with no ID token (`Provider::weak_proof_again`, below) is `oidc:{provider}:session`:
+  what was shown is a session at the provider, not an authentication, and a resource server that
+  asks for more than that reads it there.
 - **No `acr` for one e-mailed step.** OpenID Connect Core section 2 asks for a value with an agreed
   meaning, an absolute URI or an RFC 6711 name; `0` there means "no confidence that the same person is
   actually there", which is not true either. OWASP ASVS 5.0 requirement 6.3.6 asks "that email is not
@@ -1256,8 +1263,13 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
     (`code_lifetime`, five minutes; thirty seconds to ten, RFC 6749 section 4.1.2), and a call to a
     provider (`timeout`, ten seconds; one to sixty); and `roots`, the root certificates (PEM) a
     provider's certificate is checked against in place of the system's, for a provider under the host's
-    own authority. An issuer or endpoint not `https://`, two providers of one name, a name not of
-    lower-case letters, digits, `-` and `_`, or an OpenID Connect provider not asked for `openid`, is
+    own authority. A provider has two more settings, for a flow that proves a user again (below):
+    `weak_proof_again` (off), by which a host takes a weaker proof from a provider with no ID token,
+    and `again_parameters`, what more its authorization endpoint is sent for such a flow. An issuer
+    or endpoint not `https://`, two providers of one name, a name not of lower-case letters, digits,
+    `-` and `_`, an OpenID Connect provider not asked for `openid`, `weak_proof_again` for a provider
+    with an ID token, or an `again_parameters` that names what the crate sends itself (`state`,
+    `max_age`, ...; RFC 6749 section 3.1: a parameter "MUST NOT be included more than once"), is
     refused when the method is made.
   - **The presets**: `Provider::google` (the issuer `https://accounts.google.com`, the scopes `openid
     email`: [Google's OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect)),
@@ -1282,6 +1294,65 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
     /oidc/{provider}/callback`; the browser lands on the page with a code (256 random bits, its hash
     kept), which the app trades with its verifier at `POST /oidc/session`. A page that merely saw a
     redirect holds neither verifier.
+  - **A proof again is asked for as the flow is started**, by one rule on both routes that start
+    one: `authorize?intent=again` for an app, `start?intent=again` for a host that renders its pages
+    on the server (below). The flow is kept as such on the server, and what its code is for is the
+    flow's to say, never the request that trades it:
+    - Its code never makes a session. Traded with the token of a user signed in (`POST
+      /oidc/session` with the bearer; at the landing, the token `Landing::signed_in` names), it is
+      added to that session as a step. Without one it is `token_missing`; a token that is no good is
+      refused as a bearer's is everywhere; a proof that is another user's is `other_user` (403).
+      None uses the code up, and none falls back to a new sign-in.
+    - **A sign-in's code is no proof again.** `POST /oidc/session` with a bearer and the code of a
+      flow started without the intent is refused (`invalid_request`, 400; `not_started_again` in
+      the audit log), and the code is not used up: without the bearer it is still the sign-in it
+      was started as. The provider was not asked to authenticate the user, so its answer may be a
+      session still open there; and a session made in place of the proof the app asked for is
+      what the app would not expect. At the landing, where a cookie is there at any sign-in and
+      names nobody on purpose, such a code is a new sign-in and the cookie is not looked at.
+    - **The provider is asked to authenticate the user**, not only to say a session is still open
+      there: the flow is sent with `max_age=0` (OpenID Connect Core section 3.1.2.1: past `max_age`
+      "the OP MUST attempt to actively re-authenticate the End-User", and "max_age=0 is equivalent
+      to prompt=login"). `max_age` is the one sent because of what it lets this server check: with
+      it "the ID Token returned MUST include an auth_time Claim Value" (and section 2: the claim is
+      then "REQUIRED"), where `prompt=login` alone promises nothing in the answer. The answer is
+      taken only if its ID token has an `auth_time` not before the flow was started (section
+      3.1.3.7, step 13: "the Client SHOULD check the auth_time Claim value"; a minute between the
+      two clocks is allowed, the claim being in whole seconds): without one, or with an older one,
+      it is refused as any answer of the provider's (`provider_invalid`; the audit log says
+      `not_authenticated_again`). RFC 9700 says nothing of authenticating again.
+    - **A provider with no ID token cannot say when the user authenticated**: plain OAuth 2.0 has
+      no `auth_time` (of the presets, GitHub; any `Protocol::GitHub` of the host's own). So
+      `intent=again` is refused for it at the start (`invalid_request`), from the settings: a
+      session still open there would pass for a proof, and a proof made again is to be the user
+      authenticating again (OWASP ASVS 5.0 requirements 7.5.1, "full re-authentication", and
+      7.5.2, "having authenticated again with at least one factor", as guidance). The users of
+      such a provider prove themselves again another way (a passkey, an e-mailed code).
+    - **A host whose users have no other way may take a weaker proof from such a provider**:
+      `Provider { weak_proof_again: true, ..Provider::github(id, secret) }`, for each provider,
+      off unless set. **A deliberate deviation from guidance**, the host's to choose and named for
+      what it is. The flow is the same one, started with `intent=again`, bound to its browser,
+      its code traded with the user's token; what is taken for the proof is that this new round
+      trip came back as **an account the user already has as a way in**. The account's address is
+      not looked at, so an account the user does not have yet is `no_user` (403) and links
+      nothing, though its verified address be the user's. What that shows: the browser that holds
+      the user's session here also holds a session at the provider for the user's account there,
+      now. A token or a cookie of this server's, stolen alone, does not pass. What it does not
+      show: that the user typed anything. Someone at a browser left signed in at both passes, which
+      is what ASVS 7.5.1 and 7.5.2 ask a proof again to stop; a host that follows them leaves the
+      setting off and gives its users a passkey or an e-mailed code. No standard is departed from:
+      OpenID Connect's `max_age` and `auth_time` are an ID token's, and the provider has none.
+      The proof is told apart wherever it is recorded: its step's `amr` is
+      `oidc:{provider}:session` (above), and its audit entry (`proved_again`) has `"weak": true`.
+      `require_fresh_proof` takes it as any proof again: that is what the host turned on.
+    - **A provider with an ID token is never held to less.** `weak_proof_again` is refused for it
+      when the method is made, and its flow is held to `auth_time` whatever the settings say.
+    - `again_parameters` is what more the provider is sent for such a flow, when it has a
+      parameter that makes the user pick the account or act. `Provider::github` sets
+      `prompt=select_account`, which GitHub's documentation says "forces the account picker to
+      appear" ([authorizing OAuth apps](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps));
+      it documents none that makes the user authenticate, and nothing in its answer says the
+      picker was shown, so this is a nudge to the user and not part of the proof.
   - **A host that renders its pages on the server** (axum with Leptos, askama, ...) has no client to
     hold that verifier, and the glue that holds it on the server is the same in every host, each
     mistake in it a security bug. With `Oidc::new(...).landing(hook)` (the `axum` feature) the crate
@@ -1324,32 +1395,18 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
     session another way reads it there. What a flow is for is said at the start, in `intent`, and **kept with the
     flow on the server**, beside the state and the challenge: the landing's query does not decide
     it. A host that names nobody, and sends no `intent`, gets what it got before.
-    - `start?intent=again` **proves the user again.** At the landing its code is added as a step to
-      the session of the token `signed_in` names, exactly as `POST /oidc/session` adds one for a
-      bearer, and the hook's `landed` is given `SignedIn::Step`: what asks for a fresh proof
-      (ending a session, removing a way in, a link, a passkey or a client added) is then open to
-      that session. Such a flow never makes a session. A proof that is another user's is refused
-      (`other_user`, 403); a token that is no good as a bearer's is refused as it is everywhere
-      (`token_invalid` and the rest), and nobody named as a route without its bearer is
-      (`token_missing`); none falls back to a new sign-in, and none uses the code up. A sign-in
-      started without `intent` is a new sign-in, whoever's cookie the browser still has:
-      `signed_in` is not looked at for it.
-    - **The provider is asked to authenticate the user**, not only to say a session is still open
-      there: the flow is sent with `max_age=0` (OpenID Connect Core section 3.1.2.1: past `max_age`
-      "the OP MUST attempt to actively re-authenticate the End-User", and "max_age=0 is equivalent
-      to prompt=login"). `max_age` is the one sent because of what it lets this server check: with
-      it "the ID Token returned MUST include an auth_time Claim Value" (and section 2: the claim is
-      then "REQUIRED"), where `prompt=login` alone promises nothing in the answer. The answer is
-      taken only if its ID token has an `auth_time` not before the flow was started (section
-      3.1.3.7, step 13: "the Client SHOULD check the auth_time Claim value"; a minute between the
-      two clocks is allowed, the claim being in whole seconds): without one, or with an older one,
-      it is refused as any answer of the provider's (`provider_invalid`; the audit log says
-      `not_authenticated_again`). RFC 9700 says nothing of authenticating again. A provider with no
-      ID token, GitHub's OAuth 2.0, cannot say when the user authenticated, so `intent=again` is
-      refused for it at the start (`invalid_request`), from the settings: a session still open
-      there would pass for a proof, and a proof made again is to be the user authenticating again
-      (OWASP ASVS 5.0 requirements 7.5.1 and 7.5.2, as guidance). The users of a host whose only
-      provider is such a one prove themselves again another way (a passkey, an e-mailed code).
+    - `start?intent=again` **proves the user again**, by the rule above ("A proof again is asked
+      for as the flow is started"): the provider asked to authenticate the user and held to its
+      `auth_time`, or, for a provider with no ID token, refused unless the host takes the weaker
+      proof. At the landing its code is added as a step to the session of the token `signed_in`
+      names, exactly as `POST /oidc/session` adds one for a bearer, and the hook's `landed` is
+      given `SignedIn::Step`: what asks for a fresh proof (ending a session, removing a way in, a
+      link, a passkey or a client added) is then open to that session. Such a flow never makes a
+      session. A proof that is another user's is refused (`other_user`, 403); a token that is no
+      good as a bearer's is refused as it is everywhere (`token_invalid` and the rest), and nobody
+      named as a route without its bearer is (`token_missing`); none falls back to a new sign-in,
+      and none uses the code up. A sign-in started without `intent` is a new sign-in, whoever's
+      cookie the browser still has: `signed_in` is not looked at for it.
     - `start?intent=link` **links an account at the provider to the user signed in**, in the place
       of `POST /oidc/{provider}/link` and `POST /oidc/link`, whose bearer a navigation cannot
       carry. It is the same flow of the link's kind: kept bound to the user and the session
@@ -1416,7 +1473,8 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
     account is the issuer and `sub` together (GitHub's: its origin and the user's id), an address
     counts only if the provider says it is verified (`email_verified`), and a verified address no user
     has signs one up when sign-up is on. Then as any first step: the ban check, the second step if the user has one, the
-    tokens. With the token of a user signed in, the account proves the user again.
+    tokens. With the token of a user signed in, the account of a flow started for it proves the user
+    again (above).
   - **A user signed in links an account to itself**, whatever address the account has: the user has
     proved itself, so the provider's address is not looked at, verified or not. A browser's redirect
     carries no bearer, so the flow is started by the app and taken to the browser by a token:
@@ -1572,8 +1630,8 @@ a provider's sign-in its provider as `provider`.
 | `provider_answered` | a provider's answer was taken, and the browser landed with its code: a sign-in's names nobody yet, a link's its user | `method`, `provider`; a link's `by: user`, `kind` |
 | `signed_in` | a session was made | `session_id`, `method` (the second step's, when one was made); `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended; `first_admin: true` when the sign-in made the user the first admin |
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
-| `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
-| `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
+| `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method`; `weak: true` for the weaker proof of a provider with no ID token (`Provider::weak_proof_again`) |
+| `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's); `not_started_again` (a provider's code of a flow not started to prove a user again, sent with a token: not used up) |
 | `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `too_many_attempts_again` (the user's tries at codes to prove itself again are spent), `other_session` (only a code to prove the user again waits, for another session's token: not tried), `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `other_session` (a link to prove the user again traded without the token of the session that asked: not used up), `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `not_authenticated_again` (asked to authenticate the user again, the ID token has no `auth_time`, or one from before the flow was started), `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `no_code` and `no_verifier` (a landing without its code, or without the cookie that keeps its verifier), `code_reused` (traded again: `sessions_ended` says if the session it made was ended), `not_signed_in` (a flow started to prove a user again landed with nobody signed in: not used up); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address, and sign-up is off: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, `session_unused` or `session_too_old` (the session was past a limit of its age, and was ended), or the error code answered |

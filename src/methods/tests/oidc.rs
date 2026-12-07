@@ -85,6 +85,21 @@ fn the_presets_are_safe_settings() {
         Provider::github("id", secret()),
     ];
     assert!(made(presets).is_ok());
+    // GitHub's own parameter for a flow that proves a user again; the weaker proof stays off.
+    let github = Provider::github("id", secret());
+    let picker = ("prompt".to_owned(), "select_account".to_owned());
+    assert_eq!(
+        (github.weak_proof_again, github.again_parameters),
+        (false, vec![picker])
+    );
+    // A host turns it on for a provider with no ID token.
+    assert!(
+        made(vec![Provider {
+            weak_proof_again: true,
+            ..Provider::github("id", secret())
+        }])
+        .is_ok()
+    );
 }
 
 #[test]
@@ -108,6 +123,20 @@ fn unsafe_settings_are_refused() {
         }]),
         made(vec![Provider {
             scopes: vec!["email".to_owned()],
+            ..Provider::google("id", secret())
+        }]),
+        // An ID token says when the user authenticated: nothing lowers that.
+        made(vec![Provider {
+            weak_proof_again: true,
+            ..Provider::google("id", secret())
+        }]),
+        // What the crate sends is not the host's to send again.
+        made(vec![Provider {
+            again_parameters: vec![("state".to_owned(), "fixed".to_owned())],
+            ..Provider::github("id", secret())
+        }]),
+        made(vec![Provider {
+            again_parameters: vec![("max_age".to_owned(), "3600".to_owned())],
             ..Provider::google("id", secret())
         }]),
     ];

@@ -296,15 +296,23 @@ async fn github_counts_the_one_primary_address_and_only_if_verified() {
 /// A whole sign-in at GitHub, by the user of this id with these addresses: the session's answer.
 async fn github(h: &Harness, id: u64, emails: &[(&str, bool, bool)]) -> Answer {
     let started = start(h, "github").await;
+    // A sign-in is sent nothing of a flow that proves a user again.
+    assert!(!started.asked.contains_key("prompt"));
+    let code = github_code(h, &started, id, emails).await;
+    trade(h, &code, &started.verifier).await
+}
+
+/// A flow the app started at GitHub, answered for the user of this id: the code it landed with.
+async fn github_code(h: &Harness, started: &Started, id: u64, emails: &[(&str, bool, bool)]) -> String {
     assert!(!started.asked.contains_key("nonce"));
     assert_eq!(started.asked["scope"], "user:email");
-    let code = at_provider(&started, "github", &id.to_string(), emails, Twist::None);
+    let code = at_provider(started, "github", &id.to_string(), emails, Twist::None);
     // GitHub sends no `iss`.
     let query = format!("code={code}&state={}", started.asked["state"]);
     let landed = callback(h, "github", &query, &started.cookie).await;
     let (page, query, _) = landed.landing();
     assert_eq!(page, LANDING, "{query:?}");
-    trade(h, &query["code"], &started.verifier).await
+    query["code"].clone()
 }
 
 #[tokio::test]
@@ -1139,7 +1147,8 @@ async fn a_proof_again_is_taken_only_if_the_provider_authenticated_the_user_sinc
     }
     let reasons = h.reasons(|entry| entry["action"] == "sign_in_refused").await;
     let stale = reasons.iter().filter(|reason| *reason == "not_authenticated_again");
-    assert_eq!(stale.count(), 2, "{reasons:?}");
+    // The log is every test's: others are refused so too.
+    assert!(stale.count() >= 2, "{reasons:?}");
     // A sign-in asks no such thing of the provider.
     let (started, _) = hosted_start(&h, "/oidc/good/start", &[], "good").await;
     assert!(!started.asked.contains_key("max_age"));
@@ -1151,6 +1160,190 @@ async fn a_proof_again_is_taken_only_if_the_provider_authenticated_the_user_sinc
         assert_eq!((refused.status.as_u16(), cookies(&refused).len()), (400, 0), "{start}");
         assert!(refused.text.starts_with("invalid_request: "), "{}", refused.text);
     }
+}
+
+// --- an app's user proves itself again -----------------------------------------------------------------
+
+const APP_AGAIN: &str = "&intent=again";
+
+/// A flow the app started to prove its user again, the account `sub` authenticated at the provider
+/// since: the code it landed with, and the app's verifier.
+async fn app_again(h: &Harness, sub: &str, email: &str) -> (String, String) {
+    let started = start_for(h, "good", APP_AGAIN).await;
+    // OpenID Connect Core section 3.1.2.1: the provider is asked to authenticate the user.
+    assert_eq!(started.asked["max_age"], "0");
+    let code = at_provider(&started, "good", sub, &[(email, true, true)], Twist::None);
+    authenticated_at(&code, Some(now(h)));
+    let landed = callback(h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+    let (page, query, _) = landed.landing();
+    assert_eq!(page, LANDING, "{query:?}");
+    (query["code"].clone(), started.verifier)
+}
+
+fn token(session: &Value) -> String {
+    session["access_token"].as_str().unwrap().to_owned()
+}
+
+/// The app's route has the hosted route's rule: a proof again is asked for as the flow is started,
+/// and a bearer makes no proof of a code that was not.
+#[tokio::test]
+async fn an_app_proves_its_user_again_only_by_a_flow_started_for_it() {
+    let h = harness!(|_| {}, None, PROVIDERS);
+    let user = h.user(json!({})).await;
+    let sub = Uuid::new_v4().to_string();
+    let mine = token(sign_in(&h, &sub, &user.email, true).await.ok());
+    let other = token(&h.sign_in(&user).await);
+    let ending = format!("/session/{}", claims_of(&other)["sid"].as_str().unwrap());
+
+    // A sign-in's code with a bearer: the provider was not asked to authenticate the user.
+    let started = start(&h, "good").await;
+    assert!(!started.asked.contains_key("max_age"));
+    let code = at_provider(&started, "good", &sub, &[(&user.email, true, true)], Twist::None);
+    let landed = callback(&h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+    let code = landed.landing().1["code"].clone();
+    let refused = trade_as(&h, &mine, &code, &started.verifier).await;
+    refused.refused(400, "invalid_request");
+    let reasons = h.reasons(|entry| entry["action"] == "proof_again_refused").await;
+    assert!(
+        reasons.iter().any(|reason| reason == "not_started_again"),
+        "{reasons:?}"
+    );
+    let stale = h.as_user(&mine, "DELETE", &ending, Value::Null).await;
+    stale.refused(401, "insufficient_user_authentication");
+    // It is not used up, and is still the sign-in it was started as.
+    assert!(trade(&h, &code, &started.verifier).await.ok()["access_token"].is_string());
+    assert_eq!(h.db.count("sessions", "user_id", &user.id).await, 3);
+
+    // A flow started for it: never a session, and with the user's token a step.
+    let (code, verifier) = app_again(&h, &sub, &user.email).await;
+    trade(&h, &code, &verifier).await.refused(401, "token_missing");
+    let bad = trade_as(&h, "not-a-token", &code, &verifier).await;
+    bad.refused(401, "token_invalid");
+    let proved = trade_as(&h, &mine, &code, &verifier).await;
+    assert!(proved.ok()["auth_time"].is_number(), "{}", proved.text);
+    assert_eq!(h.db.count("sessions", "user_id", &user.id).await, 3);
+    let ended = h.as_user(&mine, "DELETE", &ending, Value::Null).await;
+    assert_eq!(ended.status.as_u16(), 204, "{}", ended.text);
+    // Used up now.
+    let again = trade_as(&h, &mine, &code, &verifier).await;
+    again.refused(400, "invalid_grant");
+}
+
+#[tokio::test]
+async fn an_app_s_proof_again_is_held_to_the_provider_s_auth_time_and_to_its_user() {
+    let h = harness!(|_| {}, None, PROVIDERS);
+    let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
+    let (mine, theirs) = (token(&h.sign_in(&user).await), token(&h.sign_in(&other).await));
+    // A session still open at the provider, or a provider that does not say: the callback's one
+    // refusal.
+    for at in [Some(now(&h) - 3600), None] {
+        let started = start_for(&h, "good", APP_AGAIN).await;
+        let sub = Uuid::new_v4().to_string();
+        let code = at_provider(&started, "good", &sub, &[(&user.email, true, true)], Twist::None);
+        authenticated_at(&code, at);
+        let refused = callback(&h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+        assert_eq!(refused.headers["location"], refused_landing().as_str());
+    }
+    let reasons = h.reasons(|entry| entry["action"] == "sign_in_refused").await;
+    let stale = reasons.iter().filter(|reason| *reason == "not_authenticated_again");
+    assert!(stale.count() >= 2, "{reasons:?}");
+
+    // The account that authenticated is another user's: refused, and not used up.
+    let (code, verifier) = app_again(&h, &Uuid::new_v4().to_string(), &other.email).await;
+    let refused = trade_as(&h, &mine, &code, &verifier).await;
+    refused.refused(403, "other_user");
+    let proved = trade_as(&h, &theirs, &code, &verifier).await;
+    assert!(proved.ok()["auth_time"].is_number(), "{}", proved.text);
+
+    // A provider with no ID token cannot say when the user authenticated: refused at the start,
+    // from the settings, unless the host said otherwise. So is an intent this route has none of.
+    let (_, challenge) = pkce();
+    for (provider, intent) in [("github", "again"), ("good", "else"), ("good", "link")] {
+        let uri =
+            format!("/oidc/{provider}/authorize?code_challenge={challenge}&code_challenge_method=S256&intent={intent}");
+        let refused = h.send("GET", &uri, &[], None).await;
+        refused.refused(400, "invalid_request");
+        assert!(!refused.headers.contains_key("set-cookie"), "{provider} {intent}");
+    }
+}
+
+// --- a provider that cannot say when the user authenticated ------------------------------------------------
+
+fn github_id() -> u64 {
+    u64::from(Uuid::new_v4().as_fields().0)
+}
+
+/// A host whose provider has no ID token takes, if it says so, a weaker proof again: the same
+/// account, already the user's way in, back from a new round trip. By both routes, and by nothing
+/// else.
+#[tokio::test]
+async fn a_host_takes_a_weaker_proof_again_from_a_provider_with_no_id_token_if_it_says_so() {
+    let h = harness!(|_| {}, None, WEAK);
+    let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
+    let (id, their_id) = (github_id(), github_id());
+    let (my_emails, their_emails) = (
+        [(user.email.as_str(), true, true)],
+        [(other.email.as_str(), true, true)],
+    );
+    let session = github(&h, id, &my_emails).await;
+    let mine = token(session.ok());
+    let theirs = token(github(&h, their_id, &their_emails).await.ok());
+    let another = token(&h.sign_in(&user).await);
+    let ending = format!("/session/{}", claims_of(&another)["sid"].as_str().unwrap());
+    let stale = h.as_user(&mine, "DELETE", &ending, Value::Null).await;
+    stale.refused(401, "insufficient_user_authentication");
+
+    // The app's route. The provider is sent what it has to make the user pick the account, and no
+    // `max_age`, which it would not know.
+    let started = start_for(&h, "github", APP_AGAIN).await;
+    assert_eq!(started.asked["prompt"], "select_account");
+    assert!(!started.asked.contains_key("max_age"));
+    let code = github_code(&h, &started, id, &my_emails).await;
+    trade(&h, &code, &started.verifier).await.refused(401, "token_missing");
+    let proved = trade_as(&h, &mine, &code, &started.verifier).await;
+    assert!(proved.ok()["auth_time"].is_number(), "{}", proved.text);
+    // The audit entry and the session's step say which proof it was.
+    let entries = h.audit(&user.id).await;
+    let entry = entries.iter().find(|entry| entry["action"] == "proved_again").unwrap();
+    assert_eq!((&entry["weak"], &entry["provider"]), (&json!(true), &json!("github")));
+    let renewed = h.refresh(&session.body["refresh_token"]).await;
+    assert_eq!(claims_of(&token(renewed.ok()))["amr"], json!(["oidc:github:session"]));
+    // What needs a fresh proof is open to the session.
+    let ended = h.as_user(&mine, "DELETE", &ending, Value::Null).await;
+    assert_eq!(ended.status.as_u16(), 204, "{}", ended.text);
+
+    // An account the user does not have yet, though its verified address is the user's: no proof,
+    // and nothing linked.
+    let started = start_for(&h, "github", APP_AGAIN).await;
+    let code = github_code(&h, &started, github_id(), &my_emails).await;
+    let refused = trade_as(&h, &mine, &code, &started.verifier).await;
+    refused.refused(403, "no_user");
+    assert_eq!(h.db.count("identities", "user_id", &user.id).await, 2);
+    // Another user's account: refused, and not used up.
+    let started = start_for(&h, "github", APP_AGAIN).await;
+    let code = github_code(&h, &started, their_id, &their_emails).await;
+    let refused = trade_as(&h, &mine, &code, &started.verifier).await;
+    refused.refused(403, "other_user");
+    let proved = trade_as(&h, &theirs, &code, &started.verifier).await;
+    assert!(proved.ok()["auth_time"].is_number(), "{}", proved.text);
+
+    // The hosted route, the same.
+    let start = format!("/oidc/github/start?intent=again&redirect_to={LANDING}");
+    let (started, verifier) = hosted_start(&h, &start, &[], "github").await;
+    assert_eq!(started.asked["prompt"], "select_account");
+    let code = at_provider(&started, "github", &id.to_string(), &my_emails, Twist::None);
+    let (path, verifier) = hosted_back(&h, "github", &started, &verifier, &code).await;
+    let proved = land(&h, &path, &format!("{verifier}; host_session={mine}")).await;
+    assert!(proved_again(&proved), "{}", proved.text);
+
+    // A provider with an ID token is held to its `auth_time` all the same.
+    let started = start_for(&h, "good", APP_AGAIN).await;
+    assert_eq!(started.asked["max_age"], "0");
+    let sub = Uuid::new_v4().to_string();
+    let code = at_provider(&started, "good", &sub, &my_emails, Twist::None);
+    authenticated_at(&code, None);
+    let refused = callback(&h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+    assert_eq!(refused.headers["location"], refused_landing().as_str());
 }
 
 #[tokio::test]
