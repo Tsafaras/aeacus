@@ -43,6 +43,8 @@ No weak methods: no passwords, SMS codes, security questions, implicit flow or s
 
 - `src/core/`: what every method shares. `Core::sign_in` is the only way to a session.
 - `src/methods/<name>/`: one way to sign in, a unit: its routes, proof, settings, store trait.
+- `src/cookies.rs`: a session kept in cookies, for a host that renders its pages on the server.
+  `src/runtime.rs` (`tokio`) and `src/testing.rs` (`testing`) are a host's glue, never the core's.
 - `src/store/`: the core's store traits; `postgres/` and `sqlite/` each implement them and each
   method's. A change to what a store does is made in both, and the suite and the API's tests say if
   they still agree.
