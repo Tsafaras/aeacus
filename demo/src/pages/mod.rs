@@ -5,9 +5,9 @@
 use leptos::prelude::*;
 
 pub mod email_code;
-pub mod google;
 pub mod magic_link;
 pub mod passkeys;
+pub mod providers;
 pub mod session;
 pub mod totp;
 

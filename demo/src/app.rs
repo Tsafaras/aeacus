@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use leptos_router::components::{A, Route, Router, Routes};
 use leptos_router::{SsrMode, path};
 
-use crate::pages::{email_code, google, magic_link, passkeys, session, totp};
+use crate::pages::{email_code, magic_link, passkeys, providers, session, totp};
 
 /// Where Mailpit shows what the demo e-mailed (`compose.yaml`).
 pub const MAILPIT: &str = "http://localhost:58025";
@@ -42,7 +42,7 @@ pub fn App() -> impl IntoView {
                 <A href="/email-code">"E-mailed code"</A>
                 <A href="/magic-link">"Magic link"</A>
                 <A href="/passkeys">"Passkeys"</A>
-                <A href="/google">"Google"</A>
+                <A href="/providers">"Providers"</A>
                 <A href="/session">"Session"</A>
                 <A href="/totp">"Authenticator app"</A>
             </nav>
@@ -51,7 +51,7 @@ pub fn App() -> impl IntoView {
                     <Route path=path!("/") view=Home />
                     <Route path=path!("/email-code") view=email_code::Page />
                     <Route path=path!("/magic-link") view=magic_link::Page />
-                    <Route path=path!("/google") view=google::Page />
+                    <Route path=path!("/providers") view=providers::Page />
                     // Rendered whole before it is sent: without JavaScript, nothing fills a fallback in.
                     <Route path=path!("/session") view=session::Page ssr=SsrMode::Async />
                     <Route path=path!("/totp") view=totp::Page ssr=SsrMode::Async />
@@ -74,7 +74,7 @@ fn Home() -> impl IntoView {
             <li><A href="/email-code">"A code e-mailed and typed"</A></li>
             <li><A href="/magic-link">"A link e-mailed and opened"</A></li>
             <li><A href="/passkeys">"A passkey: added once signed in, then signed in with, naming nobody"</A></li>
-            <li><A href="/google">"An account at Google, which signs someone new up too"</A></li>
+            <li><A href="/providers">"An account at Google, GitLab or GitHub, which signs someone new up too"</A></li>
             <li><A href="/session">"The session: its token's claims, and signing out"</A></li>
             <li><A href="/totp">"A second step by an authenticator app: turned on by a QR code, asked at sign-in"</A></li>
         </ul>

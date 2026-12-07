@@ -2041,12 +2041,14 @@ demo's server functions, which call the API with the session's cookies. Without 
 says passkeys need it, and the rest works. The desktop app offers none: on macOS a passkey needs a
 real domain and the app's associated domains, so its web view refuses and the page says so.
 
-Google is on when `demo/.env` has `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, of an OAuth client of
-your own (Google Cloud console, "Web application", the authorized redirect URI
-`http://localhost:3000/auth/v1/oidc/google/callback`, no JavaScript origin); no client's secret is in
-the repository. The Google page is a link to `/auth/v1/oidc/google/start` and nothing else: the
-server's `Landing` (`demo/src/server.rs`) keeps the session in those cookies, or shows the
-refusal on the page. A Google account whose address no user has signs one up. The flow's cookies are
+A provider (Google, GitLab, GitHub) is on when `demo/.env` has its `_CLIENT_ID` and `_CLIENT_SECRET`
+(`GOOGLE_`, `GITLAB_`, `GITHUB_`), of an OAuth client of your own with the redirect URI
+`http://localhost:3000/auth/v1/oidc/{google|gitlab|github}/callback` (`demo/.env.example` says where
+each is made); no client's secret is in the repository. The providers page is links to
+`/auth/v1/oidc/{provider}/start` and nothing else, plain, with `?intent=again` to prove the user
+again and with `?intent=link` to link the account: the server's `Landing` (`demo/src/server.rs`)
+keeps the session in those cookies, or shows the refusal on the page. GitHub issues no ID token, so
+the demo names `Provider::weak_proof_again` for it. An account whose address no user has signs one up. The flow's cookies are
 `Secure`: a browser must take those on `http://localhost` (Chrome and Firefox do), and Google refuses
 to sign in inside an embedded web view, so not in the desktop app.
 

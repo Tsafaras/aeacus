@@ -184,7 +184,7 @@ impl Landing for Landed {
             }
             Err(error) => {
                 let said = format!("{} ({})", error.message, error.code.unwrap_or("refused"));
-                see_other(&format!("/google?error={}", encode(&said)), &[])
+                see_other(&format!("/providers?error={}", encode(&said)), &[])
             }
         }
     }
@@ -309,7 +309,7 @@ pub async fn run() -> Result<(), String> {
     axum::serve(listener, app).await.map_err(|error| error.to_string())
 }
 
-/// aeacus's ways to sign in (a code, a link, a passkey, and Google if it is set up), and the second step offered, on PostgreSQL,
+/// aeacus's ways to sign in (a code, a link, a passkey, and the providers set up), and the second step offered, on PostgreSQL,
 /// e-mailing through SMTP (Mailpit, locally).
 async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<AuthService, String> {
     let pool = postgres::connect(&setting("DATABASE_URL")?, 5)
@@ -350,16 +350,27 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<AuthServic
     let keys = TotpKeys::new(vec![("demo".to_owned(), totp_key()?)])?;
     let totp = Totp::new(store.clone(), keys, TotpSettings::new("aeacus demo"))?;
     let mut builder = AuthService::builder(auth_config(site));
-    // Google, when the host has a client of its own there (`demo/.env.example`): registered with the
-    // redirection URI `{site}/auth/v1/oidc/google/callback`.
-    if let (Some(id), Some(secret)) = (optional("GOOGLE_CLIENT_ID"), optional("GOOGLE_CLIENT_SECRET")) {
-        let providers = vec![Provider::google(&id, Secret::new(secret))];
+    // Each provider the host has a client of its own at (`demo/.env.example`): registered there with
+    // the redirection URI `{site}/auth/v1/oidc/{name}/callback`.
+    let client = |name: &str| {
+        let id = optional(&format!("{name}_CLIENT_ID"))?;
+        Some((id, Secret::new(optional(&format!("{name}_CLIENT_SECRET"))?)))
+    };
+    let mut providers = Vec::new();
+    providers.extend(client("GOOGLE").map(|(id, secret)| Provider::google(&id, secret)));
+    providers.extend(client("GITLAB").map(|(id, secret)| Provider::gitlab(&id, secret)));
+    // GitHub has no ID token: the demo takes its weaker proof again, to show it.
+    providers.extend(client("GITHUB").map(|(id, secret)| Provider {
+        weak_proof_again: true,
+        ..Provider::github(&id, secret)
+    }));
+    if !providers.is_empty() {
         let landed = Landed {
             cookies: cookies.clone(),
             site: site.to_owned(),
         };
-        let google = Oidc::new(store.clone(), OidcSettings::new(providers))?.landing(Arc::new(landed));
-        builder = builder.method(Arc::new(google));
+        let oidc = Oidc::new(store.clone(), OidcSettings::new(providers))?.landing(Arc::new(landed));
+        builder = builder.method(Arc::new(oidc));
     }
     builder
         .second_step(Arc::new(totp))
