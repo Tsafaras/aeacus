@@ -2008,13 +2008,15 @@ passkey's prompt, the pages work without JavaScript, and hydrated (wasm) they su
 The signing key is made at each start, so an access token of an earlier run is refused.
 
 ```sh
-cd demo
-docker compose up -d --wait     # PostgreSQL, and Mailpit to catch the e-mails: http://localhost:58025
-cp .env.example .env            # local settings only; .env is ignored by git
-cargo leptos watch              # the site, rebuilt on change (`cargo install cargo-leptos`, `rustup target add wasm32-unknown-unknown`)
+cargo xtask init                # demo/.env from demo/.env.example: the values it has are kept, what only it has goes last
+cargo xtask dev                 # PostgreSQL, Mailpit (http://localhost:58025), then the site, rebuilt on change, until Ctrl-C
 cargo run -p aeacus-demo-app    # the app, in another terminal, once the site is up
-docker compose down -v          # done: the services and their data removed
+cargo xtask dev --stop          # done: the services and their data removed
 ```
+
+`cargo xtask dev` is `docker compose up -d --wait` and `cargo leptos watch` in `demo/` (`cargo install
+cargo-leptos`, `rustup target add wasm32-unknown-unknown`), after `init` if there is no `demo/.env`,
+which is local and ignored by git; `--stop` is `docker compose down -v`.
 
 Sign in with any made-up address (`demo@example.test`): the code or the link is in Mailpit. A link
 is traded where it was asked for, with the PKCE verifier kept in that browser's cookie; in the app,

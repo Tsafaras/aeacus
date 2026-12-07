@@ -1,5 +1,7 @@
 //! The repository's own commands:
 //! - `cargo xtask doctor`: checks the tools and setup the checks of README.md need.
+//! - `cargo xtask init`: makes `demo/.env` from `demo/.env.example`, keeping the values it has.
+//! - `cargo xtask dev [--stop]`: the demo's services and its site, up or down.
 //! - `cargo xtask release`: bumps the version from the commits since the last tag (git-cliff),
 //!   commits and tags. Pushing is left to you.
 
@@ -27,6 +29,7 @@ const STYLES: Styles = Styles::styled()
     .invalid(WARN);
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+const DEMO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../demo");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.toml");
 
 #[derive(Parser)]
@@ -44,6 +47,14 @@ enum Task {
         #[arg(short, long)]
         verbose: bool,
     },
+    /// Make demo/.env from demo/.env.example, keeping the values it already has
+    Init,
+    /// Bring up what the demo needs (its services, its .env, the site), or take the services down
+    Dev {
+        /// Take the services down and remove their data
+        #[arg(long)]
+        stop: bool,
+    },
     /// Bump the version with git-cliff, commit and tag
     Release,
 }
@@ -51,6 +62,8 @@ enum Task {
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Task::Doctor { verbose } => doctor(verbose),
+        Task::Init => init(),
+        Task::Dev { stop } => dev(stop),
         Task::Release => release(),
     };
     match result {
@@ -204,6 +217,72 @@ fn doctor(verbose: bool) -> Result<(), String> {
     }
 }
 
+fn init() -> Result<(), String> {
+    let read = |name: &str| fs::read_to_string(format!("{DEMO}/{name}"));
+    let example = read(".env.example").map_err(|e| format!("demo/.env.example: {e}"))?;
+    // No .env yet is no old values.
+    let old = read(".env").unwrap_or_default();
+    fs::write(format!("{DEMO}/.env"), merged(&example, &old)).map_err(|e| format!("demo/.env: {e}"))?;
+    println!("{OK}wrote{OK:#} demo/.env");
+    Ok(())
+}
+
+/// `.env.example` with the values `.env` already has for its names, never written over; what only
+/// `.env` has goes after it. The old file's comments are not kept.
+fn merged(example: &str, old: &str) -> String {
+    let pair = |line: &str| {
+        let (name, value) = line.split_once('=')?;
+        let name = name.trim();
+        (!name.is_empty() && !name.starts_with('#')).then(|| (name.to_owned(), value.to_owned()))
+    };
+    let mut kept: Vec<(String, String)> = old.lines().filter_map(pair).collect();
+    let mut out = String::new();
+    for line in example.lines() {
+        let held = pair(line).and_then(|(name, _)| {
+            let at = kept.iter().position(|(old, _)| *old == name)?;
+            Some(kept.remove(at))
+        });
+        match held {
+            Some((name, value)) => out.push_str(&format!("{name}={value}\n")),
+            None => out.push_str(&format!("{line}\n")),
+        }
+    }
+    if !kept.is_empty() {
+        out.push_str("\n# Not in .env.example.\n");
+        for (name, value) in kept {
+            out.push_str(&format!("{name}={value}\n"));
+        }
+    }
+    out
+}
+
+fn dev(stop: bool) -> Result<(), String> {
+    if stop {
+        return show("docker", &["compose", "down", "--volumes"]);
+    }
+    if !Path::new(&format!("{DEMO}/.env")).exists() {
+        init()?;
+    }
+    show("docker", &["compose", "up", "--detach", "--wait"])?;
+    println!("{OK}up{OK:#}: PostgreSQL, and Mailpit at http://localhost:58025; stop them with: cargo xtask dev --stop");
+    // The site, rebuilt on change, until Ctrl-C. The services stay up for the next run.
+    show("cargo", &["leptos", "watch"])
+}
+
+/// Runs a command in `demo/`, its output shown as it comes.
+fn show(program: &str, args: &[&str]) -> Result<(), String> {
+    let status = Command::new(program)
+        .args(args)
+        .current_dir(DEMO)
+        .status()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} {}: {status}", args.join(" ")))
+    }
+}
+
 fn release() -> Result<(), String> {
     if !run("git", &["status", "--porcelain"])?.is_empty() {
         return Err("the working tree is not clean".into());
@@ -246,3 +325,7 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
+
+#[cfg(test)]
+#[path = "tests/main.rs"]
+mod tests;
