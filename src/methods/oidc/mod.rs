@@ -153,6 +153,9 @@ pub struct Provider {
     /// if it has a parameter that makes the user pick the account or act: names and values, as the
     /// provider documents them. None that the crate sends itself.
     pub again_parameters: Vec<(String, String)>,
+    /// What more the provider's authorization endpoint is sent for every other flow (a sign-in, a
+    /// link): names and values, as the provider documents them. None that the crate sends itself.
+    pub sign_in_parameters: Vec<(String, String)>,
 }
 
 impl Provider {
@@ -168,12 +171,19 @@ impl Provider {
             scopes: vec!["openid".to_owned(), "email".to_owned()],
             weak_proof_again: false,
             again_parameters: Vec::new(),
+            sign_in_parameters: Vec::new(),
         }
     }
 
-    /// Google, as OpenID Connect: the issuer `https://accounts.google.com`.
+    /// Google, as OpenID Connect: the issuer `https://accounts.google.com`. A sign-in is sent with
+    /// `prompt=select_account` (OpenID Connect Core section 3.1.2.1: the provider "SHOULD prompt the
+    /// End-User to select a user account"): a browser holds several Google accounts at once, and
+    /// without it Google picks the one signed in, with no way to another.
     pub fn google(client_id: &str, client_secret: Secret<String>) -> Self {
-        Self::openid_connect("google", "https://accounts.google.com", client_id, client_secret)
+        Self {
+            sign_in_parameters: vec![("prompt".to_owned(), "select_account".to_owned())],
+            ..Self::openid_connect("google", "https://accounts.google.com", client_id, client_secret)
+        }
     }
 
     /// GitLab.com, as OpenID Connect: the issuer `https://gitlab.com` (a GitLab of the host's own is
@@ -199,6 +209,7 @@ impl Provider {
             scopes: vec!["user:email".to_owned()],
             weak_proof_again: false,
             again_parameters: vec![("prompt".to_owned(), "select_account".to_owned())],
+            sign_in_parameters: Vec::new(),
         }
     }
 
@@ -232,13 +243,10 @@ impl Provider {
                 "the provider {name} has an ID token, whose auth_time proves a user again: weak_proof_again is not for it"
             ));
         }
-        if let Some((sent, _)) = self
-            .again_parameters
-            .iter()
-            .find(|(sent, _)| SENT.contains(&sent.as_str()))
-        {
+        let more = self.again_parameters.iter().chain(&self.sign_in_parameters);
+        if let Some((sent, _)) = more.into_iter().find(|(sent, _)| SENT.contains(&sent.as_str())) {
             return Err(format!(
-                "the provider {name}'s again_parameters has {sent}, which is not the host's to send"
+                "the provider {name}'s parameters have {sent}, which is not the host's to send"
             ));
         }
         for url in urls {

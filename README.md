@@ -1265,10 +1265,14 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
     provider's certificate is checked against in place of the system's, for a provider under the host's
     own authority. A provider has two more settings, for a flow that proves a user again (below):
     `weak_proof_again` (off), by which a host takes a weaker proof from a provider with no ID token,
-    and `again_parameters`, what more its authorization endpoint is sent for such a flow. An issuer
+    and `again_parameters`, what more its authorization endpoint is sent for such a flow;
+    `sign_in_parameters` is what more it is sent for every other flow (a sign-in, a link), and
+    `Provider::google` sets `prompt=select_account` there (OpenID Connect Core section 3.1.2.1: the
+    provider "SHOULD prompt the End-User to select a user account"), since a browser holds several
+    Google accounts at once and Google otherwise picks one with no way to another. An issuer
     or endpoint not `https://`, two providers of one name, a name not of lower-case letters, digits,
     `-` and `_`, an OpenID Connect provider not asked for `openid`, `weak_proof_again` for a provider
-    with an ID token, or an `again_parameters` that names what the crate sends itself (`state`,
+    with an ID token, or an `again_parameters` or `sign_in_parameters` that names what the crate sends itself (`state`,
     `max_age`, ...; RFC 6749 section 3.1: a parameter "MUST NOT be included more than once"), is
     refused when the method is made.
   - **The presets**: `Provider::google` (the issuer `https://accounts.google.com`, the scopes `openid

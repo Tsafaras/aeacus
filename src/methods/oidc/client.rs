@@ -286,6 +286,10 @@ impl Http {
                     for (name, value) in &provider.again_parameters {
                         request = request.add_extra_param(name, value);
                     }
+                } else {
+                    for (name, value) in &provider.sign_in_parameters {
+                        request = request.add_extra_param(name, value);
+                    }
                 }
                 let (url, _, _) = request.url();
                 Ok(url)
@@ -303,6 +307,10 @@ impl Http {
                     // No ID token will say when the user authenticated. What the provider has to make
                     // the user pick the account or act, the host named.
                     for (name, value) in &provider.again_parameters {
+                        request = request.add_extra_param(name, value);
+                    }
+                } else {
+                    for (name, value) in &provider.sign_in_parameters {
                         request = request.add_extra_param(name, value);
                     }
                 }

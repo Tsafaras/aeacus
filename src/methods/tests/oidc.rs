@@ -90,8 +90,10 @@ fn the_presets_are_safe_settings() {
     let picker = ("prompt".to_owned(), "select_account".to_owned());
     assert_eq!(
         (github.weak_proof_again, github.again_parameters),
-        (false, vec![picker])
+        (false, vec![picker.clone()])
     );
+    // Google's, for a sign-in: the account is picked every time.
+    assert_eq!(Provider::google("id", secret()).sign_in_parameters, vec![picker]);
     // A host turns it on for a provider with no ID token.
     assert!(
         made(vec![Provider {
@@ -134,6 +136,10 @@ fn unsafe_settings_are_refused() {
         made(vec![Provider {
             again_parameters: vec![("state".to_owned(), "fixed".to_owned())],
             ..Provider::github("id", secret())
+        }]),
+        made(vec![Provider {
+            sign_in_parameters: vec![("nonce".to_owned(), "fixed".to_owned())],
+            ..Provider::google("id", secret())
         }]),
         made(vec![Provider {
             again_parameters: vec![("max_age".to_owned(), "3600".to_owned())],

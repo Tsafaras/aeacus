@@ -1014,6 +1014,8 @@ async fn again_to_landing(h: &Harness, sub: &str, email: &str) -> (String, Strin
     let (started, verifier) = hosted_start(h, AGAIN, &[], "good").await;
     // OpenID Connect Core section 3.1.2.1: the provider is asked to authenticate the user.
     assert_eq!(started.asked["max_age"], "0");
+    // What the host named for a sign-in is not sent: the account is the one signed in.
+    assert!(!started.asked.contains_key("prompt"));
     let code = at_provider(&started, "good", sub, &[(email, true, true)], Twist::None);
     authenticated_at(&code, Some(now(h)));
     hosted_back(h, "good", &started, &verifier, &code).await
@@ -1149,9 +1151,10 @@ async fn a_proof_again_is_taken_only_if_the_provider_authenticated_the_user_sinc
     let stale = reasons.iter().filter(|reason| *reason == "not_authenticated_again");
     // The log is every test's: others are refused so too.
     assert!(stale.count() >= 2, "{reasons:?}");
-    // A sign-in asks no such thing of the provider.
+    // A sign-in asks no such thing of the provider: only what the host named for a sign-in.
     let (started, _) = hosted_start(&h, "/oidc/good/start", &[], "good").await;
     assert!(!started.asked.contains_key("max_age"));
+    assert_eq!(started.asked["prompt"], "select_account");
 
     // GitHub has no ID token to say when the user authenticated: refused at the start, from the
     // settings, as is an intent there is none of.

@@ -388,7 +388,11 @@ pub fn settings() -> OidcSettings {
         ..Provider::github(CLIENT_ID, secret())
     };
     let mut settings = OidcSettings::new(vec![
-        Provider::openid_connect("good", &issuer("good"), CLIENT_ID, secret()),
+        // As `Provider::google` is: a sign-in asks for the account to be picked.
+        Provider {
+            sign_in_parameters: vec![("prompt".to_owned(), "select_account".to_owned())],
+            ..Provider::openid_connect("good", &issuer("good"), CLIENT_ID, secret())
+        },
         Provider::openid_connect("other", &issuer("other"), CLIENT_ID, secret()),
         github,
     ]);
