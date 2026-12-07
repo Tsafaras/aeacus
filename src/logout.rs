@@ -14,6 +14,7 @@ use crate::core::secret::Secret;
 /// How long a receiver is waited for.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A [`LogoutReceiver`] told over HTTPS: a back end's back-channel logout URI.
 pub struct HttpLogoutReceiver {
     uri: String,
     client: reqwest::Client,

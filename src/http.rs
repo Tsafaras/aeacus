@@ -262,6 +262,7 @@ pub fn origin(config: &AuthConfig, headers: &HeaderMap) -> Origin {
     Origin { address }
 }
 
+/// The request's `Referer`, if it has one that is text.
 pub fn referer(headers: &HeaderMap) -> Option<&str> {
     headers.get(REFERER)?.to_str().ok()
 }

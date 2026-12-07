@@ -39,6 +39,7 @@ pub struct PgStore {
 }
 
 impl PgStore {
+    /// A store on this pool. The tables are made by [`migrate`].
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }

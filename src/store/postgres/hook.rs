@@ -13,6 +13,7 @@ use crate::core::error::AuthError;
 use crate::core::model::{Json, format_time};
 use crate::core::ports::{ClaimsHook, HookInput};
 
+/// The claims hook as a function of the host's in PostgreSQL.
 #[derive(Debug, Clone)]
 pub struct PgFunctionHook {
     pool: PgPool,

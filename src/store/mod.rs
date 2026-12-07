@@ -27,13 +27,16 @@ pub mod testing;
 pub struct Migrations {
     /// Whose tables they are: `core`, or a method's name.
     pub owner: &'static str,
+    /// Each step's SQL, in order.
     pub steps: &'static [&'static str],
 }
 
 /// A session to make: its ids are chosen before it is stored, because its token is signed first.
 #[derive(Debug, Clone)]
 pub struct NewSession {
+    /// Its id, a token's `sid`.
     pub id: Uuid,
+    /// The user it is for.
     pub user_id: Uuid,
     /// The hash of its first refresh token: the store never sees the token.
     pub refresh_token_hash: Secret<String>,
@@ -53,9 +56,13 @@ pub struct NewSession {
 pub struct NewTicket {
     /// The hash of its token: the store never sees the token.
     pub token_hash: Secret<String>,
+    /// The user who made the first step.
     pub user_id: Uuid,
+    /// The session both steps are added to, when the first was made while signed in.
     pub session_id: Option<Uuid>,
+    /// The first step.
     pub step: AmrEntry,
+    /// The role the first step's client named.
     pub account_role: Option<String>,
 }
 
@@ -63,19 +70,24 @@ pub struct NewTicket {
 /// given: the core decides which.
 #[derive(Debug, Clone)]
 pub enum Grant {
+    /// A session: the proof was all that was asked.
     Session(NewSession),
     /// No session: the user has a second step to make first.
     Ticket(NewTicket),
     /// Steps added to a session that exists, newest first, each in place of its method's step before.
     /// Nothing is made, and the proof is not used up, if the session is no longer there.
     Steps {
+        /// The session's user.
         user_id: Uuid,
+        /// The session they are added to.
         session_id: Uuid,
+        /// The steps, newest first.
         steps: Vec<AmrEntry>,
     },
 }
 
 impl Grant {
+    /// The user it is made for.
     pub fn user_id(&self) -> Uuid {
         match self {
             Self::Session(session) => session.user_id,
@@ -93,14 +105,18 @@ impl Grant {
     }
 }
 
+/// Whose a refresh token is: its user, and the session it renews.
 #[derive(Debug, Clone)]
 pub struct RefreshTokenOwner {
+    /// The session's user.
     pub user: User,
+    /// The session the token renews.
     pub session_id: Uuid,
     /// The role the session holds.
     pub account_role: Option<String>,
 }
 
+/// What became of a refresh token traded for its replacement.
 #[derive(Debug, Clone)]
 pub enum Rotation {
     /// The replacement is the session's current token now.
@@ -109,15 +125,18 @@ pub enum Rotation {
     AlreadyUsed,
     /// The session had outlived a limit ([`Outlived::which`] says which): it is ended, as by reuse.
     Ended(&'static str),
+    /// No such token: it never was, or was deleted long after its use.
     NotFound,
 }
 
 /// A session as the store keeps it: a row of `sessions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kept {
+    /// Its id.
     pub id: Uuid,
     /// How it was authenticated, newest first.
     pub steps: Vec<AmrEntry>,
+    /// When it was made.
     pub created_at: DateTime<Utc>,
     /// When it was last renewed, if ever.
     pub refreshed_at: Option<DateTime<Utc>>,
@@ -127,7 +146,9 @@ pub struct Kept {
 /// told ([`crate::core::logout`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ended {
+    /// The session that ended.
     pub session_id: Uuid,
+    /// Its user.
     pub user_id: Uuid,
     /// How often telling of it was claimed, this time among them.
     pub tries: u32,
@@ -138,7 +159,9 @@ pub struct Ended {
 /// ([`crate::core::config::AuthConfig::outlived`]); a store only compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outlived {
+    /// A session made before this time is too old.
     pub made_before: DateTime<Utc>,
+    /// A session last used before this time went unused too long.
     pub used_before: DateTime<Utc>,
 }
 
@@ -155,13 +178,20 @@ impl Outlived {
     }
 }
 
+/// A user to make: its id is chosen before it is stored.
 #[derive(Debug, Clone)]
 pub struct NewUser {
+    /// Its id.
     pub id: Uuid,
+    /// Its address.
     pub email: String,
+    /// Whether its address is confirmed from the start.
     pub confirmed: bool,
+    /// What the user says of itself.
     pub user_metadata: Json,
+    /// What the host and an admin say of it.
     pub app_metadata: Json,
+    /// Its ban, if it is made banned.
     pub ban: Ban,
     /// The roles it holds from the start ([`User::roles`]).
     pub roles: Vec<String>,
@@ -172,8 +202,11 @@ pub struct NewUser {
 /// A change to a user. In the metadata, a key with `null` is removed and any other is set.
 #[derive(Debug, Clone, Default)]
 pub struct UserChange {
+    /// Keys of the user's own metadata to set or remove.
     pub user_metadata: Option<Json>,
+    /// Keys of the host's metadata to set or remove.
     pub app_metadata: Option<Json>,
+    /// Confirms the address, if it is not confirmed yet.
     pub confirm: bool,
     /// `Some(Ban::None)` lifts a ban. A ban set ends the user's sessions in the same step.
     pub ban: Option<Ban>,
@@ -195,6 +228,7 @@ impl UserChange {
 /// What became of a change to a user, or of its deletion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Changed<T> {
+    /// It was done.
     Done(T),
     /// There is no such user.
     NotFound,
@@ -215,15 +249,20 @@ impl<T> Changed<T> {
 /// Where a page of users starts: after the user made at this time with this id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserAfter {
+    /// When that user was made.
     pub created_at: DateTime<Utc>,
+    /// That user's id, which orders users made at the same time.
     pub id: Uuid,
 }
 
 /// Which of a user's sessions a sign-out ends: all, the one named, or all but it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignOutScope {
+    /// All of the user's sessions.
     Global,
+    /// The session named.
     Local,
+    /// All but the session named.
     Others,
 }
 
@@ -233,22 +272,35 @@ pub enum SignOutScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expired {
     /// Refresh tokens revoked before this time.
-    RevokedRefreshTokens { revoked_before: DateTime<Utc> },
+    RevokedRefreshTokens {
+        /// Revoked before this.
+        revoked_before: DateTime<Utc>,
+    },
     /// Sessions that have no refresh token left.
     SessionsWithoutRefreshToken,
     /// Sessions past a limit of their age.
     Sessions(Outlived),
     /// Audit entries written before this time.
-    AuditEntries { written_before: DateTime<Utc> },
+    AuditEntries {
+        /// Written before this.
+        written_before: DateTime<Utc>,
+    },
     /// Users made by signing up, never confirmed, last e-mailed before this time.
-    UnconfirmedSignUps { emailed_before: DateTime<Utc> },
+    UnconfirmedSignUps {
+        /// Last e-mailed before this.
+        emailed_before: DateTime<Utc>,
+    },
     /// Tickets for a second step made before this time.
-    Tickets { made_before: DateTime<Utc> },
+    Tickets {
+        /// Made before this.
+        made_before: DateTime<Utc>,
+    },
 }
 
 /// The users.
 #[async_trait]
 pub trait Users: Send + Sync {
+    /// The user of this id.
     async fn user_by_id(&self, id: Uuid) -> Result<Option<User>, StoreError>;
     /// The user whose address this is, whether or not the address is still a way in: what a method that
     /// vouches for an address matches by. A method that signs in by the address finds its user by its
@@ -366,6 +418,7 @@ pub enum Removal {
 pub struct Link {
     /// The method's name.
     pub kind: String,
+    /// The account at the method, as the method knows it.
     pub subject: String,
     /// The address, verified by the method, that matched the user.
     pub email: Option<String>,
@@ -377,6 +430,7 @@ pub struct Link {
 /// What the linking step did.
 #[derive(Debug, Clone)]
 pub struct Linked {
+    /// The user the account is a way in of now.
     pub user: User,
     /// The account at the method, when it was not a way in of the user's before.
     pub added: Option<Identity>,
