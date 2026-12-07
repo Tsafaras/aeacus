@@ -37,7 +37,8 @@
   before its session's token is signed, if its address is confirmed (by that proof or one before) and
   no admin not banned is there. So whoever only claims the address gets nothing: a user made for it
   by signing up holds no role until the address is proved, and if no user has it yet nothing happens
-  until one signs in. (A user a provider's sign-in has just made is given it at its next sign-in.)
+  until one signs in. A user a provider's sign-in makes is given it by the step that makes it, on the
+  same terms, so from that first sign-in.
   Once there is an admin the setting does nothing: the first admin is an admin like any other, which
   another may make one no longer. With no address named, the default, no user becomes an admin but
   by an admin's word, and a host that gives none has no roles: its users' `roles` is `[]`, its

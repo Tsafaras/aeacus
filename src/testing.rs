@@ -116,6 +116,7 @@ impl Proof for Vouched {
             subject: self.user.email.clone(),
             email: None,
             sign_up: None,
+            first_admin: false,
         };
         let linked = self.store.link_identity(link, grant, now).await?;
         Ok(linked.map(|linked| linked.user))

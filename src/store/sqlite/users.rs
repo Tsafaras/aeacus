@@ -118,6 +118,16 @@ pub(super) async fn stamp_email(
     Ok(())
 }
 
+/// Whether an admin not banned at `now` is there, other than `but`, in the caller's step: a user to
+/// make the first admin is made only if none is ([`crate::store::Link::first_admin`]).
+pub(super) async fn admin_there(
+    connection: &mut SqliteConnection,
+    but: Uuid,
+    now: DateTime<Utc>,
+) -> Result<bool, StoreError> {
+    admin_left(connection, but, now).await.map_err(failed)
+}
+
 /// Whether an admin not banned at `now` is there, other than `but`: asked by a step that holds the
 /// write lock ([`SqliteStore::write`]), so the answer holds until the step ends.
 // shortcut: reads every user, in an admin's rare step; index the admins when a host has millions.

@@ -298,6 +298,48 @@ async fn the_first_admin_is_the_one_the_settings_name_once_its_address_is_proved
     assert_eq!(roles_of(&h, &unnamed).await, json!([]));
 }
 
+/// Issue 43: a provider's sign-in that makes the user of the named address makes it the first admin.
+#[tokio::test]
+async fn the_first_admin_signed_up_by_a_provider_is_one_from_its_first_sign_in() {
+    let first = format!("first-{}@example.test", Uuid::new_v4().simple());
+    let named = first.clone();
+    let configure = |config: &mut AuthConfig| {
+        config.sign_up = true;
+        config.first_admin = Some(named);
+    };
+    let Some((_alone, h)) = alone(configure, provider::PROVIDERS).await else {
+        return;
+    };
+    let session = provider::sign_in(&h, &Uuid::new_v4().to_string(), &first, true).await;
+    let session = session.ok().clone();
+    let token = session["access_token"].as_str().unwrap();
+    assert_eq!(session["user"]["roles"], json!(["admin"]));
+    assert_eq!(claims_of(token)["roles"], json!([{"value": "admin"}]));
+    h.as_user(token, "GET", "/admin/users", Value::Null).await.ok();
+    let id = session["user"]["id"].as_str().unwrap();
+    let entries = h.audit(id).await;
+    let signed_in = entries.iter().find(|entry| entry["action"] == "signed_in").unwrap();
+    assert_eq!(signed_in["first_admin"], true);
+
+    // Beside it, another address named signs up: the step that would make it one makes nothing, and
+    // the sign-in made again makes the user, no admin.
+    let another = format!("another-{}@example.test", Uuid::new_v4().simple());
+    let named = another.clone();
+    let configure = |config: &mut AuthConfig| {
+        config.sign_up = true;
+        config.first_admin = Some(named);
+    };
+    let other = Harness::with_methods(BACKEND, configure, None, provider::PROVIDERS).await;
+    let other = other.unwrap();
+    let session = provider::sign_in(&other, &Uuid::new_v4().to_string(), &another, true).await;
+    let session = session.ok().clone();
+    assert_eq!(session["user"]["roles"], json!([]));
+    let id = session["user"]["id"].as_str().unwrap();
+    let entries = other.audit(id).await;
+    let signed_in = entries.iter().find(|entry| entry["action"] == "signed_in").unwrap();
+    assert!(signed_in.get("first_admin").is_none());
+}
+
 /// OWASP ASVS 5.0, 7.4.5: an admin, by the key or signed in, sees a user's sessions and ends one, the
 /// laptop's and not the phone's; signed in, it lists with its session alone and ends after a fresh
 /// proof. Another user's session is no session, by whichever path, and stays.

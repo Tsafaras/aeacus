@@ -425,6 +425,10 @@ pub struct Link {
     /// The user to make first, with `email` as its address, when the core found no user with the
     /// account or the address: the step then makes nothing if the address has a user by now.
     pub sign_up: Option<NewUser>,
+    /// `sign_up` is the first admin ([`Users::make_first_admin`]), its roles holding
+    /// [`crate::core::model::ADMIN`]: the step makes nothing if an admin not banned at `now` is there
+    /// by then, decided as `make_first_admin` decides it.
+    pub first_admin: bool,
 }
 
 /// What the linking step did.
@@ -466,7 +470,8 @@ pub trait Identities: Send + Sync {
     /// made; or the user's address is `link.email`, and the account is added, after, if the address was
     /// never confirmed, confirming it and removing every session and every other way in the user had.
     /// With [`Link::sign_up`], the user is made first, in the same step, its address its first way in
-    /// and the account its second: of two at once, one makes the user. None, making nothing, when none
+    /// and the account its second: of two at once, one makes the user; with [`Link::first_admin`],
+    /// only while no admin is there. None, making nothing, when none
     /// of these holds any longer, or the account is another user's.
     async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
 }

@@ -132,6 +132,18 @@ async fn lock_admins(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// Whether an admin not banned at `now` is there, other than `but`, in the caller's step, which then
+/// holds the admins' lock: a user to make the first admin is made only if none is
+/// ([`crate::store::Link::first_admin`]).
+pub(super) async fn admin_there(
+    connection: &mut PgConnection,
+    but: Uuid,
+    now: DateTime<Utc>,
+) -> Result<bool, StoreError> {
+    lock_admins(&mut *connection).await.map_err(failed)?;
+    admin_left(connection, but, now).await.map_err(failed)
+}
+
 /// Whether an admin not banned at `now` is there, other than `but`.
 // shortcut: reads every user, in an admin's rare step; index the admins when a host has millions.
 async fn admin_left(connection: &mut PgConnection, but: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {

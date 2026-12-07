@@ -52,6 +52,7 @@ fn link(account: &Account) -> Link {
         subject: account.subject.clone(),
         email: account.email.clone(),
         sign_up: None,
+        first_admin: false,
     }
 }
 

@@ -112,6 +112,7 @@ pub(crate) async fn grant<S: Store>(store: &S, user: &User, grant: Grant, now: D
         subject: user.id.to_string(),
         email: Some(user.email.clone()),
         sign_up: None,
+        first_admin: false,
     };
     store.link_identity(link, grant, now).await.unwrap()
 }
@@ -369,6 +370,29 @@ async fn admins<S: Store + 'static>(store: &Arc<S>) {
         "no first admin was made with none left"
     );
     assert_eq!(store.delete_user(gone, false, at(6)).await.unwrap(), Changed::Done(()));
+
+    // A sign-up as the first admin is made while no admin is there, and makes nothing beside one.
+    let first_admin = || {
+        let mut new = new_user(&address(), true, true);
+        new.roles = vec![ADMIN.to_owned()];
+        let link = Link {
+            kind: "provider".to_owned(),
+            subject: hash().into_inner(),
+            email: Some(new.email.clone()),
+            sign_up: Some(new.clone()),
+            first_admin: true,
+        };
+        (link, new_session(new.id))
+    };
+    let (link, session) = first_admin();
+    let linked = store.link_identity(link, Grant::Session(session.clone()), at(7)).await;
+    assert!(linked.unwrap().is_some_and(|linked| linked.user.is_admin()));
+    let (link, other) = first_admin();
+    let linked = store.link_identity(link, Grant::Session(other.clone()), at(7)).await;
+    assert!(linked.unwrap().is_none(), "a first admin was signed up beside one");
+    assert!(store.user_by_id(other.user_id).await.unwrap().is_none());
+    let deleted = store.delete_user(session.user_id, false, at(7)).await.unwrap();
+    assert_eq!(deleted, Changed::Done(()));
 }
 
 async fn listing<S: Store + 'static>(store: &Arc<S>) {
@@ -478,6 +502,7 @@ async fn linking<S: Store + 'static>(store: &Arc<S>) {
         subject: subject.to_owned(),
         email: email.map(str::to_owned),
         sign_up: None,
+        first_admin: false,
     };
     // An account is one user's: of two users linking it at once, each by its own address, one has it.
     let (one, other) = (user(&**store).await, user(&**store).await);
@@ -523,6 +548,7 @@ async fn linking<S: Store + 'static>(store: &Arc<S>) {
         subject: theirs,
         email: None,
         sign_up: None,
+        first_admin: false,
     };
     let linked = store.link_identity(link, Grant::Session(before.clone()), at(3)).await;
     assert!(linked.unwrap().is_some_and(|linked| linked.added.is_none()));
@@ -554,6 +580,7 @@ async fn signing_up<S: Store + 'static>(store: &Arc<S>) {
             subject: subject.to_owned(),
             email: Some(email.to_owned()),
             sign_up: Some(new.clone()),
+            first_admin: false,
         };
         (link, new_session(new.id))
     };
@@ -591,6 +618,7 @@ async fn signing_up<S: Store + 'static>(store: &Arc<S>) {
         subject: subject.clone(),
         email: None,
         sign_up: None,
+        first_admin: false,
     };
     let linked = store
         .link_identity(again, Grant::Session(new_session(user.id)), at(6))

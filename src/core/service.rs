@@ -299,6 +299,9 @@ struct Step<'a> {
     confirms: bool,
     factor: Factor,
     follows: Option<&'a Ticket>,
+    /// The user is made by the store's step, which then decides whether it is the first admin
+    /// ([`Link::first_admin`]): it has no row to make one of before.
+    signs_up: bool,
 }
 
 /// What a store's step is to make as it uses a proof up, and the answer once it has: a session's
@@ -307,6 +310,8 @@ struct Planned {
     grant: Grant,
     signed_in: SignedIn,
     now: DateTime<Utc>,
+    /// The session is the first admin's, made one by this proof.
+    first_admin: bool,
 }
 
 /// The audit actions of a proof: what it got, or that it was refused, signing in or signed in already.
@@ -531,8 +536,11 @@ impl Core {
             confirms: proof.confirms(),
             factor: proof.factor(),
             follows: proof.follows(),
+            signs_up: false,
         };
-        let Planned { grant, signed_in, now } = self.plan(step, account_role, bearer, trail).await?;
+        let Planned {
+            grant, signed_in, now, ..
+        } = self.plan(step, account_role, bearer, trail).await?;
         let redeemed = proof.redeem(grant, now).await;
         match redeemed.map_err(store_failed("Database error granting user"))? {
             Some(user) => {
@@ -561,6 +569,7 @@ impl Core {
             confirms,
             factor,
             follows,
+            signs_up,
         } = step;
         let mut user = user.clone();
         trail.who = Who::User(user.id);
@@ -627,6 +636,7 @@ impl Core {
                     grant: Grant::Ticket(new),
                     signed_in,
                     now,
+                    first_admin: false,
                 });
             }
         }
@@ -642,7 +652,12 @@ impl Core {
             let signed_in = SignedIn::Step {
                 auth_time: now.timestamp(),
             };
-            return Ok(Planned { grant, signed_in, now });
+            return Ok(Planned {
+                grant,
+                signed_in,
+                now,
+                first_admin: false,
+            });
         }
         // The role the first step's client named, when there was a first step before this one.
         let account_role = follows.map_or(account_role, |ticket| ticket.account_role.clone());
@@ -651,11 +666,16 @@ impl Core {
         }
         // The first admin, named in the settings, is made one here: where a session is about to be
         // made for a proof its method checked, of a user whose address is confirmed (by this proof
-        // or one before), so never for an address only claimed; and only while no admin is there.
+        // or one before), so never for an address only claimed; and only while no admin is there. A
+        // user signing up is made one by the step that makes it, which decides that.
         let named = |first: &String| first.to_lowercase() == user.email;
+        let mut first_admin = false;
         if self.config.first_admin.as_ref().is_some_and(named) && user.is_confirmed() && !user.is_admin() {
-            let made = self.store.make_first_admin(user.id, now).await;
-            if made.map_err(store_failed("Database error making the first admin"))? {
+            first_admin = signs_up || {
+                let made = self.store.make_first_admin(user.id, now).await;
+                made.map_err(store_failed("Database error making the first admin"))?
+            };
+            if first_admin {
                 user.roles.push(ADMIN.to_owned());
                 user.roles.sort();
                 trail.set("first_admin", true);
@@ -679,6 +699,7 @@ impl Core {
             grant: Grant::Session(session),
             signed_in: SignedIn::Session(Box::new(signed_in)),
             now,
+            first_admin,
         })
     }
 
@@ -829,20 +850,35 @@ impl Core {
                 confirms,
                 factor: Factor::First,
                 follows: None,
+                // Once a step made nothing, as an admin was there by then, the user is made no admin.
+                signs_up: sign_up.is_some() && !raced,
             };
             let planned = self.plan(step, account_role.clone(), bearer, trail).await?;
-            let Planned { grant, signed_in, now } = planned;
+            let Planned {
+                grant,
+                signed_in,
+                now,
+                first_admin,
+            } = planned;
             let signing_up = sign_up.is_some();
+            let first_admin = first_admin && signing_up;
+            let mut sign_up = sign_up;
+            if let Some(new) = sign_up.as_mut().filter(|_| first_admin) {
+                new.roles.push(ADMIN.to_owned());
+            }
             let link = Link {
                 kind: kind.to_owned(),
                 subject: vouched.subject.clone(),
                 email,
                 sign_up,
+                first_admin,
             };
             let linked = store_step(link, grant, now).await;
             let Some(linked) = linked.map_err(store_failed("Database error granting user"))? else {
                 if signing_up && !raced {
-                    // A sign-up at the same moment made the user: this one finds it, and only signs in.
+                    // A sign-up at the same moment made the user, or an admin is there by now: this one
+                    // finds it, or makes it again, and only signs in.
+                    trail.details.remove("first_admin");
                     raced = true;
                     continue;
                 }
