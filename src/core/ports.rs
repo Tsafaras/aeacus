@@ -11,7 +11,9 @@ use crate::core::error::AuthError;
 use crate::core::model::Json;
 use crate::core::secret::Secret;
 
+/// What time it is. A test's clock is moved by hand.
 pub trait Clock: Send + Sync {
+    /// The time now.
     fn now(&self) -> DateTime<Utc>;
 }
 
@@ -38,6 +40,7 @@ pub trait Background: Send + Sync {
 /// A token whose signature held.
 #[derive(Debug, Clone)]
 pub struct VerifiedToken {
+    /// The token's claims, as its payload had them.
     pub claims: Json,
     /// Signed with the shared secret (HS256), which only an admin key is.
     pub symmetric: bool,
@@ -63,6 +66,7 @@ pub trait Keys: Send + Sync {
 /// What the claims hook is told (a custom access token hook).
 #[derive(Debug, Clone)]
 pub struct HookInput {
+    /// The user the token is for.
     pub user_id: Uuid,
     /// The token's claims, the standard ones and the crate's: the hook may add claims and change the
     /// user's own, never `sub`, `iss`, `exp`, `iat`, `jti`, `sid`, `amr` or `auth_time`, nor add `typ`.
@@ -72,6 +76,7 @@ pub struct HookInput {
     /// The role the session's client named, if it named one: the hook's to accept, with the account it
     /// stands for, or to refuse.
     pub account_role: Option<String>,
+    /// When the token is issued.
     pub at: DateTime<Utc>,
 }
 
@@ -97,11 +102,15 @@ impl ClaimsHook for NoHook {
 /// a secret.
 #[derive(Debug, Clone)]
 pub struct Email {
+    /// The address it goes to.
     pub to: String,
+    /// The subject line.
     pub subject: String,
+    /// The HTML body.
     pub html: Secret<String>,
 }
 
+/// How e-mail leaves: the host's SMTP server, its provider's API, or a test's outbox.
 #[async_trait]
 pub trait Mailer: Send + Sync {
     /// Sends it, or says why not (in words that hold nothing of the e-mail).

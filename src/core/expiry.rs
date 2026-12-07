@@ -19,11 +19,17 @@ pub const BATCH: u32 = 1000;
 /// How many rows a run deleted, by kind: the core's, and each method's that deleted any, by its name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Deleted {
+    /// Revoked refresh tokens, past their retention.
     pub refresh_tokens: u64,
+    /// Sessions with no refresh token left, or past a limit of their age.
     pub sessions: u64,
+    /// Audit entries that would be older than the host keeps them.
     pub audit_entries: u64,
+    /// Users made by signing up and never confirmed.
     pub unconfirmed_users: u64,
+    /// Tickets for a second step that ran out.
     pub tickets: u64,
+    /// Each method's rows, by the method's name.
     pub methods: BTreeMap<&'static str, u64>,
 }
 

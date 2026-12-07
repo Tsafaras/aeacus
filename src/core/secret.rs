@@ -27,14 +27,17 @@ pub(crate) fn sha256_hex(token: &Secret<String>) -> Secret<String> {
 pub struct Secret<T>(T);
 
 impl<T> Secret<T> {
+    /// Wraps a value: from here on it is written out only where [`Secret::expose`] is called.
     pub fn new(value: T) -> Self {
         Self(value)
     }
 
+    /// The value, to compare, hash or send. Each call is a place the secret could leave.
     pub fn expose(&self) -> &T {
         &self.0
     }
 
+    /// The value itself, for a callee that takes it whole.
     pub fn into_inner(self) -> T {
         self.0
     }

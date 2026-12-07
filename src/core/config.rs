@@ -34,6 +34,7 @@ pub struct AuthConfig {
     /// signs in, its address confirmed, while no admin is there. None, the default: no user becomes
     /// an admin but by an admin's word, and a host that gives none has no roles at all.
     pub first_admin: Option<String>,
+    /// How long an access token is good for.
     pub access_token_lifetime: Duration,
     /// How long a session may go unrenewed (RFC 9700 section 4.14.2: refresh tokens "SHOULD expire if
     /// the client has been inactive for some time"). A renewal is the only use of a session the

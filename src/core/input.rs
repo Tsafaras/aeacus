@@ -9,6 +9,7 @@ pub fn text(value: Option<String>) -> String {
     value.unwrap_or_default()
 }
 
+/// An optional secret's text: absent, `null` and empty are alike.
 pub fn secret_text(value: Option<Secret<String>>) -> Secret<String> {
     value.unwrap_or_else(|| Secret::new(String::new()))
 }

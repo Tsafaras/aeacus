@@ -25,6 +25,7 @@ use crate::core::model::Json;
 use crate::core::ports::{Keys, VerifiedToken};
 use crate::core::secret::{Secret, random_hex};
 
+/// The signing keys a host loads from JWKs: [`Keys`] by ES256, and HS256 for the admin key alone.
 pub struct JwkKeys {
     signing_kid: String,
     signing: EncodingKey,

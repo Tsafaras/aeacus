@@ -19,14 +19,17 @@ use crate::core::model::Json;
 /// Where a request came from: the client's address, if the host trusts a header to say it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Origin {
+    /// The client's address, where the host named a header it trusts for it.
     pub address: Option<IpAddr>,
 }
 
 /// Who an entry is about. The two never go together: an address is kept only for want of an id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Who {
+    /// Nobody the service could name.
     #[default]
     Unknown,
+    /// A user, by its id.
     User(Uuid),
     /// An e-mail address that no user has.
     Address(String),
@@ -35,9 +38,11 @@ pub enum Who {
 /// What a use case learns on its way, for the entry written when it ends.
 #[derive(Debug, Default)]
 pub struct Trail {
+    /// Who the entry is about.
     pub who: Who,
     /// Why it was refused, where the service knows more than the answer's error code says.
     pub reason: Option<&'static str>,
+    /// The plain details: a session's id, the names of the keys changed. Never a secret.
     pub details: Json,
 }
 
@@ -56,11 +61,13 @@ impl Trail {
         error
     }
 
+    /// The same trail with a detail added.
     pub fn with(mut self, name: &str, value: impl Into<Value>) -> Self {
         self.set(name, value);
         self
     }
 
+    /// Adds a detail, or replaces the one of that name.
     pub fn set(&mut self, name: &str, value: impl Into<Value>) {
         self.details.insert(name.to_owned(), value.into());
     }
@@ -69,11 +76,17 @@ impl Trail {
 /// An entry as a store keeps it.
 #[derive(Debug, Clone)]
 pub struct AuditEntry {
+    /// The entry's time.
     pub at: DateTime<Utc>,
+    /// What happened: `signed_in`, `sign_in_requested`, and so on. The README lists them.
     pub action: &'static str,
+    /// Who it is about.
     pub who: Who,
+    /// Why it was refused. None where it was done.
     pub reason: Option<&'static str>,
+    /// The plain details.
     pub details: Json,
+    /// The client's address, where the host trusts a header to say it.
     pub address: Option<IpAddr>,
 }
 

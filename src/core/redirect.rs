@@ -19,6 +19,7 @@ impl Pattern {
         Ok(Self(pattern.to_owned()))
     }
 
+    /// Whether `text` fits the pattern, all of it.
     pub fn matches(&self, text: &str) -> bool {
         let (pattern, text): (Vec<char>, Vec<char>) = (self.0.chars().collect(), text.chars().collect());
         matches(&pattern, &text)

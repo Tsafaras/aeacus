@@ -7,23 +7,32 @@ use uuid::Uuid;
 
 use crate::core::secret::Secret;
 
+/// A JSON object: metadata, a token's claims, an audit entry's details.
 pub type Json = Map<String, Value>;
 
 /// A user: a row of `users`. The API shows all but one of its fields ([`User::to_json`]); when an e-mail
 /// was last sent is the store's.
 #[derive(Debug, Clone)]
 pub struct User {
+    /// Its id, a token's `sub`. Never reassigned.
     pub id: Uuid,
+    /// Its address, which the e-mail methods sign it in by.
     pub email: String,
     /// When the address was confirmed.
     pub confirmed_at: Option<DateTime<Utc>>,
     /// When an e-mail was last sent to the address, by any method.
     pub email_sent_at: Option<DateTime<Utc>>,
+    /// When a session was last made for it.
     pub last_sign_in_at: Option<DateTime<Utc>>,
+    /// What the host and an admin say of it. The user can't change it.
     pub app_metadata: Json,
+    /// What the user says of itself: its own to change.
     pub user_metadata: Json,
+    /// When it was made.
     pub created_at: DateTime<Utc>,
+    /// When it was last changed.
     pub updated_at: DateTime<Utc>,
+    /// Its ban, if an admin set one.
     pub ban: Ban,
     /// The roles an admin gave it, each once, in order: [`ADMIN`] is the crate's, any other is the
     /// host's to read. None for most users.
@@ -95,6 +104,7 @@ impl User {
         })
     }
 
+    /// Whether its ban is on at `now`.
     pub fn is_banned(&self, now: DateTime<Utc>) -> bool {
         self.ban.is_on(now)
     }
@@ -116,6 +126,7 @@ impl User {
         }
     }
 
+    /// Whether its address was confirmed.
     pub fn is_confirmed(&self) -> bool {
         self.confirmed_at.is_some()
     }
@@ -128,12 +139,15 @@ pub const EMAIL: &str = "email";
 /// A way in a user has: a row of `identities`. A method adds and finds its own kind only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
+    /// Its id.
     pub id: Uuid,
+    /// The user whose way in it is.
     pub user_id: Uuid,
     /// [`EMAIL`], or the name of the method that owns it.
     pub kind: String,
     /// What its method knows it by: the address, a credential's id, an account at a provider.
     pub subject: String,
+    /// When it was added.
     pub created_at: DateTime<Utc>,
 }
 
@@ -193,6 +207,7 @@ impl Factor {
 /// the first step, and what the session will be for. No session: nothing a host could take for one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
+    /// The user who made the first step.
     pub user_id: Uuid,
     /// The session both steps are added to, when the first was made while signed in: else a session
     /// is made.
@@ -201,17 +216,21 @@ pub struct Ticket {
     pub step: AmrEntry,
     /// The role the first step's client named.
     pub account_role: Option<String>,
+    /// When the first step was made: a ticket is good for a few minutes from then.
     pub created_at: DateTime<Utc>,
 }
 
 /// What a proof got its user ([`crate::core::service::Core::sign_in`]).
 #[derive(Debug, Clone)]
 pub enum SignedIn {
+    /// A session: the proof was all that was asked.
     Session(Box<Session>),
     /// A first step by a user with a second: no session yet, but a ticket to trade for it with the
     /// second step, good for that one thing and for a few minutes.
     SecondStep {
+        /// The ticket, shown once: the store keeps its hash.
         ticket: Secret<String>,
+        /// The seconds the ticket is good for.
         expires_in: i64,
         /// The second step's name.
         method: &'static str,
@@ -221,6 +240,7 @@ pub enum SignedIn {
     /// A proof made while signed in: a step added to the caller's session, whose tokens say so from
     /// the next renewal.
     Step {
+        /// When the step was taken, in seconds since the epoch: the session's new `auth_time`.
         auth_time: i64,
     },
 }
@@ -258,10 +278,15 @@ impl SignedIn {
 /// A session as a client receives it. Not `Debug`-printable in full: the tokens are secrets.
 #[derive(Debug, Clone)]
 pub struct Session {
+    /// The access token, a JWT (RFC 9068).
     pub access_token: Secret<String>,
+    /// The seconds the access token is good for.
     pub expires_in: i64,
+    /// When the access token runs out, in seconds since the epoch.
     pub expires_at: i64,
+    /// The token that renews the session, good once: a renewal answers with the next.
     pub refresh_token: Secret<String>,
+    /// The session's user.
     pub user: User,
     /// When it was made or renewed: the time its user is shown as of.
     pub at: DateTime<Utc>,

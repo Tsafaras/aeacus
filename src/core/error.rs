@@ -6,9 +6,13 @@ use std::fmt;
 /// A PostgreSQL error as the database gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseError {
+    /// The five-character SQLSTATE.
     pub code: String,
+    /// The error's text.
     pub message: String,
+    /// The `DETAIL` it was raised with.
     pub detail: Option<String>,
+    /// The `HINT` it was raised with.
     pub hint: Option<String>,
 }
 
@@ -26,8 +30,10 @@ impl DatabaseError {
 /// What a store could not do.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum StoreError {
+    /// The database refused or failed, and said how.
     #[error("database error {}: {}", .0.code, .0.message)]
     Database(DatabaseError),
+    /// Any other failure, in words: a connection lost, a row that could not be read.
     #[error("{0}")]
     Other(String),
 }
@@ -35,9 +41,11 @@ pub enum StoreError {
 /// A refusal, or a failure, as the HTTP API answers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthError {
+    /// The HTTP status.
     pub status: u16,
     /// The `code` a client switches on.
     pub code: Option<&'static str>,
+    /// The text of this occurrence, for a person to read. A client never switches on it.
     pub message: String,
     /// The database's own error, when it is the caller's to read.
     pub database: Option<Box<DatabaseError>>,
@@ -46,6 +54,7 @@ pub struct AuthError {
 }
 
 impl AuthError {
+    /// A refusal of this status and code.
     pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
@@ -65,26 +74,32 @@ impl AuthError {
         }
     }
 
+    /// 400: the request can't be acted on.
     pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(400, code, message)
     }
 
+    /// 400 `invalid_request`: a field is missing or malformed.
     pub fn validation(message: impl Into<String>) -> Self {
         Self::new(400, "invalid_request", message)
     }
 
+    /// 403: the caller may not do this.
     pub fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(403, code, message)
     }
 
+    /// 404: nothing by that name, or nothing the caller may see.
     pub fn not_found(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(404, code, message)
     }
 
+    /// 422: the request is well formed and can't be done.
     pub fn unprocessable(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(422, code, message)
     }
 
+    /// 500 `server_error`: a failure of the server's, with no details of it.
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(500, "server_error", message)
     }

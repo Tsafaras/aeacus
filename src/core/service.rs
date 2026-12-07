@@ -35,11 +35,17 @@ use crate::store::{
 
 /// What the service and its sign-in methods work with.
 pub struct Core {
+    /// The host's settings.
     pub config: AuthConfig,
+    /// The store, which every method's own store trait is implemented beside.
     pub store: Arc<dyn Store>,
+    /// The clock every time is read from.
     pub clock: Arc<dyn Clock>,
+    /// The keys that sign and verify tokens.
     pub keys: Arc<dyn Keys>,
+    /// The host's say over a token's claims.
     pub hook: Arc<dyn ClaimsHook>,
+    /// The limit on e-mails sent, shared by every method.
     pub email_limiter: EmailLimiter,
     second_step: Option<Arc<dyn SecondStep>>,
     background: Arc<dyn Background>,
@@ -51,8 +57,11 @@ pub struct Core {
 /// session's steps, newest first.
 #[derive(Debug, Clone)]
 pub struct Authenticated {
+    /// The caller.
     pub user: User,
+    /// The session its token names.
     pub session_id: Uuid,
+    /// The session's steps, newest first.
     pub steps: Vec<AmrEntry>,
 }
 
@@ -231,6 +240,7 @@ impl AuthServiceBuilder {
 /// ("users are notified after updates to authentication details"). Not optional: a host can't turn
 /// the notice off.
 pub struct Notice {
+    /// How the notice leaves.
     pub mailer: Arc<dyn Mailer>,
     /// Made with [`NOTICE_VARIABLES`].
     pub template: EmailTemplate,
@@ -263,7 +273,9 @@ pub struct Vouched {
 /// scope its token is for.
 #[derive(Debug, Clone)]
 pub struct Delegated {
+    /// The user whose client it is.
     pub user: User,
+    /// The client.
     pub client_id: Uuid,
     /// Short plain words of the host's, each one the client was given.
     pub scope: Vec<String>,
@@ -272,7 +284,9 @@ pub struct Delegated {
 /// A client's token, as [`Core::sign_in_client`] issued it: no refresh token, and no session.
 #[derive(Debug, Clone)]
 pub struct ClientToken {
+    /// The access token, a JWT (RFC 9068).
     pub access_token: Secret<String>,
+    /// The seconds it is good for.
     pub expires_in: i64,
 }
 
@@ -1407,6 +1421,8 @@ fn token_invalid(why: &str) -> AuthError {
     AuthError::new(401, "token_invalid", format!("The bearer token is invalid: {why}"))
 }
 
+/// The service a host builds and names its sign-in methods to: every use case that is not one
+/// method's own, behind the HTTP API or called directly.
 pub struct AuthService {
     core: Arc<Core>,
     methods: Vec<Arc<dyn SignInMethod>>,
@@ -1415,31 +1431,41 @@ pub struct AuthService {
 // --- what clients send. A field that is absent or `null` is not set; one the server doesn't know is
 // ignored. ---------------------------------------------------------------------------------------------
 
+/// What a client sends to renew a session.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct RefreshRequest {
+    /// The refresh token it holds.
     pub refresh_token: Option<Secret<String>>,
     /// The role the session is for from now on: unset, the one it holds.
     pub account_role: Option<String>,
 }
 
+/// What a user sends to change itself.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct UpdateMeRequest {
+    /// Keys of its metadata to set, or with `null` to remove.
     pub user_metadata: Option<Json>,
     /// Read only to be refused: a user's address, phone and password are not the client's to set.
     pub email: Option<String>,
+    /// Refused, as `email` is.
     pub phone: Option<String>,
+    /// Refused, as `email` is.
     pub password: Option<Secret<String>>,
 }
 
+/// What an admin sends to make a user or change one.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct AdminUserRequest {
+    /// The user's address.
     pub email: Option<String>,
     /// Whether the address is confirmed: made so, or confirmed now.
     pub confirmed: Option<bool>,
+    /// The user's own metadata: for a change, keys to set, or with `null` to remove.
     pub user_metadata: Option<Json>,
+    /// The host's metadata of the user, changed as `user_metadata` is.
     pub app_metadata: Option<Json>,
     /// The roles the user holds from now on, in place of those it held: `[]` for none.
     pub roles: Option<Vec<String>>,
@@ -1495,6 +1521,7 @@ impl AuthService {
         }
     }
 
+    /// The host's settings.
     pub fn config(&self) -> &AuthConfig {
         &self.core.config
     }
@@ -1845,6 +1872,7 @@ impl AuthService {
 
     // --- what anyone may read -------------------------------------------------------------------------
 
+    /// The JWKS document: the public halves of the signing keys.
     pub fn jwks(&self) -> Value {
         self.core.keys.jwks()
     }
@@ -1870,6 +1898,7 @@ impl AuthService {
         self.core.second_step.as_ref()
     }
 
+    /// The crate's name and version, for a health check.
     pub fn health(&self) -> Value {
         json!({
             "version": env!("CARGO_PKG_VERSION"),

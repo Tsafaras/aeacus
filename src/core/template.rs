@@ -8,6 +8,7 @@ enum Part {
     Variable(String),
 }
 
+/// An e-mail's subject and its body's template, checked when it is made.
 #[derive(Debug, Clone)]
 pub struct EmailTemplate {
     subject: String,
@@ -46,6 +47,7 @@ impl EmailTemplate {
         })
     }
 
+    /// The subject line, which holds no variables.
     pub fn subject(&self) -> &str {
         &self.subject
     }

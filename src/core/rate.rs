@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
 
+/// The limit on e-mails sent in any hour, all addresses together.
 #[derive(Debug)]
 pub struct EmailLimiter {
     per_hour: usize,
@@ -13,6 +14,7 @@ pub struct EmailLimiter {
 }
 
 impl EmailLimiter {
+    /// A limiter that allows `per_hour` e-mails in any hour, with none sent yet.
     pub fn new(per_hour: u32) -> Self {
         let per_hour = usize::try_from(per_hour).unwrap_or(usize::MAX);
         Self {
