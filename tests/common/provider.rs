@@ -58,6 +58,9 @@ pub struct Grant_ {
     pub challenge: String,
     pub redirect_uri: String,
     pub twist: Twist,
+    /// When the user authenticated, said in the ID token: asked for by `max_age` (OpenID Connect Core
+    /// section 3.1.2.1).
+    pub auth_time: Option<i64>,
 }
 
 pub struct Server {
@@ -269,6 +272,9 @@ pub async fn token(State(server): Provided, Path(tenant): Path<String>, headers:
         .map_or((None, false), |(email, _, verified)| (Some(email.clone()), *verified));
     let mut claims = json!({"iss": issuer(&tenant), "sub": grant.sub, "aud": CLIENT_ID, "iat": now,
         "exp": now + 3600, "nonce": grant.nonce, "email": email, "email_verified": verified});
+    if let Some(at) = grant.auth_time {
+        claims["auth_time"] = json!(at);
+    }
     let mut key = signing_key(JWKS);
     let mut kid = "test-key".to_owned();
     if server.rotated.lock().unwrap().contains(&tenant) {
@@ -416,11 +422,19 @@ pub const PROVIDERS: Methods = Methods {
 
 /// A host that renders its pages on the server, as a test plays it: a session is kept in a cookie of
 /// its own and the browser sent to the page it asked for, a ticket is taken to the page of the second
-/// step, and a refusal is a page that says it.
+/// step, a proof made again is said in a cookie, and a refusal is a page that says it. Who is signed
+/// in is who its cookie names. A link's answer is the trait's own.
 pub struct Host;
 
 #[async_trait::async_trait]
 impl aeacus::methods::oidc::Landing for Host {
+    async fn signed_in(&self, headers: &HeaderMap) -> Option<Secret<String>> {
+        let cookies = headers.get_all("cookie").iter().filter_map(|value| value.to_str().ok());
+        let mut pairs = cookies.flat_map(|value| value.split("; "));
+        let token = pairs.find_map(|pair| pair.strip_prefix("host_session="))?;
+        Some(Secret::new(token.to_owned()))
+    }
+
     async fn landed(
         &self,
         outcome: Result<aeacus::core::model::SignedIn, aeacus::AuthError>,
@@ -434,6 +448,9 @@ impl aeacus::methods::oidc::Landing for Host {
             Ok(session) if session["access_token"].is_string() => {
                 let token = session["access_token"].as_str().unwrap();
                 see_other(redirect_to, format!("host_session={token}; Path=/; HttpOnly"))
+            }
+            Ok(proved) if proved["auth_time"].is_number() => {
+                see_other(redirect_to, "host_proved=again; Path=/; HttpOnly".to_owned())
             }
             Ok(asked) => {
                 let ticket = asked["ticket"].as_str().unwrap();
@@ -517,9 +534,16 @@ pub fn at_provider(started: &Started, tenant: &str, sub: &str, emails: &[(&str, 
         challenge: started.asked["code_challenge"].clone(),
         redirect_uri: started.asked["redirect_uri"].clone(),
         twist,
+        // Asked to authenticate the user, the provider does, and says when.
+        auth_time: started.asked.contains_key("max_age").then(|| Utc::now().timestamp()),
     };
     server().codes.lock().unwrap().insert(code.clone(), grant);
     code
+}
+
+/// What the provider says of when the user of a code authenticated: a time, or nothing.
+pub fn authenticated_at(code: &str, at: Option<i64>) {
+    server().codes.lock().unwrap().get_mut(code).unwrap().auth_time = at;
 }
 
 /// The browser back at the callback, with its cookie.

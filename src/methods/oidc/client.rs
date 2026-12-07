@@ -130,7 +130,14 @@ pub(super) struct Start<'a> {
     pub verifier: &'a Secret<String>,
     pub callback: &'a str,
     pub now: DateTime<Utc>,
+    /// For a flow that proves a user again, when it was started: the provider is asked to
+    /// authenticate the user, and its answer taken only if it says it did since.
+    pub again: Option<DateTime<Utc>>,
 }
+
+/// How far behind this server's clock a provider's may be, in seconds, when its `auth_time`, which
+/// is in whole seconds, is held to the time a flow was started.
+const CLOCKS_APART: i64 = 60;
 
 impl Http {
     pub(super) fn new(timeout: std::time::Duration, roots: Option<&str>) -> Result<Self, String> {
@@ -263,15 +270,21 @@ impl Http {
                 )
                 .set_redirect_uri(redirect);
                 let nonce = start.nonce.to_owned();
-                let (url, _, _) = client
+                let mut request = client
                     .authorize_url(
                         AuthenticationFlow::<CoreResponseType>::AuthorizationCode,
                         move || CsrfToken::new(state),
                         move || Nonce::new(nonce),
                     )
                     .add_scopes(scopes)
-                    .set_pkce_challenge(challenge)
-                    .url();
+                    .set_pkce_challenge(challenge);
+                if start.again.is_some() {
+                    // OpenID Connect Core section 3.1.2.1: past `max_age` "the OP MUST attempt to
+                    // actively re-authenticate the End-User", and "max_age=0 is equivalent to
+                    // prompt=login"; with it "the ID Token returned MUST include an auth_time".
+                    request = request.set_max_age(std::time::Duration::ZERO);
+                }
+                let (url, _, _) = request.url();
                 Ok(url)
             }
             Protocol::GitHub { authorization, .. } => {
@@ -351,15 +364,33 @@ impl Http {
                 // (step 2), this client in the audience and no audience it does not trust (step 3), `exp`
                 // not passed (step 9), and the nonce of this sign-in (step 11).
                 let nonce = Nonce::new(nonce.to_owned());
-                let checked = id_token.claims(&client.id_token_verifier().set_time_fn(move || now), &nonce);
+                // Step 13: `max_age` was sent for a flow that proves a user again, so `auth_time` is
+                // checked: there (section 2: "REQUIRED" then), and not before the flow was started. A
+                // session still open at the provider is no proof made again.
+                let since = start.again;
+                let fresh = move |at: Option<DateTime<Utc>>| match (since, at) {
+                    (None, _) => Ok(()),
+                    (Some(since), Some(at)) if at >= since - Duration::seconds(CLOCKS_APART) => Ok(()),
+                    (Some(_), Some(_)) => Err("the user authenticated before the flow was started".to_owned()),
+                    (Some(_), None) => Err("no auth_time, though max_age was sent".to_owned()),
+                };
+                let verifier = client
+                    .id_token_verifier()
+                    .set_time_fn(move || now)
+                    .set_auth_time_verifier_fn(fresh);
+                let checked = id_token.claims(&verifier, &nonce);
                 let checked = match checked {
                     // Section 10.1.1: a `kid` the kept keys lack may be a key rotated in: the keys are
                     // fetched again, at most once in a while, and the token checked once more.
                     Err(ClaimsVerificationError::SignatureVerification(SignatureVerificationError::NoMatchingKey)) => {
                         match self.refetch_keys(issuer, now).await? {
                             Some(metadata) => {
-                                let fresh = CoreClient::from_provider_metadata(metadata, client_id(provider), None);
-                                id_token.claims(&fresh.id_token_verifier().set_time_fn(move || now), &nonce)
+                                let rotated = CoreClient::from_provider_metadata(metadata, client_id(provider), None);
+                                let verifier = rotated
+                                    .id_token_verifier()
+                                    .set_time_fn(move || now)
+                                    .set_auth_time_verifier_fn(fresh);
+                                id_token.claims(&verifier, &nonce)
                             }
                             None => checked,
                         }
@@ -506,6 +537,7 @@ fn why(error: &ClaimsVerificationError) -> Why {
     match error {
         ClaimsVerificationError::Expired(_) => "expired_token",
         ClaimsVerificationError::InvalidAudience(_) => "wrong_audience",
+        ClaimsVerificationError::InvalidAuthTime(_) => "not_authenticated_again",
         ClaimsVerificationError::InvalidIssuer(_) => "wrong_issuer",
         ClaimsVerificationError::InvalidNonce(_) => "wrong_nonce",
         ClaimsVerificationError::SignatureVerification(_) => "bad_signature",

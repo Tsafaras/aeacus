@@ -28,7 +28,9 @@
 //! A host that renders its pages on the server has no client to hold a PKCE verifier: with
 //! [`Oidc::landing`], `GET /oidc/{provider}/start` makes one and keeps it in a cookie of the browser's,
 //! and `GET /oidc/{provider}/landing` trades the code with it and gives what it comes to, a session or a
-//! refusal, to the host's [`Landing`].
+//! refusal, to the host's [`Landing`]. The host says who is signed in on the browser
+//! (`Landing::signed_in`), and a flow started for it (`intent`, kept with the flow) proves that user
+//! again, the provider asked to authenticate it afresh, or links an account to it.
 //!
 //! A user signed in links an account to itself, whatever its address, by three more routes: `POST
 //! /oidc/{provider}/link` (with its bearer and a fresh proof: a flow bound to the user and the session,
@@ -382,7 +384,31 @@ impl Oidc {
         let provider = self.provider(provider)?;
         let challenge = input::pkce(request.code_challenge, request.code_challenge_method)?;
         let page = core.landing_page(request.redirect_to.as_deref(), referer);
-        self.begin(core, provider, challenge, page).await
+        self.begin(core, provider, challenge, page, false).await
+    }
+
+    /// The verifier a browser with no client keeps in its cookie (RFC 7636 section 4.1: 256 random
+    /// bits), its challenge, and where its code lands: `GET /oidc/{provider}/landing`, with the page
+    /// to go on to (`redirect_to` if it is allowed, else the site) and what else the landing is told,
+    /// in its query, which is the browser's to change.
+    fn held(
+        core: &Core,
+        provider: &Provider,
+        redirect_to: Option<&str>,
+        told: Option<(&str, &str)>,
+    ) -> Result<(Secret<String>, Secret<String>, String), AuthError> {
+        // Never the page the request came from: that is the host's sign-in page.
+        let page = core.landing_page(redirect_to, None);
+        let verifier = random_hex::<32>().ok_or_else(|| AuthError::internal("Error starting a sign-in"))?;
+        // RFC 7636 section 4.2: BASE64URL-ENCODE(SHA256(ASCII(code_verifier))).
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
+        let landing = format!("{}/oidc/{}/landing", core.config.issuer, provider.name);
+        let mut landing = Url::parse(&landing).map_err(|_| AuthError::internal("The issuer is not a URL"))?;
+        landing.query_pairs_mut().append_pair("redirect_to", &page);
+        if let Some((name, value)) = told {
+            landing.query_pairs_mut().append_pair(name, value);
+        }
+        Ok((verifier, Secret::new(challenge), landing.into()))
     }
 
     /// `GET /oidc/{provider}/start`: [`Oidc::authorize`] for a browser with no client of its own. The
@@ -392,6 +418,14 @@ impl Oidc {
     /// from, which is the host's sign-in page), where the verifier trades the code ([`Oidc::land`]),
     /// and with the role the session is asked for, if one is named. The answer depends on the
     /// request's shape, the settings and the provider's discovery document alone.
+    ///
+    /// With `again`, the flow is to prove again the user signed in on the browser, and is kept as
+    /// such: its code adds a step to that user's session at the landing and never makes a session.
+    /// The provider is asked to authenticate the user (`max_age=0`, OpenID Connect Core section
+    /// 3.1.2.1) and its answer taken only with an `auth_time` since the start (section 3.1.3.7, step
+    /// 13). A provider with no ID token (GitHub's OAuth 2.0) cannot say when the user authenticated,
+    /// so a flow to prove a user again is refused for it: a session still open there would pass for
+    /// a proof (OWASP ASVS 5.0 requirements 7.5.1 and 7.5.2 ask that the user authenticate again).
     #[tracing::instrument(skip_all)]
     pub async fn start(
         &self,
@@ -399,31 +433,69 @@ impl Oidc {
         provider: &str,
         redirect_to: Option<&str>,
         account_role: Option<String>,
+        again: bool,
     ) -> Result<(Started, Secret<String>), AuthError> {
         let provider = self.provider(provider)?;
         let account_role = input::role(account_role)?;
-        let page = core.landing_page(redirect_to, None);
-        let failed = || AuthError::internal("Error starting a sign-in");
-        let verifier = random_hex::<32>().ok_or_else(failed)?;
-        // RFC 7636 section 4.2: BASE64URL-ENCODE(SHA256(ASCII(code_verifier))).
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
-        let landing = format!("{}/oidc/{}/landing", core.config.issuer, provider.name);
-        let mut landing = Url::parse(&landing).map_err(|_| AuthError::internal("The issuer is not a URL"))?;
-        landing.query_pairs_mut().append_pair("redirect_to", &page);
-        // Carried in the landing's query, the browser's to change: a role is the client's to name, and
-        // the claims hook's to grant.
-        if let Some(role) = &account_role {
-            landing.query_pairs_mut().append_pair("account_role", role);
+        if again && matches!(provider.protocol, Protocol::GitHub { .. }) {
+            return Err(AuthError::validation(
+                "This provider does not say when the user authenticated: it cannot prove a user again",
+            ));
         }
-        let started = self
-            .begin(core, provider, Secret::new(challenge), landing.into())
-            .await?;
+        // A role is the client's to name, and the claims hook's to grant.
+        let told = account_role.as_deref().map(|role| ("account_role", role));
+        let (verifier, challenge, landing) = Self::held(core, provider, redirect_to, told)?;
+        let started = self.begin(core, provider, challenge, landing, again).await?;
         Ok((started, verifier))
+    }
+
+    /// `GET /oidc/{provider}/start?intent=link`: [`Oidc::start_link`] and [`Oidc::open_link`] in one,
+    /// for a browser with no client of its own, whose host says who is signed in on it
+    /// (`Landing::signed_in`): a link's flow kept for that user and session, after a fresh proof
+    /// ([`Core::require_fresh_proof`]), its browser bound and sent to the provider, and the verifier
+    /// made here for the browser's cookie. Its code lands at `GET /oidc/{provider}/landing`
+    /// ([`Oidc::land_link`]).
+    #[tracing::instrument(skip_all)]
+    pub async fn start_linking(
+        &self,
+        core: &Core,
+        origin: Origin,
+        provider: &str,
+        redirect_to: Option<&str>,
+        signed_in: Option<&Secret<String>>,
+    ) -> Result<(Started, Secret<String>), AuthError> {
+        let caller = core.authenticate(signed_in).await?;
+        let mut trail = Trail::of(caller.user.id)
+            .with("by", "user")
+            .with("kind", NAME)
+            .with("provider", provider);
+        let started = async {
+            let found = self.provider(provider)?;
+            // The landing is told it lands a link's code: a sign-in's is never found as one.
+            let (verifier, challenge, landing) = Self::held(core, found, redirect_to, Some(("intent", "link")))?;
+            let start = self.keep_link(core, &caller, found, challenge, landing).await?;
+            let started = self.opened(core, provider, Some(start), &mut trail).await?;
+            Ok((started, verifier))
+        }
+        .await;
+        if started.is_err() {
+            core.outcome(origin, "identity_added", "identity_add_refused", trail, &started)
+                .await;
+        }
+        started
     }
 
     /// `GET /oidc/{provider}/landing`: the code the callback landed with and the verifier the browser's
     /// cookie kept, for a session of the role named, as [`Oidc::trade`] gives one. Without either, the refusal is a wrong
     /// code's, the same to the byte; the audit log says which.
+    ///
+    /// `signed_in` is the token of the user signed in on the browser, as the host says
+    /// (`Landing::signed_in`). It is looked at only for a flow started to prove a user again
+    /// ([`Oidc::start`]), which it must then be good for: the proof is added to its session as a step,
+    /// as `POST /oidc/session` adds one for a bearer. Any other flow's code is a new sign-in, whoever
+    /// is signed in on the browser.
+    // The arguments are the landing's query and cookies.
+    #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(skip_all)]
     pub async fn land(
         &self,
@@ -433,6 +505,7 @@ impl Oidc {
         code: Option<Secret<String>>,
         verifier: Option<Secret<String>>,
         account_role: Option<String>,
+        signed_in: Option<&Secret<String>>,
     ) -> Result<SignedIn, AuthError> {
         let (code, verifier) = (secret_text(code), secret_text(verifier));
         let missing = match (code.expose().is_empty(), verifier.expose().is_empty()) {
@@ -452,17 +525,36 @@ impl Oidc {
             code_verifier: Some(verifier),
             account_role,
         };
-        self.trade(core, origin, request, None).await
+        self.traded(core, origin, request, signed_in, true).await
+    }
+
+    /// `GET /oidc/{provider}/landing?intent=link`: the code of a link started at `start`
+    /// ([`Oidc::start_linking`]) and the verifier the browser's cookie kept, for the account added to
+    /// the user signed in on the browser, as [`Oidc::finish_link`] adds one. Without either, the
+    /// refusal is a wrong code's, the same to the byte.
+    #[tracing::instrument(skip_all)]
+    pub async fn land_link(
+        &self,
+        core: &Core,
+        origin: Origin,
+        code: Option<Secret<String>>,
+        verifier: Option<Secret<String>>,
+        signed_in: Option<&Secret<String>>,
+    ) -> Result<Identity, AuthError> {
+        let caller = core.authenticate(signed_in).await?;
+        self.add_by_code(core, origin, &caller, secret_text(code), secret_text(verifier))
+            .await
     }
 
     /// A sign-in's flow kept, with the app's challenge and the page its code lands on: where to send the
-    /// browser, and its key.
+    /// browser, and its key. `again`: the flow is to prove a user again ([`Oidc::start`]).
     async fn begin(
         &self,
         core: &Core,
         provider: &Provider,
         challenge: Secret<String>,
         page: String,
+        again: bool,
     ) -> Result<Started, AuthError> {
         let failed = || AuthError::internal("Error starting a sign-in");
         // RFC 7636 section 4.1: a verifier of unreserved characters, 43 to 128, of high entropy: 256 bits,
@@ -470,12 +562,14 @@ impl Oidc {
         let key = random_hex::<32>().ok_or_else(failed)?;
         let state = random_hex::<32>().ok_or_else(failed)?;
         let callback = Self::callback_url(&core.config, &provider.name);
+        let now = core.clock.now();
         let start = client::Start {
             state: &state,
             nonce: &nonce_of(&key),
             verifier: &key,
             callback: &callback,
-            now: core.clock.now(),
+            now,
+            again: again.then_some(now),
         };
         let url = self
             .http
@@ -489,8 +583,9 @@ impl Oidc {
             provider: provider.name.clone(),
             code_challenge: challenge,
             redirect_to: page,
+            again,
         };
-        let saved = self.store.save_flow(&flow, core.clock.now()).await;
+        let saved = self.store.save_flow(&flow, now).await;
         saved.map_err(|error| AuthError::from_store(error, "Database error starting a sign-in"))?;
         Ok(Started {
             location: Secret::new(url.to_string()),
@@ -603,6 +698,7 @@ impl Oidc {
             verifier: &key,
             callback: &callback,
             now,
+            again: flow.again.then_some(flow.created_at),
         };
         let account = self
             .http
@@ -634,16 +730,47 @@ impl Oidc {
         request: SessionRequest,
         bearer: Option<&Secret<String>>,
     ) -> Result<SignedIn, AuthError> {
+        self.traded(core, origin, request, bearer, false).await
+    }
+
+    /// [`Oidc::trade`], for an app (its bearer says whether the proof is made again) or, `hosted`, for
+    /// a browser whose code the server lands, where only the flow says so: a cookie is there at any
+    /// sign-in, so the token it names is looked at for a flow started to prove a user again alone.
+    async fn traded(
+        &self,
+        core: &Core,
+        origin: Origin,
+        request: SessionRequest,
+        bearer: Option<&Secret<String>>,
+        hosted: bool,
+    ) -> Result<SignedIn, AuthError> {
         let mut trail = Trail::default();
         let (code, verifier) = (secret_text(request.code), secret_text(request.code_verifier));
         let code_hash = sha256_hex(&code);
+        let mut again = false;
         let (vouched, account_role) = if code.expose().is_empty() || verifier.expose().is_empty() {
             (Err(AuthError::validation("code and code_verifier are required")), None)
         } else {
             match input::role(request.account_role) {
-                Ok(role) => (self.check_code(core, &code_hash, &verifier, &mut trail).await, role),
+                Ok(role) => {
+                    let checked = self.check_code(core, &code_hash, &verifier, &mut trail, &mut again);
+                    (checked.await, role)
+                }
                 Err(refused) => (Err(refused), None),
             }
+        };
+        let (vouched, bearer) = match (again, bearer) {
+            // A flow started to prove a user again never makes a session: with nobody signed in it
+            // is refused as a route that needs a bearer refuses, and its code is not used up.
+            (true, None) => {
+                let missing = || AuthError::new(401, "token_missing", "A bearer token is required");
+                (
+                    vouched.and_then(|_| Err(trail.refuse("not_signed_in", missing()))),
+                    None,
+                )
+            }
+            (false, Some(_)) if hosted => (vouched, None),
+            _ => (vouched, bearer),
         };
         let store = &self.store;
         let redeem = |link, grant, now| store.redeem(&code_hash, link, grant, now);
@@ -651,19 +778,22 @@ impl Oidc {
             .await
     }
 
-    /// The account of a code whose verifier fits its flow's challenge, while the code is good.
+    /// The account of a code whose verifier fits its flow's challenge, while the code is good. `again`
+    /// is set for a flow started to prove a user again.
     async fn check_code(
         &self,
         core: &Core,
         code_hash: &Secret<String>,
         verifier: &Secret<String>,
         trail: &mut Trail,
+        again: &mut bool,
     ) -> Result<Vouched, AuthError> {
         let found = self.store.answered(code_hash).await;
         let found = found.map_err(|error| AuthError::from_store(error, "Database error finding the sign-in"))?;
         let Some(answered) = found else {
             return Err(trail.refuse("no_flow", invalid_grant()));
         };
+        *again = answered.again;
         trail.set("provider", answered.provider.as_str());
         if answered.used {
             // RFC 6749 section 4.1.2: a code used twice may have been stolen; the session it made ends.
@@ -743,8 +873,25 @@ impl Oidc {
     ) -> Result<Value, AuthError> {
         let provider = self.provider(provider)?;
         let challenge = input::pkce(request.code_challenge, request.code_challenge_method)?;
-        core.require_fresh_proof(caller)?;
         let page = core.landing_page(request.redirect_to.as_deref(), None);
+        let start = self.keep_link(core, caller, provider, challenge, page).await?;
+        let mut url = Url::parse(&format!("{}/oidc/{}/link", core.config.issuer, provider.name))
+            .map_err(|_| AuthError::internal("The issuer is not a URL"))?;
+        url.query_pairs_mut().append_pair("start", start.expose());
+        Ok(json!({"url": url.as_str(), "expires_in": self.settings.lifetime.num_seconds()}))
+    }
+
+    /// A link's flow kept for a caller who has just proved itself again, bound to it and to its
+    /// session: the start token that takes the flow to a browser.
+    async fn keep_link(
+        &self,
+        core: &Core,
+        caller: &Authenticated,
+        provider: &Provider,
+        challenge: Secret<String>,
+        page: String,
+    ) -> Result<Secret<String>, AuthError> {
+        core.require_fresh_proof(caller)?;
         let start = random_hex::<32>().ok_or_else(|| AuthError::internal("Error starting a link"))?;
         let new = NewLink {
             id: Uuid::new_v4(),
@@ -757,10 +904,7 @@ impl Oidc {
         };
         let saved = self.store.save_link(&new, core.clock.now()).await;
         saved.map_err(|error| AuthError::from_store(error, "Database error starting a link"))?;
-        let mut url = Url::parse(&format!("{}/oidc/{}/link", core.config.issuer, provider.name))
-            .map_err(|_| AuthError::internal("The issuer is not a URL"))?;
-        url.query_pairs_mut().append_pair("start", start.expose());
-        Ok(json!({"url": url.as_str(), "expires_in": self.settings.lifetime.num_seconds()}))
+        Ok(start)
     }
 
     /// `GET /oidc/{provider}/link?start=`: the browser the app sent with a link's start, bound to the
@@ -823,6 +967,7 @@ impl Oidc {
             verifier: &key,
             callback: &callback,
             now,
+            again: None,
         };
         let url = self.http.authorization_url(provider, start).await;
         let url = url.map_err(|_| trail.refuse("provider_unavailable", refused()))?;
@@ -852,9 +997,27 @@ impl Oidc {
         if code.expose().is_empty() || verifier.expose().is_empty() {
             return Err(AuthError::validation("code and code_verifier are required"));
         }
+        self.add_by_code(core, origin, &caller, code, verifier).await
+    }
+
+    /// A link's code and its verifier, for the account added to the caller. Without either (a landing
+    /// without its code or its cookie), the refusal is a wrong code's.
+    async fn add_by_code(
+        &self,
+        core: &Core,
+        origin: Origin,
+        caller: &Authenticated,
+        code: Secret<String>,
+        verifier: Secret<String>,
+    ) -> Result<Identity, AuthError> {
         let code_hash = sha256_hex(&code);
         let mut trail = Trail::of(caller.user.id).with("by", "user").with("kind", NAME);
-        let subject = match self.linkable(core, &caller, &code_hash, &verifier, &mut trail).await {
+        let checked = match (code.expose().is_empty(), verifier.expose().is_empty()) {
+            (true, _) => Err(trail.refuse("no_code", invalid_grant())),
+            (_, true) => Err(trail.refuse("no_verifier", invalid_grant())),
+            _ => self.linkable(core, caller, &code_hash, &verifier, &mut trail).await,
+        };
+        let subject = match checked {
             Ok(subject) => subject,
             Err(refusal) => {
                 let refused = Err(refusal);
@@ -870,7 +1033,7 @@ impl Oidc {
             &subject,
             core.clock.now(),
         );
-        core.add_identity_with(origin, &caller, self, &subject, add).await
+        core.add_identity_with(origin, caller, self, &subject, add).await
     }
 
     /// The account of a link's code that is the caller's, from the session that started it, with the

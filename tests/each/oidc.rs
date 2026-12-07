@@ -791,23 +791,35 @@ async fn started_to_landing(
     sub: &str,
     email: &str,
 ) -> (String, String) {
+    let (started, verifier) = hosted_start(h, start, headers, "good").await;
+    let code = at_provider(&started, "good", sub, &[(email, true, true)], Twist::None);
+    hosted_back(h, "good", &started, &verifier, &code).await
+}
+
+/// The host's link to `start` followed: what the provider was asked, and the verifier's cookie.
+async fn hosted_start(h: &Harness, start: &str, headers: &[(&str, &str)], provider: &str) -> (Started, String) {
     let sent = h.send("GET", start, headers, None).await;
-    let started = sent_to(&sent, "good", String::new());
+    let started = sent_to(&sent, provider, String::new());
     let set = cookies(&sent);
     assert_eq!(set.len(), 2, "{set:?}");
     let verifier = format!("{VERIFIER}={}", set[1].1);
     // RFC 7636 section 4.1: 256 random bits. It never leaves the server and the browser's cookie.
     assert_eq!(set[1].1.len(), 64);
     assert!(!sent.headers["location"].to_str().unwrap().contains(&set[1].1));
-    let code = at_provider(&started, "good", sub, &[(email, true, true)], Twist::None);
+    (started, verifier)
+}
+
+/// The browser back from the provider with its code, through the callback: the landing it is sent
+/// to (a path of the router's) and its verifier's cookie.
+async fn hosted_back(h: &Harness, provider: &str, started: &Started, verifier: &str, code: &str) -> (String, String) {
     let both = format!("{}; {verifier}", started.cookie);
-    let back = callback(h, "good", &answer(&started, &code, "good"), &both).await;
+    let back = callback(h, provider, &answer(started, code, provider), &both).await;
     // The browser's key is cleared; the verifier waits for the landing.
     assert_eq!(cookies(&back), [("aeacus_oidc".to_owned(), String::new())]);
     let location = back.headers["location"].to_str().unwrap();
     let path = location.strip_prefix(ISSUER).expect("a landing of the server's own");
-    assert!(path.starts_with("/oidc/good/landing?"), "{path}");
-    (path.to_owned(), verifier)
+    assert!(path.starts_with(&format!("/oidc/{provider}/landing?")), "{path}");
+    (path.to_owned(), verifier.to_owned())
 }
 
 /// The landing answered: the host's answer, with the verifier's cookie cleared and nothing cached.
@@ -960,6 +972,243 @@ async fn a_hosted_sign_in_gives_the_host_the_ticket_of_a_user_with_a_second_step
     let landed = land(&h, &path, &verifier).await;
     assert_eq!(landed.landing().0, format!("{SITE}/second-step"));
     assert_eq!(cookies(&landed)[1].0, "host_ticket");
+}
+
+// --- a user signed in on a host that renders its pages on the server ---------------------------------------
+
+/// The host's cookie that names who is signed in, as a landing set it.
+fn host_cookie(landed: &Answer) -> String {
+    let set = cookies(landed);
+    let session = set.iter().find(|(name, _)| name == "host_session");
+    format!("host_session={}", session.expect("a session's cookie").1)
+}
+
+/// A user signed in on a browser by the host's link to `start`: the host's cookie there.
+async fn hosted_session(h: &Harness, sub: &str, email: &str) -> String {
+    let (path, verifier) = sent_to_landing(h, sub, email, LANDING).await;
+    host_cookie(&land(h, &path, &verifier).await)
+}
+
+fn token_of(cookie: &str) -> &str {
+    cookie.strip_prefix("host_session=").unwrap()
+}
+
+/// The server's time, which a test moves.
+fn now(h: &Harness) -> i64 {
+    h.clock.0.lock().unwrap().timestamp()
+}
+
+const AGAIN: &str = "/oidc/good/start?intent=again&redirect_to=http://localhost:8080/auth/callback";
+
+/// The browser sent by the host's link to prove its user again, the account `sub` authenticated at
+/// the provider, back from the callback: the landing and the verifier's cookie.
+async fn again_to_landing(h: &Harness, sub: &str, email: &str) -> (String, String) {
+    let (started, verifier) = hosted_start(h, AGAIN, &[], "good").await;
+    // OpenID Connect Core section 3.1.2.1: the provider is asked to authenticate the user.
+    assert_eq!(started.asked["max_age"], "0");
+    let code = at_provider(&started, "good", sub, &[(email, true, true)], Twist::None);
+    authenticated_at(&code, Some(now(h)));
+    hosted_back(h, "good", &started, &verifier, &code).await
+}
+
+fn proved_again(landed: &Answer) -> bool {
+    let set = cookies(landed);
+    let proved = set.contains(&("host_proved".to_owned(), "again".to_owned()));
+    proved && !set.iter().any(|(name, _)| name == "host_session")
+}
+
+/// Issue 36: a host that lands sign-ins on the server takes its user through the provider again, and
+/// what needs a fresh proof is then open to that session, with no verifier of the host's own.
+#[tokio::test]
+async fn a_hosted_user_proves_itself_again_and_ends_another_of_its_sessions() {
+    let h = harness!(|_| {}, None, HOSTED);
+    let user = h.user(json!({})).await;
+    let sub = Uuid::new_v4().to_string();
+    let cookie = hosted_session(&h, &sub, &user.email).await;
+    let token = token_of(&cookie);
+    let other = h.sign_in(&user).await;
+    let other = other["access_token"].as_str().unwrap();
+    let ending = format!("/session/{}", claims_of(other)["sid"].as_str().unwrap());
+    // The sign-in that opened the session is no fresh proof.
+    let refused = h.as_user(token, "DELETE", &ending, Value::Null).await;
+    refused.refused(401, "insufficient_user_authentication");
+
+    let (path, verifier) = again_to_landing(&h, &sub, &user.email).await;
+    // What the flow is for is the store's to say: nothing in the landing's query does.
+    assert!(!path.contains("again"), "{path}");
+    let proved = land(&h, &path, &format!("{verifier}; {cookie}")).await;
+    // The host was given a step, not a session: none was made.
+    assert_eq!(proved.landing().0, LANDING);
+    assert!(proved_again(&proved), "{:?}", cookies(&proved));
+    assert_eq!(h.db.count("sessions", "user_id", &user.id).await, 2);
+    let audited = h.audited(&user.id).await;
+    assert!(audited.iter().any(|entry| entry == "proved_again"), "{audited:?}");
+
+    let ended = h.as_user(token, "DELETE", &ending, Value::Null).await;
+    assert_eq!(ended.status.as_u16(), 204, "{}", ended.text);
+    let gone = h.as_user(other, "GET", "/me/identities", Value::Null).await;
+    gone.refused(401, "session_ended");
+}
+
+#[tokio::test]
+async fn a_proof_again_is_the_signed_in_user_s_or_is_refused_and_never_a_new_sign_in() {
+    let h = harness!(|_| {}, None, HOSTED);
+    let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
+    let cookie = hosted_session(&h, &Uuid::new_v4().to_string(), &user.email).await;
+    // The account that authenticates at the provider is another user's.
+    let (path, verifier) = again_to_landing(&h, &Uuid::new_v4().to_string(), &other.email).await;
+    let tries = [
+        (cookie.clone(), 403, "other_user", "proof_again_refused", "other_user"),
+        // A token no good as a bearer's is refused as everywhere, and nobody named is too.
+        (
+            "host_session=not-a-token".to_owned(),
+            401,
+            "token_invalid",
+            "proof_again_refused",
+            "",
+        ),
+        (String::new(), 401, "token_missing", "sign_in_refused", "not_signed_in"),
+    ];
+    for (signed_in, status, code, action, why) in tries {
+        let refused = land(&h, &path, &format!("{verifier}; {signed_in}")).await;
+        assert_eq!(refused.status.as_u16(), status, "{}", refused.text);
+        assert!(refused.text.starts_with(&format!("{code}: ")), "{}", refused.text);
+        let reasons = h.reasons(|entry| entry["action"] == action).await;
+        assert!(
+            why.is_empty() || reasons.iter().any(|reason| reason == why),
+            "{reasons:?}"
+        );
+    }
+    // None fell back to a new sign-in, and none used the code up: with the session of the user it
+    // is for, it proves that user again.
+    assert_eq!(h.db.count("sessions", "user_id", &other.id).await, 0);
+    let theirs = h.sign_in(&other).await;
+    let theirs = format!("host_session={}", theirs["access_token"].as_str().unwrap());
+    let proved = land(&h, &path, &format!("{verifier}; {theirs}")).await;
+    assert!(proved_again(&proved), "{}", proved.text);
+    assert_eq!(h.db.count("sessions", "user_id", &other.id).await, 1);
+    // Used up now.
+    let again = land(&h, &path, &format!("{verifier}; {theirs}")).await;
+    assert!(again.text.starts_with("invalid_grant: "), "{}", again.text);
+}
+
+#[tokio::test]
+async fn a_hosted_sign_in_is_a_new_one_whoever_is_signed_in_on_the_browser() {
+    let h = harness!(|_| {}, None, HOSTED);
+    let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
+    let sub = Uuid::new_v4().to_string();
+    let cookie = hosted_session(&h, &sub, &user.email).await;
+    // The browser still has the cookie, and someone else signs in on it: a session of their own, not
+    // a proof refused as another user's.
+    let (path, verifier) = sent_to_landing(&h, &Uuid::new_v4().to_string(), &other.email, LANDING).await;
+    let landed = land(&h, &path, &format!("{verifier}; {cookie}")).await;
+    assert_eq!(
+        claims_of(token_of(&host_cookie(&landed)))["email"],
+        other.email.as_str()
+    );
+    // The same user signs in again: a second session, and no step added to the first.
+    let (path, verifier) = sent_to_landing(&h, &sub, &user.email, LANDING).await;
+    let landed = land(&h, &path, &format!("{verifier}; {cookie}")).await;
+    let (first, second) = (claims_of(token_of(&cookie)), claims_of(token_of(&host_cookie(&landed))));
+    assert_ne!(first["sid"], second["sid"]);
+    assert_eq!(h.db.count("sessions", "user_id", &user.id).await, 2);
+    let audited = h.audited(&user.id).await;
+    assert!(!audited.iter().any(|entry| entry == "proved_again"), "{audited:?}");
+}
+
+#[tokio::test]
+async fn a_proof_again_is_taken_only_if_the_provider_authenticated_the_user_since_the_start() {
+    let h = harness!(|_| {}, None, HOSTED);
+    let user = h.user(json!({})).await;
+    let sub = Uuid::new_v4().to_string();
+    // A session still open at the provider, or a provider that does not say: the one refusal of its
+    // answer, on the host's page, and both cookies cleared.
+    for at in [Some(now(&h) - 3600), None] {
+        let (started, verifier) = hosted_start(&h, AGAIN, &[], "good").await;
+        let code = at_provider(&started, "good", &sub, &[(&user.email, true, true)], Twist::None);
+        authenticated_at(&code, at);
+        let both = format!("{}; {verifier}", started.cookie);
+        let refused = callback(&h, "good", &answer(&started, &code, "good"), &both).await;
+        assert_eq!(refused.status.as_u16(), 401, "{}", refused.text);
+        assert!(refused.text.starts_with("provider_invalid: "), "{}", refused.text);
+        let cleared = [
+            ("aeacus_oidc".to_owned(), String::new()),
+            (VERIFIER.to_owned(), String::new()),
+        ];
+        assert_eq!(cookies(&refused), cleared);
+    }
+    let reasons = h.reasons(|entry| entry["action"] == "sign_in_refused").await;
+    let stale = reasons.iter().filter(|reason| *reason == "not_authenticated_again");
+    assert_eq!(stale.count(), 2, "{reasons:?}");
+    // A sign-in asks no such thing of the provider.
+    let (started, _) = hosted_start(&h, "/oidc/good/start", &[], "good").await;
+    assert!(!started.asked.contains_key("max_age"));
+
+    // GitHub has no ID token to say when the user authenticated: refused at the start, from the
+    // settings, as is an intent there is none of.
+    for start in ["/oidc/github/start?intent=again", "/oidc/good/start?intent=else"] {
+        let refused = h.send("GET", start, &[], None).await;
+        assert_eq!((refused.status.as_u16(), cookies(&refused).len()), (400, 0), "{start}");
+        assert!(refused.text.starts_with("invalid_request: "), "{}", refused.text);
+    }
+}
+
+#[tokio::test]
+async fn a_hosted_user_links_an_account_through_start_and_landing_once_it_proved_itself_again() {
+    let h = harness!(|_| {}, None, HOSTED);
+    let user = h.user(json!({})).await;
+    let sub = Uuid::new_v4().to_string();
+    let cookie = hosted_session(&h, &sub, &user.email).await;
+    let start = format!("/oidc/other/start?intent=link&redirect_to={LANDING}");
+    let own = [("sec-fetch-site", "same-origin"), ("cookie", cookie.as_str())];
+    let refused_at_start = async |headers: &[(&str, &str)], status: u16, code: &str| {
+        let refused = h.send("GET", &start, headers, None).await;
+        assert_eq!((refused.status.as_u16(), cookies(&refused).len()), (status, 0));
+        assert!(refused.text.starts_with(&format!("{code}: ")), "{}", refused.text);
+    };
+    // The sign-in is no fresh proof: the user proves itself again first, by the provider it has.
+    refused_at_start(&own, 401, "insufficient_user_authentication").await;
+    let (path, verifier) = again_to_landing(&h, &sub, &user.email).await;
+    assert!(proved_again(&land(&h, &path, &format!("{verifier}; {cookie}")).await));
+
+    // The start acts for whoever the cookie names: taken only from a page of the host's own (OWASP
+    // ASVS 5.0 requirement 3.5.3), and only with someone signed in.
+    let signed_in = ("cookie", cookie.as_str());
+    refused_at_start(&[signed_in], 400, "invalid_request").await;
+    for site in ["cross-site", "none"] {
+        refused_at_start(&[("sec-fetch-site", site), signed_in], 400, "invalid_request").await;
+    }
+    refused_at_start(&[("sec-fetch-site", "same-site")], 401, "token_missing").await;
+
+    let (started, verifier) = hosted_start(&h, &start, &own, "other").await;
+    let theirs = Uuid::new_v4().to_string();
+    // Another address, not even verified: the user has proved itself.
+    let emails = [("elsewhere@example.test", true, false)];
+    let code = at_provider(&started, "other", &theirs, &emails, Twist::None);
+    let (path, verifier) = hosted_back(&h, "other", &started, &verifier, &code).await;
+    let both = format!("{verifier}; {cookie}");
+    // The query is the browser's to change, the flow's kind the store's: a link's code is no
+    // sign-in's, and with nobody signed in it adds nothing. Neither uses it up.
+    let as_sign_in = land(&h, &path.replace("&intent=link", ""), &both).await;
+    assert!(as_sign_in.text.starts_with("invalid_grant: "), "{}", as_sign_in.text);
+    let nobody = land(&h, &path, &verifier).await;
+    assert!(nobody.text.starts_with("token_missing: "), "{}", nobody.text);
+
+    let linked = land(&h, &path, &both).await;
+    assert_eq!(linked.landing().0, LANDING);
+    let account = format!("{} {theirs}", issuer("other"));
+    let ways = ways_in(&h, token_of(&cookie)).await;
+    assert!(
+        ways.iter()
+            .any(|(kind, subject, _)| kind == "oidc" && *subject == account),
+        "{ways:?}"
+    );
+    // Used up; and a sign-in's code is no link's.
+    let again = land(&h, &path, &both).await;
+    assert!(again.text.starts_with("invalid_grant: "), "{}", again.text);
+    let (path, verifier) = sent_to_landing(&h, &sub, &user.email, LANDING).await;
+    let as_link = land(&h, &format!("{path}&intent=link"), &format!("{verifier}; {cookie}")).await;
+    assert!(as_link.text.starts_with("invalid_grant: "), "{}", as_link.text);
 }
 
 // --- the no-leak harness ---------------------------------------------------------------------------------

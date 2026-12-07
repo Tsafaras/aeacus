@@ -24,6 +24,7 @@ fn answered_of(row: &SqliteRow) -> Result<Answered, sqlx::Error> {
         code_challenge: Secret::new(row.try_get("code_challenge")?),
         code_issued_at: at(row, "code_issued_at")?,
         used: at_or_never(row, "code_used_at")?.is_some(),
+        again: row.try_get("again")?,
         account: Account {
             // Forgotten once the code is traded.
             subject: row.try_get::<Option<String>, _>("subject")?.unwrap_or_default(),
@@ -35,7 +36,7 @@ fn answered_of(row: &SqliteRow) -> Result<Answered, sqlx::Error> {
 
 macro_rules! answered_columns {
     () => {
-        "provider, code_challenge, code_issued_at, subject, email, email_verified, code_used_at"
+        "provider, code_challenge, code_issued_at, subject, email, email_verified, code_used_at, again"
     };
 }
 
@@ -43,8 +44,8 @@ macro_rules! answered_columns {
 impl OidcStore for SqliteStore {
     async fn save_flow(&self, new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO auth_oidc_flows (id, state_hash, browser_hash, provider, code_challenge, redirect_to, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO auth_oidc_flows (id, state_hash, browser_hash, provider, code_challenge, redirect_to, again, \
+             created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(new.id)
         .bind(new.state_hash.expose())
@@ -52,6 +53,7 @@ impl OidcStore for SqliteStore {
         .bind(&new.provider)
         .bind(new.code_challenge.expose())
         .bind(&new.redirect_to)
+        .bind(new.again)
         .bind(micros(now))
         .execute(&self.pool)
         .await
@@ -61,7 +63,8 @@ impl OidcStore for SqliteStore {
 
     async fn flow(&self, state_hash: &Secret<String>) -> Result<Option<Flow>, StoreError> {
         let row = sqlx::query(
-            "SELECT provider, browser_hash, redirect_to, created_at, user_id FROM auth_oidc_flows WHERE state_hash = $1",
+            "SELECT provider, browser_hash, redirect_to, created_at, user_id, again FROM auth_oidc_flows \
+             WHERE state_hash = $1",
         )
         .bind(state_hash.expose())
         .fetch_optional(&self.pool)
@@ -75,6 +78,7 @@ impl OidcStore for SqliteStore {
                 redirect_to: row.try_get("redirect_to")?,
                 created_at: at(&row, "created_at")?,
                 link: row.try_get("user_id")?,
+                again: row.try_get("again")?,
             })
         };
         flow().map(Some).map_err(failed)

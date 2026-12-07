@@ -27,6 +27,8 @@ pub struct NewFlow {
     pub code_challenge: Secret<String>,
     /// Where the browser lands with the code.
     pub redirect_to: String,
+    /// Started to prove again a user who is signed in: its code is never a new session's.
+    pub again: bool,
 }
 
 /// A link's flow to keep as a user signed in starts it: bound to the user and the session, until the
@@ -52,6 +54,8 @@ pub struct Flow {
     pub created_at: DateTime<Utc>,
     /// For a link's flow, the user it links to; None for a sign-in's.
     pub link: Option<Uuid>,
+    /// Whether it was started to prove a user again ([`NewFlow::again`]).
+    pub again: bool,
 }
 
 /// The account the provider vouched for, kept with the code until it is traded.
@@ -71,6 +75,8 @@ pub struct Answered {
     pub code_issued_at: DateTime<Utc>,
     /// Whether the code was traded already.
     pub used: bool,
+    /// Whether its flow was started to prove a user again ([`NewFlow::again`]).
+    pub again: bool,
     pub account: Account,
 }
 

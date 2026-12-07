@@ -271,8 +271,8 @@ alone: without the feature it does not exist, and a server must never be built w
 | `GET /oidc/{provider}/authorize?code_challenge&code_challenge_method=S256&redirect_to?` | a sign-in at the provider: a 303 there, and the browser's cookie |
 | `GET /oidc/{provider}/callback` | the provider's answer: a 303 to the landing page with a code, or the one refusal |
 | `POST /oidc/session` | `{"code", "code_verifier", "account_role"?}`: the code traded for a session, or the caller proved again |
-| `GET /oidc/{provider}/start?redirect_to?&account_role?` | for a host that renders its pages on the server (with `Oidc::landing`): as `authorize`, the PKCE verifier made by the server and kept in a second cookie of the browser's |
-| `GET /oidc/{provider}/landing?code&redirect_to?&account_role?` | where such a sign-in lands: the code traded with the cookie's verifier, and the session, or the refusal, given to the host's `Landing`, which answers |
+| `GET /oidc/{provider}/start?redirect_to?&account_role?&intent?` | for a host that renders its pages on the server (with `Oidc::landing`): as `authorize`, the PKCE verifier made by the server and kept in a second cookie of the browser's; with `intent=again` to prove again the user signed in on the browser, with `intent=link` to link an account to it |
+| `GET /oidc/{provider}/landing?code&redirect_to?&account_role?&intent?` | where such a flow lands: the code traded with the cookie's verifier, and the session, the step added, the account linked, or the refusal, given to the host's `Landing`, which answers |
 | `POST /oidc/{provider}/link` | `{"code_challenge", "code_challenge_method": "S256", "redirect_to"?}`: the caller starts linking an account at the provider, after a fresh proof: `{"url", "expires_in"}`, where to send the browser |
 | `GET /oidc/{provider}/link?start` | the browser sent with a link's start: a 303 to the provider, and the browser's cookie, or the callback's one refusal |
 | `POST /oidc/link` | `{"code", "code_verifier"}`: a link's code, with the token that started it, for the account added as a way in: the identity, after a fresh proof |
@@ -1146,6 +1146,61 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
     hook's to grant), and carries it to the landing in its query. The two routes are
     there only with a hook; an app that holds its own verifier uses `authorize` and `session` as
     before, beside them.
+
+    **A user signed in on such a host proves itself again, and links an account, by the same two
+    routes.** Its browser holds no token to send, so the hook says who is signed in on it:
+    `Landing::signed_in(&headers)`, the user's access token as the host keeps it (its cookies), and
+    by default nobody. What a flow is for is said at the start, in `intent`, and **kept with the
+    flow on the server**, beside the state and the challenge: the landing's query does not decide
+    it. A host that names nobody, and sends no `intent`, gets what it got before.
+    - `start?intent=again` **proves the user again.** At the landing its code is added as a step to
+      the session of the token `signed_in` names, exactly as `POST /oidc/session` adds one for a
+      bearer, and the hook's `landed` is given `SignedIn::Step`: what asks for a fresh proof
+      (ending a session, removing a way in, a link, a passkey or a client added) is then open to
+      that session. Such a flow never makes a session. A proof that is another user's is refused
+      (`other_user`, 403); a token that is no good as a bearer's is refused as it is everywhere
+      (`token_invalid` and the rest), and nobody named as a route without its bearer is
+      (`token_missing`); none falls back to a new sign-in, and none uses the code up. A sign-in
+      started without `intent` is a new sign-in, whoever's cookie the browser still has:
+      `signed_in` is not looked at for it.
+    - **The provider is asked to authenticate the user**, not only to say a session is still open
+      there: the flow is sent with `max_age=0` (OpenID Connect Core section 3.1.2.1: past `max_age`
+      "the OP MUST attempt to actively re-authenticate the End-User", and "max_age=0 is equivalent
+      to prompt=login"). `max_age` is the one sent because of what it lets this server check: with
+      it "the ID Token returned MUST include an auth_time Claim Value" (and section 2: the claim is
+      then "REQUIRED"), where `prompt=login` alone promises nothing in the answer. The answer is
+      taken only if its ID token has an `auth_time` not before the flow was started (section
+      3.1.3.7, step 13: "the Client SHOULD check the auth_time Claim value"; a minute between the
+      two clocks is allowed, the claim being in whole seconds): without one, or with an older one,
+      it is refused as any answer of the provider's (`provider_invalid`; the audit log says
+      `not_authenticated_again`). RFC 9700 says nothing of authenticating again. A provider with no
+      ID token, GitHub's OAuth 2.0, cannot say when the user authenticated, so `intent=again` is
+      refused for it at the start (`invalid_request`), from the settings: a session still open
+      there would pass for a proof, and a proof made again is to be the user authenticating again
+      (OWASP ASVS 5.0 requirements 7.5.1 and 7.5.2, as guidance). The users of a host whose only
+      provider is such a one prove themselves again another way (a passkey, an e-mailed code).
+    - `start?intent=link` **links an account at the provider to the user signed in**, in the place
+      of `POST /oidc/{provider}/link` and `POST /oidc/link`, whose bearer a navigation cannot
+      carry. It is the same flow of the link's kind: kept bound to the user and the session
+      `signed_in` names, after a fresh proof, with its browser bound by the cookie at once. The
+      landing adds the account as `POST /oidc/link` does (the same token, a fresh proof still, the
+      code used up in the step that adds it) and gives the outcome to the hook's
+      `linked(outcome, redirect_to)`: by default a 303 to `redirect_to` for an account added, and
+      `landed`'s page for a refusal, the start's too. So a host takes its user through two
+      navigations: `start?intent=again` at a provider the user has, then, within the fresh
+      proof's window, `start?intent=link` at the other. This start acts for whoever the browser's
+      cookies name, by a `GET`, so it is taken only by a navigation from a page of the host's own:
+      `Sec-Fetch-Site: same-origin` or `same-site` (Fetch Metadata Request Headers, section 2.3),
+      and `invalid_request` without the header, from another site, or from a link outside the
+      browser (`none`). That is what OWASP ASVS 5.0 requirement 3.5.3 asks, as guidance, of a
+      safe method used so: "strict validation of the Sec-Fetch-* request header fields". The
+      landing's query carries `intent=link` only to say where the code is looked for: a link's
+      code is of its own kind in the store, so a sign-in's code landed with it, or a link's
+      without it, is `invalid_grant`, and neither is used up.
+
+    The two refusals of the landing stay the two: what such a user is refused beside them is its
+    own (`other_user`, a bearer's refusals, `insufficient_user_authentication`, `identity_taken`,
+    `identity_linked`), as on the routes that take a bearer.
   - **The answer is checked** before anything is kept: the `state` is one the store has, made for this
     provider, not run out, for the browser that sent it (its cookie's hash); then the code is traded at
     the provider's token endpoint with the verifier, and the ID token taken only with a good signature by
@@ -1347,7 +1402,7 @@ a provider's sign-in its provider as `provider`.
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method` |
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's) |
-| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `too_many_attempts_again` (the user's tries at codes to prove itself again are spent), `other_session` (only a code to prove the user again waits, for another session's token: not tried), `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `other_session` (a link to prove the user again traded without the token of the session that asked: not used up), `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `no_code` and `no_verifier` (a landing without its code, or without the cookie that keeps its verifier), `code_reused` (traded again: `sessions_ended` says if the session it made was ended); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address, and sign-up is off: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
+| `sign_in_refused` | a proof got no session | `banned` and `unknown_or_used` (used up by another request first), for any method; for an e-mailed code or link, `way_in_removed` (the user's address is no longer a way in); a code: `wrong_code`, `too_many_attempts`, `too_many_attempts_again` (the user's tries at codes to prove itself again are spent), `other_session` (only a code to prove the user again waits, for another session's token: not tried), `no_code` (none waiting, or used), `no_user`, `expired`; a link: `unknown_or_used`, `expired`, `link_token_posted` (a PKCE link's token posted), `no_flow` (no flow, or no such link's code), `link_not_opened`, `flow_expired`, `other_session` (a link to prove the user again traded without the token of the session that asked: not used up), `wrong_verifier` (the code is used up by it), `code_reused` (a link's code used again: the session it made is ended); a second step (`method: totp`): `no_ticket` (unknown, used or run out: it names nobody), `no_second_step`, `wrong_code`, `code_reused`, `too_many_attempts`; `with: recovery_code` when one was tried; a passkey: `no_challenge` (unknown, used or run out), `expired`, `unknown_credential` (it names nobody), `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer`; a provider's answer (`provider`): `no_state`, `no_flow` (unknown or used), `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `not_authenticated_again` (asked to authenticate the user again, the ID token has no `auth_time`, or one from before the flow was started), `wrong_subject` (UserInfo's `sub` is not the ID token's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`; a provider's code: `no_flow`, `wrong_verifier`, `flow_expired`, `no_code` and `no_verifier` (a landing without its code, or without the cookie that keeps its verifier), `code_reused` (traded again: `sessions_ended` says if the session it made was ended), `not_signed_in` (a flow started to prove a user again landed with nobody signed in: not used up); a method that vouches for an address: `unverified_address`, `no_user` (no user has the account, nor the verified address, and sign-up is off: the address is kept), `unknown_or_used` (what matched changed meanwhile); or the error code answered (a hook's refusal: `hook_refused`) |
 | `token_refreshed` | a session was renewed | `session_id`; `account_role` if one was named |
 | `token_refresh_refused` | a refresh token got no session | `banned`, `session_unused` or `session_too_old` (the session was past a limit of its age, and was ended), or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
@@ -1362,7 +1417,7 @@ a provider's sign-in its provider as `provider`.
 | `second_step_removed`, `second_step_remove_refused` | a second step was turned off by its user, or removed by an admin; or was not | `by`: `user`, `admin`; a refusal's reason as a second step's below, or `second_step_not_found` |
 | `recovery_codes_renewed`, `recovery_codes_renew_refused` | a user got new recovery codes; or did not | `by: user`; `with: recovery_code` when one was tried; a refusal's reason as a second step's |
 | `identity_added`, `identity_removed` | a way in was added to a user or removed | `kind`, `identity_id`, `by`: `user`, `admin`, `sign_in` (a vouched address linked it), `address_confirmed` (removed as a vouched address confirmed the user's) |
-| `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_linked`, `identity_not_found`, `last_identity`; a passkey's answer refused, as a passkey's sign-in (`no_challenge`, `wrong_origin`, ...); a provider's link (`provider`): its start (`no_start`, `no_flow`: unknown, used, run out or another provider's, naming nobody; `provider_unavailable`), its answer as a sign-in's (`other_browser`, `wrong_nonce`, ...), its code (`no_flow`, `other_session`, `wrong_verifier`, `flow_expired`, `code_reused`) |
+| `identity_add_refused`, `identity_remove_refused` | one was asked for and refused | `by`; the error code: `insufficient_user_authentication`, `identity_taken`, `identity_linked`, `identity_not_found`, `last_identity`; a passkey's answer refused, as a passkey's sign-in (`no_challenge`, `wrong_origin`, ...); a provider's link (`provider`): its start (`no_start`, `no_flow`: unknown, used, run out or another provider's, naming nobody; `provider_unavailable`), its answer as a sign-in's (`other_browser`, `wrong_nonce`, ...), its code (`no_flow`, `other_session`, `wrong_verifier`, `flow_expired`, `code_reused`; `no_code` and `no_verifier` for a landing without its code or its cookie) |
 | `passkey_renamed`, `passkey_rename_refused` | a user named one of its passkeys again; or did not | `identity_id`; `identity_not_found` |
 | `admin_refused` | the admin API was called by no admin, or for a change without a fresh proof | the user, if the bearer was a user's token; the reason: `not_admin`, or what the bearer check refused (`client_token`, `session_ended`, `user_banned`, `user_not_found`, `token_invalid`, `token_missing`), or `insufficient_user_authentication` |
 | `client_added`, `client_add_refused` | a client was made for a user; or was not | `by`: `user`, `admin`; `client_id`, `kind` (`key`, `issuer`); the error code (`insufficient_user_authentication`, `too_many_clients`) |
@@ -1510,7 +1565,7 @@ whose numbered steps make it:
 | `passkeys` | `passkey_challenges` | `id`, `user_id` (a registration's; none for a sign-in's), `state` (the ceremony's, the challenge in it), `created_at`: a row deleted as its challenge is used |
 | `clients` | `clients` | `id` (its `client_id`), `user_id`, `name`, `scope` (space-separated), `public_key` (a JWK, its public half) or `issuer` and `subject`, `created_at`, `expires_at`, `revoked_at`, `used_at` (to the hour): a row deleted `expired_retention` after it was revoked or ran out |
 | `clients` | `client_assertions` | `client_id`, `jti_hash`, `expires_at`: the assertions of a client's key used, by the SHA-256 of their `jti`, each deleted as it runs out |
-| `oidc` | `oidc_flows` | `id`, `kind` (`sign_in` or `link`), `start_hash` (a link's, until its browser is sent), `state_hash` (null once answered), `browser_hash`, `provider`, `code_challenge` (the app's), `redirect_to`, `created_at`, `code_hash`, `code_issued_at`, `subject`, `email`, `email_verified` (the account the provider vouched for, until the code is traded), `code_used_at`, `session_id` (the session a sign-in's code made), `user_id`, `link_session_id` (a link's user and session, the row going with either): hashes only (SHA-256), a row kept until its code would have run out; the provider's tokens never |
+| `oidc` | `oidc_flows` | `id`, `kind` (`sign_in` or `link`), `start_hash` (a link's, until its browser is sent), `state_hash` (null once answered), `browser_hash`, `provider`, `code_challenge` (the app's), `redirect_to`, `again` (started to prove a user again: its code never makes a session), `created_at`, `code_hash`, `code_issued_at`, `subject`, `email`, `email_verified` (the account the provider vouched for, until the code is traded), `code_used_at`, `session_id` (the session a sign-in's code made), `user_id`, `link_session_id` (a link's user and session, the row going with either): hashes only (SHA-256), a row kept until its code would have run out; the provider's tokens never |
 
 A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
 are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql` (PostgreSQL's under `migrations/postgres/`,
@@ -1591,6 +1646,9 @@ documentation when there is one.
   again, `POST /oidc/{provider}/link` with its token and a PKCE challenge kept in the app; send the
   browser to the `url` answered by a navigation; post the `?code=` it lands with to `POST /oidc/link`
   with the verifier and the same token, within the fresh proof's window (five minutes by default).
+  A host that renders its pages on the server says who is signed in (`Landing::signed_in`) and
+  links, from its own pages, to `/oidc/{provider}/start?intent=again` to prove the user again, then
+  to `/oidc/{provider}/start?intent=link` at the other provider, within the same window.
 - **Count the tries**: `GET /settings` says how many a user has. After them the right code is refused
   too, for five minutes after the last try; for codes asked for to prove the user again, the tries are
   the user's across those codes, so a new code does not bring them back.

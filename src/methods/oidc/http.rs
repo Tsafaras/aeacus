@@ -12,7 +12,7 @@ use axum::routing::{MethodRouter, get, post};
 
 use super::{Answer, AuthorizeRequest, COOKIE as NAME, Oidc, Started, VERIFIER_COOKIE, provider_refused};
 use crate::core::error::AuthError;
-use crate::core::model::SignedIn;
+use crate::core::model::{Identity, SignedIn};
 use crate::core::secret::Secret;
 use crate::core::service::Core;
 use crate::http::{bearer, no_store, origin, parameter, parse, referer, refuse, refuse_stale, respond, see_other};
@@ -33,6 +33,39 @@ pub trait Landing: Send + Sync {
     /// was allowed, or when the provider's answer was refused before its flow was known. The answer is
     /// never cached, and the verifier's cookie is cleared with it.
     async fn landed(&self, outcome: Result<SignedIn, AuthError>, redirect_to: &str) -> Response;
+
+    /// The access token of the user signed in on this browser, if any, read from the request as the
+    /// host keeps it (its cookies; renewed first if it ran out). Named by default: nobody, and then
+    /// every sign-in is a new one.
+    ///
+    /// It is asked at every landing, and at the start of a flow with `intent=link`. What it names is
+    /// looked at only for a flow started with `intent=again`, whose proof is then added to that
+    /// user's session as a step (`landed` is given [`SignedIn::Step`]), and for one started with
+    /// `intent=link`; a plain sign-in stays a new sign-in whoever's cookie the browser still has. A
+    /// token that is no good is refused as a bearer's is everywhere.
+    async fn signed_in(&self, _headers: &HeaderMap) -> Option<Secret<String>> {
+        None
+    }
+
+    /// Answers the browser of a link started with `intent=link`: the account added to the user signed
+    /// in as a way in, or why not. By default a 303 to `redirect_to` for an account added, and
+    /// [`Landing::landed`]'s answer for a refusal.
+    async fn linked(&self, outcome: Result<Identity, AuthError>, redirect_to: &str) -> Response {
+        match outcome {
+            Ok(_) => see_other(redirect_to),
+            Err(refused) => self.landed(Err(refused), redirect_to).await,
+        }
+    }
+}
+
+/// Whether a navigation came from a page of the host's own, by `Sec-Fetch-Site` (Fetch Metadata
+/// Request Headers section 2.3). A `GET` that changes something for whoever the browser's cookies
+/// name is taken from nowhere else: OWASP ASVS 5.0 requirement 3.5.3 asks, of a safe method used so,
+/// for "strict validation of the Sec-Fetch-* request header fields". A request without the header,
+/// or one the user's own tools made (`none`: a bookmark, or a link in another program), is not one.
+fn from_the_host(headers: &HeaderMap) -> bool {
+    let site = headers.get("sec-fetch-site").and_then(|value| value.to_str().ok());
+    matches!(site, Some("same-origin" | "same-site"))
 }
 
 type Hosted = State<(Arc<Oidc>, Arc<Core>, Arc<dyn Landing>)>;
@@ -198,16 +231,34 @@ async fn callback(
 }
 
 /// As `authorize`, with the verifier made here and kept in a cookie of its own for the flow's lifetime.
-/// A refusal (no such provider, or one that can't be reached) is the host's to show.
+/// A refusal (no such provider, or one that can't be reached) is the host's to show. `intent` says
+/// what the flow is for, and is kept with it: `again` to prove again the user signed in, `link` to
+/// link an account to it; without one, a sign-in.
 async fn start(
     State((method, core, landing)): Hosted,
     Path(provider): Path<String>,
+    headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
     let redirect_to = parameter(&query, "redirect_to");
     let role = parameter(&query, "account_role");
-    let started = method.start(&core, &provider, redirect_to.as_deref(), role);
-    let started = started.await;
+    let intent = parameter(&query, "intent");
+    let linking = intent.as_deref() == Some("link");
+    let page = redirect_to.as_deref();
+    let started = match intent.as_deref() {
+        None => method.start(&core, &provider, page, role, false).await,
+        Some("again") => method.start(&core, &provider, page, role, true).await,
+        // The one start that acts for whoever the browser's cookies name: from the host's pages only.
+        Some("link") if from_the_host(&headers) => {
+            let (from, signed_in) = (origin(&core.config, &headers), landing.signed_in(&headers).await);
+            let started = method.start_linking(&core, from, &provider, page, signed_in.as_ref());
+            started.await
+        }
+        Some("link") => Err(AuthError::validation(
+            "A link is started by a navigation from a page of the host's own",
+        )),
+        Some(_) => Err(AuthError::validation("intent is again or link")),
+    };
     no_store(match started {
         Ok((started, verifier)) => {
             let mut response = to_provider(&method, &core, started);
@@ -219,13 +270,18 @@ async fn start(
         }
         Err(error) => {
             let page = core.landing_page(redirect_to.as_deref(), None);
-            landing.landed(Err(error), &page).await
+            match linking {
+                true => landing.linked(Err(error), &page).await,
+                false => landing.landed(Err(error), &page).await,
+            }
         }
     })
 }
 
 /// The code traded with the verifier of the browser's cookie, and what it came to given to the host.
 /// The cookie is cleared, whatever the answer, which is never cached: it sets a session's cookies.
+/// What the code is for is its flow's to say, as the store kept it: `intent` in the query, the
+/// browser's to change, only names where a link's code is looked for, and a sign-in's is not there.
 async fn land(
     State((method, core, landing)): Hosted,
     Path(provider): Path<String>,
@@ -236,10 +292,17 @@ async fn land(
     let from = origin(&core.config, &headers);
     let verifier = kept(&headers, VERIFIER_COOKIE);
     let role = parameter(&query, "account_role");
-    let outcome = method.land(&core, from, &provider, code, verifier, role).await;
+    let signed_in = landing.signed_in(&headers).await;
+    let signed_in = signed_in.as_ref();
     // Held to the allow list again: the query is the browser's to change.
     let page = core.landing_page(parameter(&query, "redirect_to").as_deref(), None);
-    let response = landing.landed(outcome, &page).await;
+    let response = if parameter(&query, "intent").as_deref() == Some("link") {
+        let added = method.land_link(&core, from, code, verifier, signed_in).await;
+        landing.linked(added, &page).await
+    } else {
+        let outcome = method.land(&core, from, &provider, code, verifier, role, signed_in);
+        landing.landed(outcome.await, &page).await
+    };
     no_store(without(&core, VERIFIER_COOKIE, response))
 }
 

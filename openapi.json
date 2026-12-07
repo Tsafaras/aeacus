@@ -3296,6 +3296,14 @@
               "type": "string"
             },
             "description": "The role the session is for, as `POST /oidc/session`'s: a short plain word, the claims hook's to grant."
+          },
+          {
+            "name": "intent",
+            "in": "query",
+            "schema": {
+              "enum": ["again", "link"]
+            },
+            "description": "What the flow is for, kept with it on the server; without one, a sign-in. `again`: to prove again the user signed in on the browser (whom the host's `Landing::signed_in` names at the landing). Its code adds a step to that user's session and never makes one; the provider is asked to authenticate the user (`max_age=0`, OpenID Connect Core section 3.1.2.1) and its answer taken only with an `auth_time` not before the start (section 3.1.3.7, step 13); refused (`invalid_request`) for a provider with no ID token (GitHub's OAuth 2.0), which cannot say when the user authenticated. `link`: to link an account at the provider to the user signed in, as `POST /oidc/{provider}/link` and `GET /oidc/{provider}/link` do together: after a fresh proof, and only by a navigation from a page of the host's own (`Sec-Fetch-Site: same-origin` or `same-site`; else `invalid_request`)."
           }
         ],
           "responses": {
@@ -3325,7 +3333,7 @@
               }
             },
             "default": {
-              "description": "A refusal (no such provider, or one that could not be reached), given to the host's `Landing`, which answers with a page of its own.",
+              "description": "A refusal (no such provider, or one that could not be reached; an `intent` there is none of, or one the provider or the request cannot have; for a link, nobody signed in or no fresh proof), given to the host's `Landing`, which answers with a page of its own.",
               "headers": {
                 "Cache-Control": {
                   "schema": {
@@ -3344,7 +3352,7 @@
       },
       "/oidc/{provider}/landing": {
         "get": {
-          "summary": "Where the callback lands a sign-in started at `GET /oidc/{provider}/start`: the code is traded with the verifier of the browser's cookie, as `POST /oidc/session` trades it (the linking rules, the second step), and what it comes to is given to the host's `Landing`, which answers the browser: for a session typically its own cookies and a redirect to `redirect_to`, which is held to the allow list again (else the site); for a user with a second step, its ticket; for a refusal, a page of its own. Every refusal of the code is `invalid_grant`, whatever the cause, a missing cookie or code too. The verifier's cookie is cleared, whatever the answer.",
+          "summary": "Where the callback lands a sign-in started at `GET /oidc/{provider}/start`: the code is traded with the verifier of the browser's cookie, as `POST /oidc/session` trades it (the linking rules, the second step), and what it comes to is given to the host's `Landing`, which answers the browser: for a session typically its own cookies and a redirect to `redirect_to`, which is held to the allow list again (else the site); for a user with a second step, its ticket; for a refusal, a page of its own. Every refusal of the code is `invalid_grant`, whatever the cause, a missing cookie or code too. The verifier's cookie is cleared, whatever the answer. The code of a flow started with `intent=again` is added as a step to the session of the token the host's `Landing::signed_in` names (`ProvedAgain`), and never makes a session: a proof that is another user's is `other_user`, a token no good as a bearer's is refused as everywhere, nobody named is `token_missing`, and none uses the code up. Any other sign-in's code is a new sign-in, whoever is signed in on the browser. The code of a flow started with `intent=link` adds the account to the user signed in as `POST /oidc/link` does, and the host's `Landing::linked` answers.",
           "tags": [
             "oidc"
           ],
@@ -3381,6 +3389,14 @@
               "type": "string"
             },
             "description": "The role the session is for, as `POST /oidc/session`'s: a short plain word, the claims hook's to grant."
+          },
+          {
+            "name": "intent",
+            "in": "query",
+            "schema": {
+              "const": "link"
+            },
+            "description": "As `start` put it in the landing's address for a flow started with `intent=link`: the code is looked for among the links' alone. It is the browser's to change and decides nothing: a link's code is of its own kind in the store, so a sign-in's code with it, or a link's without, is `invalid_grant`. Whether a sign-in's flow proves a user again is not said here: the flow kept on the server says it."
           }
         ],
           "responses": {

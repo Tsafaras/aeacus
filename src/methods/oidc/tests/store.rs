@@ -18,6 +18,11 @@ use crate::store::{Grant, Link, Store};
 
 /// A sign-in's flow, its browser sent to the provider: its state's hash.
 async fn sent<S: OidcStore>(store: &S, now: DateTime<Utc>) -> (NewFlow, Secret<String>) {
+    sent_for(store, now, false).await
+}
+
+/// The same, started to prove a user again or not.
+async fn sent_for<S: OidcStore>(store: &S, now: DateTime<Utc>, again: bool) -> (NewFlow, Secret<String>) {
     let new = NewFlow {
         id: Uuid::new_v4(),
         state_hash: hash(),
@@ -25,6 +30,7 @@ async fn sent<S: OidcStore>(store: &S, now: DateTime<Utc>) -> (NewFlow, Secret<S
         provider: "provider".to_owned(),
         code_challenge: hash(),
         redirect_to: "https://app.example.test/landing".to_owned(),
+        again,
     };
     store.save_flow(&new, now).await.unwrap();
     let state = new.state_hash.clone();
@@ -83,6 +89,7 @@ pub async fn suite<S: Store + OidcStore + 'static>(store: Arc<S>) {
     start_used_once(&store).await;
     account_added_once(&store).await;
     kinds_apart(&*store).await;
+    again_kept(&*store).await;
     expiry(&*store).await;
 }
 
@@ -94,7 +101,10 @@ async fn state_used_once<S: Store + OidcStore + 'static>(store: &Arc<S>) {
         (flow.provider, flow.redirect_to, flow.created_at),
         (new.provider.clone(), new.redirect_to, at(0))
     );
-    assert_eq!((flow.browser_hash, flow.link), (new.browser_hash, None));
+    assert_eq!(
+        (flow.browser_hash, flow.link, flow.again),
+        (new.browser_hash, None, false)
+    );
     // Of the answers that come with one state at once, one has its code issued.
     let issued = at_once(|_| {
         let (store, state, code, account) = (store.clone(), state.clone(), hash(), account(&user));
@@ -353,6 +363,29 @@ async fn kinds_apart<S: Store + OidcStore>(store: &S) {
             .is_some_and(|found| !found.answered.used)
     );
     assert!(store.answered(&sign_in).await.unwrap().is_some_and(|found| !found.used));
+    // Neither was started to prove a user again.
+    assert!(
+        store
+            .answered(&sign_in)
+            .await
+            .unwrap()
+            .is_some_and(|found| !found.again)
+    );
+    let found = store.answered_link(&linking).await.unwrap();
+    assert!(found.is_some_and(|found| !found.answered.again));
+}
+
+async fn again_kept<S: Store + OidcStore>(store: &S) {
+    // What a flow was started for stays with it, from its state to its code.
+    let user = user(store).await;
+    for again in [true, false] {
+        let ((_, state), code) = (sent_for(store, at(0), again).await, hash());
+        let flow = store.flow(&state).await.unwrap().expect("a flow kept");
+        assert_eq!(flow.again, again);
+        assert!(store.issue_code(&state, &code, &account(&user), at(1)).await.unwrap());
+        let found = store.answered(&code).await.unwrap().expect("the code");
+        assert_eq!(found.again, again);
+    }
 }
 
 async fn expiry<S: Store + OidcStore>(store: &S) {

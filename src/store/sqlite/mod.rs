@@ -165,7 +165,10 @@ pub const CLIENTS: Migrations = Migrations {
 #[cfg(feature = "oidc")]
 pub const OIDC: Migrations = Migrations {
     owner: crate::methods::oidc::NAME,
-    steps: &[include_str!("../../../migrations/sqlite/oidc/0001_oidc_flows.sql")],
+    steps: &[
+        include_str!("../../../migrations/sqlite/oidc/0001_oidc_flows.sql"),
+        include_str!("../../../migrations/sqlite/oidc/0002_flow_again.sql"),
+    ],
 };
 
 /// Brings the tables up to date: the core's steps ([`CORE`]) and those of each set given (the methods
