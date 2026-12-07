@@ -1940,8 +1940,11 @@ crate brings its part; a backend added passes them all.
 `demo/` is a host to try the ways to sign in by hand, on this machine only: a Leptos site rendered
 by an axum server that also serves the API under `/auth/v1` (one origin, `http://localhost:3000`),
 and a desktop app (Tauri 2, `demo/src-tauri/`) that opens the same pages. The pages are HTML forms
-posted to the server, which calls the API and keeps the session in `HttpOnly` cookies: but for a
-passkey's prompt, they work without JavaScript, and hydrated (wasm) they submit without a reload.
+posted to the server, which calls the API and keeps the session in `HttpOnly` cookies, the crate's
+(`cookies::SessionCookies`: its layer is in front of the pages, renews the session, hands a server
+function its access token and holds a form's `POST` to the site's own origin; the API under
+`/auth/v1` takes the cookies too; signing out is `SessionCookies::sign_out`). But for a
+passkey's prompt, the pages work without JavaScript, and hydrated (wasm) they submit without a reload.
 The signing key is made at each start, so an access token of an earlier run is refused.
 
 ```sh
@@ -1982,7 +1985,7 @@ Google is on when `demo/.env` has `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`,
 your own (Google Cloud console, "Web application", the authorized redirect URI
 `http://localhost:3000/auth/v1/oidc/google/callback`, no JavaScript origin); no client's secret is in
 the repository. The Google page is a link to `/auth/v1/oidc/google/start` and nothing else: the
-server's `Landing` (`demo/src/server.rs`) keeps the session in the demo's cookies, or shows the
+server's `Landing` (`demo/src/server.rs`) keeps the session in those cookies, or shows the
 refusal on the page. A Google account whose address no user has signs one up. The flow's cookies are
 `Secure`: a browser must take those on `http://localhost` (Chrome and Firefox do), and Google refuses
 to sign in inside an embedded web view, so not in the desktop app.

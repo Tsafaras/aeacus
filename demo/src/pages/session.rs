@@ -1,5 +1,5 @@
-//! The session kept in the cookies: its access token's claims, and signing out by revoking its refresh
-//! token (`POST /session/revoke`, RFC 7009).
+//! The session kept in the cookies: its access token's claims, and signing out, which ends it as
+//! `POST /session/revoke` does (RFC 7009) and clears the cookies (`SessionCookies::sign_out`).
 
 use leptos::prelude::*;
 
@@ -16,17 +16,7 @@ pub async fn get_claims() -> Result<Option<String>, ServerFnError> {
 #[server]
 pub async fn sign_out() -> Result<(), ServerFnError> {
     use crate::server;
-    let api = server::api()?;
-    if let Some(refresh) = server::refresh_token() {
-        // A refresh token is hex: nothing in it to encode. A refusal (a 500) keeps the cookies: the
-        // token may still be good, and signing out is tried again.
-        let form = format!("token={refresh}&token_type_hint=refresh_token");
-        api.post("/session/revoke", "application/x-www-form-urlencoded", form)
-            .await
-            .map_err(ServerFnError::new)?;
-    }
-    server::forget_session(&api);
-    Ok(())
+    server::sign_out(&server::api()?).await.map_err(ServerFnError::new)
 }
 
 #[component]
