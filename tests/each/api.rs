@@ -1982,6 +1982,12 @@ async fn only_an_admin_key_is_an_admin() {
         .await
         .refused(400, "invalid_request");
     h.admin("GET", "/admin/users?per_page=100000", Value::Null).await.ok();
+    // A page number is refused, whatever it says: ignored, every one would answer the first page.
+    for query in ["page=2", "page=", "per_page=1&page=1"] {
+        h.admin("GET", &format!("/admin/users?{query}"), Value::Null)
+            .await
+            .refused(400, "invalid_request");
+    }
 }
 
 #[tokio::test]

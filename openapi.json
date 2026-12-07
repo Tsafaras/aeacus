@@ -1691,7 +1691,7 @@
     },
     "/admin/users": {
       "get": {
-        "summary": "A page of users, newest first, then by id: the same order on every call.",
+        "summary": "A page of users, newest first, then by id: the same order on every call. There are no page numbers: a `page` in the query is refused (`invalid_request`), and the page that follows is asked for with `after`.",
         "security": [
           {
             "admin_key": []

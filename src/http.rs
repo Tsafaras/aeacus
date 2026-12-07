@@ -408,6 +408,12 @@ async fn admin_change(service: &AuthService, headers: &HeaderMap) -> Result<(Ori
 async fn admin_list_users(State(service): Service, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
     let listed = async {
         admin(&service, &headers).await?;
+        // Ignored, it would answer the first page to every number, and a host's loop never end.
+        if parameter(&query, "page").is_some() {
+            return Err(AuthError::validation(
+                "There are no page numbers: the page that follows is asked for with after, a page's next",
+            ));
+        }
         service
             .admin_list_users(
                 parameter(&query, "email").as_deref(),

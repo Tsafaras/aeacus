@@ -388,6 +388,8 @@ written (`%` and `_` are no wildcards). `per_page` is 1 to 1000, 50 if not given
 as `after`, it asks for the page that follows, from the last user of this one, so a user made while
 an admin reads neither repeats one nor hides one, and a host never asks for an empty page. There
 are no page numbers: a host counts pages from `total` and `per_page`, and goes from one to the next.
+A `page` in the query is refused (`invalid_request`, 400), not ignored: ignored, every number would
+answer the first page, and a host that counts pages up would never reach the last.
 
 A route that takes a proof (`/email-code/verify`, `/magic-link/session`, `/magic-link/verify`, a
 method's own) answers one of three things, each a 200:
