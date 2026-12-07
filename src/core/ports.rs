@@ -108,6 +108,25 @@ pub trait Mailer: Send + Sync {
     async fn send(&self, email: Email) -> Result<(), String>;
 }
 
+/// No mail server: each e-mail is dropped, and the log says one was, by its subject alone. For a host
+/// whose ways in mail nothing (a provider, passkeys), named as the notice's mailer so that a user whose
+/// ways in changed is told in the log at least. Its body is never logged, since a method's holds a
+/// code or a link, nor its address, which is a person's: the audit log's entry of the change names the
+/// user. Named as a method's mailer, that method's e-mails never arrive, and nothing of them is logged.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LogMailer;
+
+#[async_trait]
+impl Mailer for LogMailer {
+    async fn send(&self, email: Email) -> Result<(), String> {
+        tracing::warn!(
+            subject = email.subject,
+            "an e-mail was not sent: the host named no mail server"
+        );
+        Ok(())
+    }
+}
+
 /// Why a logout token was not taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Undelivered {

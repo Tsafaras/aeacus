@@ -32,6 +32,8 @@ oidc = ["dep:openidconnect", "dep:oauth2", "dep:reqwest", "dep:tokio"]
 clients = ["dep:reqwest", "dep:tokio"]
 # Telling a back end of the host's over HTTPS that a session ended (OpenID Connect Back-Channel Logout).
 logout = ["dep:reqwest"]
+# For a host on tokio: a `Background` that spawns, and `delete_expired` run every so often.
+tokio = ["dep:tokio", "tokio/rt", "tokio/time"]
 # The suite every store must pass (`store::testing`, and each method's part), for a backend's tests
 # and a host's own store.
 testing = ["dep:tokio", "tokio/rt"]
@@ -58,7 +60,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["chrono", "jso
 subtle = "2.6.1"
 thiserror = "2.0.21"
 # One fetch of a provider's or an issuer's discovery document at a time, shared by the sign-ins waiting on it; and the
-# tasks of the store suite.
+# tasks of the store suite; the `tokio` feature's.
 tokio = { version = "1.54.1", default-features = false, features = ["sync"], optional = true }
 tracing = "0.1.44"
 url = "2.5.9"

@@ -2447,6 +2447,32 @@ async fn a_refusal_is_a_problem_in_json() {
     assert_eq!(code.body["type"], "about:blank");
 }
 
+/// A host's tests sign an address in with one call, with the `testing` feature: a session as any
+/// sign-in makes one, its user made if the address has none, and a banned user refused all the same.
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_host_s_test_signs_an_address_in_with_one_call() {
+    let h = harness!();
+    let email = format!("tested-{}@example.test", Uuid::new_v4().simple());
+    let session = aeacus::testing::sign_in(&h.service, &email.to_uppercase())
+        .await
+        .unwrap();
+    assert_eq!(session.user.email, email);
+    assert!(session.user.confirmed_at.is_some());
+    let token = session.access_token.expose().clone();
+    assert_eq!(claims_of(&token)["amr"], json!(["otp"]));
+    h.as_user(&token, "PATCH", "/me", json!({})).await.ok();
+    assert_eq!(h.audited(&session.user.id.to_string()).await, ["signed_in"]);
+    // Again: the same user, and its session renews as any does.
+    let again = aeacus::testing::sign_in(&h.service, &email).await.unwrap();
+    assert_eq!(again.user.id, session.user.id);
+    h.refresh(&json!(again.refresh_token.expose())).await.ok();
+
+    let banned = h.user(json!({"banned": true, "ban_duration": "1h"})).await;
+    let refused = aeacus::testing::sign_in(&h.service, &banned.email).await.unwrap_err();
+    assert_eq!(refused.code, Some("user_banned"));
+}
+
 /// A token signed with the tests' key, of the type named: what only this server should be able to make.
 fn es256(typ: Option<&str>, claims: &Value) -> String {
     let private = URL_SAFE_NO_PAD.decode(PRIVATE_PART).unwrap();

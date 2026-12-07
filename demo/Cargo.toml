@@ -19,7 +19,6 @@ ssr = [
     "dep:axum",
     "dep:base64",
     "dep:leptos_axum",
-    "dep:p256",
     "dep:qrcode",
     "dep:rand",
     "dep:serde_json",
@@ -39,12 +38,11 @@ leptos = "0.8.23"
 leptos_router = "0.8.17"
 serde = { version = "1.0.229", features = ["derive"] }
 
-aeacus = { path = "..", features = ["axum", "oidc", "passkeys", "postgres", "smtp", "totp"], optional = true }
+aeacus = { path = "..", features = ["axum", "oidc", "passkeys", "postgres", "smtp", "tokio", "totp"], optional = true }
 async-trait = { version = "0.1.92", optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"], optional = true }
 base64 = { version = "0.23.1", optional = true }
 leptos_axum = { version = "0.8.10", optional = true }
-p256 = { version = "0.14.0", default-features = false, features = ["std"], optional = true }
 # The QR code of a second step's secret, drawn as SVG in the server.
 qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg"], optional = true }
 rand = { version = "0.10.4", optional = true }

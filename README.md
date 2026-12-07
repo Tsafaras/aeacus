@@ -32,14 +32,15 @@ core                              framework-free: what every way to sign in shar
  ├─ logout                        telling the host's back ends that a session ended, in a logout token
  ├─ audit                         what an audit entry is, and what it may hold
  └─ ports                         everything outside but the store, each a trait
-     ├─ Mailer                    sends an e-mail its method rendered                smtp::SmtpMailer
+     ├─ Mailer                    sends an e-mail its method rendered                smtp::SmtpMailer,
+     │                                                                              core::ports::LogMailer (no mail server)
      ├─ Clock                     the time                                          core::ports::SystemClock
      ├─ Keys                      signs tokens, verifies them, publishes the JWKS   core::keys::JwkKeys
      ├─ Background                runs what a request leaves to do once answered    the host's runtime
      ├─ LogoutReceiver            a back end of the host's, told a session ended    logout::HttpLogoutReceiver,
      │                                                                              or the host's own, in Rust
      └─ ClaimsHook                the host's say over a token's claims              store::postgres::PgFunctionHook, core::ports::NoHook,
-                                                                                       or the host's own, in Rust
+                                                                                       core::allow::AllowList, or the host's own, in Rust
 methods                           the ways to sign in, each one unit (SignInMethod) with its name, its
  │                                settings, its store trait, its e-mail, its routes and its Proof
  ├─ email_code::EmailCode         a code e-mailed and typed                         email_code::store::EmailCodeStore
@@ -82,7 +83,8 @@ The core has no feature. What a server is made of is optional:
 | `passkeys` | `methods::passkeys`: signing in with a passkey (`Passkeys`), its WebAuthn ceremonies the `webauthn-rs` crate's (below) |
 | `oidc` | `methods::oidc`: signing in with an account at a provider (`Oidc`), by the `openidconnect` and `oauth2` crates over `reqwest` with rustls (below) |
 | `clients` | `methods::clients`: a user's clients (`Clients`), proving themselves by a key of their own or by a token of an issuer the host trusts, whose keys are fetched over `reqwest` with rustls (below) |
-| `testing` | `store::testing` and each method's `store::testing`: the suite every store must pass ("Writing a store"), for a backend's tests and a host's own store |
+| `tokio` | `runtime`: for a host on tokio, `Spawn`, a `Background` that spawns each work, and `delete_expired_every`, which runs `AuthService::delete_expired` at once and then every so often. The core itself starts no task and picks no runtime |
+| `testing` | `store::testing` and each method's `store::testing`: the suite every store must pass ("Writing a store"), for a backend's tests and a host's own store; `testing::sign_in`, a session for an address in one call, for a host's tests alone (below) |
 
 ```rust
 use aeacus::core::ports::{Mailer, SystemClock};
@@ -90,6 +92,7 @@ use aeacus::core::service::{NOTICE_VARIABLES, Notice};
 use aeacus::core::template::EmailTemplate;
 use aeacus::logout::HttpLogoutReceiver;
 use aeacus::methods::{email_code, magic_link};
+use aeacus::runtime::Spawn;
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
 use aeacus::{
@@ -121,9 +124,11 @@ let service = AuthService::builder(config)
     .store(store)
     .method(Arc::new(code))
     .method(Arc::new(link))
+    // A JWKS of private ES256 keys, kept where the host's other secrets are: `JwkKeys::generate()` makes
+    // one. On one server, `JwkKeys::from_file(path, None)` keeps it in a file, made the first time.
     .keys(Arc::new(JwkKeys::from_json(&jwks, Some(&admin_secret))?))
-    // A `core::ports::Background`: `fn run(&self, work: Work) { tokio::spawn(work); }`
-    .background(Arc::new(tasks))
+    // A `core::ports::Background`: on tokio, `runtime::Spawn` (the `tokio` feature), or the host's own.
+    .background(Arc::new(Spawn))
     // The e-mail that tells a user a way in was added or removed: not optional.
     .notice(Notice {
         mailer,
@@ -174,6 +179,58 @@ sqlite::migrate(&pool, &[sqlite::EMAIL_CODE, sqlite::MAGIC_LINK]).await?;
 let store = Arc::new(SqliteStore::new(pool.clone()));
 let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service)));
 ```
+
+The smallest server: one provider, SQLite, no mail server, on one machine. Every piece is the crate's,
+and each is optional: a host that has its own names it instead.
+
+```rust
+// aeacus = { version = "...", features = ["axum", "oidc", "sqlite", "tokio"] }
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aeacus::core::allow::AllowList;
+use aeacus::core::ports::LogMailer;
+use aeacus::core::service::{NOTICE_VARIABLES, Notice};
+use aeacus::core::template::EmailTemplate;
+use aeacus::runtime::{Spawn, delete_expired_every};
+use aeacus::store::sqlite::{self, SqliteStore};
+use aeacus::{AuthConfig, AuthService, JwkKeys, Oidc, OidcSettings, Provider, Secret};
+
+let pool = sqlite::connect("sqlite://auth.db", 5).await?;
+sqlite::migrate(&pool, &[sqlite::OIDC]).await?;
+let store = Arc::new(SqliteStore::new(pool));
+// Registered at Google with the redirection URI `https://example.com/auth/v1/oidc/google/callback`.
+let google = Provider::google("<client id>", Secret::new(std::env::var("GOOGLE_CLIENT_SECRET")?));
+let config = AuthConfig::new("https://example.com/auth/v1", "https://example.com", "https://api.example.com");
+let service = Arc::new(
+    AuthService::builder(config)
+        .store(store.clone())
+        .method(Arc::new(Oidc::new(store, OidcSettings::new(vec![google]))?))
+        // The signing key, made in this file at the first start and kept, readable by the owner alone.
+        .keys(Arc::new(JwkKeys::from_file(Path::new("signing.jwks"), None)?))
+        .background(Arc::new(Spawn))
+        // No mail server, by name: the notice of a way in added or removed is logged, without its body
+        // or its address. Its template is still checked.
+        .notice(Notice {
+            mailer: Arc::new(LogMailer),
+            template: EmailTemplate::new("Your ways in", "{{ kind }} {{ change }}", NOTICE_VARIABLES)?,
+        })
+        // Sign-up is on by default: only this domain's verified addresses become users.
+        .hook(Arc::new(AllowList::new(&["example.com"])?))
+        .build()?,
+);
+// What has run out, deleted at once and then every hour, for as long as the server runs.
+tokio::spawn(delete_expired_every(service.clone(), Duration::from_secs(3600)));
+let app = Router::new().nest("/auth/v1", aeacus::http::router(service));
+```
+
+A host's own tests sign a user in with one call, with the `testing` feature (in `[dev-dependencies]`,
+never in a server's build): `aeacus::testing::sign_in(&service, "ann@example.com")` gives a `Session`
+for the address, as any sign-in makes it (the ban check, the claims hook, the tokens, an audit entry
+whose method is `testing`, `amr` `otp`), its user made confirmed if the address has none. It refuses a
+banned user, and a user with a second step, which a test signs in through its routes. It is for tests
+alone: without the feature it does not exist, and a server must never be built with it.
 
 ## The API
 
@@ -567,8 +624,8 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
     address not theirs is locked out, and the owner gets it;
   - a verified address no user has signs a user up when `AuthConfig::sign_up` is on, as an e-mailed
     proof does: the provider's word that it verified the address is that proof (section 5.1). The user
-    is made confirmed, with two ways in, the address and the account, and no restriction by the
-    address's domain. The audit log says `signed_up`, with the method and the provider; the user is
+    is made confirmed, with two ways in, the address and the account; whose addresses may sign up is
+    the claims hook's to say (below). The audit log says `signed_up`, with the method and the provider; the user is
     sent no notice, since none of its ways in changed. With sign-up off, or for a caller signed in
     (who proves itself again, and is never another user), it is refused: `no_user`, told only to
     whoever proved the account; an unverified address gets the same, sign-up on or off.
@@ -578,10 +635,35 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   at once, the second finds the account linked and only signs in, and of two sign-ups at once one
   makes the user and the other, its step having made nothing, finds it and only signs in. The claims
   hook is asked for a new user's claims before that step makes the user.
+- **Who may sign up is the claims hook's to restrict.** With `sign_up` on, any account at a provider
+  with a verified address becomes a user. A hook that refuses restricts that: it is asked after the
+  proof and before anything is made of it, so a user it refuses is never made by a provider, and gets
+  no token (an e-mailed code's sign-up leaves only a user never confirmed, which `delete_expired`
+  removes). It is asked at every token, so it restricts who signs in as well, renewals included. The
+  crate has one ready, `core::allow::AllowList`: `AllowList::new(&["ann@other.example", "example.com"])`
+  lets in an address listed, or one whose domain is listed, compared whole in lower case (as the crate
+  keeps addresses): `example.com` lets in `bob@example.com`, not `bob@eu.example.com` (a subdomain is
+  listed by itself), nor `evil-example.com` or `example.com.evil.org`. Only an address someone proved
+  counts (`email_verified`, OpenID Connect Core section 5.1): the core never takes a provider's
+  unverified address as a user's, and the list refuses a token whose address was never confirmed. An
+  empty list, `*` and a leading or trailing dot are refused when it is made. `.then(hook)` asks the
+  host's own hook after it, with the same input: `.hook(Arc::new(AllowList::new(&domains)?.then(mine)))`.
+  Its refusal is the hook's (403 `hook_refused`, "This address may not sign in here"), and comes only to
+  whoever has just proved the address: it is about the address, the same whether or not it has a user,
+  and tells nobody else anything.
 - **Every way in added or removed is told**: an audit entry, and an e-mail to the user's address
   (`Notice`, its template the host's and not optional; OWASP ASVS 5.0 requirement 6.3.7: "users are
   notified after updates to authentication details"). The address is told even while unconfirmed: it
   is where its owner learns of a user made for it.
+
+  A host with no mail server (its ways in a provider, or passkeys) names that by name: the notice's
+  mailer is `core::ports::LogMailer`, which sends nothing and logs, at `warn`, that an e-mail of this
+  subject was not sent. It never logs the body, which a method's e-mail fills with a code or a link, nor
+  the address, which is a person's (OWASP ASVS 5.0 requirement 16.2.5, as guidance: "it may not be
+  allowed to log certain data, such as credentials"); the audit log's entry of the change names the
+  user.
+  Named as an e-mail method's mailer by mistake, it leaks nothing: that method's codes and links are
+  never delivered, and nobody signs in by it.
 - **Asymmetric tokens only.** Access tokens are signed with ES256. A shared secret only verifies an admin
   key, and a token signed with it is nobody's; the algorithm is the key's, never the token's to choose.
   A user's token is never an admin key, whatever claims its hook gives it.
@@ -633,6 +715,18 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   Of two admins removing each other at once, one is refused. The first admin named in the settings
   counts as any admin does, by the role it holds. The admin key is held to none of this: it is the
   host itself, and it removes the last admin if asked, as a host does that wants its roles gone.
+- **A key the crate makes is as good as one brought.** `JwkKeys::generate()` gives a JWKS of one new
+  key, to keep and load with `from_json`: P-256 from the operating system's generator (RFC 8725
+  section 3.5, by RFC 7515 section 10.1), `x`, `y` and `d` each its full 32 bytes (RFC 7518 sections
+  6.2.1.2, 6.2.1.3 and 6.2.2.1), `alg` `ES256`, `key_ops` `sign` and `verify` and no `use` (RFC 7517
+  section 4.3: they "SHOULD NOT be used together"; the half published at the JWKS route has `use` `sig`
+  and no `key_ops`, by the same rule), and its JWK Thumbprint as its `kid` (RFC 7638
+  section 3.4), so two keys never share one. `JwkKeys::from_file(path, shared_secret)` loads the JWKS
+  in a file, and makes it there if there is none: written whole to a file of its own beside it, readable
+  by its owner alone from its creation (mode 0600, on Unix), then hard-linked to the path, which never
+  writes over a file; of two processes starting at once, both load the key kept first. A file that is
+  there and is not keys is refused, not replaced, and no error quotes it. The file system must have hard
+  links; a host on more than one server brings one JWKS to all of them instead.
 - **Single use, decided by the database.** A link's token, a code, a link's code and a refresh token are
   each used up by the statement that deletes or locks their row: of two requests at once, one wins. Each
   method keeps its proofs in tables of its own, which no other method's store reads. A
@@ -789,7 +883,12 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
 - **What has run out is deleted, and nothing a session needs.** `AuthService::delete_expired` applies
   the rules of `core/expiry.rs`, then each method deletes from its own tables by its own
   (`SignInMethod::delete_expired`), a batch at a time; a host
-  calls it on a schedule (the library starts no task). A revoked refresh token's hash is kept a year by
+  calls it on a schedule (the library starts no task). On tokio, with the `tokio` feature,
+  `tokio::spawn(runtime::delete_expired_every(service.clone(), Duration::from_secs(3600)))` is that
+  schedule: a run at once, then one an hour (a second at least) for as long as the task lives, each
+  told the hour as `next_run_in`; a run that fails is logged and the next goes on, and a run late moves
+  the next ones on rather than making up for it, so audit entries may outlive `audit_retention` by that
+  lateness. Aborting the task, or dropping the future, stops it. A revoked refresh token's hash is kept a year by
   default, because detecting reuse needs its row: for that long, a revoked token sent again ends its
   session, and the client of a stolen session may come back only after months away. Once deleted it is a
   token nobody knows, which gets no session either. A token that is not revoked is never deleted while

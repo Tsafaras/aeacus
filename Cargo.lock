@@ -58,7 +58,6 @@ dependencies = [
  "leptos",
  "leptos_axum",
  "leptos_router",
- "p256",
  "qrcode",
  "rand 0.10.4",
  "serde",

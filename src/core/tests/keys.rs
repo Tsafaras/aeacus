@@ -75,7 +75,7 @@ fn publishes_public_halves_only() {
     let document = test_keys().jwks();
     let key = &document["keys"][0];
     assert!(key.get("d").is_none());
-    assert_eq!(key["key_ops"], serde_json::json!(["verify"]));
+    assert!(key.get("key_ops").is_none());
     assert_eq!(
         (key["kid"].as_str(), key["alg"].as_str(), key["use"].as_str()),
         (Some("test-key"), Some("ES256"), Some("sig"))
@@ -151,4 +151,80 @@ fn unsafe_keys_are_refused_without_being_quoted() {
     assert!(refuse(TEST_JWKS, Some("short")).contains("shorter"));
     let leaked = refuse(&TEST_JWKS.replace("HCkV", "ICkV"), None);
     assert!(!leaked.contains("pXfD-pIg"));
+}
+
+#[test]
+fn a_generated_key_is_es256_named_by_its_thumbprint() {
+    let jwks = JwkKeys::generate().unwrap();
+    let keys = JwkKeys::from_json(&jwks, None).unwrap();
+    let token = keys.sign(&claims()).unwrap();
+    assert!(keys.verify(&token, ISS, AUD).is_ok());
+    let made: Vec<Json> = serde_json::from_str(jwks.expose()).unwrap();
+    let key = &made[0];
+    // RFC 7518 sections 6.2.1.2, 6.2.1.3 and 6.2.2.1: 32 bytes each.
+    for member in ["x", "y", "d"] {
+        let bytes = URL_SAFE_NO_PAD.decode(key[member].as_str().unwrap()).unwrap();
+        assert_eq!(bytes.len(), 32, "{member}");
+    }
+    let field = |name: &str| key[name].as_str().unwrap().to_owned();
+    assert_eq!(
+        (field("kty"), field("crv"), field("alg")),
+        ("EC".into(), "P-256".into(), "ES256".into())
+    );
+    assert!(key.get("use").is_none());
+    // RFC 7638 section 3: the thumbprint of the required members, in their order.
+    let members = format!(
+        r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
+        field("x"),
+        field("y")
+    );
+    assert_eq!(field("kid"), URL_SAFE_NO_PAD.encode(Sha256::digest(members)));
+    assert_ne!(JwkKeys::generate().unwrap().expose(), jwks.expose());
+}
+
+/// A file of the test's own, in a folder of its own among the system's temporary files.
+fn temporary(name: &str) -> PathBuf {
+    let folder = format!("aeacus-keys-{}", random_hex::<8>().unwrap().expose());
+    let dir = std::env::temp_dir().join(folder);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+#[test]
+fn a_key_file_is_made_once_then_kept() {
+    let path = temporary("signing.jwks");
+    let made = JwkKeys::from_file(&path, None).unwrap();
+    let kept = JwkKeys::from_file(&path, None).unwrap();
+    assert_eq!(made.jwks(), kept.jwks());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Nothing is left beside it.
+    assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_key_file_that_is_no_keys_is_refused_and_kept() {
+    let path = temporary("signing.jwks");
+    std::fs::write(&path, "not keys").unwrap();
+    let refused = JwkKeys::from_file(&path, None).unwrap_err();
+    assert!(refused.contains("JSON"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "not keys");
+}
+
+#[test]
+fn processes_starting_at_once_load_one_key() {
+    let path = temporary("signing.jwks");
+    let loaders: Vec<_> = (0..8)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || JwkKeys::from_file(&path, None).unwrap().jwks())
+        })
+        .collect();
+    let all: Vec<Value> = loaders.into_iter().map(|loader| loader.join().unwrap()).collect();
+    assert!(all.iter().all(|jwks| *jwks == all[0]));
+    assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }

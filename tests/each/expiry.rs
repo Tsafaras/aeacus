@@ -123,6 +123,37 @@ async fn a_session_goes_only_when_nothing_can_renew_it() {
     h.refresh(&kept["refresh_token"]).await.ok();
 }
 
+/// The `tokio` feature's glue: work spawned runs, and the loop runs a deletion at once, then stops when
+/// its task is aborted.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn the_loop_deletes_at_once_and_stops_when_aborted() {
+    use aeacus::core::ports::Background;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (told, ran) = tokio::sync::oneshot::channel();
+    aeacus::runtime::Spawn.run(Box::pin(async move {
+        told.send(()).unwrap();
+    }));
+    ran.await.unwrap();
+
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    let orphan = h.sign_in(&user).await;
+    let hash = sha256_hex(orphan["refresh_token"].as_str().unwrap());
+    h.db.delete("refresh_tokens", "token_hash", &hash).await;
+    let every = std::time::Duration::from_secs(3600);
+    let running = tokio::spawn(aeacus::runtime::delete_expired_every(h.service.clone(), every));
+    for _ in 0..500 {
+        if sessions(&h, &user).await == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(sessions(&h, &user).await, 0);
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+}
+
 /// RFC 9700 section 4.14.2: refresh tokens "SHOULD expire if the client has been inactive for some
 /// time". A week by default, counted from the last renewal.
 #[tokio::test]

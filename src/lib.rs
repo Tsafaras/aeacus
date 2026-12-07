@@ -12,8 +12,9 @@
 //! add what a server is made of: `postgres` (the store, the schema it works on, the hook as a function),
 //! `sqlite` (the store on a file, with no server),
 //! `smtp` (the mailer), `logout` (telling a back end over HTTPS that a session ended) and `axum` (the
-//! HTTP API as a `Router`); `testing` adds the suite every store
-//! must pass ([`store::testing`]).
+//! HTTP API as a `Router`); `tokio` adds the glue for a host on tokio (`runtime`), and `testing` the
+//! suite every store must pass ([`store::testing`]) and a session in one call for a host's tests
+//! (`testing::sign_in`).
 //!
 //! Tokens, codes, links and keys are [`Secret`]s: they have no `Display`, and their `Debug` says
 //! nothing, so they reach no log line or span.
@@ -24,9 +25,13 @@ pub mod http;
 #[cfg(feature = "logout")]
 pub mod logout;
 pub mod methods;
+#[cfg(feature = "tokio")]
+pub mod runtime;
 #[cfg(feature = "smtp")]
 pub mod smtp;
 pub mod store;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use crate::core::config::AuthConfig;
 pub use crate::core::error::AuthError;

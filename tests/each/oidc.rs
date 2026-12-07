@@ -199,6 +199,30 @@ async fn a_verified_address_no_user_has_signs_a_user_up() {
     assert_eq!(notices(&h, &email), ["oidc added"]);
 }
 
+/// Restricting who signs up: the crate's allow list is asked before the user is made, so an address
+/// outside it is refused and nobody is kept; a domain counts whole.
+#[tokio::test]
+async fn an_allow_list_signs_up_its_domain_alone_and_keeps_nobody_else() {
+    let h = harness!(|config| config.sign_up = true, Some(ALLOW_LIST), PROVIDERS);
+    let listed = format!("new-{}@{ALLOWED_DOMAIN}", Uuid::new_v4().simple());
+    sign_in(&h, &Uuid::new_v4().to_string(), &listed, true).await.ok();
+    assert_eq!(h.db.count("users", "email", &listed).await, 1);
+    for outsider in [
+        format!("new-{}@evil-{ALLOWED_DOMAIN}", Uuid::new_v4().simple()),
+        format!("new-{}@{ALLOWED_DOMAIN}.evil.test", Uuid::new_v4().simple()),
+        format!("new-{}@eu.{ALLOWED_DOMAIN}", Uuid::new_v4().simple()),
+    ] {
+        let refused = sign_in(&h, &Uuid::new_v4().to_string(), &outsider, true).await;
+        refused.refused(403, "hook_refused");
+        assert_eq!(h.db.count("users", "email", &outsider).await, 0, "{outsider}");
+    }
+    // An unverified address is no user's and is not looked up, listed or not: the core's refusal.
+    let unverified = format!("new-{}@{ALLOWED_DOMAIN}", Uuid::new_v4().simple());
+    let refused = sign_in(&h, &Uuid::new_v4().to_string(), &unverified, false).await;
+    refused.refused(403, "no_user");
+    assert_eq!(h.db.count("users", "email", &unverified).await, 0);
+}
+
 #[tokio::test]
 async fn with_sign_up_off_a_verified_address_no_user_has_is_refused() {
     let h = harness!(|_| {}, None, PROVIDERS);

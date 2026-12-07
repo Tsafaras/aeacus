@@ -7,18 +7,23 @@
 //! admin key, HS256 under the shared secret, which is nobody's access token.
 
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use p256::pkcs8::EncodePrivateKey;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::core::error::AuthError;
 use crate::core::model::Json;
 use crate::core::ports::{Keys, VerifiedToken};
-use crate::core::secret::Secret;
+use crate::core::secret::{Secret, random_hex};
 
 pub struct JwkKeys {
     signing_kid: String,
@@ -113,11 +118,92 @@ impl JwkKeys {
     }
 }
 
+impl JwkKeys {
+    /// A new private JWKS of one ES256 key that signs, as [`JwkKeys::from_json`] takes it: for the host to
+    /// keep where it keeps its other secrets. Its `kid` is the key's JWK Thumbprint (RFC 7638 section
+    /// 3.4: "a typical usage"), so that two keys never share one.
+    pub fn generate() -> Result<Secret<String>, String> {
+        // RFC 8725 section 3.5 and RFC 7515 section 10.1: keys "randomly generate[d]", by the operating
+        // system's generator. 32 bytes past the curve's order, about once in 2^32, are drawn again.
+        let secret = (0..8)
+            .find_map(|_| {
+                let mut d = [0u8; 32];
+                SysRng.try_fill_bytes(&mut d).ok()?;
+                p256::SecretKey::from_slice(&d).ok()
+            })
+            .ok_or("no randomness for a signing key")?;
+        // Uncompressed: 0x04, then x and y, each the full 32 bytes RFC 7518 section 6.2.1.2 and 6.2.1.3 ask.
+        let point = secret.public_key().to_sec1_bytes();
+        let (Some(x), Some(y)) = (point.get(1..33), point.get(33..65)) else {
+            return Err("the public key is not an uncompressed point".to_owned());
+        };
+        let (x, y) = (URL_SAFE_NO_PAD.encode(x), URL_SAFE_NO_PAD.encode(y));
+        // RFC 7638 section 3.2: the required members, in lexicographic order, with no whitespace.
+        let members = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
+        let kid = URL_SAFE_NO_PAD.encode(Sha256::digest(members.as_bytes()));
+        // `key_ops` and no `use`: RFC 7517 section 4.3, they "SHOULD NOT be used together".
+        let jwk = serde_json::json!({
+            "kty": "EC", "crv": "P-256", "alg": "ES256", "key_ops": ["sign", "verify"], "kid": kid,
+            "x": x, "y": y,
+            // RFC 7518 section 6.2.2.1: the full 32 bytes.
+            "d": URL_SAFE_NO_PAD.encode(secret.to_bytes()),
+        });
+        Ok(Secret::new(serde_json::json!([jwk]).to_string()))
+    }
+
+    /// The keys in the JWKS at `path`, made there ([`JwkKeys::generate`]) if there is no file: for a host
+    /// on one server. A file that is there but is not keys is refused, never written over. The file is
+    /// made whole or not at all, readable by its owner alone on Unix (mode 0600 from its creation), on a
+    /// file system that has hard links; of two processes starting at once, both load the one that was
+    /// kept first. The error names the path and holds nothing of the file.
+    pub fn from_file(path: &Path, shared_secret: Option<&Secret<String>>) -> Result<Self, String> {
+        let jwks = match std::fs::read_to_string(path) {
+            Ok(text) => Secret::new(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => keep_new(path)?,
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        Self::from_json(&jwks, shared_secret).map_err(|error| format!("{}: {error}", path.display()))
+    }
+}
+
+/// A new key, kept at `path` unless another process kept one there first: then that one. Written whole
+/// to a file of its own beside it, then linked to `path`, which a link never writes over.
+fn keep_new(path: &Path) -> Result<Secret<String>, String> {
+    let failed = |error: std::io::Error| format!("{}: {error}", path.display());
+    let jwks = JwkKeys::generate()?;
+    let suffix = random_hex::<8>().ok_or("no randomness for a file's name")?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.tmp", suffix.expose()));
+    let written = PathBuf::from(name);
+    let linked = write_private(&written, jwks.expose()).and_then(|()| std::fs::hard_link(&written, path));
+    // Not needed either way: `path` holds the key now, or this key is not kept.
+    std::fs::remove_file(&written).ok();
+    match linked {
+        Ok(()) => Ok(jwks),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::read_to_string(path).map(Secret::new).map_err(failed)
+        }
+        Err(error) => Err(failed(error)),
+    }
+}
+
+/// A new file of this text, readable by its owner alone from the moment it is made, and on disk.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
 /// The public half, as published: no `d`, for verifying signatures.
 fn public_jwk(mut key: Json) -> Value {
     key.remove("d");
+    // `use` and no `key_ops`: RFC 7517 section 4.3, they "SHOULD NOT be used together".
+    key.remove("key_ops");
     key.insert("use".to_owned(), "sig".into());
-    key.insert("key_ops".to_owned(), serde_json::json!(["verify"]));
     Value::Object(key)
 }
 

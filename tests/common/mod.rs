@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use aeacus::core::allow::AllowList;
 use aeacus::core::ports::{Background, ClaimsHook, Clock, Email, LogoutReceiver, Mailer, NoHook, Undelivered, Work};
 use aeacus::core::redirect::Pattern;
 use aeacus::core::service::{NOTICE_VARIABLES, Notice};
@@ -676,6 +677,10 @@ impl Methods {
 }
 
 /// The test templates: each e-mail is its code, or its link, alone.
+/// The name the harness knows the crate's allow list by, and the one domain it lets in.
+pub const ALLOW_LIST: &str = "aeacus.allow_list";
+pub const ALLOWED_DOMAIN: &str = "allowed.example.test";
+
 pub const CODE_SUBJECT: &str = "Your code";
 pub const LINK_SUBJECT: &str = "Sign in";
 pub const CONFIRMATION_SUBJECT: &str = "Confirm your address";
@@ -1133,8 +1138,13 @@ impl Db {
         }
     }
 
-    /// The host application's hook of a name: PostgreSQL's function, or its like in Rust.
+    /// The host application's hook of a name: PostgreSQL's function, or its like in Rust; or the crate's
+    /// allow list ([`ALLOW_LIST`]), of [`ALLOWED_DOMAIN`], before the host's `public.token_hook`.
     pub fn hook(&self, function: &str) -> Arc<dyn ClaimsHook> {
+        if function == ALLOW_LIST {
+            let list = AllowList::new(&[ALLOWED_DOMAIN]).unwrap();
+            return Arc::new(list.then(self.hook("public.token_hook")));
+        }
         match self {
             #[cfg(feature = "postgres")]
             Self::Postgres(pool) => Arc::new(PgFunctionHook::new(pool.clone(), function).unwrap()),

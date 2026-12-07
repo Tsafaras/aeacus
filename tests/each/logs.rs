@@ -136,6 +136,18 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         ]);
     }
 
+    // The mailer of a host with no mail server: it logs that an e-mail was dropped, by its subject, never
+    // its body or its address.
+    let dropped = aeacus::core::ports::Email {
+        to: "nobody-mailed@example.test".to_owned(),
+        subject: "A subject of a dropped e-mail".to_owned(),
+        html: aeacus::Secret::new("the body of a dropped e-mail".to_owned()),
+    };
+    aeacus::core::ports::Mailer::send(&aeacus::core::ports::LogMailer, dropped)
+        .await
+        .unwrap();
+    secrets.extend(["the body of a dropped e-mail", "nobody-mailed@example.test"].map(str::to_owned));
+
     #[cfg(feature = "totp")]
     second_step(&mut secrets).await;
     #[cfg(feature = "oidc")]
@@ -165,6 +177,7 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         "link refused",
         "user created",
         "sending a link failed",
+        "A subject of a dropped e-mail",
     ];
     for expected in expected.into_iter().chain([user.id.as_str()]) {
         assert!(logged.contains(expected), "{expected:?} is not in the log");

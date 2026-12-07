@@ -5,11 +5,12 @@
 use std::sync::Arc;
 
 use aeacus::core::model::SignedIn;
-use aeacus::core::ports::{Background, Mailer, Work};
+use aeacus::core::ports::Mailer;
 use aeacus::core::service::{NOTICE_VARIABLES, Notice};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::oidc::Landing;
 use aeacus::methods::{email_code, magic_link};
+use aeacus::runtime::Spawn;
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgStore};
 use aeacus::{
@@ -28,7 +29,7 @@ use leptos::prelude::*;
 use leptos_axum::{LeptosRoutes, ResponseOptions, generate_route_list};
 use rand::TryRng;
 use rand::rngs::SysRng;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tower::ServiceExt;
 
 use crate::app::{App, shell};
@@ -260,15 +261,6 @@ pub fn see_other(to: &str, cookies: &[String]) -> Response {
     response
 }
 
-/// The work a request leaves once answered, on the server's runtime.
-struct Tasks;
-
-impl Background for Tasks {
-    fn run(&self, work: Work) {
-        tokio::spawn(work);
-    }
-}
-
 pub async fn run() -> Result<(), String> {
     let options = get_configuration(None)
         .map_err(|error| error.to_string())?
@@ -360,32 +352,16 @@ async fn auth_service(site: &str) -> Result<AuthService, String> {
         .method(Arc::new(code))
         .method(Arc::new(link))
         .method(Arc::new(passkeys))
-        .keys(Arc::new(JwkKeys::from_json(&new_signing_key()?, None)?))
-        .background(Arc::new(Tasks))
+        // A key made at each start: none is kept in the repository, and an access token of an earlier
+        // run is refused (its refresh token still renews).
+        .keys(Arc::new(JwkKeys::from_json(&JwkKeys::generate()?, None)?))
+        // The work a request leaves once answered, on the server's runtime.
+        .background(Arc::new(Spawn))
         .notice(Notice {
             mailer,
             template: EmailTemplate::new("Your ways in", NOTICE_EMAIL, NOTICE_VARIABLES)?,
         })
         .build()
-}
-
-/// An ES256 key made at each start, as a JWKS: no key is kept in the repository, and an access token
-/// of an earlier run is refused (its refresh token still renews).
-fn new_signing_key() -> Result<Secret<String>, String> {
-    let mut d = [0u8; 32];
-    SysRng.try_fill_bytes(&mut d).map_err(|_| "no randomness")?;
-    // Out of the curve's range one time in 2^128: told, not retried.
-    let key = p256::SecretKey::from_slice(&d).map_err(|_| "the random key is out of range: start again")?;
-    // Uncompressed: 0x04, then x and y.
-    let point = key.public_key().to_sec1_bytes();
-    let (Some(x), Some(y)) = (point.get(1..33), point.get(33..65)) else {
-        return Err("the public key is not an uncompressed point".to_owned());
-    };
-    let jwk = json!({
-        "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "key_ops": ["sign", "verify"], "kid": "demo",
-        "x": URL_SAFE_NO_PAD.encode(x), "y": URL_SAFE_NO_PAD.encode(y), "d": URL_SAFE_NO_PAD.encode(d),
-    });
-    Ok(Secret::new(json!([jwk]).to_string()))
 }
 
 /// The key the second step's secrets are encrypted under: made at the first start and kept in
