@@ -43,6 +43,7 @@ fn account(user: &User) -> Account {
         subject: format!("https://provider.example.test {}", user.id),
         email: Some(user.email.clone()),
         email_verified: true,
+        authenticated_at: None,
     }
 }
 
@@ -200,6 +201,7 @@ async fn code_signs_up_once<S: Store + OidcStore + 'static>(store: &Arc<S>) {
         subject: format!("https://provider.example.test {}", Uuid::new_v4()),
         email: Some(address()),
         email_verified: true,
+        authenticated_at: None,
     };
     let ((_, state), code) = (sent(&**store, at(0)).await, hash());
     assert!(store.issue_code(&state, &code, &account, at(0)).await.unwrap());

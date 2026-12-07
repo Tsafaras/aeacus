@@ -78,6 +78,9 @@ pub struct Account {
     pub email: Option<String>,
     /// Whether the provider says it verified the address.
     pub email_verified: bool,
+    /// When the provider says the user authenticated (the ID token's `auth_time`), for a flow that
+    /// proves a user again and was held to it: the time of the step it adds.
+    pub authenticated_at: Option<DateTime<Utc>>,
 }
 
 /// A flow whose provider answered: its code was issued.

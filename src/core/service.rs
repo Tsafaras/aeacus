@@ -267,6 +267,10 @@ pub struct Vouched {
     /// The step's `amr` value, when the method's own ([`SignInMethod::amr`]) does not say enough: one that
     /// names the provider.
     pub amr: Option<String>,
+    /// When the method says the user authenticated, where it knows (an ID token's `auth_time`, OpenID
+    /// Connect Core section 2): the step's time in place of now. A proof again made before the
+    /// caller's session is refused: it is the sign-in that opened it, or older.
+    pub authenticated_at: Option<DateTime<Utc>>,
 }
 
 /// What a client of a user's proved, for [`Core::sign_in_client`]: whose it is, which client, and the
@@ -299,6 +303,8 @@ struct Step<'a> {
     confirms: bool,
     factor: Factor,
     follows: Option<&'a Ticket>,
+    /// When the user authenticated, if the method says ([`Vouched::authenticated_at`]): else now.
+    at: Option<DateTime<Utc>>,
     /// The user is made by the store's step, which then decides whether it is the first admin
     /// ([`Link::first_admin`]): it has no row to make one of before.
     signs_up: bool,
@@ -536,6 +542,7 @@ impl Core {
             confirms: proof.confirms(),
             factor: proof.factor(),
             follows: proof.follows(),
+            at: None,
             signs_up: false,
         };
         let Planned {
@@ -569,6 +576,7 @@ impl Core {
             confirms,
             factor,
             follows,
+            at,
             signs_up,
         } = step;
         let mut user = user.clone();
@@ -605,10 +613,27 @@ impl Core {
         if let Some(id) = session_id {
             trail.set("session_id", id.to_string());
         }
+        // OWASP ASVS 5.0 requirement 7.5.1, "full reauthentication": an authentication the method says
+        // was made before the session is the one that opened it, or older, and proves nothing again.
+        let opened = caller
+            .as_ref()
+            .and_then(|caller| caller.steps.iter().map(|step| step.at).min());
+        if let (Some(at), Some(opened)) = (at, opened)
+            && at.timestamp() <= opened
+        {
+            let refusal = AuthError::new(
+                401,
+                "insufficient_user_authentication",
+                "The provider's sign-in is not newer than the session",
+            );
+            return Err(trail.refuse("not_authenticated_again", refusal));
+        }
+        // A provider's clock may be ahead of this one: never a step in the future.
+        let at = at.map_or(now, |at| at.min(now));
         let made = AmrEntry {
             method: method.name().to_owned(),
             amr: amr.to_owned(),
-            at: now.timestamp(),
+            at: at.timestamp(),
             again: session_id.is_some(),
             factor,
         };
@@ -650,7 +675,7 @@ impl Core {
                 steps,
             };
             let signed_in = SignedIn::Step {
-                auth_time: now.timestamp(),
+                auth_time: at.timestamp(),
             };
             return Ok(Planned {
                 grant,
@@ -850,6 +875,7 @@ impl Core {
                 confirms,
                 factor: Factor::First,
                 follows: None,
+                at: vouched.authenticated_at,
                 // Once a step made nothing, as an admin was there by then, the user is made no admin.
                 signs_up: sign_up.is_some() && !raced,
             };

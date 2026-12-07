@@ -1022,7 +1022,8 @@ async fn again_to_landing(h: &Harness, sub: &str, email: &str) -> (String, Strin
     // What the host named for a sign-in is not sent: the account is the one signed in.
     assert!(!started.asked.contains_key("prompt"));
     let code = at_provider(&started, "good", sub, &[(email, true, true)], Twist::None);
-    authenticated_at(&code, Some(now(h)));
+    // After the session it proves again.
+    authenticated_at(&code, Some(now(h) + 1));
     hosted_back(h, "good", &started, &verifier, &code).await
 }
 
@@ -1186,7 +1187,8 @@ async fn app_again(h: &Harness, sub: &str, email: &str) -> (String, String) {
         r#"{"id_token":{"auth_time":{"essential":true}}}"#
     );
     let code = at_provider(&started, "good", sub, &[(email, true, true)], Twist::None);
-    authenticated_at(&code, Some(now(h)));
+    // After the session it proves again.
+    authenticated_at(&code, Some(now(h) + 1));
     let landed = callback(h, "good", &answer(&started, &code, "good"), &started.cookie).await;
     let (page, query, _) = landed.landing();
     assert_eq!(page, LANDING, "{query:?}");
@@ -1267,6 +1269,37 @@ async fn an_app_s_proof_again_is_held_to_the_provider_s_auth_time_and_to_its_use
     refused.refused(403, "other_user");
     let proved = trade_as(&h, &theirs, &code, &verifier).await;
     assert!(proved.ok()["auth_time"].is_number(), "{}", proved.text);
+
+    // OWASP ASVS 5.0 requirement 7.5.1: the sign-in at the provider that opened the session, or one
+    // older, proves nothing again, though it be within the minute the callback allows. Refused, and
+    // the code not used up.
+    let sub = Uuid::new_v4().to_string();
+    let session = sign_in(&h, &sub, &user.email, true).await;
+    let fresh = token(session.ok());
+    h.advance(30);
+    let started = start_for(&h, "good", APP_AGAIN).await;
+    let code = at_provider(&started, "good", &sub, &[(&user.email, true, true)], Twist::None);
+    let opened = claims_of(&fresh)["auth_time"].as_i64().unwrap();
+    authenticated_at(&code, Some(opened));
+    let landed = callback(&h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+    let code = landed.landing().1["code"].clone();
+    let refused = trade_as(&h, &fresh, &code, &started.verifier).await;
+    refused.refused(401, "insufficient_user_authentication");
+    let reasons = h.reasons(|entry| entry["action"] == "proof_again_refused").await;
+    assert!(
+        reasons.iter().any(|reason| reason == "not_authenticated_again"),
+        "{reasons:?}"
+    );
+    // A sign-in there since is a proof again, and its step is of when it was made, not of now: what
+    // the token's `auth_time` says (OpenID Connect Core section 2: "when the End-User authentication
+    // occurred").
+    let started = start_for(&h, "good", APP_AGAIN).await;
+    let code = at_provider(&started, "good", &sub, &[(&user.email, true, true)], Twist::None);
+    authenticated_at(&code, Some(now(&h) - 20));
+    let landed = callback(&h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+    let code = landed.landing().1["code"].clone();
+    let proved = trade_as(&h, &fresh, &code, &started.verifier).await;
+    assert_eq!(proved.ok()["auth_time"], now(&h) - 20, "{}", proved.text);
 
     // A provider with no ID token cannot say when the user authenticated: refused at the start,
     // from the settings, unless the host said otherwise. So is an intent this route has none of.

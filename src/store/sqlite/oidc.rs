@@ -30,13 +30,14 @@ fn answered_of(row: &SqliteRow) -> Result<Answered, sqlx::Error> {
             subject: row.try_get::<Option<String>, _>("subject")?.unwrap_or_default(),
             email: row.try_get("email")?,
             email_verified: row.try_get("email_verified")?,
+            authenticated_at: at_or_never(row, "authenticated_at")?,
         },
     })
 }
 
 macro_rules! answered_columns {
     () => {
-        "provider, code_challenge, code_issued_at, subject, email, email_verified, code_used_at, again"
+        "provider, code_challenge, code_issued_at, subject, email, email_verified, authenticated_at, code_used_at, again"
     };
 }
 
@@ -94,7 +95,7 @@ impl OidcStore for SqliteStore {
         // The single use: of two answers with one state, the second finds no row.
         let issued = sqlx::query(
             "UPDATE auth_oidc_flows SET state_hash = NULL, code_hash = $2, code_issued_at = $3, subject = $4, email = $5, \
-             email_verified = $6 WHERE state_hash = $1",
+             email_verified = $6, authenticated_at = $7 WHERE state_hash = $1",
         )
         .bind(state_hash.expose())
         .bind(code_hash.expose())
@@ -102,6 +103,7 @@ impl OidcStore for SqliteStore {
         .bind(&account.subject)
         .bind(&account.email)
         .bind(account.email_verified)
+        .bind(account.authenticated_at.map(micros))
         .execute(&self.pool)
         .await
         .map_err(failed)?;
@@ -137,7 +139,7 @@ impl OidcStore for SqliteStore {
         };
         let used = sqlx::query(
             "UPDATE auth_oidc_flows SET code_used_at = $2, session_id = $3, subject = NULL, email = NULL, \
-             email_verified = 0 WHERE code_hash = $1 AND kind = 'sign_in' AND code_used_at IS NULL",
+             email_verified = 0, authenticated_at = NULL WHERE code_hash = $1 AND kind = 'sign_in' AND code_used_at IS NULL",
         )
         .bind(code_hash.expose())
         .bind(micros(now))
@@ -243,7 +245,8 @@ impl OidcStore for SqliteStore {
             return Ok(None);
         }
         let used = sqlx::query(
-            "UPDATE auth_oidc_flows SET code_used_at = $4, subject = NULL, email = NULL, email_verified = 0 \
+            "UPDATE auth_oidc_flows SET code_used_at = $4, subject = NULL, email = NULL, email_verified = 0, \
+             authenticated_at = NULL \
              WHERE code_hash = $1 AND kind = 'link' AND user_id = $2 AND link_session_id = $3 \
              AND code_used_at IS NULL",
         )

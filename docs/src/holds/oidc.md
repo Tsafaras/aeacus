@@ -79,6 +79,14 @@
       two clocks is allowed, the claim being in whole seconds): without one, or with an older one,
       it is refused as any answer of the provider's (`provider_invalid`; the audit log says
       `not_authenticated_again`). RFC 9700 says nothing of authenticating again.
+    - **The proof is a sign-in at the provider after the session's.** The `auth_time` is kept with
+      the account until the code is traded, and the trade refuses it if it is not after the sign-in
+      that opened the caller's session (401 `insufficient_user_authentication`, the code not used
+      up; the audit log says `not_authenticated_again`): that sign-in, or an older one, is no
+      "full reauthentication" (OWASP ASVS 5.0 requirement 7.5.1), though it be within the minute
+      `max_age` allows. The step added is of the `auth_time`, not of the trade, so the session's
+      `auth_time` says "when the End-User authentication occurred" (OpenID Connect Core section 2),
+      and `fresh_proof` runs from then.
     - **A provider with no ID token cannot say when the user authenticated**: plain OAuth 2.0 has
       no `auth_time` (of the presets, GitHub; any `Protocol::GitHub` of the host's own). So
       `intent=again` is refused for it at the start (`invalid_request`), from the settings: a

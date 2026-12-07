@@ -84,6 +84,7 @@ async fn provider_sign_in(State((method, core)): Of, headers: HeaderMap, body: B
         email: vouch.email,
         email_verified: vouch.email_verified,
         amr: None,
+        authenticated_at: None,
     });
     let from = origin(&core.config, &headers);
     let token = bearer(&headers);

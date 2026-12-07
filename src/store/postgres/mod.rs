@@ -128,6 +128,7 @@ pub const OIDC: Migrations = Migrations {
     steps: &[
         include_str!("../../../migrations/postgres/oidc/0001_oidc_flows.sql"),
         include_str!("../../../migrations/postgres/oidc/0002_flow_again.sql"),
+        include_str!("../../../migrations/postgres/oidc/0003_flow_authenticated_at.sql"),
     ],
 };
 

@@ -428,6 +428,8 @@ impl Http {
                     checked => checked,
                 };
                 let claims = checked.map_err(|error| refused(why(&error), error))?;
+                // Kept only where it was checked: the time of the step a proof again adds.
+                let authenticated_at = since.and(claims.auth_time());
                 let subject = format!("{} {}", claims.issuer().as_str(), claims.subject().as_str());
                 let (email, email_verified) = match (claims.email(), claims.email_verified()) {
                     (Some(email), Some(verified)) => (Some(email.as_str().to_owned()), verified),
@@ -457,6 +459,7 @@ impl Http {
                     subject,
                     email,
                     email_verified,
+                    authenticated_at,
                 })
             }
             Protocol::GitHub { token, api, .. } => {
@@ -486,6 +489,7 @@ impl Http {
                     subject: format!("{} {}", github_issuer(provider), user.id),
                     email,
                     email_verified,
+                    authenticated_at: None,
                 })
             }
         }

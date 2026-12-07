@@ -940,6 +940,7 @@ impl Oidc {
             subject,
             email,
             email_verified,
+            authenticated_at,
         } = answered.account;
         if !weak {
             return Ok(Vouched {
@@ -947,6 +948,7 @@ impl Oidc {
                 email,
                 email_verified,
                 amr: Some(format!("{NAME}:{}", answered.provider)),
+                authenticated_at,
             });
         }
         // The weaker proof ([`Provider::weak_proof_again`]) is the same account coming back: one the
@@ -958,6 +960,7 @@ impl Oidc {
             email: None,
             email_verified: false,
             amr: Some(format!("{NAME}:{}:session", answered.provider)),
+            authenticated_at: None,
         })
     }
 

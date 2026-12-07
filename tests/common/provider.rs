@@ -603,8 +603,12 @@ pub fn at_provider(started: &Started, tenant: &str, sub: &str, emails: &[(&str, 
         challenge: started.asked["code_challenge"].clone(),
         redirect_uri: started.asked["redirect_uri"].clone(),
         twist,
-        // Asked to authenticate the user, the provider does, and says when.
-        auth_time: started.asked.contains_key("max_age").then(|| Utc::now().timestamp()),
+        // Asked to authenticate the user, the provider does, and says when: a second after what the
+        // test did so far, as a sign-in at the provider comes after the session it proves again.
+        auth_time: started
+            .asked
+            .contains_key("max_age")
+            .then(|| Utc::now().timestamp() + 1),
     };
     server().codes.lock().unwrap().insert(code.clone(), grant);
     code
