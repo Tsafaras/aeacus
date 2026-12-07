@@ -1,15 +1,15 @@
 # aeacus
 
 A sign-in library for Rust hosts: several strong ways to sign in, more than one database, and no
-answer that tells who has an account. The README is the specification of what the code does and
-holds to; keep it true in the same change as the code.
+answer that tells who has an account. The book (`docs/src/`) is the specification of what the code does
+and holds to; keep it true in the same change as the code. The README only introduces it.
 
 Never keep a name, a field, a route or a behaviour only because another sign-in server has it.
 
 ## Standards come first
 
 Follow the standard for whatever is built or changed, existing code included. Where the code and a
-standard disagree, the standard wins; a deliberate deviation is stated in the README with its
+standard disagree, the standard wins; a deliberate deviation is stated in the book with its
 reason. Name the section a rule comes from in the code comment or the issue. Read the text, don't
 recall it.
 
@@ -53,6 +53,8 @@ No weak methods: no passwords, SMS codes, security questions, implicit flow or s
   passes them all (`tests/store.rs`). A change to a store trait changes its part.
 - `migrations/<backend>/<owner>/NNNN_*.sql`: numbered steps, the core's and each method's.
 - `openapi.json`: the HTTP API. A test holds the router to it.
+- `docs/`: the book (mdbook). `cargo xtask docs` builds it, the crate's reference (`cargo doc`) and
+  `openapi.json` into one site, `target/site`. Every public item has a doc comment.
 - `tests/`: the API's tests, from outside, through public items only. A file of `tests/each/` runs on
   each backend, loaded as modules `sqlite` and `postgres` by its root in `tests/`; a test reads the
   database through `common::Db`, never in one backend's SQL. A module's own tests are never

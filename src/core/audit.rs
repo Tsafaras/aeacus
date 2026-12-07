@@ -78,7 +78,7 @@ impl Trail {
 pub struct AuditEntry {
     /// The entry's time.
     pub at: DateTime<Utc>,
-    /// What happened: `signed_in`, `sign_in_requested`, and so on. The README lists them.
+    /// What happened: `signed_in`, `sign_in_requested`, and so on. The book's audit log chapter lists them.
     pub action: &'static str,
     /// Who it is about.
     pub who: Who,

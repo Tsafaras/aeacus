@@ -16,7 +16,7 @@ repos:
     hooks:
       - id: conventional-commits
 
-  # The checks of README.md's "Working on it"; the tests wait for a push, and deny runs on a commit
+  # The checks of docs/src/working-on-it.md; the tests wait for a push, and deny runs on a commit
   # that changes the dependencies.
   - repo: local
     hooks:

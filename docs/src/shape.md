@@ -1,0 +1,287 @@
+# Shape
+
+```
+core                              framework-free: what every way to sign in shares
+ ├─ AuthService (service.rs)      the methods the host named, and the use cases they share: a session
+ │                                renewed and ended, a user's metadata, the admin's calls, the settings
+ │   └─ Core                      what a method is given: Core::sign_in, the one way to a session
+ │                                (banned check, second step, claims hook, tokens, audit entry), and
+ │                                the one way to add a proof to a session that exists;
+ │                                Core::sign_in_vouched, the same for a method that vouches for an
+ │                                address, with the rules of linking; Core::add_identity and
+ │                                require_fresh_proof, for a way in added; Core::sign_in_client,
+ │                                the one way to a client's token
+ ├─ input                         the checks of what clients send (an address, PKCE, an account role)
+ ├─ template                      an e-mail's subject and body, its variables checked when it is made
+ ├─ expiry                        what has run out, and when it is deleted: the rules
+ ├─ logout                        telling the host's back ends that a session ended, in a logout token
+ ├─ audit                         what an audit entry is, and what it may hold
+ └─ ports                         everything outside but the store, each a trait
+     ├─ Mailer                    sends an e-mail its method rendered                smtp::SmtpMailer,
+     │                                                                              core::ports::LogMailer (no mail server)
+     ├─ Clock                     the time                                          core::ports::SystemClock
+     ├─ Keys                      signs tokens, verifies them, publishes the JWKS   core::keys::JwkKeys
+     ├─ Background                runs what a request leaves to do once answered    the host's runtime
+     ├─ LogoutReceiver            a back end of the host's, told a session ended    logout::HttpLogoutReceiver,
+     │                                                                              or the host's own, in Rust
+     └─ ClaimsHook                the host's say over a token's claims              store::postgres::PgFunctionHook, core::ports::NoHook,
+                                                                                       core::allow::AllowList, or the host's own, in Rust
+methods                           the ways to sign in, each one unit (SignInMethod) with its name, its
+ │                                settings, its store trait, its e-mail, its routes and its Proof
+ ├─ email_code::EmailCode         a code e-mailed and typed                         email_code::store::EmailCodeStore
+ ├─ magic_link::MagicLink         a link e-mailed and opened, its code traded       magic_link::store::MagicLinkStore
+ ├─ passkeys::Passkeys            a passkey (WebAuthn), two factors by itself     passkeys::store::PasskeyStore
+ ├─ oidc::Oidc                    an account at a provider (OpenID Connect,      oidc::store::OidcStore
+ │                                GitHub's OAuth 2.0), vouching for an address
+ ├─ totp::Totp (SecondStep)       a second step: a code of an authenticator app    totp::store::TotpStore
+ └─ clients::Clients              a user's clients: a key of their own (RFC 7523) clients::store::ClientStore
+                                  or an issuer's token (RFC 8693), for a token
+store                             the core's store traits: Users, Identities, Sessions, AuditLog, Expiry (together: Store);
+ │                                Migrations, a set of numbered steps of one owner's tables
+ ├─ testing::suite                the suite every store must pass, and each method's part
+ │                                (methods::*::store::testing::suite): the `testing` feature
+ ├─ postgres::PgStore             all of them, and each method's, a file to each; migrate, and each owner's
+ │                                steps (migrations/postgres/)
+ └─ sqlite::SqliteStore           the same on SQLite, in a file and with no server: tables named
+                                  `auth_`, migrate, and each owner's steps (migrations/sqlite/)
+http                              the core's routes and each named method's, as an axum Router
+cookies::SessionCookies           a session kept in the browser's cookies: a layer for the host's
+                                  routes, the crate's routes taking the cookies, signing out
+smtp::SmtpMailer                  the mailer
+logout::HttpLogoutReceiver        a back end told over HTTPS that a session ended
+```
+
+A method is what a host builds and hands to the service: `EmailCode::new(store, mailer, template,
+settings)`, `MagicLink::new(store, mailer, sign_in, confirmation, settings)`. It checks its settings and
+its templates when it is made, and brings its routes; the core gives it one thing, `Core::sign_in`:
+"this user has proved itself this way; make the session". A method of the host's own is made the same
+way (`tests/methods.rs` adds one, in a test file, with no change to the core or to `http.rs`).
+
+The core has no feature. What a server is made of is optional:
+
+| Feature | Adds |
+|---|---|
+| `postgres` | `store::postgres`: `PgStore` on the `auth` schema's tables; `migrate`, which brings them up to date (below); `PgFunctionHook` |
+| `sqlite` | `store::sqlite`: `SqliteStore` on tables named `auth_`, in a file and with no server (SQLite is built in); `connect` (WAL mode, a busy timeout) and `migrate` ("The schema"). The claims hook is a `ClaimsHook` the host writes in Rust |
+| `smtp` | `SmtpMailer`: sends each e-mail as HTML |
+| `logout` | `logout::HttpLogoutReceiver`: tells a back end of the host's over HTTPS that a session ended (OpenID Connect Back-Channel Logout 1.0), by `reqwest` with rustls |
+| `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`); `cookies::SessionCookies`: a session kept in cookies, for a host that renders its pages on the server (below) |
+| `totp` | `methods::totp`: the second step by an authenticator app (`Totp`), with the crates that compute its codes (`hmac`, `sha1`) and encrypt its secrets (`chacha20poly1305`) |
+| `passkeys` | `methods::passkeys`: signing in with a passkey (`Passkeys`), its WebAuthn ceremonies the `webauthn-rs` crate's (below) |
+| `oidc` | `methods::oidc`: signing in with an account at a provider (`Oidc`), by the `openidconnect` and `oauth2` crates over `reqwest` with rustls (below) |
+| `clients` | `methods::clients`: a user's clients (`Clients`), proving themselves by a key of their own or by a token of an issuer the host trusts, whose keys are fetched over `reqwest` with rustls (below) |
+| `tokio` | `runtime`: for a host on tokio, `Spawn`, a `Background` that spawns each work, and `delete_expired_every`, which runs `AuthService::delete_expired` at once and then every so often. The core itself starts no task and picks no runtime |
+| `testing` | `store::testing` and each method's `store::testing`: the suite every store must pass ("Writing a store"), for a backend's tests and a host's own store; `testing::sign_in`, a session for an address in one call, for a host's tests alone (below) |
+
+```rust
+use aeacus::core::ports::{Mailer, SystemClock};
+use aeacus::core::service::{NOTICE_VARIABLES, Notice};
+use aeacus::core::template::EmailTemplate;
+use aeacus::logout::HttpLogoutReceiver;
+use aeacus::methods::{email_code, magic_link};
+use aeacus::runtime::Spawn;
+use aeacus::smtp::SmtpMailer;
+use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
+use aeacus::{
+    AuthConfig, AuthService, ClientSettings, Clients, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Oidc, OidcSettings,
+    PasskeySettings, Passkeys, Provider, Totp, TotpKeys, TotpSettings,
+};
+
+let pool = postgres::connect(&database_url, 10).await?;
+// The core's tables, and those of the methods the host names.
+postgres::migrate(&pool, &[postgres::EMAIL_CODE, postgres::MAGIC_LINK]).await?;
+let store = Arc::new(PgStore::new(pool.clone()));
+let mailer: Arc<dyn Mailer> = Arc::new(SmtpMailer::new("smtp://mail:25", "App <app@example.com>")?);
+// Each method with what it needs; a host names one, or both.
+let code = EmailCode::new(
+    store.clone(),
+    mailer.clone(),
+    EmailTemplate::new("Your code", &std::fs::read_to_string("code.html")?, email_code::VARIABLES)?,
+    EmailCodeSettings::default(), // ten minutes, five tries
+)?;
+let link = MagicLink::new(
+    store.clone(),
+    mailer.clone(),
+    EmailTemplate::new("Sign in", &std::fs::read_to_string("link.html")?, magic_link::VARIABLES)?,
+    EmailTemplate::new("Confirm your address", &std::fs::read_to_string("confirm.html")?, magic_link::VARIABLES)?,
+    MagicLinkSettings::default(), // ten minutes; its code five
+)?;
+let config = AuthConfig::new("https://example.com/auth/v1", "https://example.com", "https://api.example.com");
+let service = AuthService::builder(config)
+    .store(store)
+    .method(Arc::new(code))
+    .method(Arc::new(link))
+    // A JWKS of private ES256 keys, kept where the host's other secrets are: `JwkKeys::generate()` makes
+    // one. On one server, `JwkKeys::from_file(path, None)` keeps it in a file, made the first time.
+    .keys(Arc::new(JwkKeys::from_json(&jwks, Some(&admin_secret))?))
+    // A `core::ports::Background`: on tokio, `runtime::Spawn` (the `tokio` feature), or the host's own.
+    .background(Arc::new(Spawn))
+    // The e-mail that tells a user a way in was added or removed: not optional.
+    .notice(Notice {
+        mailer,
+        template: EmailTemplate::new("Your ways in", &std::fs::read_to_string("notice.html")?, NOTICE_VARIABLES)?,
+    })
+    // Optional: a back end of the host's to tell when a session ends, any number of them. Over HTTPS
+    // with the `logout` feature, or the host's own `core::ports::LogoutReceiver`, in this process.
+    .logout_receiver(Arc::new(HttpLogoutReceiver::new("https://api.example.com/logout", None)?))
+    // Optional: a second step, offered to users (`required: true` asks it of everyone). Its secrets are
+    // encrypted under keys of the host's, each 32 random bytes with an id, kept where its other keys are,
+    // oldest first: the last seals. Its tables: `postgres::TOTP`, passed to `migrate` with the methods'.
+    .second_step(Arc::new(Totp::new(
+        store.clone(),
+        TotpKeys::new(vec![("2026-12".to_owned(), totp_key)])?,
+        TotpSettings::new("Example"),
+    )?))
+    // Optional, the `passkeys` feature: a way in of its own, with the site's id and its origins. Its
+    // tables: `postgres::PASSKEYS`.
+    .method(Arc::new(Passkeys::new(store.clone(), PasskeySettings::new("example.com", &["https://example.com"]))?))
+    // Optional, the `oidc` feature: accounts at providers, each registered with the redirection URI
+    // `{issuer}/oidc/{name}/callback`, its client secret kept where the host's other secrets are. Its
+    // table: `postgres::OIDC`.
+    .method(Arc::new(Oidc::new(store.clone(), OidcSettings::new(vec![
+        Provider::google("<client id>", google_secret),
+        Provider::github("<client id>", github_secret),
+        Provider::openid_connect("corp", "https://login.corp.example", "<client id>", corp_secret),
+    ]))?))
+    // Optional, the `clients` feature: a user's clients, for scripts and CI, with the scopes there are,
+    // and the issuers whose tokens a client may trade. Its tables: `postgres::CLIENTS`.
+    .method(Arc::new(Clients::new(store.clone(), ClientSettings {
+        issuers: vec!["https://gitlab.com".to_owned()],
+        ..ClientSettings::new(&["deploy", "read"])
+    })?))
+    // Optional: without a hook, tokens carry the crate's claims only. The clock is the system's.
+    .hook(Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?))
+    .build()?;
+```
+
+The same on SQLite, with the `sqlite` feature: only the store's three lines change, and the hook, which
+is the host's own `core::ports::ClaimsHook` in Rust (or none).
+
+```rust
+use aeacus::store::sqlite::{self, SqliteStore};
+
+// The file is made if it is missing. WAL mode, a five-second wait for another writer, foreign keys on.
+let pool = sqlite::connect("sqlite://auth.db", 5).await?;
+sqlite::migrate(&pool, &[sqlite::EMAIL_CODE, sqlite::MAGIC_LINK]).await?;
+let store = Arc::new(SqliteStore::new(pool.clone()));
+let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service)));
+```
+
+The smallest server: one provider, SQLite, no mail server, on one machine. Every piece is the crate's,
+and each is optional: a host that has its own names it instead.
+
+```rust
+// aeacus = { version = "...", features = ["axum", "oidc", "sqlite", "tokio"] }
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aeacus::core::allow::AllowList;
+use aeacus::core::ports::LogMailer;
+use aeacus::core::service::{NOTICE_VARIABLES, Notice};
+use aeacus::core::template::EmailTemplate;
+use aeacus::runtime::{Spawn, delete_expired_every};
+use aeacus::store::sqlite::{self, SqliteStore};
+use aeacus::{AuthConfig, AuthService, JwkKeys, Oidc, OidcSettings, Provider, Secret};
+
+let pool = sqlite::connect("sqlite://auth.db", 5).await?;
+sqlite::migrate(&pool, &[sqlite::OIDC]).await?;
+let store = Arc::new(SqliteStore::new(pool));
+// Registered at Google with the redirection URI `https://example.com/auth/v1/oidc/google/callback`.
+let google = Provider::google("<client id>", Secret::new(std::env::var("GOOGLE_CLIENT_SECRET")?));
+let config = AuthConfig::new("https://example.com/auth/v1", "https://example.com", "https://api.example.com");
+let service = Arc::new(
+    AuthService::builder(config)
+        .store(store.clone())
+        .method(Arc::new(Oidc::new(store, OidcSettings::new(vec![google]))?))
+        // The signing key, made in this file at the first start and kept, readable by the owner alone.
+        .keys(Arc::new(JwkKeys::from_file(Path::new("signing.jwks"), None)?))
+        .background(Arc::new(Spawn))
+        // No mail server, by name: the notice of a way in added or removed is logged, without its body
+        // or its address. Its template is still checked.
+        .notice(Notice {
+            mailer: Arc::new(LogMailer),
+            template: EmailTemplate::new("Your ways in", "{{ kind }} {{ change }}", NOTICE_VARIABLES)?,
+        })
+        // Sign-up is on by default: only this domain's verified addresses become users.
+        .hook(Arc::new(AllowList::new(&["example.com"])?))
+        .build()?,
+);
+// What has run out, deleted at once and then every hour, for as long as the server runs.
+tokio::spawn(delete_expired_every(service.clone(), Duration::from_secs(3600)));
+let app = Router::new().nest("/auth/v1", aeacus::http::router(service));
+```
+
+The same server rendering its own pages, its session in cookies: no script holds a token, and the
+host writes no cookie and no token code. It names the cookies once, gives the provider a `Landing`
+that says where a browser goes, serves the crate's routes with the cookies, and puts its own routes
+behind the guard ("A session can be kept in the browser's cookies", below).
+
+```rust
+use aeacus::cookies::SessionCookies;
+use aeacus::core::model::SignedIn;
+use aeacus::core::service::Authenticated;
+use aeacus::http::see_other;
+use aeacus::methods::oidc::Landing;
+use axum::extract::{Extension, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use axum::routing::{get, post};
+
+struct Landed(SessionCookies);
+
+#[async_trait::async_trait]
+impl Landing for Landed {
+    async fn landed(&self, outcome: Result<SignedIn, aeacus::AuthError>, redirect_to: &str) -> Response {
+        match outcome {
+            // Signed in: the session kept in the cookies, and on to the page asked for.
+            Ok(SignedIn::Session(session)) => {
+                let mut response = see_other(redirect_to);
+                self.0.set(response.headers_mut(), &session);
+                response
+            }
+            // Proved again (`start?intent=again`): the session is the one the cookies hold.
+            Ok(SignedIn::Step { .. }) => see_other(redirect_to),
+            // A ticket, only for a host that names a second step; and a refusal: the host's page.
+            Ok(SignedIn::SecondStep { .. }) | Err(_) => see_other("/sign-in?refused"),
+        }
+    }
+}
+
+// Made from the settings, before the service: the provider's hook holds them.
+let cookies = SessionCookies::new(&config)
+    // A page's refusal: to the sign-in page. Without it, a 401 problem, for an API.
+    .refusing(|_| see_other("/sign-in"));
+let oidc = Oidc::new(store.clone(), OidcSettings::new(vec![google]))?.landing(Arc::new(Landed(cookies.clone())));
+// ... the service built as above, with `.method(Arc::new(oidc))`.
+
+async fn home(Extension(caller): Extension<Authenticated>) -> String {
+    format!("Signed in as {}", caller.user.email)
+}
+
+async fn sign_out(State((cookies, service)): State<(SessionCookies, Arc<AuthService>)>, headers: HeaderMap) -> Response {
+    let mut response = see_other("/sign-in");
+    match cookies.sign_out(&service, &headers, response.headers_mut()).await {
+        Ok(()) => response,
+        // The store could not be asked: still signed in, and told so.
+        Err(error) => aeacus::http::refuse(error),
+    }
+}
+
+let pages = Router::new()
+    .route("/", get(home))
+    .route("/sign-out", post(sign_out))
+    .with_state((cookies.clone(), service.clone()));
+let app = Router::new()
+    // `<a href="/auth/v1/oidc/google/start">` signs in; `?intent=again` proves the user again.
+    .route("/sign-in", get(|| async { "..." }))
+    .merge(cookies.guard(service.clone(), pages))
+    .nest("/auth/v1", cookies.api(service));
+```
+
+A host's own tests sign a user in with one call, with the `testing` feature (in `[dev-dependencies]`,
+never in a server's build): `aeacus::testing::sign_in(&service, "ann@example.com")` gives a `Session`
+for the address, as any sign-in makes it (the ban check, the claims hook, the tokens, an audit entry
+whose method is `testing`, `amr` `otp`), its user made confirmed if the address has none. It refuses a
+banned user, and a user with a second step, which a test signs in through its routes. It is for tests
+alone: without the feature it does not exist, and a server must never be built with it.

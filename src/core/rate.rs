@@ -36,7 +36,7 @@ impl EmailLimiter {
             return Err(hour);
         };
         // A window, not a bucket that refills: a bucket allows up to twice the setting in some hours,
-        // and the README's odds of guessing a code are worked out from the setting.
+        // and the book's odds of guessing a code are worked out from the setting.
         while sent.front().is_some_and(|&at| now - at >= hour) {
             sent.pop_front();
         }

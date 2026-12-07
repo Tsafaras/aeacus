@@ -1,0 +1,8 @@
+# The book: what the crate does and holds to, as chapters. `cargo xtask docs` builds it, with the
+# crate's reference beside it, into `target/site`.
+[book]
+title = "aeacus"
+language = "en"
+
+[output.html]
+git-repository-url = "https://gitlab.com/arcadia-utopia/aeacus"

@@ -1,0 +1,50 @@
+# Working on it
+
+The toolchain is pinned (`rust-toolchain.toml`) and the lockfile committed. `cargo xtask doctor` checks
+the tools below are installed and the git hooks too (`prek install`: fmt and lint on commit, the
+message a conventional commit, deny on a commit that changes the dependencies, test on push). A change passes all of these:
+
+```sh
+cargo fmt --all --check
+cargo lint                  # clippy, all targets and features, warnings denied
+cargo test --all-features
+cargo deny check            # advisories, licences, sources (deny.toml); `cargo install cargo-deny`
+cargo cov                   # the tests under cargo-llvm-cov, failing under 85 % of lines
+cargo xtask docs            # the documentation site; fails on a doc link that leads nowhere
+```
+
+`unsafe` is forbidden, and `unwrap`, `expect` and `panic!` are denied outside tests (the crate's lints,
+`Cargo.toml` and `clippy.toml`).
+
+The API's tests are its contract, with `openapi.json`, and they run against a real database of each
+backend. A file of `tests/each/` is the tests of one part of the API; its root in `tests/` loads it as
+two modules, `sqlite` and `postgres`, so each test runs once on each backend (`sqlite::a_link_is_...`,
+`postgres::a_link_is_...`) and must pass on both with one set of assertions. A test reads what the
+store keeps through `common::Db`, never in a backend's own SQL.
+
+- **SQLite, always.** A database file of the run's own among the system's temporary files, deleted by
+  a run an hour later. No server and no variable: `cargo test --features sqlite,axum` runs the API's
+  tests with nothing else installed.
+- **PostgreSQL, when `AUTH_TEST_DATABASE_URL` names a server.** They make a database of their own on
+  it, as a superuser, `migrate` the `auth` schema in it and drop it at the next run. Without the
+  variable the `postgres` copies pass without running, and nothing covers the PostgreSQL store.
+
+`tests/migrations.rs` and the store suite (`tests/store.rs`) make more databases, one to a test, on
+each backend. The pre-push hook runs `cargo test --all-features`: with the variable set, that is every
+test on both backends. No pipeline runs the tests: the one there is (`.gitlab-ci.yml`) only
+publishes the documentation.
+
+```sh
+export AUTH_TEST_DATABASE_URL="postgresql://postgres:$POSTGRES_PASSWORD@127.0.0.1:5432/postgres"
+```
+
+## The documentation
+
+One site of three parts, built by `cargo xtask docs` into `target/site` and published by GitLab Pages
+from `main`:
+
+- **This book** (`docs/`, mdbook): the specification, written by hand. A change to what the code does
+  changes its chapter in the same commit.
+- **The Rust reference** (`cargo doc`, under `api/`): made from the doc comments. A public item
+  without one does not compile (`missing_docs`).
+- **`openapi.json`**: the HTTP API, which `tests/openapi.rs` holds the router to.
