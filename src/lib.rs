@@ -19,6 +19,9 @@
 //! Tokens, codes, links and keys are [`Secret`]s: they have no `Display`, and their `Debug` says
 //! nothing, so they reach no log line or span.
 
+// The reference is built from the doc comments (`cargo doc`): a public item without one is refused.
+#![deny(missing_docs)]
+
 #[cfg(feature = "axum")]
 pub mod cookies;
 pub mod core;

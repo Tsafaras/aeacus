@@ -16,6 +16,7 @@ use crate::store::{Grant, Link, Linked};
 /// A flow to keep as the browser is sent to the provider.
 #[derive(Debug, Clone)]
 pub struct NewFlow {
+    /// Its id.
     pub id: Uuid,
     /// The hash of the `state` sent to the provider.
     pub state_hash: Secret<String>,
@@ -35,22 +36,32 @@ pub struct NewFlow {
 /// browser it is sent with is bound too.
 #[derive(Debug, Clone)]
 pub struct NewLink {
+    /// Its id.
     pub id: Uuid,
     /// The hash of the token the app sends the browser with, to `GET /oidc/{provider}/link`.
     pub start_hash: Secret<String>,
+    /// The user who links.
     pub user_id: Uuid,
+    /// The session it was started in.
     pub session_id: Uuid,
+    /// The provider's name.
     pub provider: String,
+    /// The app's PKCE challenge (S256), which its code is traded against.
     pub code_challenge: Secret<String>,
+    /// Where the browser lands with the code.
     pub redirect_to: String,
 }
 
 /// A flow waiting for its provider's answer.
 #[derive(Debug, Clone)]
 pub struct Flow {
+    /// The provider's name.
     pub provider: String,
+    /// The hash of the key the browser keeps in its cookie.
     pub browser_hash: Secret<String>,
+    /// Where the browser lands with the code.
     pub redirect_to: String,
+    /// When the browser was sent to the provider.
     pub created_at: DateTime<Utc>,
     /// For a link's flow, the user it links to; None for a sign-in's.
     pub link: Option<Uuid>,
@@ -63,31 +74,41 @@ pub struct Flow {
 pub struct Account {
     /// The issuer and the provider's `sub` (or GitHub's user id), together.
     pub subject: String,
+    /// The address the provider says the account has.
     pub email: Option<String>,
+    /// Whether the provider says it verified the address.
     pub email_verified: bool,
 }
 
 /// A flow whose provider answered: its code was issued.
 #[derive(Debug, Clone)]
 pub struct Answered {
+    /// The provider's name.
     pub provider: String,
+    /// The app's PKCE challenge, which the code is traded against.
     pub code_challenge: Secret<String>,
+    /// When the code was issued.
     pub code_issued_at: DateTime<Utc>,
     /// Whether the code was traded already.
     pub used: bool,
     /// Whether its flow was started to prove a user again ([`NewFlow::again`]).
     pub again: bool,
+    /// The account the provider vouched for.
     pub account: Account,
 }
 
 /// A link's flow whose provider answered, with the user and the session it is bound to.
 #[derive(Debug, Clone)]
 pub struct LinkAnswered {
+    /// The flow, answered.
     pub answered: Answered,
+    /// The user who links.
     pub user_id: Uuid,
+    /// The session the link was started in.
     pub session_id: Uuid,
 }
 
+/// What sign-ins with a provider keep: their flows. Each backend implements it.
 #[async_trait]
 pub trait OidcStore: Send + Sync {
     /// Keeps a flow as its browser is sent to the provider.

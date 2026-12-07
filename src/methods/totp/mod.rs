@@ -167,7 +167,9 @@ pub struct EnrollRequest {
 pub struct CodeRequest {
     /// The ticket of the first step (`/totp/verify` alone). Without one, the caller's token.
     pub ticket: Option<Secret<String>>,
+    /// The code the authenticator app shows.
     pub code: Option<Secret<String>>,
+    /// A recovery code, in place of `code`.
     pub recovery_code: Option<Secret<String>>,
 }
 

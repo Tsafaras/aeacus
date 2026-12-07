@@ -88,7 +88,10 @@ pub const VERIFIER_COOKIE: &str = "aeacus_oidc_verifier";
 #[derive(Debug, Clone)]
 pub enum Protocol {
     /// OpenID Connect, set up from the discovery document at the issuer (Discovery 1.0 section 4).
-    OpenIdConnect { issuer: String },
+    OpenIdConnect {
+        /// The issuer's URL, where its discovery document is.
+        issuer: String,
+    },
     /// GitHub's OAuth 2.0, which has no ID token: the account is its user's id (`GET /user`), the address
     /// the one its emails API marks primary, verified only if marked so (`GET /user/emails`).
     GitHub {
@@ -130,8 +133,11 @@ pub struct Provider {
     /// Its name in the routes (`/oidc/{name}/...`) and in a token's `amr`: lower-case letters, digits,
     /// `-` and `_`, 32 at most.
     pub name: String,
+    /// How it is spoken to.
     pub protocol: Protocol,
+    /// The id the provider gave this server.
     pub client_id: String,
+    /// The secret the provider gave with it.
     pub client_secret: Secret<String>,
     /// What is asked of the provider: for OpenID Connect `openid` and `email` at least.
     pub scopes: Vec<String>,
@@ -265,6 +271,7 @@ impl Provider {
 /// The providers, and how long a sign-in and its code are good for.
 #[derive(Debug, Clone)]
 pub struct OidcSettings {
+    /// The providers a user may sign in with.
     pub providers: Vec<Provider>,
     /// From the browser sent to the provider to its answer: ten minutes; one to thirty.
     pub lifetime: Duration,
@@ -279,6 +286,7 @@ pub struct OidcSettings {
 }
 
 impl OidcSettings {
+    /// These providers, with the lifetimes and timeout the fields name.
     pub fn new(providers: Vec<Provider>) -> Self {
         Self {
             providers,
@@ -306,6 +314,7 @@ pub struct Oidc {
 pub struct SessionRequest {
     /// The code the browser landed with.
     pub code: Option<Secret<String>>,
+    /// The PKCE verifier whose challenge the flow began with (RFC 7636 section 4.5).
     pub code_verifier: Option<Secret<String>>,
     /// The role the session is for.
     pub account_role: Option<String>,
@@ -315,8 +324,11 @@ pub struct SessionRequest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct LinkRequest {
+    /// The app's PKCE challenge.
     pub code_challenge: Option<Secret<String>>,
+    /// `S256`, the only one.
     pub code_challenge_method: Option<String>,
+    /// Where the browser lands with the code, if it is allowed.
     pub redirect_to: Option<String>,
 }
 
@@ -326,14 +338,18 @@ pub struct LinkRequest {
 pub struct LinkCodeRequest {
     /// The code the browser landed with.
     pub code: Option<Secret<String>>,
+    /// The PKCE verifier whose challenge the flow began with.
     pub code_verifier: Option<Secret<String>>,
 }
 
 /// `GET /oidc/{provider}/authorize`'s query.
 #[derive(Debug, Default)]
 pub struct AuthorizeRequest {
+    /// The app's PKCE challenge.
     pub code_challenge: Option<Secret<String>>,
+    /// `S256`, the only one.
     pub code_challenge_method: Option<String>,
+    /// Where the browser lands with the code, if it is allowed.
     pub redirect_to: Option<String>,
     /// `intent=again`: the flow is to prove again the user whose token its code is traded with.
     pub again: bool,
@@ -342,16 +358,22 @@ pub struct AuthorizeRequest {
 /// `GET /oidc/{provider}/callback`'s query (RFC 6749 sections 4.1.2 and 4.1.2.1, RFC 9207 section 2).
 #[derive(Debug, Default)]
 pub struct Answer {
+    /// The provider's authorization code.
     pub code: Option<Secret<String>>,
+    /// The `state` the provider was sent, given back.
     pub state: Option<Secret<String>>,
+    /// The issuer that answered (RFC 9207 section 2).
     pub iss: Option<String>,
+    /// The provider's refusal, in place of a code (RFC 6749 section 4.1.2.1).
     pub error: Option<String>,
 }
 
 /// Where the browser is sent, and the key it keeps in its cookie.
 #[derive(Debug)]
 pub struct Started {
+    /// The provider's authorization endpoint, with the request's parameters.
     pub location: Secret<String>,
+    /// The key the browser keeps in its cookie: the store keeps its hash.
     pub key: Secret<String>,
 }
 

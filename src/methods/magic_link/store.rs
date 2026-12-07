@@ -15,21 +15,26 @@ use crate::store::Grant;
 /// The PKCE half of a link: the challenge the code will be traded against.
 #[derive(Debug, Clone)]
 pub struct NewFlow {
+    /// Its id.
     pub id: Uuid,
+    /// The app's PKCE challenge (S256).
     pub code_challenge: Secret<String>,
 }
 
 /// A try at a link's code: whose flow it is, when the code was issued, and what the try found.
 #[derive(Debug, Clone)]
 pub struct CodeTry {
+    /// The user whose flow it is.
     pub user: User,
     /// When its link was opened: None while it is not.
     pub code_issued_at: Option<DateTime<Utc>>,
     /// For a link asked for to prove the user again, the session that asked: the only one it is traded with.
     pub asked_by: Option<Uuid>,
+    /// What the try found.
     pub outcome: CodeOutcome,
 }
 
+/// What a try at a link's code found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeOutcome {
     /// The verifier fits the challenge; the code is not used up yet.
@@ -43,7 +48,9 @@ pub enum CodeOutcome {
 /// A link's token found: whose it is, and when it was saved.
 #[derive(Debug, Clone)]
 pub struct LinkToken {
+    /// The user whose link it is.
     pub user: User,
+    /// When the token was saved.
     pub saved_at: DateTime<Utc>,
 }
 
@@ -56,9 +63,12 @@ pub enum AfterLink {
     AuthCode(Secret<String>),
 }
 
+/// What became of a link's token.
 #[derive(Debug, Clone)]
 pub enum Redeemed {
+    /// It was used up, and what the core granted was made for this user.
     Session(Box<User>),
+    /// It was used up, and the auth code of its flow issued.
     AuthCode,
     /// The link was for a code, and no flow is waiting for one: nothing was used up.
     NoFlow,
@@ -66,6 +76,7 @@ pub enum Redeemed {
     WayInRemoved,
 }
 
+/// What e-mailed links keep: a user's link token, and its PKCE flow. Each backend implements it.
 #[async_trait]
 pub trait MagicLinkStore: Send + Sync {
     /// Replaces the user's link of this kind with the new token's hash and its flow if any, and stamps
@@ -81,6 +92,7 @@ pub trait MagicLinkStore: Send + Sync {
         again: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
+    /// The token of this hash and kind, with its user, if it is there.
     async fn link_token(
         &self,
         confirmation: bool,

@@ -14,7 +14,9 @@ use crate::store::Grant;
 /// A secret as it is kept: encrypted under the host's key of this id.
 #[derive(Debug, Clone)]
 pub struct Sealed {
+    /// The id of the key it is encrypted under.
     pub key_id: String,
+    /// The secret, encrypted.
     pub secret: Vec<u8>,
 }
 
@@ -47,10 +49,12 @@ pub enum Code {
 /// A right try, to use up.
 #[derive(Debug, Clone)]
 pub struct Use {
+    /// The user whose try it is.
     pub user_id: Uuid,
     /// The secret the code was checked against, as it is kept: the try is good only while it is still
     /// the user's.
     pub sealed: Vec<u8>,
+    /// What it is used up as.
     pub code: Code,
     /// The hash of the ticket's token the try came with, used up with it.
     pub ticket_hash: Option<Secret<String>>,
@@ -62,6 +66,8 @@ pub struct Use {
     pub reseal: Option<Sealed>,
 }
 
+/// What the second step keeps: a user's secret, its recovery codes, the tries. Each backend
+/// implements it.
 #[async_trait]
 pub trait TotpStore: Send + Sync {
     /// Whether the user has a second step: a secret, confirmed.

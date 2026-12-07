@@ -17,7 +17,12 @@ pub enum Credential {
     /// (RFC 7523 section 2.2).
     Key(Value),
     /// A token of an issuer the host trusts, about one subject: a CI job's, a workload's (RFC 8693).
-    Issued { issuer: String, subject: String },
+    Issued {
+        /// The issuer: the token's `iss`.
+        issuer: String,
+        /// The subject: the token's `sub`.
+        subject: String,
+    },
 }
 
 /// A client of a user's: a row of `clients`.
@@ -25,14 +30,19 @@ pub enum Credential {
 pub struct Client {
     /// Its `client_id`.
     pub id: Uuid,
+    /// The user it acts for.
     pub user_id: Uuid,
+    /// The name its user gave it.
     pub name: String,
     /// The scope its tokens may have: short plain words of the host's.
     pub scope: Vec<String>,
+    /// What it proves itself by.
     pub credential: Credential,
+    /// When it was added.
     pub created_at: DateTime<Utc>,
     /// When it runs out, if it does.
     pub expires_at: Option<DateTime<Utc>>,
+    /// When it was revoked, if it was.
     pub revoked_at: Option<DateTime<Utc>>,
     /// When it last got a token, to the hour: the stamp is moved only once it is an hour old.
     pub used_at: Option<DateTime<Utc>>,
@@ -48,23 +58,31 @@ impl Client {
 /// A client with its user: what a proof is checked against.
 #[derive(Debug, Clone)]
 pub struct Found {
+    /// The client.
     pub client: Client,
+    /// The user it acts for.
     pub user: User,
 }
 
 /// A client to add to a user.
 #[derive(Debug, Clone)]
 pub struct NewClient {
+    /// Its `client_id`.
     pub id: Uuid,
+    /// The name its user gives it.
     pub name: String,
+    /// The scope its tokens may have.
     pub scope: Vec<String>,
+    /// What it proves itself by.
     pub credential: Credential,
+    /// When it runs out, if it does.
     pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// What became of a client to add.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Added {
+    /// It was added.
     Client(Client),
     /// The user is gone.
     NoUser,
@@ -86,10 +104,13 @@ impl Added {
 /// remembered (RFC 7523 section 3, item 7).
 #[derive(Debug, Clone)]
 pub struct Assertion {
+    /// The hash of its `jti`.
     pub jti_hash: Secret<String>,
+    /// Its `exp`: it is remembered until then.
     pub expires_at: DateTime<Utc>,
 }
 
+/// What clients keep: each client, and the assertions used. Each backend implements it.
 #[async_trait]
 pub trait ClientStore: Send + Sync {
     /// Adds a client to a user, in one step: the user is there, and has fewer than `most` clients not

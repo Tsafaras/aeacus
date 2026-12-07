@@ -16,8 +16,11 @@ use crate::store::Grant;
 /// code was saved; for a code to prove the user again, the user's tries at such codes too.
 #[derive(Debug, Clone)]
 pub struct CodeAttempt {
+    /// The code's hash, as it is kept.
     pub code_hash: Secret<String>,
+    /// How many tries at this code this makes.
     pub attempts: u32,
+    /// When the code was saved.
     pub saved_at: DateTime<Utc>,
     /// For a code asked for while signed in, the user's tries at those codes, whichever code they were
     /// at, since the last quiet spell, this one counted. None for any other code.
@@ -36,6 +39,7 @@ pub enum Tried {
     NoCode,
 }
 
+/// What e-mailed codes keep: a user's code, and the tries at it. Each backend implements it.
 #[async_trait]
 pub trait EmailCodeStore: Send + Sync {
     /// Replaces the user's code of this kind with the new code's hash, its tries none. A code asked for

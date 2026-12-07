@@ -47,11 +47,13 @@ use store::{EmailCodeStore, Tried};
 pub const NAME: &str = "email_code";
 /// The variables its e-mail's template may use.
 pub const VARIABLES: &[&str] = &["code", "email", "site_url", "lifetime_minutes"];
+/// How many digits a code has.
 pub const CODE_DIGITS: u32 = 6;
 
 /// How long a code is good for, and the tries it allows.
 #[derive(Debug, Clone, Copy)]
 pub struct EmailCodeSettings {
+    /// How long a code is good for.
     pub lifetime: Duration,
     /// After this many tries, right or wrong, the code is dead; and after as many at codes asked for
     /// while signed in, whichever codes, every such code is refused until `again_quiet` passes.
@@ -106,6 +108,7 @@ pub struct EmailCode {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct CodeRequest {
+    /// The address to send the code to.
     pub email: Option<String>,
 }
 
@@ -113,7 +116,9 @@ pub struct CodeRequest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct VerifyCodeRequest {
+    /// The address the code was sent to.
     pub email: Option<String>,
+    /// The code typed.
     pub code: Option<Secret<String>>,
     /// The code is a confirmation's (`POST /email-code/resend`): it confirms the address too.
     pub confirmation: Option<bool>,

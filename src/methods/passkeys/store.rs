@@ -14,13 +14,16 @@ use crate::store::Grant;
 /// A ceremony's state, as it was kept, and when its challenge was made.
 #[derive(Debug, Clone)]
 pub struct Challenge {
+    /// The ceremony's state (webauthn-rs's), as JSON.
     pub state: Value,
+    /// When its challenge was made.
     pub created_at: DateTime<Utc>,
 }
 
 /// A passkey with its owner: what a sign-in's answer is checked against.
 #[derive(Debug, Clone)]
 pub struct Found {
+    /// The passkey's owner.
     pub user: User,
     /// The credential record (webauthn-rs's `Passkey`).
     pub credential: Value,
@@ -29,32 +32,45 @@ pub struct Found {
 /// A passkey as its user is shown it: its id is its way in's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
+    /// The id of its way in.
     pub id: Uuid,
     /// The credential's id, base64url.
     pub credential_id: String,
+    /// The name its user gave it.
     pub name: String,
+    /// When it was added.
     pub created_at: DateTime<Utc>,
 }
 
 /// A passkey to add: its credential's id (base64url, the way in's subject), its record and counter.
 #[derive(Debug, Clone)]
 pub struct NewPasskey {
+    /// The credential's id, base64url.
     pub credential_id: String,
+    /// The credential record (webauthn-rs's `Passkey`).
     pub credential: Value,
+    /// The authenticator's signature counter, as registration left it.
     pub sign_count: u32,
+    /// The name its user gives it.
     pub name: String,
 }
 
 /// What a sign-in uses up: its challenge, and the passkey's record as the answer leaves it.
 #[derive(Debug, Clone)]
 pub struct Use {
+    /// The challenge answered.
     pub challenge_id: Uuid,
+    /// The passkey's owner.
     pub user_id: Uuid,
+    /// The credential's id, base64url.
     pub credential_id: String,
+    /// The credential record, as the answer leaves it.
     pub credential: Value,
+    /// The signature counter, as the answer leaves it.
     pub sign_count: u32,
 }
 
+/// What passkeys keep: ceremonies' states, and each passkey's record. Each backend implements it.
 #[async_trait]
 pub trait PasskeyStore: Send + Sync {
     /// Keeps a ceremony's state until it is answered: a user's registration, or a sign-in's (None).

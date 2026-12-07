@@ -139,6 +139,7 @@ pub struct Passkeys {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct VerifyRequest {
+    /// The challenge answered.
     pub challenge_id: Option<Uuid>,
     /// What `navigator.credentials.get()` gave, as `PublicKeyCredential.toJSON()` makes it.
     pub credential: Option<PublicKeyCredential>,
@@ -150,9 +151,11 @@ pub struct VerifyRequest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct AddRequest {
+    /// The challenge answered.
     pub challenge_id: Option<Uuid>,
     /// What `navigator.credentials.create()` gave, as `PublicKeyCredential.toJSON()` makes it.
     pub credential: Option<RegisterPublicKeyCredential>,
+    /// The name the user gives the passkey.
     pub name: Option<String>,
 }
 
@@ -160,6 +163,7 @@ pub struct AddRequest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct RenameRequest {
+    /// The passkey's name from now on.
     pub name: Option<String>,
 }
 

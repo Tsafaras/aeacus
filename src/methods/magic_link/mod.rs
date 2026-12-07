@@ -95,7 +95,9 @@ struct Emails {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct LinkRequest {
+    /// The address to send the link to.
     pub email: Option<String>,
+    /// The app's PKCE challenge, for a link that lands with a code.
     pub code_challenge: Option<Secret<String>>,
     /// `S256`, the only one.
     pub code_challenge_method: Option<String>,
@@ -116,6 +118,7 @@ struct Asked {
 pub struct SessionRequest {
     /// The code the opened link landed with.
     pub code: Option<Secret<String>>,
+    /// The PKCE verifier whose challenge the link was asked with (RFC 7636 section 4.5).
     pub code_verifier: Option<Secret<String>>,
     /// The role the session is for.
     pub account_role: Option<String>,
@@ -125,6 +128,7 @@ pub struct SessionRequest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct VerifyLinkRequest {
+    /// The link's token.
     pub token: Option<Secret<String>>,
     /// The link is a confirmation's: it confirms the address too.
     pub confirmation: Option<bool>,
@@ -136,7 +140,9 @@ pub struct VerifyLinkRequest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct GenerateRequest {
+    /// The address of the user the link is for.
     pub email: Option<String>,
+    /// Where the link lands, if it is allowed.
     pub redirect_to: Option<String>,
 }
 
@@ -144,8 +150,11 @@ pub struct GenerateRequest {
 /// `POST /magic-link/verify`: opened, it has no PKCE flow and gives nothing.
 #[derive(Debug, Clone)]
 pub struct GeneratedLink {
+    /// The user the link is for.
     pub user: User,
+    /// The link's token, shown once: the store keeps its hash.
     pub token: Secret<String>,
+    /// Where the link lands.
     pub redirect_to: String,
 }
 

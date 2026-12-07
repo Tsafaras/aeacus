@@ -193,6 +193,7 @@ pub struct AddRequest {
 pub struct AuthenticatedClient {
     /// The user it acts for.
     pub user: User,
+    /// The client.
     pub client: Client,
     /// The scope of the token: what the client may do.
     pub scope: Vec<String>,
@@ -295,6 +296,7 @@ fn shown(client: &Client) -> Value {
 pub struct Form(Vec<(String, String)>);
 
 impl Form {
+    /// Reads a form's body, and refuses one that names a parameter twice.
     pub fn parse(body: &[u8]) -> Result<Self, AuthError> {
         let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body).into_owned().collect();
         for (at, (name, _)) in pairs.iter().enumerate() {
