@@ -1,7 +1,9 @@
 //! The repository's own commands:
-//! - `cargo xtask doctor`: checks the tools and setup the checks of README.md need.
+//! - `cargo xtask doctor`: checks the tools and setup the checks of
+//!   docs/src/working-on-it.md need.
 //! - `cargo xtask init`: makes `demo/.env` from `demo/.env.example`, keeping the values it has.
 //! - `cargo xtask dev [--stop]`: the demo's services and its site, up or down.
+//! - `cargo xtask docs`: builds the documentation site into `target/site`.
 //! - `cargo xtask release`: bumps the version from the commits since the last tag (git-cliff),
 //!   commits and tags. Pushing is left to you.
 
@@ -41,7 +43,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
-    /// Check the tools and git hooks the checks of README.md need
+    /// Check the tools and git hooks the checks of docs/src/working-on-it.md need
     Doctor {
         /// Show every check, not only those with an issue
         #[arg(short, long)]
@@ -55,6 +57,8 @@ enum Task {
         #[arg(long)]
         stop: bool,
     },
+    /// Build the documentation site (the book, the crate's reference, openapi.json) into target/site
+    Docs,
     /// Bump the version with git-cliff, commit and tag
     Release,
 }
@@ -64,6 +68,7 @@ fn main() -> ExitCode {
         Task::Doctor { verbose } => doctor(verbose),
         Task::Init => init(),
         Task::Dev { stop } => dev(stop),
+        Task::Docs => docs(),
         Task::Release => release(),
     };
     match result {
@@ -110,7 +115,7 @@ struct Check {
 
 fn doctor(verbose: bool) -> Result<(), String> {
     // (what, command that succeeds when it's there and prints its version, how to get it)
-    let tools: [(&str, &[&str], &str); 4] = [
+    let tools: [(&str, &[&str], &str); 5] = [
         (
             "prek",
             &["prek", "--version"],
@@ -130,6 +135,11 @@ fn doctor(verbose: bool) -> Result<(), String> {
             "cargo-llvm-cov",
             &["cargo", "llvm-cov", "--version"],
             "cargo install cargo-llvm-cov",
+        ),
+        (
+            "mdbook",
+            &["mdbook", "--version"],
+            "brew install mdbook` or `cargo install --locked mdbook",
         ),
     ];
     let tools = tools
@@ -166,7 +176,8 @@ fn doctor(verbose: bool) -> Result<(), String> {
             }
         })
         .collect();
-    // A warning, not an error: the API's tests pass without running when it isn't set (README.md).
+    // A warning, not an error: the API's tests pass without running when it isn't set
+    // (docs/src/working-on-it.md).
     let database = vec![match env::var_os("AUTH_TEST_DATABASE_URL") {
         Some(_) => Check {
             status: Status::Ok,
@@ -176,7 +187,7 @@ fn doctor(verbose: bool) -> Result<(), String> {
         None => Check {
             status: Status::Warning,
             text: "AUTH_TEST_DATABASE_URL is not set: the API's tests will not run".into(),
-            fix: Some("Set it to a PostgreSQL superuser's URL, see README.md".into()),
+            fix: Some("Set it to a PostgreSQL superuser's URL, see docs/src/working-on-it.md".into()),
         },
     }];
     let categories: [(&str, Vec<Check>); 3] = [
@@ -281,6 +292,21 @@ fn show(program: &str, args: &[&str]) -> Result<(), String> {
     } else {
         Err(format!("{program} {}: {status}", args.join(" ")))
     }
+}
+
+/// One site of three parts: the book at its root, the crate's reference under `api/`, and
+/// `openapi.json`. The book links to the other two by these paths (`docs/src/reference.md`).
+fn docs() -> Result<(), String> {
+    let site = format!("{ROOT}/target/site");
+    // The book first: mdbook empties the folder it builds into.
+    run("mdbook", &["build", "docs", "--dest-dir", &site])?;
+    run("cargo", &["doc", "--package", "aeacus", "--all-features", "--no-deps"])?;
+    run("cp", &["-R", "target/doc", &format!("{site}/api")])?;
+    fs::copy(format!("{ROOT}/openapi.json"), format!("{site}/openapi.json")).map_err(|e| e.to_string())?;
+    println!("{OK}built{OK:#} target/site");
+    println!("open target/site/index.html, or serve it at http://localhost:8000 with:");
+    println!("    python3 -m http.server --directory target/site");
+    Ok(())
 }
 
 fn release() -> Result<(), String> {

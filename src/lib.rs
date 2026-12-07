@@ -21,6 +21,8 @@
 
 // The reference is built from the doc comments (`cargo doc`): a public item without one is refused.
 #![deny(missing_docs)]
+// A link between items that leads nowhere fails `cargo doc`, and so `cargo xtask docs`.
+#![deny(rustdoc::broken_intra_doc_links)]
 
 #[cfg(feature = "axum")]
 pub mod cookies;
