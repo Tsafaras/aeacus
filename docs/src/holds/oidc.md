@@ -63,9 +63,12 @@
       what the app would not expect. At the landing, where a cookie is there at any sign-in and
       names nobody on purpose, such a code is a new sign-in and the cookie is not looked at.
     - **The provider is asked to authenticate the user**, not only to say a session is still open
-      there: the flow is sent with `max_age=0` (OpenID Connect Core section 3.1.2.1: past `max_age`
-      "the OP MUST attempt to actively re-authenticate the End-User", and "max_age=0 is equivalent
-      to prompt=login"). `max_age` is the one sent because of what it lets this server check: with
+      there: the flow is sent with `max_age=60` (OpenID Connect Core section 3.1.2.1: past
+      `max_age` "the OP MUST attempt to actively re-authenticate the End-User"). It is the minute
+      between clocks that the check below allows, so it lets in nothing the check would not; and
+      not 0, which the section makes "equivalent to prompt=login", because GitLab holds 0 to one
+      second (doorkeeper-openid_connect), finds the sign-in it has just asked for older than that
+      as the user comes back, and asks again for ever. `max_age` is the one sent because of what it lets this server check: with
       it "the ID Token returned MUST include an auth_time Claim Value" (and section 2: the claim is
       then "REQUIRED"), where `prompt=login` alone promises nothing in the answer. It is sent with
       `claims={"id_token":{"auth_time":{"essential":true}}}` too (section 5.5.1: `auth_time` as
@@ -109,7 +112,7 @@
       request above, and only to an app that is published, verified, and has *Session age
       claims* turned on in the Google Auth Platform's settings
       ([security bundle](https://developers.google.com/identity/siwg/security-bundle#setup)); and
-      it says "Google does not support Google Account reauth requests", so `max_age=0` makes no
+      it says "Google does not support Google Account reauth requests", so `max_age` makes no
       one sign in again. Its `auth_time` is when the user last signed in to Google on that
       browser: a proof again with Google is taken only when that is after the flow was started.
     - `again_parameters` is what more the provider is sent for such a flow, when it has a

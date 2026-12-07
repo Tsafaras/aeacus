@@ -525,7 +525,7 @@ impl Oidc {
     ///
     /// With `again`, the flow is to prove again the user signed in on the browser, and is kept as
     /// such: its code adds a step to that user's session at the landing and never makes a session.
-    /// The provider is asked to authenticate the user (`max_age=0`, OpenID Connect Core section
+    /// The provider is asked to authenticate the user (`max_age=60`, OpenID Connect Core section
     /// 3.1.2.1) and its answer taken only with an `auth_time` since the start (section 3.1.3.7, step
     /// 13). A provider with no ID token cannot say when the user authenticated, so a flow to prove a
     /// user again is refused for it, from the settings: a session still open there would pass for a

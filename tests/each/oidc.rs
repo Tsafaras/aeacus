@@ -1013,7 +1013,7 @@ const AGAIN: &str = "/oidc/good/start?intent=again&redirect_to=http://localhost:
 async fn again_to_landing(h: &Harness, sub: &str, email: &str) -> (String, String) {
     let (started, verifier) = hosted_start(h, AGAIN, &[], "good").await;
     // OpenID Connect Core section 3.1.2.1: the provider is asked to authenticate the user.
-    assert_eq!(started.asked["max_age"], "0");
+    assert_eq!(started.asked["max_age"], "60");
     // Section 5.5.1: and `auth_time` as an Essential Claim, which some providers answer alone.
     assert_eq!(
         started.asked["claims"],
@@ -1179,7 +1179,7 @@ const APP_AGAIN: &str = "&intent=again";
 async fn app_again(h: &Harness, sub: &str, email: &str) -> (String, String) {
     let started = start_for(h, "good", APP_AGAIN).await;
     // OpenID Connect Core section 3.1.2.1: the provider is asked to authenticate the user.
-    assert_eq!(started.asked["max_age"], "0");
+    assert_eq!(started.asked["max_age"], "60");
     // Section 5.5.1: and `auth_time` as an Essential Claim, which some providers answer alone.
     assert_eq!(
         started.asked["claims"],
@@ -1351,7 +1351,7 @@ async fn a_host_takes_a_weaker_proof_again_from_a_provider_with_no_id_token_if_i
 
     // A provider with an ID token is held to its `auth_time` all the same.
     let started = start_for(&h, "good", APP_AGAIN).await;
-    assert_eq!(started.asked["max_age"], "0");
+    assert_eq!(started.asked["max_age"], "60");
     // Section 5.5.1: and `auth_time` as an Essential Claim, which some providers answer alone.
     assert_eq!(
         started.asked["claims"],

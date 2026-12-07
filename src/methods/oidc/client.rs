@@ -284,9 +284,10 @@ impl Http {
                     .set_pkce_challenge(challenge);
                 if start.again.is_some() {
                     // OpenID Connect Core section 3.1.2.1: past `max_age` "the OP MUST attempt to
-                    // actively re-authenticate the End-User", and "max_age=0 is equivalent to
-                    // prompt=login"; with it "the ID Token returned MUST include an auth_time".
-                    request = request.set_max_age(std::time::Duration::ZERO);
+                    // actively re-authenticate the End-User"; with it "the ID Token returned MUST
+                    // include an auth_time". It is the minute the check below allows, not 0: GitLab
+                    // holds 0 to one second, and asks again for ever as the user comes back.
+                    request = request.set_max_age(std::time::Duration::from_secs(CLOCKS_APART.unsigned_abs()));
                     // Section 5.5.1: `auth_time` asked for as an Essential Claim too, which section 2
                     // makes "REQUIRED" as `max_age` does. Some providers answer only this (Google).
                     request = request.add_extra_param("claims", AUTH_TIME_ESSENTIAL);
