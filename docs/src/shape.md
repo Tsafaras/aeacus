@@ -3,7 +3,7 @@
 ```
 core                              framework-free: what every way to sign in shares
  ├─ AuthService (service.rs)      the methods the host named, and the use cases they share: a session
- │                                renewed and ended, a user's metadata, the admin's calls, the settings
+ │                                renewed and ended, a user's metadata, the settings
  │   └─ Core                      what a method is given: Core::sign_in, the one way to a session
  │                                (banned check, second step, claims hook, tokens, audit entry), and
  │                                the one way to add a proof to a session that exists;
@@ -11,6 +11,8 @@ core                              framework-free: what every way to sign in shar
  │                                address, with the rules of linking; Core::add_identity and
  │                                require_fresh_proof, for a way in added; Core::sign_in_client,
  │                                the one way to a client's token
+ ├─ admin                         the admin's calls, the host's own: users made, changed, banned
+ │                                and deleted, their sessions ended, their ways in removed
  ├─ input                         the checks of what clients send (an address, PKCE, an account role)
  ├─ template                      an e-mail's subject and body, its variables checked when it is made
  ├─ expiry                        what has run out, and when it is deleted: the rules

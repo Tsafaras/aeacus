@@ -2,6 +2,7 @@
 //! settings, the model, the audit log, the rules of expiry, and everything outside but the store, each
 //! a trait ([`ports`]).
 
+pub mod admin;
 pub mod allow;
 pub mod audit;
 pub mod config;
