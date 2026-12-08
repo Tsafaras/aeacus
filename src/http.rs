@@ -11,7 +11,8 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, PRAGMA, REFERER, RETRY_AFTER, WWW_AUTHENTICATE,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, PRAGMA, REFERER, RETRY_AFTER, USER_AGENT,
+    WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -19,7 +20,7 @@ use axum::routing::{MethodRouter, delete, get, post};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::core::audit::Origin;
+use crate::core::audit::{Device, Origin};
 use crate::core::config::AuthConfig;
 use crate::core::error::AuthError;
 use crate::core::secret::Secret;
@@ -244,13 +245,15 @@ pub fn parameter(query: &Option<String>, name: &str) -> Option<String> {
 
 /// Where the request came from: the address in the header the host trusts for it, if it names one. Of a
 /// list, the last address, which is the one the nearest proxy wrote. Anything that is not an address is
-/// no address.
+/// no address. And the device its `User-Agent` names ([`Device::of`]).
 pub fn origin(config: &AuthConfig, headers: &HeaderMap) -> Origin {
     let address = config.client_address_header.as_deref().and_then(|header| {
         let value = headers.get(header)?.to_str().ok()?;
         value.rsplit(',').next()?.trim().parse().ok()
     });
-    Origin { address }
+    let user_agent = headers.get(USER_AGENT).and_then(|value| value.to_str().ok());
+    let device = user_agent.map(Device::of).unwrap_or_default();
+    Origin { address, device }
 }
 
 /// The request's `Referer`, if it has one that is text.

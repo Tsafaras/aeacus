@@ -586,6 +586,21 @@
           "current": {
             "type": "boolean",
             "description": "Whether it is the caller's."
+          },
+          "device_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64,
+            "description": "What it was last used on, its sign-in or its latest renewal: a browser and a system read from the `User-Agent` (`Firefox on macOS`), one of the two, or `null` if neither is known. What the client said of itself. A member only if the host keeps it (`session_device_name`)."
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The client's address, whole, of its sign-in or its latest renewal; `null` if the trusted header gave none. A member only if the host keeps it (`session_address`)."
           }
         }
       },

@@ -8,7 +8,7 @@ whose numbered steps make it:
 | core | `migrations` | `owner`, `step`, `applied_at`: each step applied |
 | core | `users` | `id`, `email` (one user to an address, kept as the crate normalises it, lower-cased, and looked up by equality, never by PostgreSQL's collation-bound `lower()`), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned` and `banned_until` (a timed ban's end; the zero time, the epoch, for a ban with no end), `signed_up` (made by signing up, not by an admin), `created_at`, `updated_at` |
 | core | `identities` | `id`, `user_id`, `kind` (`email`, or the method's name), `subject` (what that method knows it by), `created_at`: a user's ways in, each one user's (`kind`, `subject` unique) |
-| core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, newest first, `{"method", "amr", "at", "again"?, "factor"?}`), `account_role`, `created_at`, `refreshed_at` |
+| core | `sessions` | `id`, `user_id`, `amr` (how it was authenticated: a step each, newest first, `{"method", "amr", "at", "again"?, "factor"?}`), `account_role`, `created_at`, `refreshed_at`, `device_name` and `address` (where it was last used from, each null unless the host keeps it) |
 | core | `ended_sessions` | `session_id`, `user_id`, `tries`, `claimed_at`: the sessions that ended, written by a trigger on `sessions`, kept until the host's back ends are told, then deleted |
 | core | `second_step_tickets` | `token_hash`, `user_id`, `session_id` (when the first step was made while signed in), `step` (the first), `account_role`, `created_at`: what a first step leaves for the second |
 | core | `refresh_tokens` | `id`, `token_hash`, `session_id`, `parent_hash`, `created_at`, `revoked_at`: hashes only (SHA-256) |

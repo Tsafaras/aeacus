@@ -2341,6 +2341,109 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
     assert_eq!(of("sign_in_refused")["method"], "magic_link");
 }
 
+const FIREFOX: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0";
+const SAFARI: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 \
+    (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";
+
+/// A user signed in from a device and an address, then what `GET /session` and the admin's list show
+/// of that session, the sign-in's and after a renewal from another device and address, and its row.
+async fn kept_of_a_session(h: &Harness) -> (Value, Value, Value, Value) {
+    let user = h.user(json!({})).await;
+    let link = h.generate(&user).await;
+    let body = json!({"token": link["token"]}).to_string();
+    let home = [("user-agent", FIREFOX), ("x-client-address", "203.0.113.7")];
+    let session = h.send("POST", "/magic-link/verify", &home, Some(&body)).await;
+    let session = session.ok().clone();
+    let token = session["access_token"].as_str().unwrap();
+    let mine = |answer: Answer| answer.ok()["sessions"][0].clone();
+    let opened = mine(h.as_user(token, "GET", "/session", Value::Null).await);
+    let admins = mine(
+        h.admin("GET", &format!("/admin/users/{}/sessions", user.id), Value::Null)
+            .await,
+    );
+    let body = json!({"refresh_token": session["refresh_token"]}).to_string();
+    let away = [("user-agent", SAFARI), ("x-client-address", "2001:db8::9")];
+    h.send("POST", "/session/refresh", &away, Some(&body)).await.ok();
+    let renewed = mine(h.as_user(token, "GET", "/session", Value::Null).await);
+    // The row, read whatever the settings show: what was not asked for was not kept.
+    let id = opened["id"].as_str().unwrap();
+    let cell = |column| h.db.the_cell("sessions", column, "id", id);
+    let row = json!([cell("device_name").await, cell("address").await]);
+    // A session ends with what was kept of it: no row, and nothing of it in the audit log or a token.
+    assert_eq!(h.revoke(&format!("token={token}")).await.status, StatusCode::OK);
+    assert_eq!(h.db.count("sessions", "id", id).await, 0);
+    for entry in h.audit(&user.id).await {
+        assert!(!entry.to_string().contains("Firefox") && !entry.to_string().contains("Safari"));
+    }
+    assert!(!claims_of(token).to_string().contains("Firefox"));
+    (opened, admins, renewed, row)
+}
+
+#[tokio::test]
+async fn a_session_keeps_nothing_of_its_device_or_address_unless_the_host_turns_each_on() {
+    let header = |config: &mut aeacus::AuthConfig| config.client_address_header = Some("X-Client-Address".to_owned());
+    // Neither on: nothing more is shown, and nothing more is stored.
+    let h = harness!(header, None);
+    let (opened, admins, renewed, row) = kept_of_a_session(&h).await;
+    for shown in [&opened, &admins, &renewed] {
+        assert!(shown.get("device_name").is_none() && shown.get("address").is_none());
+    }
+    assert_eq!(row, json!([null, null]));
+
+    // The name alone.
+    let h = harness!(
+        |config| {
+            header(config);
+            config.session_device_name = true;
+        },
+        None
+    );
+    let (opened, admins, renewed, row) = kept_of_a_session(&h).await;
+    assert_eq!(opened["device_name"], "Firefox on macOS");
+    assert_eq!(admins["device_name"], "Firefox on macOS");
+    // The latest only: a renewal's replaces the sign-in's.
+    assert_eq!(renewed["device_name"], "Safari on iOS");
+    assert!(opened.get("address").is_none() && renewed.get("address").is_none());
+    assert_eq!(row, json!(["Safari on iOS", null]));
+
+    // The address alone, whole.
+    let h = harness!(
+        |config| {
+            header(config);
+            config.session_address = true;
+        },
+        None
+    );
+    let (opened, admins, renewed, row) = kept_of_a_session(&h).await;
+    assert_eq!(opened["address"], "203.0.113.7");
+    assert_eq!(admins["address"], "203.0.113.7");
+    assert_eq!(renewed["address"], "2001:db8::9");
+    assert!(opened.get("device_name").is_none() && renewed.get("device_name").is_none());
+    assert_eq!(row, json!([null, "2001:db8::9"]));
+}
+
+#[tokio::test]
+async fn a_device_s_name_is_never_the_client_s_own_text() {
+    let h = harness!(|config| config.session_device_name = true, None);
+    let name_of = |user_agent: String| {
+        let h = &h;
+        async move {
+            let user = h.user(json!({})).await;
+            let link = h.generate(&user).await;
+            let body = json!({"token": link["token"]}).to_string();
+            let from = [("user-agent", user_agent.as_str())];
+            let session = h.send("POST", "/magic-link/verify", &from, Some(&body)).await;
+            let token = session.ok()["access_token"].as_str().unwrap().to_owned();
+            let sessions = h.as_user(&token, "GET", "/session", Value::Null).await;
+            sessions.ok()["sessions"][0]["device_name"].clone()
+        }
+    };
+    // Too long, or markup: a known browser's words or nothing, and the sign-in is not refused for it.
+    assert_eq!(name_of(format!("Firefox/1 {}", "x".repeat(7000))).await, "Firefox");
+    assert_eq!(name_of("<script>alert(1)</script>".to_owned()).await, Value::Null);
+    assert_eq!(name_of("x".repeat(7000)).await, Value::Null);
+}
+
 #[tokio::test]
 async fn a_client_s_address_is_recorded_only_from_the_header_the_settings_trust() {
     let h = harness!(

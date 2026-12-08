@@ -17,7 +17,7 @@ use aeacus::core::service::{Core, Required, Vouched};
 use aeacus::http::{bearer, no_store, origin, parse, refuse_stale, respond};
 use aeacus::methods::NotUsed;
 use aeacus::methods::email_code::store::EmailCodeStore;
-use aeacus::store::{Grant, Identities, NewSession};
+use aeacus::store::{Grant, Identities, NewSession, Seen};
 use aeacus::{AuthConfig, AuthService, JwkKeys, Secret, SignInMethod};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -601,6 +601,7 @@ async fn a_code_is_not_used_up_once_its_address_is_no_way_in() {
         }],
         account_role: None,
         limit: None,
+        seen: Seen::default(),
     });
     let (store, hash) = (h.store(), Secret::new(hash));
     let redeemed = store.redeem_code(false, &hash, false, session, Utc::now());

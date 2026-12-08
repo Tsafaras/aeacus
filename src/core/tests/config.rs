@@ -43,4 +43,6 @@ fn unsafe_or_unworkable_settings_are_refused() {
     assert!(refused(|c| c.expired_retention = Duration::seconds(-1)).contains("run out"));
     assert!(refused(|c| c.audit_retention = Duration::hours(1)).contains("audit"));
     assert!(refused(|c| c.client_address_header = Some("x forwarded".to_owned())).contains("header"));
+    // No header says an address, so none could be kept.
+    assert!(refused(|c| c.session_address = true).contains("address header"));
 }

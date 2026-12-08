@@ -123,6 +123,7 @@ pub const CORE: Migrations = Migrations {
         include_str!("../../../migrations/sqlite/core/0002_ban_without_end.sql"),
         include_str!("../../../migrations/sqlite/core/0003_roles.sql"),
         include_str!("../../../migrations/sqlite/core/0004_no_roles.sql"),
+        include_str!("../../../migrations/sqlite/core/0005_session_seen.sql"),
     ],
 };
 

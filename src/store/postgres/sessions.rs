@@ -13,7 +13,9 @@ use crate::core::audit::{AuditEntry, Who};
 use crate::core::error::StoreError;
 use crate::core::model::{AmrEntry, Ticket};
 use crate::core::secret::Secret;
-use crate::store::{Ended, Grant, Kept, NewSession, Outlived, RefreshTokenOwner, Rotation, Sessions, SignOutScope};
+use crate::store::{
+    Ended, Grant, Kept, NewSession, Outlived, RefreshTokenOwner, Rotation, Seen, Sessions, SignOutScope,
+};
 
 /// What a proof's use makes, in the transaction that uses it up, the user's row locked: a session, a
 /// ticket for the second step, or steps of a session that exists. False when that session is no longer
@@ -77,14 +79,19 @@ async fn create_session(
     new: &NewSession,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO sessions (id, user_id, amr, account_role, created_at) VALUES ($1, $2, $3, $4, $5)")
-        .bind(new.id)
-        .bind(new.user_id)
-        .bind(SqlJson(&new.steps))
-        .bind(&new.account_role)
-        .bind(now)
-        .execute(&mut *connection)
-        .await?;
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, amr, account_role, created_at, device_name, address) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(new.id)
+    .bind(new.user_id)
+    .bind(SqlJson(&new.steps))
+    .bind(&new.account_role)
+    .bind(now)
+    .bind(&new.seen.device_name)
+    .bind(address(&new.seen))
+    .execute(&mut *connection)
+    .await?;
     sqlx::query("INSERT INTO refresh_tokens (token_hash, session_id, created_at) VALUES ($1, $2, $3)")
         .bind(new.refresh_token_hash.expose())
         .bind(new.id)
@@ -126,14 +133,24 @@ async fn create_session(
     Ok(())
 }
 
+/// An address as its column keeps it: text, as the audit log's is.
+fn address(seen: &Seen) -> Option<String> {
+    seen.address.map(|address| address.to_string())
+}
+
 /// A row of `sessions`, as the core is given it.
 fn kept(row: &sqlx::postgres::PgRow) -> Result<Kept, sqlx::Error> {
+    let address: Option<String> = row.try_get("address")?;
     let steps: SqlJson<Vec<AmrEntry>> = row.try_get("amr")?;
     Ok(Kept {
         id: row.try_get("id")?,
         steps: steps.0,
         created_at: row.try_get("created_at")?,
         refreshed_at: row.try_get("refreshed_at")?,
+        seen: Seen {
+            device_name: row.try_get("device_name")?,
+            address: address.and_then(|address| address.parse().ok()),
+        },
     })
 }
 
@@ -150,17 +167,18 @@ fn ended(row: &sqlx::postgres::PgRow) -> Result<Ended, sqlx::Error> {
 #[async_trait]
 impl Sessions for PgStore {
     async fn session(&self, session_id: Uuid) -> Result<Option<Kept>, StoreError> {
-        let row = sqlx::query("SELECT id, amr, created_at, refreshed_at FROM sessions WHERE id = $1")
-            .bind(session_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(failed)?;
+        let row =
+            sqlx::query("SELECT id, amr, created_at, refreshed_at, device_name, address FROM sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(failed)?;
         row.as_ref().map(kept).transpose().map_err(failed)
     }
 
     async fn sessions(&self, user_id: Uuid) -> Result<Vec<Kept>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, amr, created_at, refreshed_at FROM sessions WHERE user_id = $1 \
+            "SELECT id, amr, created_at, refreshed_at, device_name, address FROM sessions WHERE user_id = $1 \
              ORDER BY created_at DESC, id",
         )
         .bind(user_id)
@@ -232,6 +250,7 @@ impl Sessions for PgStore {
         token_hash: &Secret<String>,
         replacement_hash: &Secret<String>,
         account_role: Option<&str>,
+        seen: &Seen,
         reuse_interval: Duration,
         outlived: Outlived,
         now: DateTime<Utc>,
@@ -330,13 +349,18 @@ impl Sessions for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        sqlx::query("UPDATE sessions SET refreshed_at = $2, account_role = COALESCE($3, account_role) WHERE id = $1")
-            .bind(session_id)
-            .bind(now)
-            .bind(account_role)
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
+        sqlx::query(
+            "UPDATE sessions SET refreshed_at = $2, account_role = COALESCE($3, account_role), \
+             device_name = $4, address = $5 WHERE id = $1",
+        )
+        .bind(session_id)
+        .bind(now)
+        .bind(account_role)
+        .bind(&seen.device_name)
+        .bind(address(seen))
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(Rotation::Issued)
     }

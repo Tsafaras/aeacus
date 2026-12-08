@@ -4,6 +4,8 @@
 //! Each method of a store is one atomic step: where single use matters (a link, a code, a refresh
 //! token), the store decides it, under its own locks.
 
+use std::net::IpAddr;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -49,6 +51,20 @@ pub struct NewSession {
     /// longest ago, are ended in the step that makes this one, under the user's lock, each with an
     /// audit entry (`session_ended`, `too_many_sessions`): only the store knows which they are.
     pub limit: Option<u32>,
+    /// Where it is opened from, as far as the host keeps it.
+    pub seen: Seen,
+}
+
+/// What is kept of where a session was last used from, its sign-in or its latest renewal: each only
+/// if the host turned it on ([`crate::core::config::AuthConfig::session_device_name`],
+/// [`crate::core::config::AuthConfig::session_address`]). Both are what the client says of itself: shown
+/// to the user, never compared, and deleted with the session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// What the session is on: a browser and a system ([`crate::core::audit::Device::name`]).
+    pub device_name: Option<String>,
+    /// The client's address, whole.
+    pub address: Option<IpAddr>,
 }
 
 /// A ticket to make: what a first step leaves for the second ([`crate::core::model::Ticket`]).
@@ -140,6 +156,8 @@ pub struct Kept {
     pub created_at: DateTime<Utc>,
     /// When it was last renewed, if ever.
     pub refreshed_at: Option<DateTime<Utc>>,
+    /// Where it was last used from: the renewal's, else the sign-in's.
+    pub seen: Seen,
 }
 
 /// A session that ended, by whatever step of the store ended it: kept until the host's back ends are
@@ -325,14 +343,18 @@ pub trait Sessions: Send + Sync {
     /// Whose refresh token this is, found by the token's hash.
     async fn refresh_token_owner(&self, token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError>;
     /// Swaps a refresh token for `replacement`, or detects its reuse (the rules: see the Postgres store),
-    /// each named by its hash. With the swap, the session takes `account_role` when one is named. A
+    /// each named by its hash. With the swap, the session takes `account_role` when one is named, and
+    /// `seen` in place of what was kept of where it was last used from, nothing for nothing. A
     /// session past a limit of its age (`outlived`) is ended in the same step and given no token; reuse
     /// is told first.
+    // What the session takes with the swap, and the limits it is held to.
+    #[allow(clippy::too_many_arguments)]
     async fn rotate_refresh_token(
         &self,
         token_hash: &Secret<String>,
         replacement_hash: &Secret<String>,
         account_role: Option<&str>,
+        seen: &Seen,
         reuse_interval: chrono::Duration,
         outlived: Outlived,
         now: DateTime<Utc>,

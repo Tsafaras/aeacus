@@ -10,7 +10,7 @@
 | `POST /session/refresh` | `{"refresh_token", "account_role"?}`: the session renewed |
 | `POST /session/revoke` | a form, `token=…&token_type_hint=…`: RFC 7009's revocation, the way to sign out (below); 200, no body |
 | `DELETE /session?scope=others\|all` | ends the caller's other sessions, or all the user's (`all` unless named), after a fresh proof; 204 |
-| `GET /session` | the caller's sessions, the newest made first: `{"sessions": [{"id", "created_at", "refreshed_at", "auth_time", "amr", "current"}]}` |
+| `GET /session` | the caller's sessions, the newest made first: `{"sessions": [{"id", "created_at", "refreshed_at", "auth_time", "amr", "current"}]}`, with `device_name` and `address` where the host keeps them |
 | `DELETE /session/{id}` | one of the caller's sessions ended, whichever, after a fresh proof; 204 |
 | `PATCH /me` | `{"user_metadata"}`: the caller's metadata, over the keys held |
 | `GET /me/identities` | the caller's ways in: `{"identities": [{"id", "kind", "subject", "created_at"}]}`, oldest first |

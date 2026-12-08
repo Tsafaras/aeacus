@@ -236,6 +236,7 @@ recorded! {
             token_hash: &Secret<String>,
             replacement_hash: &Secret<String>,
             account_role: Option<&str>,
+            seen: &aeacus::store::Seen,
             reuse_interval: Duration,
             outlived: Outlived,
             now: DateTime<Utc>

@@ -16,11 +16,71 @@ use uuid::Uuid;
 
 use crate::core::model::Json;
 
-/// Where a request came from: the client's address, if the host trusts a header to say it.
+/// Where a request came from: the client's address, if the host trusts a header to say it, and what
+/// the client says it is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Origin {
     /// The client's address, where the host named a header it trusts for it.
     pub address: Option<IpAddr>,
+    /// What the client says it is, for the name a session is shown by. Never in the audit log.
+    pub device: Device,
+}
+
+/// A browser and a system a `User-Agent` header names, each one of a few fixed words: nothing of the
+/// client's own text is kept, so a name is short and needs no cleaning. The header's grammar is RFC
+/// 9110 section 10.1.5; which product stands for which browser is no standard's, only what browsers
+/// send (MDN, "Browser detection using the user agent string"). It is what the client says of itself:
+/// shown to the user to tell its sessions apart, and never part of a decision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Device {
+    /// The browser, if the header names one known.
+    pub browser: Option<&'static str>,
+    /// The system it runs on, if the header names one known.
+    pub system: Option<&'static str>,
+}
+
+// The first that is found: a browser built on another names that one too, after or beside its own.
+const BROWSERS: [(&str, &str); 8] = [
+    ("Edg", "Edge"),
+    ("OPR/", "Opera"),
+    ("Firefox/", "Firefox"),
+    ("FxiOS/", "Firefox"),
+    ("Chromium/", "Chromium"),
+    ("Chrome/", "Chrome"),
+    ("CriOS/", "Chrome"),
+    ("Safari/", "Safari"),
+];
+// Android names Linux too, and an iPhone or iPad says "like Mac OS X".
+const SYSTEMS: [(&str, &str); 7] = [
+    ("Windows", "Windows"),
+    ("Android", "Android"),
+    ("iPhone", "iOS"),
+    ("iPad", "iPadOS"),
+    ("Mac OS X", "macOS"),
+    ("CrOS", "ChromeOS"),
+    ("Linux", "Linux"),
+];
+
+impl Device {
+    /// The device a `User-Agent` header's value names. One that names nothing known is no device.
+    pub fn of(user_agent: &str) -> Self {
+        let named = |known: &[(&str, &'static str)]| {
+            let found = known.iter().find(|(token, _)| user_agent.contains(token));
+            found.map(|(_, name)| *name)
+        };
+        Self {
+            browser: named(&BROWSERS),
+            system: named(&SYSTEMS),
+        }
+    }
+
+    /// The name a session is shown by: "Firefox on macOS", or the one of the two that is known.
+    pub fn name(&self) -> Option<String> {
+        match (self.browser, self.system) {
+            (Some(browser), Some(system)) => Some(format!("{browser} on {system}")),
+            (one, other) => one.or(other).map(str::to_owned),
+        }
+    }
 }
 
 /// Who an entry is about. The two never go together: an address is kept only for want of an id.

@@ -95,9 +95,8 @@
   "users are able to view and (having authenticated again with at least one factor) terminate any or
   all currently active sessions". `GET /session` lists the caller's user's sessions, the newest made
   first: each one's id (its tokens' `sid`), when it was made and last renewed, its `auth_time` and
-  `amr` as its tokens say them, and which is the caller's. Nothing else is kept of a session to show:
-  no device's name, no address (the audit log has the address of each sign-in, where the host names a
-  header for it). `DELETE /session/{id}` ends one of them, the caller's own or another, with its
+  `amr` as its tokens say them, and which is the caller's. Nothing else is kept of a session to show,
+  unless the host turns it on (below). `DELETE /session/{id}` ends one of them, the caller's own or another, with its
   refresh tokens, after a fresh proof (`Core::require_fresh_proof`; refused as RFC 9470 section 3
   says, as a way in's removal is): whoever holds a stolen session does not pick off the user's others
   by it. A session of another user's is no session (`session_not_found`), as one that never was. The
@@ -109,6 +108,40 @@
   after another within it, from the session the proof was made in, and is asked again after. Only
   `POST /session/revoke` needs none: whoever holds a token may give it up (RFC 7009), and it ends
   that token's session alone.
+- **A session keeps a device's name and the client's address only if the host turns each on.** A
+  list of ids and times does not let a user pick the session to end. 7.5.2 says users "view" their
+  sessions and nothing of what is shown; no standard does. So both are settings, each off by
+  default: a host that turns neither on stores nothing more, and its list is as it was.
+  - **`session_device_name`: a browser and a system, in the crate's own words.** The request's
+    `User-Agent` is read (`core::audit::Device`) for the first browser it names among Edge, Opera,
+    Firefox, Chromium, Chrome and Safari, and the first system among Windows, Android, iOS,
+    iPadOS, macOS, ChromeOS and Linux; the name is `Firefox on macOS`, one of the two alone, or
+    none. RFC 9110 section 10.1.5 gives the header's grammar and no meaning to its products: which
+    stands for which browser is only what browsers send (MDN, "Browser detection using the user
+    agent string"), and the list is the crate's to keep up. Not the header as sent, which Supabase
+    Auth, better-auth and Ory Kratos keep (read in their sources): it is long, hard to read, and
+    "the risk of a user being identified against their wishes" (10.1.5) is in its detail. Not a
+    name the client sends: every route that takes a proof would take one more field. Because the
+    words are the crate's, nothing of the client's text is stored: a name is 20 characters at the
+    longest, the column holds 64, and a header of any length or content yields a known word or
+    nothing.
+  - **`session_address`: the address, whole.** From `client_address_header` only, as the audit
+    log's is, and the settings are refused if it is on with no header named: a client writes any
+    other header itself. An address is personal data in many places, and OWASP ASVS 5.0 chapter 14
+    leaves what may be kept to "local laws and regulations", asking that the host know what it
+    keeps (14.1.1, 14.1.2). So the promise is one a host can state: on, the whole address of the
+    session's last use; off, none. Cut short, or as a place, are other promises, and the crate
+    makes neither.
+  - **The latest only.** Both are set by the sign-in, in the step that makes the session, and
+    replaced by each renewal's (`POST /session/refresh`), by nothing if that request gave none:
+    the list says where a session was last used from, not where it was opened. A proof made again
+    while signed in changes neither.
+  - **Shown, never trusted.** Both are what the client says of itself. `GET /session` and the
+    admin's list show them (`device_name`, `address`; `null` for none; no such member when the
+    setting is off, even for what was kept while it was on), as JSON text for a page to escape.
+    They are never compared, no session is refused or ended for them, nothing before a proof
+    depends on them, they are in no token and no log line, and they are deleted with the session's
+    row.
 - **An admin sees a user's sessions, ends one, all, or everyone's.** OWASP ASVS 5.0, 7.4.5:
   "application administrators are able to terminate active sessions for an individual user or for all
   users". `GET /admin/users/{id}/sessions` lists a user's sessions as `GET /session` does (none

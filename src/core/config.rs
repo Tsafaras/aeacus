@@ -79,6 +79,14 @@ pub struct AuthConfig {
     /// The request header whose value is the client's address, for the audit log: one that the proxy in
     /// front of the server sets itself. None, and no address is recorded.
     pub client_address_header: Option<String>,
+    /// Whether a session keeps a name for what it is on, a browser and a system read from the
+    /// `User-Agent` of its sign-in and of its latest renewal ([`crate::core::audit::Device`]), for its
+    /// user to tell its sessions apart. Off by default: nothing is kept.
+    pub session_device_name: bool,
+    /// Whether a session keeps the client's address, whole, of its sign-in and then of its latest
+    /// renewal, from [`AuthConfig::client_address_header`], which must be named. Off by default: an
+    /// address is personal data, and the host says what it keeps.
+    pub session_address: bool,
 }
 
 pub(crate) const DAY: i64 = 86_400;
@@ -133,6 +141,8 @@ impl AuthConfig {
             expired_retention: Duration::days(1),
             audit_retention: Duration::days(90),
             client_address_header: None,
+            session_device_name: false,
+            session_address: false,
         }
     }
 
@@ -217,6 +227,10 @@ impl AuthConfig {
             && (header.is_empty() || !header.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         {
             return Err("the client address header is not a header's name".to_owned());
+        }
+        // Only the header the host trusts says an address: without one there is none to keep.
+        if self.session_address && self.client_address_header.is_none() {
+            return Err("a session's address is kept only with a client address header".to_owned());
         }
         Ok(())
     }

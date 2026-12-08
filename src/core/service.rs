@@ -26,7 +26,7 @@ use crate::core::secret::{Secret, random_hex, sha256_hex};
 use crate::core::template::EmailTemplate;
 use crate::methods::{Asked, Proof, SecondStep, SignInMethod, fits};
 use crate::store::{
-    Expired, Grant, Kept, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, SignOutScope, Store,
+    Expired, Grant, Kept, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, Seen, SignOutScope, Store,
     UserChange,
 };
 
@@ -273,6 +273,8 @@ struct Step<'a> {
     follows: Option<&'a Ticket>,
     /// When the user authenticated, if the method says ([`Vouched::authenticated_at`]): else now.
     at: Option<DateTime<Utc>>,
+    /// Where the proof came from, for what a session keeps of it.
+    origin: Origin,
 }
 
 /// What a store's step is to make as it uses a proof up, and the answer once it has: a session's
@@ -476,7 +478,10 @@ impl Core {
     ) -> Result<SignedIn, AuthError> {
         trail.set("method", method.name());
         let signed_in = match proof {
-            Ok(proof) => self.grant(method, &proof, account_role, bearer, &mut trail).await,
+            Ok(proof) => {
+                self.grant(origin, method, &proof, account_role, bearer, &mut trail)
+                    .await
+            }
             Err(refused) => Err(refused),
         };
         let (done, refused) = actions(&signed_in, bearer.is_some());
@@ -488,6 +493,7 @@ impl Core {
 
     async fn grant(
         &self,
+        origin: Origin,
         method: &dyn SignInMethod,
         proof: &dyn Proof,
         account_role: Option<String>,
@@ -502,6 +508,7 @@ impl Core {
             factor: proof.factor(),
             follows: proof.follows(),
             at: None,
+            origin,
         };
         let Planned { grant, signed_in, now } = self.plan(step, account_role, bearer, trail).await?;
         let redeemed = proof.redeem(grant, now).await;
@@ -518,6 +525,15 @@ impl Core {
     /// What every proof goes through before a store's step uses it up: a banned user is refused, the
     /// caller signed in already is checked, and what the step is to make is decided, a session's
     /// token signed, so that a hook's refusal uses nothing up.
+    /// What a session keeps of where it is used from: only what the host turned on.
+    fn seen(&self, origin: Origin) -> Seen {
+        let config = &self.config;
+        Seen {
+            device_name: origin.device.name().filter(|_| config.session_device_name),
+            address: origin.address.filter(|_| config.session_address),
+        }
+    }
+
     async fn plan(
         &self,
         step: Step<'_>,
@@ -533,6 +549,7 @@ impl Core {
             factor,
             follows,
             at,
+            origin,
         } = step;
         let mut user = user.clone();
         trail.who = Who::User(user.id);
@@ -646,6 +663,7 @@ impl Core {
             steps,
             account_role,
             limit: self.config.max_sessions,
+            seen: self.seen(origin),
         };
         let role = session.account_role.as_deref();
         let minted = self.mint(&user, session.id, &session.steps, method.name(), role, now);
@@ -715,7 +733,10 @@ impl Core {
     {
         trail.set("method", method.name());
         let linked = match vouched {
-            Ok(vouched) => self.link(method, vouched, account_role, bearer, &mut trail, link).await,
+            Ok(vouched) => {
+                self.link(origin, method, vouched, account_role, bearer, &mut trail, link)
+                    .await
+            }
             Err(refused) => Err(refused),
         };
         let (signed_in, changes) = match linked {
@@ -753,8 +774,11 @@ impl Core {
         signed_in
     }
 
+    // `sign_in_vouched_with`'s.
+    #[allow(clippy::too_many_arguments)]
     async fn link<F>(
         &self,
+        origin: Origin,
         method: &dyn SignInMethod,
         vouched: Vouched,
         account_role: Option<String>,
@@ -807,6 +831,7 @@ impl Core {
                 factor: Factor::First,
                 follows: None,
                 at: vouched.authenticated_at,
+                origin,
             };
             let planned = self.plan(step, account_role.clone(), bearer, trail).await?;
             let Planned { grant, signed_in, now } = planned;
@@ -1427,7 +1452,7 @@ impl AuthService {
     #[tracing::instrument(skip_all)]
     pub async fn refresh(&self, origin: Origin, request: RefreshRequest) -> Result<Session, AuthError> {
         let mut trail = Trail::default();
-        let renewed = self.renew(request, &mut trail).await;
+        let renewed = self.renew(origin, request, &mut trail).await;
         let reused = matches!(&renewed, Err(error) if error.code == Some("refresh_token_reused"));
         let refused = if reused {
             "refresh_token_reuse_detected"
@@ -1444,7 +1469,7 @@ impl AuthService {
         renewed
     }
 
-    async fn renew(&self, request: RefreshRequest, trail: &mut Trail) -> Result<Session, AuthError> {
+    async fn renew(&self, origin: Origin, request: RefreshRequest, trail: &mut Trail) -> Result<Session, AuthError> {
         let token = input::secret_text(request.refresh_token);
         if token.expose().is_empty() {
             return Err(AuthError::validation("A refresh token is required"));
@@ -1488,6 +1513,7 @@ impl AuthService {
                 &token_hash,
                 &sha256_hex(&replacement),
                 named.as_deref(),
+                &core.seen(origin),
                 core.config.refresh_reuse_interval,
                 core.config.outlived(now),
                 now,
@@ -1599,14 +1625,23 @@ impl AuthService {
         let shown = |kept: &Kept| {
             // As a token of the session says them: `amr` oldest first, `auth_time` the newest step's.
             let amr: Vec<&str> = kept.steps.iter().rev().map(|step| step.amr.as_str()).collect();
-            json!({
+            let mut shown = json!({
                 "id": kept.id,
                 "created_at": format_time(&kept.created_at),
                 "refreshed_at": kept.refreshed_at.as_ref().map(format_time),
                 "auth_time": kept.steps.iter().map(|step| step.at).max(),
                 "amr": amr,
                 "current": kept.id == current,
-            })
+            });
+            // Only what the host keeps is a member, null where a session has none: what was kept
+            // before a setting was turned off is not shown.
+            if core.config.session_device_name {
+                shown["device_name"] = json!(kept.seen.device_name);
+            }
+            if core.config.session_address {
+                shown["address"] = json!(kept.seen.address);
+            }
+            shown
         };
         Ok(json!({ "sessions": live.map(shown).collect::<Vec<_>>() }))
     }
