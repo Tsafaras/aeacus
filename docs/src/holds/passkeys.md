@@ -6,7 +6,7 @@
   Nothing is typed, nothing can be phished, and the server keeps a public key.
   - **The settings** (`PasskeySettings`): the site's id (the RP ID, section 4: the origins' domain or a
     suffix of it), its origins, exactly (section 13.4.9: "exactly equal some element of a list of
-    allowed origins"; `https://`, or `http://localhost`), the name a device shows, and how long a
+    allowed origins"; `https://`, or `http://localhost`), the name a device shows (the site's id unless one is named), and how long a
     challenge is good for (five minutes; five to ten, section 15.1's range, which section 13.4.3 holds
     challenges to). Checked when the method is made: an origin of another site, over plain HTTP, or with
     a path is refused.

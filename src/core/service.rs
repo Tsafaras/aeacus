@@ -179,7 +179,7 @@ impl AuthServiceBuilder {
             keys: keys.clone(),
             receivers: logout_receivers,
             issuer: config.issuer.clone(),
-            client_id: config.client_id.clone(),
+            client_id: config.client_id().to_owned(),
         };
         let core = Core {
             logout: Arc::new(logout),
@@ -1047,7 +1047,7 @@ impl Core {
             "exp": expires_at,
             "aud": self.config.audience,
             "sub": user.id,
-            "client_id": self.config.client_id,
+            "client_id": self.config.client_id(),
             "iat": now.timestamp(),
             "jti": Uuid::new_v4(),
             // Section 2.2.1, as OpenID Connect Core section 2 defines them: the same at every renewal.

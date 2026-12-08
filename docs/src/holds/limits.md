@@ -35,3 +35,5 @@
   that isn't local, lifetimes and tries out of range, no method named, two methods of one name, a
   method named `email`, a template with a variable its e-mail does not have, a method's template without
   its `{{ code }}` or `{{ link }}`.
+  Settings read from the host's configuration ("Shape") are the same types, checked by the same code:
+  reading them skips nothing.

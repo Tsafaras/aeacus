@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::{NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient, session_of};
 use crate::core::audit::{Origin, Trail, Who};
-use crate::core::config::{AuthConfig, within};
+use crate::core::config::{AuthConfig, seconds, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, text};
@@ -51,9 +51,13 @@ pub const VARIABLES: &[&str] = &["code", "email", "site_url", "lifetime_minutes"
 pub const CODE_DIGITS: u32 = 6;
 
 /// How long a code is good for, and the tries it allows.
-#[derive(Debug, Clone, Copy)]
+///
+/// Read from a host's configuration as [`crate::AuthConfig`] is: every field has its default.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct EmailCodeSettings {
     /// How long a code is good for.
+    #[serde(deserialize_with = "seconds")]
     pub lifetime: Duration,
     /// After this many tries, right or wrong, the code is dead; and after as many at codes asked for
     /// while signed in, whichever codes, every such code is refused until `again_quiet` passes.
@@ -61,6 +65,7 @@ pub struct EmailCodeSettings {
     /// How long no try at a code asked for while signed in must be made before such codes are tried
     /// again, once the user's tries are spent. Those codes are sent without the address's interval,
     /// so this, not the interval, is what holds their guessing.
+    #[serde(deserialize_with = "seconds")]
     pub again_quiet: Duration,
 }
 

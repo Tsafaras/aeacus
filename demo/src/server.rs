@@ -345,7 +345,7 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<AuthServic
     // WebAuthn Level 3 section 4 (RP ID): an origin "whose host is localhost and its scheme is http"
     // is allowed, so the RP ID `localhost` works without TLS.
     let mut passkey_settings = PasskeySettings::new("localhost", &[site]);
-    passkey_settings.rp_name = "aeacus demo".to_owned();
+    passkey_settings.rp_name = Some("aeacus demo".to_owned());
     let passkeys = Passkeys::new(store.clone(), passkey_settings)?;
     let keys = TotpKeys::new(vec![("demo".to_owned(), totp_key()?)])?;
     let totp = Totp::new(store.clone(), keys, TotpSettings::new("aeacus demo"))?;

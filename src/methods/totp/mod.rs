@@ -74,16 +74,26 @@ const RECOVERY_BYTES: usize = 15;
 const UNCONFIRMED: Duration = Duration::hours(1);
 
 /// Who it is asked of, and the tries it allows.
-#[derive(Debug, Clone)]
+///
+/// Read from a host's configuration as [`crate::AuthConfig`] is: `issuer` must be named, and the others
+/// have the defaults of [`TotpSettings::new`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TotpSettings {
     /// What the authenticator app shows the secret under: the application's name.
     pub issuer: String,
     /// Asked of every user: one without it turns it on with the ticket of its first step, before any
     /// session. Otherwise it is offered: asked of those who turned it on.
+    #[serde(default)]
     pub required: bool,
     /// After this many tries, right or wrong, every code is refused until none was tried for as long
     /// as a ticket lasts.
+    #[serde(default = "tries")]
     pub attempts: u32,
+}
+
+fn tries() -> u32 {
+    5
 }
 
 impl TotpSettings {
@@ -92,7 +102,7 @@ impl TotpSettings {
         Self {
             issuer: issuer.to_owned(),
             required: false,
-            attempts: 5,
+            attempts: tries(),
         }
     }
 

@@ -1,6 +1,8 @@
 //! The service's settings, checked before anything is served.
 
 use chrono::{DateTime, Duration, Utc};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer};
 use url::Url;
 
 use crate::core::redirect::Pattern;
@@ -9,7 +11,14 @@ use crate::store::Outlived;
 /// What the service is set up with: what every way to sign in shares. Each method has its own settings
 /// (`methods::*`), checked when it is made. There is no setting for passwords, anonymous users or
 /// confirming addresses unproven: the service has none of them.
-#[derive(Debug, Clone)]
+///
+/// It can be read from a host's own configuration with serde, whatever the format: a field's name is
+/// its name here, a length of time is whole seconds, and every field has the default of
+/// [`AuthConfig::new`]. A field it does not have is an error. What is read is checked as what is built
+/// in code is, by [`AuthConfig::validate`] when the service is made: `issuer`, `site_url` and
+/// `audience` have no default, and one left out is refused there.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default = "AuthConfig::unnamed", deny_unknown_fields)]
 pub struct AuthConfig {
     /// Where clients find the server: its tokens' `iss` and the start of the links it e-mails.
     pub issuer: String,
@@ -21,41 +30,51 @@ pub struct AuthConfig {
     /// bearer check and a resource server hold a token to (section 4).
     pub audience: String,
     /// Its tokens' `client_id` (RFC 9068 section 2.2): the host's application, the one client there
-    /// is, since the API takes no client registration. The site URL unless named.
-    pub client_id: String,
+    /// is, since the API takes no client registration. None: the site URL ([`AuthConfig::client_id`]).
+    pub client_id: Option<String>,
     /// Whether asking for an e-mail with an address no user has makes one, unconfirmed, which the
     /// e-mailed proof confirms. On by default; off, only an admin makes users.
     pub sign_up: bool,
     /// How long an access token is good for.
+    #[serde(deserialize_with = "seconds")]
     pub access_token_lifetime: Duration,
     /// How long a session may go unrenewed (RFC 9700 section 4.14.2: refresh tokens "SHOULD expire if
     /// the client has been inactive for some time"). A renewal is the only use of a session the
     /// server sees, so it is longer than an access token lasts.
+    #[serde(deserialize_with = "seconds")]
     pub session_inactivity: Duration,
     /// How long a session may live at all, from the sign-in that made it, which nothing resets,
     /// neither a renewal nor a proof made again. None, the default: as long as it is renewed. No
     /// standard asks for it; OWASP ASVS 5.0, 7.3.2, does, and a host that follows it names one.
+    #[serde(deserialize_with = "seconds_or_none")]
     pub session_lifetime: Option<Duration>,
     /// The most sessions a user may have at once. None, the default: any number. With one, a sign-in
     /// past it is never refused: the sessions last used longest ago are ended to make room.
     pub max_sessions: Option<u32>,
     /// The wait between two e-mails to one address, whichever method sends them.
+    #[serde(deserialize_with = "seconds")]
     pub email_interval: Duration,
     /// How long a used refresh token still renews (two requests racing).
+    #[serde(deserialize_with = "seconds")]
     pub refresh_reuse_interval: Duration,
     /// How recent a proof made while signed in must be for its user to add or remove a way in
     /// ([`crate::core::service::Core::require_fresh_proof`]). Neither the sign-in that opened the
     /// session nor a renewal is one.
+    #[serde(deserialize_with = "seconds")]
     pub fresh_proof: Duration,
     /// How long the ticket a first step leaves is good for the second.
+    #[serde(deserialize_with = "seconds")]
     pub second_step_lifetime: Duration,
     /// E-mails in any hour, all addresses together, counted by each instance from its start.
     pub emails_per_hour: u32,
     /// How long a revoked refresh token is kept, and so how long its reuse is still detected.
+    #[serde(deserialize_with = "seconds")]
     pub revoked_refresh_token_retention: Duration,
     /// How long a link, a code or a flow that has run out is kept before it is deleted.
+    #[serde(deserialize_with = "seconds")]
     pub expired_retention: Duration,
     /// The longest an audit entry is kept.
+    #[serde(deserialize_with = "seconds")]
     pub audit_retention: Duration,
     /// The request header whose value is the client's address, for the audit log: one that the proxy in
     /// front of the server sets itself. None, and no address is recorded.
@@ -73,7 +92,22 @@ pub(crate) fn within(name: &str, value: Duration, least: i64, most: i64) -> Resu
     }
 }
 
+/// A length of time as a host's configuration has it: whole seconds, as `GET /settings` shows them.
+pub(crate) fn seconds<'de, D: Deserializer<'de>>(from: D) -> Result<Duration, D::Error> {
+    Duration::try_seconds(i64::deserialize(from)?).ok_or_else(|| D::Error::custom("too many seconds"))
+}
+
+fn seconds_or_none<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Duration>, D::Error> {
+    let whole = |seconds| Duration::try_seconds(seconds).ok_or_else(|| D::Error::custom("too many seconds"));
+    Option::<i64>::deserialize(from)?.map(whole).transpose()
+}
+
 impl AuthConfig {
+    /// What a host's configuration is read over: the defaults, the three it must name still empty.
+    fn unnamed() -> Self {
+        Self::new("", "", "")
+    }
+
     /// The defaults, for an issuer, a site and an audience. The audience has no default: only the host
     /// knows what its services call themselves, and a wrong one makes the check of `aud` worthless.
     pub fn new(issuer: &str, site_url: &str, audience: &str) -> Self {
@@ -82,7 +116,7 @@ impl AuthConfig {
             site_url: site_url.to_owned(),
             redirect_allow_list: Vec::new(),
             audience: audience.to_owned(),
-            client_id: site_url.to_owned(),
+            client_id: None,
             sign_up: true,
             access_token_lifetime: Duration::seconds(3600),
             // "The expiration time is at the discretion of the authorization server" (RFC 9700 section
@@ -100,6 +134,11 @@ impl AuthConfig {
             audit_retention: Duration::days(90),
             client_address_header: None,
         }
+    }
+
+    /// The tokens' `client_id`: the one named, or the site URL.
+    pub fn client_id(&self) -> &str {
+        self.client_id.as_deref().unwrap_or(&self.site_url)
     }
 
     /// The limits of a session's age at `now`, as the times a store compares with.
@@ -129,7 +168,11 @@ impl AuthConfig {
         if Url::parse(&self.issuer).is_ok_and(|url| url.scheme() != "https" && !url.host_str().is_some_and(local)) {
             return Err("the issuer must be an https URL (http only on localhost)".to_owned());
         }
-        if self.audience.is_empty() || self.client_id.is_empty() {
+        // Its paths are joined to it with a `/`, and `iss` is compared to the byte.
+        if self.issuer.ends_with('/') {
+            return Err("the issuer must not end with /".to_owned());
+        }
+        if self.audience.is_empty() || self.client_id().is_empty() {
             return Err("the audience and the client id must be set".to_owned());
         }
         within("access token lifetime", self.access_token_lifetime, 30, DAY)?;

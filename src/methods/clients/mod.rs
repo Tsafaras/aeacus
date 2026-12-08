@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 use super::SignInMethod;
 use crate::core::audit::{Origin, Trail, Who};
-use crate::core::config::{AuthConfig, within};
+use crate::core::config::{AuthConfig, seconds, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::text;
@@ -89,7 +89,11 @@ const NOBODY_X: &str = "wn5_bfwXgxX8Bt9jLP6MG-YRXgWFHGgpkEWrlaEayPM";
 const NOBODY_Y: &str = "j3u3nBiyFfh1n6JFqzS8_Bo7Bi9nXBM6dWf5ANsIX8Q";
 
 /// The scopes a client may be given, and the ways it may prove itself.
-#[derive(Debug, Clone)]
+///
+/// Read from a host's configuration as [`crate::AuthConfig`] is: every field has the default of
+/// [`ClientSettings::new`], with no scope.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default = "ClientSettings::unnamed", deny_unknown_fields)]
 pub struct ClientSettings {
     /// The scopes there are: short plain words of the host's (lower-case letters, digits, `_`, `.`, `:`
     /// and `-`), which its services read in a token's `scope`. A client is given some of them.
@@ -103,6 +107,7 @@ pub struct ClientSettings {
     /// The most clients not revoked a user may have: twenty; one at least.
     pub most: u32,
     /// How long a call to an issuer may take: ten seconds; one to sixty.
+    #[serde(deserialize_with = "seconds")]
     pub timeout: Duration,
     /// The root certificates (PEM) an issuer's certificate is checked against, in place of the system's:
     /// for an issuer under the host's own authority.
@@ -110,6 +115,10 @@ pub struct ClientSettings {
 }
 
 impl ClientSettings {
+    fn unnamed() -> Self {
+        Self::new(&[])
+    }
+
     /// These scopes, a client's key on, no issuer.
     pub fn new(scopes: &[&str]) -> Self {
         Self {

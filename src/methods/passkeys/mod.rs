@@ -35,7 +35,7 @@ use webauthn_rs::prelude::{
 
 use super::{Proof, SignInMethod};
 use crate::core::audit::{Origin, Trail, Who};
-use crate::core::config::{AuthConfig, within};
+use crate::core::config::{AuthConfig, seconds, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, text};
@@ -58,7 +58,11 @@ const LONGEST_ID: usize = 1023;
 const LONGEST_NAME: usize = 64;
 
 /// The site's id and its origins, and how long a challenge is good for.
-#[derive(Debug, Clone)]
+///
+/// Read from a host's configuration as [`crate::AuthConfig`] is: `rp_id` and `origins` must be named,
+/// and the others have the defaults of [`PasskeySettings::new`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PasskeySettings {
     /// The RP ID (section 4): the site's domain, which every origin's is or ends with. A passkey is bound
     /// to it, and an answer made for another is refused.
@@ -66,11 +70,17 @@ pub struct PasskeySettings {
     /// The origins the site is served at, exactly (section 13.4.9: "exactly equal some element of a list
     /// of allowed origins"): `https://`, or `http://localhost` for development.
     pub origins: Vec<String>,
-    /// What the device shows the site as when a passkey is made.
-    pub rp_name: String,
+    /// What the device shows the site as when a passkey is made. None: its id.
+    pub rp_name: Option<String>,
     /// How long a challenge is good for, and the ceremony's timeout: section 13.4.3 asks for "a duration
     /// similar to" section 15.1's, "300000 milliseconds to 600000 milliseconds".
+    #[serde(default = "five_minutes", deserialize_with = "seconds")]
     pub lifetime: Duration,
+}
+
+/// Section 15.1's default.
+fn five_minutes() -> Duration {
+    Duration::seconds(300)
 }
 
 impl PasskeySettings {
@@ -79,8 +89,8 @@ impl PasskeySettings {
         Self {
             rp_id: rp_id.to_owned(),
             origins: origins.iter().map(|origin| (*origin).to_owned()).collect(),
-            rp_name: rp_id.to_owned(),
-            lifetime: Duration::seconds(300),
+            rp_name: None,
+            lifetime: five_minutes(),
         }
     }
 
@@ -109,7 +119,8 @@ impl PasskeySettings {
         let Some((first, others)) = origins.split_first() else {
             return Err("name at least one origin passkeys are used at".to_owned());
         };
-        if self.rp_name.trim().is_empty() {
+        let name = self.rp_name.as_deref().unwrap_or(&self.rp_id);
+        if name.trim().is_empty() {
             return Err("the name a device shows the site as must be set".to_owned());
         }
         let timeout = self
@@ -121,7 +132,7 @@ impl PasskeySettings {
             .iter()
             .fold(builder, |builder, origin| builder.append_allowed_origin(origin));
         builder
-            .rp_name(&self.rp_name)
+            .rp_name(name)
             .timeout(timeout)
             .build()
             .map_err(|error| format!("the passkey settings: {error}"))

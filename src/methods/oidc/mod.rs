@@ -56,7 +56,7 @@ use uuid::Uuid;
 
 use super::SignInMethod;
 use crate::core::audit::{Origin, Trail, Who};
-use crate::core::config::{AuthConfig, within};
+use crate::core::config::{AuthConfig, seconds, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, secret_text};
@@ -281,16 +281,25 @@ impl Provider {
 }
 
 /// The providers, and how long a sign-in and its code are good for.
-#[derive(Debug, Clone)]
+///
+/// Read from a host's configuration as [`crate::AuthConfig`] is, all but the providers: each has a
+/// client secret, which is no setting, so the host adds them in code and a file that names them is
+/// refused. Every other field has the default of [`OidcSettings::new`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default = "OidcSettings::unnamed", deny_unknown_fields)]
 pub struct OidcSettings {
     /// The providers a user may sign in with.
+    #[serde(skip)]
     pub providers: Vec<Provider>,
     /// From the browser sent to the provider to its answer: ten minutes; one to thirty.
+    #[serde(deserialize_with = "seconds")]
     pub lifetime: Duration,
     /// From the answer to the code traded: five minutes; thirty seconds to ten minutes (RFC 6749 section
     /// 4.1.2: "A maximum authorization code lifetime of 10 minutes is RECOMMENDED").
+    #[serde(deserialize_with = "seconds")]
     pub code_lifetime: Duration,
     /// How long a call to a provider may take: ten seconds; one to sixty.
+    #[serde(deserialize_with = "seconds")]
     pub timeout: Duration,
     /// The root certificates (PEM) providers' certificates are checked against, in place of the
     /// system's: for a provider of the host's own, under its own authority. None: the system's.
@@ -298,6 +307,10 @@ pub struct OidcSettings {
 }
 
 impl OidcSettings {
+    fn unnamed() -> Self {
+        Self::new(Vec::new())
+    }
+
     /// These providers, with the lifetimes and timeout the fields name.
     pub fn new(providers: Vec<Provider>) -> Self {
         Self {

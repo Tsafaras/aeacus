@@ -73,6 +73,7 @@ hyper-util = { version = "0.1.21", features = ["server", "http1", "tokio", "serv
 rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = "0.26.6"
+toml = "1.2.3"
 tower = { version = "0.5.3", features = ["util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
@@ -144,6 +145,10 @@ required-features = ["axum", "sqlite", "testing"]
 [[test]]
 name = "totp"
 required-features = ["axum", "sqlite", "totp"]
+
+[[test]]
+name = "settings"
+required-features = ["totp", "passkeys", "oidc", "clients"]
 
 [[test]]
 name = "sign_up"

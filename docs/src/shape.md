@@ -289,3 +289,57 @@ for the address, as any sign-in makes it (the ban check, the claims hook, the to
 whose method is `testing`, `amr` `otp`), its user made confirmed if the address has none. It refuses a
 banned user, and a user with a second step, which a test signs in through its routes. It is for tests
 alone: without the feature it does not exist, and a server must never be built with it.
+
+## Settings from the host's configuration
+
+The settings are built in code, as above. A host that keeps its configuration in a file can read them
+from it instead: `AuthConfig` and each method's settings type implement `serde::Deserialize`. The crate
+itself reads nothing: no file, no environment variable, and it picks no format. The host deserialises
+with what it already uses (`toml`, `serde_json`, a crate that reads the environment through serde).
+
+In code:
+
+```rust
+let config = AuthConfig {
+    access_token_lifetime: Duration::seconds(600),
+    ..AuthConfig::new("https://example.com/auth/v1", "https://example.com", "https://api.example.com")
+};
+let codes = EmailCodeSettings { attempts: 3, ..EmailCodeSettings::default() };
+```
+
+From a file, here TOML:
+
+```toml
+[auth]
+issuer = "https://example.com/auth/v1"
+site_url = "https://example.com"
+audience = "https://api.example.com"
+access_token_lifetime = 600
+
+[email_code]
+attempts = 3
+```
+
+```rust
+#[derive(serde::Deserialize)]
+struct Settings {
+    auth: AuthConfig,
+    #[serde(default)]
+    email_code: EmailCodeSettings,
+}
+let settings: Settings = toml::from_str(&std::fs::read_to_string("server.toml")?)?;
+```
+
+- **A field's name is its Rust name**, and a field the type does not have is an error: a misspelt
+  setting is not ignored.
+- **A length of time is whole seconds**, as `GET /settings` shows them.
+- **A file names only what it changes.** Every other field has the default of the type's `new` or
+  `default`. What `new` takes has none: `TotpSettings::issuer`, and `PasskeySettings::rp_id` and
+  `origins`, are an error where the file is read if left out; `AuthConfig`'s `issuer`, `site_url` and
+  `audience` are refused by `validate`, as an empty one built in code is.
+- **What is read is checked as what is built in code is**: by the same `validate`, when the service or
+  the method is made. Reading alone checks no range.
+- **Nothing secret is read.** Signing keys, the second step's keys and the mailer's password are no
+  settings types. A provider has a client secret, so `OidcSettings::providers` is not read, and a file
+  that names it is refused: the host adds the providers in code
+  (`OidcSettings { providers, ..read }`).

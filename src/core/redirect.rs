@@ -7,8 +7,18 @@ use url::form_urlencoded::{Serializer, byte_serialize};
 
 /// A pattern of the redirect allow list (a glob with `.` and `/` as separators):
 /// `*` is any run of characters within a part, `**` any run at all, `?` one character of a part.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "String")]
 pub struct Pattern(String);
+
+// Read from a host's configuration as it is made in code: refused alike.
+impl TryFrom<String> for Pattern {
+    type Error = String;
+
+    fn try_from(pattern: String) -> Result<Self, String> {
+        Self::new(&pattern)
+    }
+}
 
 impl Pattern {
     /// Refuses what this matcher doesn't implement (classes, alternatives, escapes) rather than match it wrongly.

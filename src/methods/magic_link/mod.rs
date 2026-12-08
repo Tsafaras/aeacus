@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient, session_of};
 use crate::core::audit::{Origin, Trail, Who};
-use crate::core::config::{AuthConfig, within};
+use crate::core::config::{AuthConfig, seconds, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, secret_text, text};
@@ -49,11 +49,16 @@ pub const VARIABLES: &[&str] = &["link", "email", "site_url", "redirect_to", "li
 pub const PKCE_PREFIX: &str = "pkce_";
 
 /// How long a link is good for, and its code once the link is opened.
-#[derive(Debug, Clone, Copy)]
+///
+/// Read from a host's configuration as [`crate::AuthConfig`] is: every field has its default.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct MagicLinkSettings {
     /// From when the link was e-mailed; ten minutes at most.
+    #[serde(deserialize_with = "seconds")]
     pub lifetime: Duration,
     /// From when the link was opened; ten minutes at most.
+    #[serde(deserialize_with = "seconds")]
     pub code_lifetime: Duration,
 }
 
