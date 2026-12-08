@@ -4,9 +4,9 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use super::{PgStore, failed};
-use crate::core::audit::AuditEntry;
-use crate::core::error::StoreError;
-use crate::store::AuditLog;
+use aeacus::core::audit::AuditEntry;
+use aeacus::core::error::StoreError;
+use aeacus::store::AuditLog;
 
 /// Writes an entry, in the caller's transaction if it has one.
 pub(super) async fn record(executor: impl sqlx::PgExecutor<'_>, entry: AuditEntry) -> Result<(), sqlx::Error> {

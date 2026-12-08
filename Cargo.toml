@@ -1,21 +1,38 @@
 [package]
 name = "aeacus"
-version = "0.7.0"
+version.workspace = true
 description = "A sign-in server as a library: e-mailed codes or links, sessions with rotating refresh tokens, ES256 access tokens"
-edition = "2024"
-rust-version = "1.94"
-license = "MIT"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [workspace]
-members = ["demo", "demo/src-tauri", "xtask"]
+members = ["stores/postgres", "stores/sqlite", "demo", "demo/src-tauri", "xtask"]
+# What a plain `cargo test` or `cargo build` works on: the crate and its stores.
+default-members = [".", "stores/postgres", "stores/sqlite"]
+
+# One version for the crate and its stores: `cargo xtask release` bumps it here.
+[workspace.package]
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
 
 [features]
 default = []
-# PostgreSQL: the store, the auth schema it works on, and the claims hook as a function.
-postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs-native-roots"]
-# SQLite: the store, the `auth_` tables it works on, in a file and with no server. SQLite is built in.
-sqlite = ["dep:sqlx", "sqlx/sqlite-bundled"]
+# The stores are crates of their own: `aeacus-postgres` and `aeacus-sqlite`.
 # E-mail over SMTP.
 smtp = ["dep:lettre"]
 # The HTTP API as an axum Router.
@@ -56,7 +73,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 sha1 = { version = "0.11.0", optional = true }
 sha2 = "0.11.1"
-sqlx = { version = "0.9.1", default-features = false, features = ["chrono", "json", "runtime-tokio", "uuid"], optional = true }
 subtle = "2.6.1"
 thiserror = "2.0.21"
 # One fetch of a provider's or an issuer's discovery document at a time, shared by the sign-ins waiting on it; and the
@@ -68,6 +84,10 @@ uuid = { version = "1.29.3", features = ["serde", "v4"] }
 webauthn-rs = { version = "0.6.2", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"], optional = true }
 
 [dev-dependencies]
+# The API's tests and the store suite run on both stores, with every method's part.
+aeacus-postgres = { path = "stores/postgres", features = ["clients", "oidc", "passkeys", "totp"] }
+aeacus-sqlite = { path = "stores/sqlite", features = ["clients", "oidc", "passkeys", "totp"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["chrono", "json", "postgres", "runtime-tokio", "sqlite-bundled", "uuid"] }
 hyper = { version = "1.12.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["server", "http1", "tokio", "service"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
@@ -80,71 +100,71 @@ webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
 
 [[test]]
 name = "again"
-required-features = ["axum", "sqlite", "totp"]
+required-features = ["axum", "totp"]
 
 [[test]]
 name = "api"
-required-features = ["axum", "sqlite"]
+required-features = ["axum"]
 
 [[test]]
 name = "clients"
-required-features = ["axum", "sqlite", "clients"]
+required-features = ["axum", "clients"]
 
 [[test]]
 name = "cookies"
-required-features = ["axum", "sqlite", "testing"]
+required-features = ["axum", "testing"]
 
 [[test]]
 name = "codes"
-required-features = ["axum", "sqlite"]
+required-features = ["axum"]
 
 [[test]]
 name = "expiry"
-required-features = ["axum", "sqlite"]
+required-features = ["axum"]
 
 [[test]]
 name = "identities"
-required-features = ["axum", "sqlite"]
+required-features = ["axum"]
 
 [[test]]
 name = "leaks"
-required-features = ["axum", "sqlite"]
+required-features = ["axum"]
 
 [[test]]
 name = "logout"
-required-features = ["axum", "sqlite"]
+required-features = ["axum"]
 
 [[test]]
 name = "logs"
-required-features = ["axum", "sqlite"]
+required-features = ["axum"]
 
 [[test]]
 name = "methods"
-required-features = ["axum", "sqlite"]
+required-features = ["axum"]
 
 [[test]]
 name = "openapi"
-required-features = ["axum", "sqlite", "passkeys", "totp", "oidc", "clients"]
+required-features = ["axum", "passkeys", "totp", "oidc", "clients"]
 
 [[test]]
 name = "oidc"
-required-features = ["axum", "sqlite", "oidc", "totp"]
+required-features = ["axum", "oidc", "totp"]
 
 [[test]]
 name = "passkeys"
-required-features = ["axum", "sqlite", "passkeys", "totp"]
+required-features = ["axum", "passkeys", "totp"]
 
 [[test]]
 name = "migrations"
-required-features = ["axum", "sqlite"]
+required-features = ["axum"]
 
 [[test]]
 name = "store"
-required-features = ["axum", "sqlite", "testing"]
+required-features = ["axum", "testing"]
 
 [[test]]
 name = "totp"
-required-features = ["axum", "sqlite", "totp"]
+required-features = ["axum", "totp"]
 
 [[test]]
 name = "settings"
@@ -152,15 +172,7 @@ required-features = ["totp", "passkeys", "oidc", "clients"]
 
 [[test]]
 name = "sign_up"
-required-features = ["axum", "sqlite"]
+required-features = ["axum"]
 
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-todo = "deny"
-unimplemented = "deny"
-dbg_macro = "deny"
+[lints]
+workspace = true

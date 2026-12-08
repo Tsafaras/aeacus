@@ -1,5 +1,9 @@
 # Writing a store
 
+The crate's two stores are crates of their own, `aeacus-postgres` and `aeacus-sqlite`
+(`stores/`), and use only what `aeacus` makes public: a host's store, or another backend, is written
+as they are.
+
 A store is a type that implements the core's traits (`store::Users`, `Identities`, `Sessions`,
 `AuditLog`, `Expiry`: together `store::Store`) and the store trait of each method the host names. The
 crate's security rests on what a store does in one step, and a store that gets one subtly wrong still
@@ -44,6 +48,6 @@ async fn my_store_passes_the_suite() {
 }
 ```
 
-`tests/store.rs` runs it on `PgStore`, a part to a database, and on a store with a deliberate fault
+`tests/store.rs` runs it on `PgStore` and `SqliteStore`, a part to a database, and on a store with a deliberate fault
 (a code deleted is put back, so it can be used twice), which the suite must fail. A method added to the
 crate brings its part; a backend added passes them all.

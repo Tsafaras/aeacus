@@ -11,9 +11,9 @@ use uuid::Uuid;
 
 use super::users::{is_there, user};
 use super::{SqliteStore, at, at_or_never, failed, micros};
-use crate::core::error::StoreError;
-use crate::core::model::User;
-use crate::methods::clients::store::{Added, Assertion, Client, ClientStore, Credential, Found, NewClient};
+use aeacus::core::error::StoreError;
+use aeacus::core::model::User;
+use aeacus::methods::clients::store::{Added, Assertion, Client, ClientStore, Credential, Found, NewClient};
 
 macro_rules! columns {
     () => {

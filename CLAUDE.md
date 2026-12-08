@@ -45,13 +45,14 @@ No weak methods: no passwords, SMS codes, security questions, implicit flow or s
 - `src/methods/<name>/`: one way to sign in, a unit: its routes, proof, settings, store trait.
 - `src/cookies.rs`: a session kept in cookies, for a host that renders its pages on the server.
   `src/runtime.rs` (`tokio`) and `src/testing.rs` (`testing`) are a host's glue, never the core's.
-- `src/store/`: the core's store traits; `postgres/` and `sqlite/` each implement them and each
-  method's. A change to what a store does is made in both, and the suite and the API's tests say if
-  they still agree.
+- `src/store/`: the core's store traits. `stores/postgres/` and `stores/sqlite/` are crates of their
+  own (`aeacus-postgres`, `aeacus-sqlite`, the workspace's one version): each implements them and each
+  method's, using only what `aeacus` makes public. A change to what a store does is made in both, and
+  the suite and the API's tests say if they still agree.
 - The store suite (`testing` feature): what a store must do in one step, checked against the traits.
   A store trait's part is its module's `tests/store.rs`, exported as `store::testing`; every backend
   passes them all (`tests/store.rs`). A change to a store trait changes its part.
-- `migrations/<backend>/<owner>/NNNN_*.sql`: numbered steps, the core's and each method's.
+- `stores/<backend>/migrations/<owner>/NNNN_*.sql`: numbered steps, the core's and each method's.
 - `openapi.json`: the HTTP API. A test holds the router to it.
 - `docs/`: the book (mdbook). `cargo xtask docs` builds it, the crate's reference (`cargo doc`) and
   `openapi.json` into one site, `target/site`. Every public item has a doc comment.

@@ -1578,10 +1578,9 @@ async fn a_hook_cannot_take_a_token_over_or_leave_it_empty() {
     let claims = claims_of(session["access_token"].as_str().unwrap());
     assert_eq!(claims["email"], "00000000-0000-4000-8000-000000000001");
     // PostgreSQL's hook is a function's name, written into its statement: nothing else is taken for one.
-    #[cfg(feature = "postgres")]
     if let Db::Postgres(pool) = &h.db {
         for name in ["hook", "public.hook; DROP TABLE users", "public.\"hook\"", "a.b.c"] {
-            let hook = aeacus::store::postgres::PgFunctionHook::new(pool.clone(), name);
+            let hook = aeacus_postgres::PgFunctionHook::new(pool.clone(), name);
             assert!(hook.is_err(), "{name}");
         }
     }

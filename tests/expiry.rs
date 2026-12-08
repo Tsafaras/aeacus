@@ -9,6 +9,5 @@ mod common;
 #[path = "each/expiry.rs"]
 mod sqlite;
 
-#[cfg(feature = "postgres")]
 #[path = "each/expiry.rs"]
 mod postgres;

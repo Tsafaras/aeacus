@@ -1,5 +1,9 @@
 # Shape
 
+Three crates in one workspace, with one version: `aeacus` (the core, the methods, the store traits and
+the suite a store must pass), and a store to a crate, `aeacus-postgres` and `aeacus-sqlite`
+("Three crates", below).
+
 ```
 core                              framework-free: what every way to sign in shares
  ├─ AuthService (service.rs)      the methods the host named, and the use cases they share: a session
@@ -26,7 +30,7 @@ core                              framework-free: what every way to sign in shar
      ├─ Background                runs what a request leaves to do once answered    the host's runtime
      ├─ LogoutReceiver            a back end of the host's, told a session ended    logout::HttpLogoutReceiver,
      │                                                                              or the host's own, in Rust
-     └─ ClaimsHook                the host's say over a token's claims              store::postgres::PgFunctionHook, core::ports::NoHook,
+     └─ ClaimsHook                the host's say over a token's claims              aeacus_postgres::PgFunctionHook, core::ports::NoHook,
                                                                                        core::allow::AllowList, or the host's own, in Rust
 methods                           the ways to sign in, each one unit (SignInMethod) with its name, its
  │                                settings, its store trait, its e-mail, its routes and its Proof
@@ -40,12 +44,12 @@ methods                           the ways to sign in, each one unit (SignInMeth
                                   or an issuer's token (RFC 8693), for a token
 store                             the core's store traits: Users, Identities, Sessions, AuditLog, Expiry (together: Store);
  │                                Migrations, a set of numbered steps of one owner's tables
- ├─ testing::suite                the suite every store must pass, and each method's part
- │                                (methods::*::store::testing::suite): the `testing` feature
- ├─ postgres::PgStore             all of them, and each method's, a file to each; migrate, and each owner's
- │                                steps (migrations/postgres/)
- └─ sqlite::SqliteStore           the same on SQLite, in a file and with no server: tables named
-                                  `auth_`, migrate, and each owner's steps (migrations/sqlite/)
+ └─ testing::suite                the suite every store must pass, and each method's part
+                                  (methods::*::store::testing::suite): the `testing` feature
+aeacus_postgres::PgStore          a crate: all of them, and each method's, a file to each; migrate, and
+                                  each owner's steps (stores/postgres/migrations/); PgFunctionHook
+aeacus_sqlite::SqliteStore        a crate: the same on SQLite, in a file and with no server: tables named
+                                  `auth_`, migrate, and each owner's steps (stores/sqlite/migrations/)
 http                              the core's routes and each named method's, as an axum Router
 cookies::SessionCookies           a session kept in the browser's cookies: a layer for the host's
                                   routes, the crate's routes taking the cookies, signing out
@@ -59,12 +63,19 @@ its templates when it is made, and brings its routes; the core gives it one thin
 "this user has proved itself this way; make the session". A method of the host's own is made the same
 way (`tests/methods.rs` adds one, in a test file, with no change to the core or to `http.rs`).
 
-The core has no feature. What a server is made of is optional:
+The core has no feature. A store is a crate the host names beside `aeacus`:
+
+| Crate | Has |
+|---|---|
+| `aeacus-postgres` | `PgStore` on the `auth` schema's tables; `connect`; `migrate`, which brings them up to date (below); `PgFunctionHook` |
+| `aeacus-sqlite` | `SqliteStore` on tables named `auth_`, in a file and with no server (SQLite is built in); `connect` (WAL mode, a busy timeout) and `migrate` ("The schema"). The claims hook is a `ClaimsHook` the host writes in Rust |
+
+Each has the features `totp`, `passkeys`, `oidc` and `clients`: that method's part of the store, and
+`aeacus`'s feature of the same name with it, so a host names a method's feature once, on its store.
+What else a server is made of is a feature of `aeacus`:
 
 | Feature | Adds |
 |---|---|
-| `postgres` | `store::postgres`: `PgStore` on the `auth` schema's tables; `migrate`, which brings them up to date (below); `PgFunctionHook` |
-| `sqlite` | `store::sqlite`: `SqliteStore` on tables named `auth_`, in a file and with no server (SQLite is built in); `connect` (WAL mode, a busy timeout) and `migrate` ("The schema"). The claims hook is a `ClaimsHook` the host writes in Rust |
 | `smtp` | `SmtpMailer`: sends each e-mail as HTML |
 | `logout` | `logout::HttpLogoutReceiver`: tells a back end of the host's over HTTPS that a session ended (OpenID Connect Back-Channel Logout 1.0), by `reqwest` with rustls |
 | `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`); `cookies::SessionCookies`: a session kept in cookies, for a host that renders its pages on the server (below) |
@@ -83,7 +94,7 @@ use aeacus::logout::HttpLogoutReceiver;
 use aeacus::methods::{email_code, magic_link};
 use aeacus::runtime::Spawn;
 use aeacus::smtp::SmtpMailer;
-use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
+use aeacus_postgres::{self as postgres, PgFunctionHook, PgStore};
 use aeacus::{
     AuthConfig, AuthService, ClientSettings, Clients, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Oidc, OidcSettings,
     PasskeySettings, Passkeys, Provider, Totp, TotpKeys, TotpSettings,
@@ -164,11 +175,11 @@ let service = AuthService::builder(config, required)
     .build()?;
 ```
 
-The same on SQLite, with the `sqlite` feature: only the store's three lines change, and the hook, which
+The same on SQLite, with the `aeacus-sqlite` crate: only the store's three lines change, and the hook, which
 is the host's own `core::ports::ClaimsHook` in Rust (or none).
 
 ```rust
-use aeacus::store::sqlite::{self, SqliteStore};
+use aeacus_sqlite::{self as sqlite, SqliteStore};
 
 // The file is made if it is missing. WAL mode, a five-second wait for another writer, foreign keys on.
 let pool = sqlite::connect("sqlite://auth.db", 5).await?;
@@ -181,7 +192,8 @@ The smallest server: one provider, SQLite, no mail server, on one machine. Every
 and each is optional: a host that has its own names it instead.
 
 ```rust
-// aeacus = { version = "...", features = ["axum", "oidc", "sqlite", "tokio"] }
+// aeacus = { version = "...", features = ["axum", "tokio"] }
+// aeacus-sqlite = { version = "...", features = ["oidc"] }
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -191,8 +203,8 @@ use aeacus::core::ports::LogMailer;
 use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::runtime::{Spawn, delete_expired_every};
-use aeacus::store::sqlite::{self, SqliteStore};
 use aeacus::{AuthConfig, AuthService, JwkKeys, Oidc, OidcSettings, Provider, Secret};
+use aeacus_sqlite::{self as sqlite, SqliteStore};
 
 let pool = sqlite::connect("sqlite://auth.db", 5).await?;
 sqlite::migrate(&pool, &[sqlite::OIDC]).await?;
@@ -352,3 +364,34 @@ let settings: Settings = toml::from_str(&std::fs::read_to_string("server.toml")?
   settings types. A provider has a client secret, so `OidcSettings::providers` is not read, and a file
   that names it is refused: the host adds the providers in code
   (`OidcSettings { providers, ..read }`).
+
+## Three crates
+
+The stores are crates of their own, decided before anything is published, since moving a public item
+to another crate afterwards breaks every host. The grounds, measured at 0.7.0 with every feature on,
+in the `dev` profile:
+
+- **A store is written the same way from outside as the crate's two.** `aeacus-postgres` and
+  `aeacus-sqlite` use nothing of `aeacus` that a host's own store, or a third backend, cannot: of
+  everything that is `pub(crate)` or narrower, the stores used nothing from outside themselves, so
+  the split made nothing public. `Core::sign_in` is still the only way to a session.
+- **A host builds one backend's code and dependencies.** That was so with features; it is now so by
+  the crate it names, and `aeacus` itself has no `sqlx`.
+- **Rebuilds.** A clean build is 61 s (283 s of processor time over 367 crates), 18 s of it the
+  crate's own code and 30 s `aws-lc-sys`: the dependencies', mostly, which no split changes. With
+  incremental compilation a change anywhere rebuilds in about 2 s, before and after. Without it, the
+  worst case, a change anywhere cost 15 s as one crate; split, a change in the core or a method costs
+  11 s and a change in a store 3 to 4 s.
+
+What it costs, and what holds it together:
+
+- **The methods are not split.** Each store implements each method's store trait: a crate to a method
+  would have every store depend on every method behind the same features, more manifests for the
+  same coupling.
+- **One version, one changelog**: the workspace's (`[workspace.package]`), bumped by `cargo xtask
+  release` for all three.
+- **A change to what a store does is still made in both**, and the tests still say if they agree: the
+  API's tests and the store suite stay in `aeacus`, which depends on both stores for its tests alone.
+- **The glue for hosts** (`axum`, `tokio`, `smtp`, `logout`) stays a feature of `aeacus`.
+
+To look at again: a method that needs its own version, or a store whose own tests should live with it.

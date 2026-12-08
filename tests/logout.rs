@@ -9,6 +9,5 @@ mod common;
 #[path = "each/logout.rs"]
 mod sqlite;
 
-#[cfg(feature = "postgres")]
 #[path = "each/logout.rs"]
 mod postgres;

@@ -11,11 +11,11 @@ use uuid::Uuid;
 use super::identities::{insert, linked};
 use super::users::lock_user;
 use super::{PgStore, failed};
-use crate::core::error::StoreError;
-use crate::core::model::Identity;
-use crate::core::secret::Secret;
-use crate::methods::oidc::store::{Account, Answered, Flow, LinkAnswered, NewFlow, NewLink, OidcStore};
-use crate::store::{Grant, Link, Linked};
+use aeacus::core::error::StoreError;
+use aeacus::core::model::Identity;
+use aeacus::core::secret::Secret;
+use aeacus::methods::oidc::store::{Account, Answered, Flow, LinkAnswered, NewFlow, NewLink, OidcStore};
+use aeacus::store::{Grant, Link, Linked};
 
 /// What an answered flow's row says.
 fn answered_of(row: &PgRow) -> Result<Answered, sqlx::Error> {
@@ -261,7 +261,7 @@ impl OidcStore for PgStore {
             return Ok(None);
         }
         // An account that is a user's already adds nothing, and the code stays as it was.
-        let Some(identity) = insert(&mut tx, user_id, crate::methods::oidc::NAME, subject, now).await? else {
+        let Some(identity) = insert(&mut tx, user_id, aeacus::methods::oidc::NAME, subject, now).await? else {
             return Ok(None);
         };
         tx.commit().await.map_err(failed)?;

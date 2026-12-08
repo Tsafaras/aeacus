@@ -19,13 +19,12 @@ use aeacus::core::redirect::Pattern;
 use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::{email_code, magic_link};
-#[cfg(feature = "postgres")]
-use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
-use aeacus::store::sqlite::{self, SqliteStore};
 use aeacus::{
     AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, SecondStep, Secret,
     SignInMethod,
 };
+use aeacus_postgres::{self as postgres, PgFunctionHook, PgStore};
+use aeacus_sqlite::{self as sqlite, SqliteStore};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
@@ -37,7 +36,6 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use p256::pkcs8::EncodePrivateKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-#[cfg(feature = "postgres")]
 use sqlx::PgPool;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{AssertSqlSafe, Row, SqlitePool, TypeInfo, ValueRef};
@@ -79,7 +77,6 @@ pub const LANDING: &str = "http://localhost:8080/auth/callback";
 /// A backend the tests run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
-    #[cfg(feature = "postgres")]
     Postgres,
     Sqlite,
 }
@@ -95,7 +92,6 @@ impl Backend {
             at += 1;
         }
         match same {
-            #[cfg(feature = "postgres")]
             true => Self::Postgres,
             _ => Self::Sqlite,
         }
@@ -110,7 +106,6 @@ impl Backend {
 /// ([`stored`]).
 #[derive(Debug, Clone)]
 pub enum TestStore {
-    #[cfg(feature = "postgres")]
     Postgres(PgStore),
     Sqlite(SqliteStore),
 }
@@ -119,7 +114,6 @@ impl TestStore {
     /// The run's database the store is on, for what a test changes behind its back.
     pub async fn db(&self) -> Db {
         let backend = match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(_) => Backend::Postgres,
             Self::Sqlite(_) => Backend::Sqlite,
         };
@@ -142,7 +136,6 @@ macro_rules! stored {
         impl $store for $crate::common::TestStore {
             $(async fn $name(&self, $($arg: $ty),*) -> $answer {
                 match self {
-                    #[cfg(feature = "postgres")]
                     Self::Postgres(store) => store.$name($($arg),*).await,
                     Self::Sqlite(store) => store.$name($($arg),*).await,
                 }
@@ -258,7 +251,6 @@ mod clients_stored {
 /// (cascade) or hold on to it (restrict), a trigger on the names in user metadata, and the hook, which
 /// keeps names out of tokens, names the user's account of the role its session is for, and refuses a
 /// role the user has no account of.
-#[cfg(feature = "postgres")]
 pub const HOST_APPLICATION: &str = r#"
 CREATE TABLE public.accounts (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -379,7 +371,6 @@ pub fn sqlite_url() -> &'static str {
 }
 
 /// The run's PostgreSQL database, made once: its URL, or None when the run has no PostgreSQL.
-#[cfg(feature = "postgres")]
 pub fn database_url() -> Option<&'static str> {
     static URL: OnceLock<Option<String>> = OnceLock::new();
     URL.get_or_init(|| {
@@ -440,7 +431,6 @@ pub fn database_url() -> Option<&'static str> {
 }
 
 /// A database of the caller's own, empty, on the run's server: dropped at the next run with the rest.
-#[cfg(feature = "postgres")]
 pub async fn empty_database() -> Option<PgPool> {
     let url = database_url()?;
     let admin = PgPool::connect(url).await.unwrap();
@@ -1080,7 +1070,6 @@ impl Harness {
 /// column: an id (`id`, `user_id`) given as a UUID's text, or a text.
 #[derive(Clone)]
 pub enum Db {
-    #[cfg(feature = "postgres")]
     Postgres(PgPool),
     Sqlite(SqlitePool),
 }
@@ -1147,7 +1136,6 @@ impl Db {
     /// The run's database on a backend; None, and a line to say so, when the run has no PostgreSQL.
     pub async fn open(backend: Backend) -> Option<Self> {
         match backend {
-            #[cfg(feature = "postgres")]
             Backend::Postgres => {
                 let Some(url) = database_url() else {
                     eprintln!("skipped: AUTH_TEST_DATABASE_URL is not set");
@@ -1161,7 +1149,6 @@ impl Db {
 
     pub fn backend(&self) -> Backend {
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(_) => Backend::Postgres,
             Self::Sqlite(_) => Backend::Sqlite,
         }
@@ -1169,7 +1156,6 @@ impl Db {
 
     pub fn store(&self) -> TestStore {
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(pool) => TestStore::Postgres(PgStore::new(pool.clone())),
             Self::Sqlite(pool) => TestStore::Sqlite(SqliteStore::new(pool.clone())),
         }
@@ -1183,7 +1169,6 @@ impl Db {
             return Arc::new(list.then(self.hook("public.token_hook")));
         }
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(pool) => Arc::new(PgFunctionHook::new(pool.clone(), function).unwrap()),
             Self::Sqlite(pool) => Arc::new(hook::HostHook::new(pool.clone(), function)),
         }
@@ -1194,7 +1179,6 @@ impl Db {
     /// their hex.
     pub async fn cells(&self, table: &str, column: &str, by: &str, key: &str) -> Vec<Value> {
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(pool) => {
                 let value = match is_time(column) {
                     true => format!("(extract(epoch FROM {column}) * 1000000)::bigint"),
@@ -1239,7 +1223,6 @@ impl Db {
     /// wrote each (`xmin`): a row's place (`ctid`) is reused once rows are deleted.
     pub async fn audit_log(&self) -> Vec<Value> {
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(pool) => sqlx::query_scalar(
                 "SELECT payload::jsonb || jsonb_build_object('ip', ip_address) FROM audit_log_entries ORDER BY created_at, xmin::text::bigint, ctid",
             )
@@ -1265,7 +1248,6 @@ impl Db {
     /// When each audit entry was written: the microseconds since the epoch.
     pub async fn audit_times(&self) -> Vec<i64> {
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(pool) => {
                 sqlx::query_scalar("SELECT (extract(epoch FROM created_at) * 1000000)::bigint FROM audit_log_entries")
                     .fetch_all(pool)
@@ -1281,10 +1263,8 @@ impl Db {
 
     /// Runs a statement that changes rows, written for each backend, with these texts bound: how many
     /// rows it changed.
-    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))]
     pub async fn execute(&self, postgres: &str, sqlite: &str, texts: &[&str]) -> u64 {
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(pool) => {
                 let mut query = sqlx::query(AssertSqlSafe(postgres.to_owned()));
                 for text in texts {
@@ -1330,7 +1310,6 @@ impl Db {
     /// The crate's tables, by name, and every column of them as `table.column`.
     pub async fn columns(&self) -> Vec<String> {
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(pool) => sqlx::query_scalar(
                 "SELECT table_name || '.' || column_name FROM information_schema.columns \
                  WHERE table_schema = 'auth' ORDER BY 1",
@@ -1363,7 +1342,6 @@ impl Db {
     /// An index of the crate's, as the database says it was made.
     pub async fn index(&self, name: &str) -> String {
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(pool) => sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE indexname = $1")
                 .bind(name)
                 .fetch_one(pool)
@@ -1380,7 +1358,6 @@ impl Db {
     /// Runs `migrate` again for the e-mail methods: how many steps it applied.
     pub async fn migrate_again(&self) -> usize {
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(pool) => postgres::migrate(pool, &[postgres::EMAIL_CODE, postgres::MAGIC_LINK])
                 .await
                 .unwrap(),
@@ -1394,7 +1371,6 @@ impl Db {
     /// it is revoked.
     pub async fn refresh_tokens(&self, user_id: &str) -> Vec<(String, Option<String>, bool)> {
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(pool) => sqlx::query_as(
                 "SELECT r.token_hash, r.parent_hash, r.revoked_at IS NOT NULL FROM refresh_tokens r \
                  JOIN sessions s ON s.id = r.session_id WHERE s.user_id = $1::uuid ORDER BY r.id",
@@ -1417,7 +1393,6 @@ impl Db {
     /// How many accounts of the host application's a user has.
     pub async fn accounts(&self, user_id: &str) -> i64 {
         match self {
-            #[cfg(feature = "postgres")]
             Self::Postgres(pool) => {
                 sqlx::query_scalar("SELECT count(*) FROM public.accounts WHERE auth_user_id = $1::uuid")
                     .bind(user_id)

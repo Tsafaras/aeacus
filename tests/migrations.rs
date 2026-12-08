@@ -5,7 +5,6 @@
 
 mod common;
 
-#[cfg(feature = "postgres")]
 #[path = "migrations/postgres.rs"]
 mod postgres;
 

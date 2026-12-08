@@ -16,7 +16,7 @@
     integer: it sorts and compares as the time does whatever the host's time zone, and is as fine as
     PostgreSQL's `timestamptz`. An id is a UUID's 16 bytes (sqlx's `Uuid`), JSON is text, and the tables
     are `STRICT`.
-  - **The claims hook.** PostgreSQL's may be a function (`PgFunctionHook`); SQLite has no functions of
+  - **The claims hook.** PostgreSQL's may be a function (`aeacus_postgres::PgFunctionHook`); SQLite has no functions of
     the host's, so its hook is a `ClaimsHook` in Rust, with the same say.
 - The host names the ways to sign in (`AuthService::builder`), one or both e-mail methods; with none the
   service is refused. Asking for an e-mail answers the method's terms, in seconds, as `GET /settings`

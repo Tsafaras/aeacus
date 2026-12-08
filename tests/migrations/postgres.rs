@@ -3,7 +3,7 @@
 //! untouched.
 
 use aeacus::store::Migrations;
-use aeacus::store::postgres::{EMAIL_CODE, MAGIC_LINK, migrate};
+use aeacus_postgres::{EMAIL_CODE, MAGIC_LINK, migrate};
 use sqlx::PgPool;
 
 use crate::common::*;
@@ -224,8 +224,8 @@ async fn a_ban_is_carried_over_to_the_ban_without_end() {
     let pool = empty!();
     sqlx::raw_sql("CREATE SCHEMA auth").execute(&pool).await.unwrap();
     for step in [
-        include_str!("../../migrations/postgres/core/0001_core.sql"),
-        include_str!("../../migrations/postgres/core/0002_second_step.sql"),
+        include_str!("../../stores/postgres/migrations/core/0001_core.sql"),
+        include_str!("../../stores/postgres/migrations/core/0002_second_step.sql"),
     ] {
         sqlx::raw_sql(step).execute(&pool).await.unwrap();
     }

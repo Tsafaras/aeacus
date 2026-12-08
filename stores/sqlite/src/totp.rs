@@ -8,11 +8,11 @@ use uuid::Uuid;
 use super::sessions::grant as make;
 use super::users::{is_there, user};
 use super::{SqliteStore, failed, micros};
-use crate::core::error::StoreError;
-use crate::core::model::User;
-use crate::core::secret::Secret;
-use crate::methods::totp::store::{Attempt, Code, Sealed, TotpStore, Use};
-use crate::store::Grant;
+use aeacus::core::error::StoreError;
+use aeacus::core::model::User;
+use aeacus::core::secret::Secret;
+use aeacus::methods::totp::store::{Attempt, Code, Sealed, TotpStore, Use};
+use aeacus::store::Grant;
 
 /// A user's recovery codes added, as their hashes.
 async fn add_recovery_codes(

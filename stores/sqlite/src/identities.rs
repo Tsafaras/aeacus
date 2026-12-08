@@ -9,9 +9,9 @@ use uuid::Uuid;
 use super::sessions::grant as make;
 use super::users::{confirm, is_there, user};
 use super::{SqliteStore, at, failed, micros};
-use crate::core::error::StoreError;
-use crate::core::model::{EMAIL, Identity, User};
-use crate::store::{Grant, Identities, Link, Linked, Removal};
+use aeacus::core::error::StoreError;
+use aeacus::core::model::{EMAIL, Identity, User};
+use aeacus::store::{Grant, Identities, Link, Linked, Removal};
 
 macro_rules! columns {
     () => {

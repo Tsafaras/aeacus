@@ -3,7 +3,7 @@
 //! untouched.
 
 use aeacus::store::Migrations;
-use aeacus::store::sqlite::{EMAIL_CODE, MAGIC_LINK, connect, migrate};
+use aeacus_sqlite::{EMAIL_CODE, MAGIC_LINK, connect, migrate};
 use sqlx::SqlitePool;
 
 use crate::common::sqlite_file;
@@ -167,7 +167,7 @@ async fn two_migrations_at_once_apply_each_step_once() {
 #[tokio::test]
 async fn a_ban_is_carried_over_to_the_ban_without_end() {
     let pool = empty().await;
-    sqlx::raw_sql(include_str!("../../migrations/sqlite/core/0001_core.sql"))
+    sqlx::raw_sql(include_str!("../../stores/sqlite/migrations/core/0001_core.sql"))
         .execute(&pool)
         .await
         .unwrap();

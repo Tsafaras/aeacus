@@ -7,7 +7,7 @@ message a conventional commit, deny on a commit that changes the dependencies, t
 ```sh
 cargo fmt --all --check
 cargo lint                  # clippy, all targets and features, warnings denied
-cargo test --all-features
+cargo test --all-features   # the crate and its two stores: the workspace's default members
 cargo deny check            # advisories, licences, sources (deny.toml); `cargo install cargo-deny`
 cargo cov                   # the tests under cargo-llvm-cov, failing under 85 % of lines
 cargo xtask docs            # the documentation site; fails on a doc link that leads nowhere
@@ -23,7 +23,7 @@ two modules, `sqlite` and `postgres`, so each test runs once on each backend (`s
 store keeps through `common::Db`, never in a backend's own SQL.
 
 - **SQLite, always.** A database file of the run's own among the system's temporary files, deleted by
-  a run an hour later. No server and no variable: `cargo test --features sqlite,axum` runs the API's
+  a run an hour later. No server and no variable: `cargo test --features axum` runs the API's
   tests with nothing else installed.
 - **PostgreSQL, when `AUTH_TEST_DATABASE_URL` names a server.** They make a database of their own on
   it, as a superuser, `migrate` the `auth` schema in it and drop it at the next run. Without the

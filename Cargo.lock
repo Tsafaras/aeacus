@@ -12,6 +12,8 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "aeacus"
 version = "0.7.0"
 dependencies = [
+ "aeacus-postgres",
+ "aeacus-sqlite",
  "async-trait",
  "axum",
  "base64 0.23.1",
@@ -52,6 +54,7 @@ name = "aeacus-demo"
 version = "0.0.0"
 dependencies = [
  "aeacus",
+ "aeacus-postgres",
  "async-trait",
  "axum",
  "base64 0.23.1",
@@ -78,6 +81,32 @@ version = "0.0.0"
 dependencies = [
  "tauri",
  "tauri-build",
+]
+
+[[package]]
+name = "aeacus-postgres"
+version = "0.7.0"
+dependencies = [
+ "aeacus",
+ "async-trait",
+ "chrono",
+ "serde_json",
+ "sqlx",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aeacus-sqlite"
+version = "0.7.0"
+dependencies = [
+ "aeacus",
+ "async-trait",
+ "chrono",
+ "serde_json",
+ "sqlx",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

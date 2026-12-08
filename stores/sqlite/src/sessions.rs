@@ -10,11 +10,11 @@ use uuid::Uuid;
 use super::audit::record;
 use super::users::{is_there, user};
 use super::{SqliteStore, at, at_or_never, failed, micros};
-use crate::core::audit::{AuditEntry, Who};
-use crate::core::error::StoreError;
-use crate::core::model::{AmrEntry, Ticket};
-use crate::core::secret::Secret;
-use crate::store::{
+use aeacus::core::audit::{AuditEntry, Who};
+use aeacus::core::error::StoreError;
+use aeacus::core::model::{AmrEntry, Ticket};
+use aeacus::core::secret::Secret;
+use aeacus::store::{
     Ended, Grant, Kept, NewSession, Outlived, RefreshTokenOwner, Rotation, Seen, Sessions, SignOutScope,
 };
 

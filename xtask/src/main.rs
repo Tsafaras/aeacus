@@ -300,7 +300,8 @@ fn docs() -> Result<(), String> {
     let site = format!("{ROOT}/target/site");
     // The book first: mdbook empties the folder it builds into.
     run("mdbook", &["build", "docs", "--dest-dir", &site])?;
-    run("cargo", &["doc", "--package", "aeacus", "--all-features", "--no-deps"])?;
+    // The crate and its stores, one reference: the default members.
+    run("cargo", &["doc", "--all-features", "--no-deps"])?;
     run("cp", &["-R", "target/doc", &format!("{site}/api")])?;
     fs::copy(format!("{ROOT}/openapi.json"), format!("{site}/openapi.json")).map_err(|e| e.to_string())?;
     println!("{OK}built{OK:#} target/site");
@@ -327,7 +328,8 @@ fn release() -> Result<(), String> {
     let manifest = manifest.replacen(old, &format!("version = \"{version}\""), 1);
     fs::write(MANIFEST, manifest).map_err(|e| e.to_string())?;
 
-    run("cargo", &["update", "--offline", "--package", "aeacus"])?;
+    // The crate and its stores share the version.
+    run("cargo", &["update", "--offline", "--workspace"])?;
     run("git", &["add", "Cargo.toml", "Cargo.lock"])?;
     run("git", &["commit", "--message", &format!("chore(release): {version}")])?;
     run("git", &["tag", "--annotate", &version, "--message", &version])?;

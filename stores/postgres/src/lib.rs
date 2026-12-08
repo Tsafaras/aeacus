@@ -3,6 +3,11 @@
 //! method's, a file to each; every statement takes its parameters bound, and none is built from a
 //! request's text.
 
+// The reference is built from the doc comments (`cargo doc`): a public item without one is refused.
+#![deny(missing_docs)]
+// A link between items that leads nowhere fails `cargo doc`, and so `cargo xtask docs`.
+#![deny(rustdoc::broken_intra_doc_links)]
+
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
@@ -10,8 +15,8 @@ use std::time::Duration;
 use sqlx::postgres::{PgConnectOptions, PgDatabaseError, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 
-use crate::core::error::{DatabaseError, StoreError};
-use crate::store::Migrations;
+use aeacus::core::error::{DatabaseError, StoreError};
+use aeacus::store::Migrations;
 
 mod audit;
 #[cfg(feature = "clients")]
@@ -75,62 +80,62 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<PgPool, sqlx::Er
 pub const CORE: Migrations = Migrations {
     owner: "core",
     steps: &[
-        include_str!("../../../migrations/postgres/core/0001_core.sql"),
-        include_str!("../../../migrations/postgres/core/0002_second_step.sql"),
-        include_str!("../../../migrations/postgres/core/0003_ban_without_end.sql"),
-        include_str!("../../../migrations/postgres/core/0004_roles.sql"),
-        include_str!("../../../migrations/postgres/core/0005_no_roles.sql"),
-        include_str!("../../../migrations/postgres/core/0006_session_seen.sql"),
+        include_str!("../migrations/core/0001_core.sql"),
+        include_str!("../migrations/core/0002_second_step.sql"),
+        include_str!("../migrations/core/0003_ban_without_end.sql"),
+        include_str!("../migrations/core/0004_roles.sql"),
+        include_str!("../migrations/core/0005_no_roles.sql"),
+        include_str!("../migrations/core/0006_session_seen.sql"),
     ],
 };
 
-/// The tables of e-mailed codes ([`crate::methods::email_code`]).
+/// The tables of e-mailed codes ([`aeacus::methods::email_code`]).
 pub const EMAIL_CODE: Migrations = Migrations {
-    owner: crate::methods::email_code::NAME,
+    owner: aeacus::methods::email_code::NAME,
     steps: &[
-        include_str!("../../../migrations/postgres/email_code/0001_email_codes.sql"),
-        include_str!("../../../migrations/postgres/email_code/0002_again_tries.sql"),
+        include_str!("../migrations/email_code/0001_email_codes.sql"),
+        include_str!("../migrations/email_code/0002_again_tries.sql"),
     ],
 };
 
-/// The tables of magic links ([`crate::methods::magic_link`]).
+/// The tables of magic links ([`aeacus::methods::magic_link`]).
 pub const MAGIC_LINK: Migrations = Migrations {
-    owner: crate::methods::magic_link::NAME,
+    owner: aeacus::methods::magic_link::NAME,
     steps: &[
-        include_str!("../../../migrations/postgres/magic_link/0001_magic_links.sql"),
-        include_str!("../../../migrations/postgres/magic_link/0002_again_session.sql"),
+        include_str!("../migrations/magic_link/0001_magic_links.sql"),
+        include_str!("../migrations/magic_link/0002_again_session.sql"),
     ],
 };
 
-/// The tables of the second step by an authenticator app ([`crate::methods::totp`]).
+/// The tables of the second step by an authenticator app ([`aeacus::methods::totp`]).
 #[cfg(feature = "totp")]
 pub const TOTP: Migrations = Migrations {
-    owner: crate::methods::totp::NAME,
-    steps: &[include_str!("../../../migrations/postgres/totp/0001_totp.sql")],
+    owner: aeacus::methods::totp::NAME,
+    steps: &[include_str!("../migrations/totp/0001_totp.sql")],
 };
 
-/// The tables of passkeys ([`crate::methods::passkeys`]).
+/// The tables of passkeys ([`aeacus::methods::passkeys`]).
 #[cfg(feature = "passkeys")]
 pub const PASSKEYS: Migrations = Migrations {
-    owner: crate::methods::passkeys::NAME,
-    steps: &[include_str!("../../../migrations/postgres/passkeys/0001_passkeys.sql")],
+    owner: aeacus::methods::passkeys::NAME,
+    steps: &[include_str!("../migrations/passkeys/0001_passkeys.sql")],
 };
 
-/// The tables of users' clients ([`crate::methods::clients`]).
+/// The tables of users' clients ([`aeacus::methods::clients`]).
 #[cfg(feature = "clients")]
 pub const CLIENTS: Migrations = Migrations {
-    owner: crate::methods::clients::NAME,
-    steps: &[include_str!("../../../migrations/postgres/clients/0001_clients.sql")],
+    owner: aeacus::methods::clients::NAME,
+    steps: &[include_str!("../migrations/clients/0001_clients.sql")],
 };
 
-/// The table of signing in with a provider ([`crate::methods::oidc`]).
+/// The table of signing in with a provider ([`aeacus::methods::oidc`]).
 #[cfg(feature = "oidc")]
 pub const OIDC: Migrations = Migrations {
-    owner: crate::methods::oidc::NAME,
+    owner: aeacus::methods::oidc::NAME,
     steps: &[
-        include_str!("../../../migrations/postgres/oidc/0001_oidc_flows.sql"),
-        include_str!("../../../migrations/postgres/oidc/0002_flow_again.sql"),
-        include_str!("../../../migrations/postgres/oidc/0003_flow_authenticated_at.sql"),
+        include_str!("../migrations/oidc/0001_oidc_flows.sql"),
+        include_str!("../migrations/oidc/0002_flow_again.sql"),
+        include_str!("../migrations/oidc/0003_flow_authenticated_at.sql"),
     ],
 };
 
