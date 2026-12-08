@@ -31,6 +31,12 @@ CREATE TABLE auth.oidc_flows (
     -- A link's user, and the session that started it.
     user_id uuid REFERENCES auth.users ON DELETE CASCADE,
     link_session_id uuid REFERENCES auth.sessions ON DELETE CASCADE,
+    -- A sign-in's flow started to prove again a user who is signed in: its code adds a step to that
+    -- user's session, and never makes a session of its own.
+    again boolean NOT NULL DEFAULT false,
+    -- When the provider says the user authenticated, for a flow that proves a user again: the time of
+    -- the step it adds, kept with the account until the code is traded.
+    authenticated_at timestamptz,
     -- A flow is at one stage: started, sent to the provider, or answered.
     CONSTRAINT oidc_flows_stage CHECK (num_nonnulls(start_hash, state_hash, code_hash) = 1),
     CONSTRAINT oidc_flows_browser CHECK (start_hash IS NOT NULL OR browser_hash IS NOT NULL),

@@ -14,7 +14,10 @@ CREATE TABLE auth.magic_link_flows (
     -- 4.1.2).
     code_used_at timestamptz,
     -- The session the code made, ended if the code is used again (RFC 6749 section 4.1.2).
-    session_id uuid
+    session_id uuid,
+    -- For a link to prove the user again: the session that asked for it, the only one its code is
+    -- traded with.
+    asked_by uuid
 );
 
 CREATE INDEX magic_link_flows_created_at_idx ON auth.magic_link_flows (created_at);
@@ -28,7 +31,9 @@ CREATE TABLE auth.magic_link_tokens (
     -- A PKCE link's flow. A link whose flow is gone gives no code, and is not used up by trying.
     flow_id uuid REFERENCES auth.magic_link_flows ON DELETE SET NULL,
     created_at timestamptz NOT NULL,
-    PRIMARY KEY (user_id, confirmation)
+    -- A link to prove the user again waits beside the user's sign-in link, which neither replaces.
+    again boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (user_id, confirmation, again)
 );
 
 CREATE INDEX magic_link_tokens_created_at_idx ON auth.magic_link_tokens (created_at);

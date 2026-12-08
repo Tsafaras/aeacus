@@ -30,8 +30,9 @@ A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with 
 are SQL files, `stores/<backend>/migrations/<owner>/NNNN_name.sql`, built into the backend's crate,
 and each is a `store::Migrations`: `aeacus_postgres::CORE`, `EMAIL_CODE`, `MAGIC_LINK`, `TOTP`,
 `PASSKEYS`, `OIDC`, `CLIENTS`, and the same names in `aeacus_sqlite`. A step once released never changes; a change is a step
-added. Each backend numbers its own: SQLite's began later, with the tables as they were then, so its
-first steps make what PostgreSQL's first and second do.
+added. Nothing is released yet, so each owner has one step, the tables as they are: the steps of 0.7.0 and
+before were made into it, and a database an earlier build migrated is refused (it has steps recorded
+that this build does not know) and is made again.
 
 `aeacus_postgres::migrate(&pool, methods)` applies the core's steps, always, and those of each set it is
 given: the methods the host names, and a method of its own with its own steps. It applies what is not

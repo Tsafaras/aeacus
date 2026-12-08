@@ -1,4 +1,5 @@
--- The core's tables: the record of migrations, users, their sessions and refresh tokens, the audit log.
+-- The core's tables: the record of migrations, users, their ways in, sessions and refresh tokens,
+-- tickets for a second step, the audit log.
 
 -- Each step applied, by its owner (the core, a method) and number.
 CREATE TABLE auth.migrations (
@@ -20,11 +21,14 @@ CREATE TABLE auth.users (
     last_sign_in_at timestamptz,
     user_metadata jsonb NOT NULL DEFAULT '{}',
     app_metadata jsonb NOT NULL DEFAULT '{}',
-    banned_until timestamptz,
+    -- A ban's end: the zero time (the epoch) for a ban with no end, and for a user never banned.
+    banned_until timestamptz NOT NULL,
     -- Made by signing up, not by an admin: deleted if never confirmed.
     signed_up boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL,
-    updated_at timestamptz NOT NULL
+    updated_at timestamptz NOT NULL,
+    -- Banned, until `banned_until` or with no end. A timed ban run out bans no one.
+    banned boolean NOT NULL DEFAULT false
 );
 
 -- One user to an address.
@@ -59,7 +63,13 @@ CREATE TABLE auth.sessions (
     -- The role its client named, told to the hook at every token of it.
     account_role text CHECK (char_length(account_role) <= 64),
     created_at timestamptz NOT NULL,
-    refreshed_at timestamptz
+    refreshed_at timestamptz,
+    -- Where it was last used from, its sign-in or its latest renewal, each only if the host turned it
+    -- on: a name for what it is on (a browser and a system, the crate's own words, never the client's
+    -- text) and the client's address, whole, as text like the audit log's. What the client says of
+    -- itself: shown to the user, and compared only to tell it of a sign-in from somewhere new.
+    device_name text CHECK (char_length(device_name) <= 64),
+    address text CHECK (char_length(address) <= 45)
 );
 
 CREATE INDEX sessions_user_id_idx ON auth.sessions (user_id);
@@ -103,6 +113,25 @@ CREATE TABLE auth.refresh_tokens (
 
 CREATE INDEX refresh_tokens_session_id_idx ON auth.refresh_tokens (session_id);
 CREATE INDEX refresh_tokens_revoked_at_idx ON auth.refresh_tokens (revoked_at) WHERE revoked_at IS NOT NULL;
+
+-- What a first step leaves for the second, when the user has one: a ticket, not a session. Only the
+-- hash of its token is kept. The second step's store deletes the row as it makes the session.
+CREATE TABLE auth.second_step_tickets (
+    -- The token's SHA-256, in hex.
+    token_hash text PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
+    -- The session both steps are added to, when the first was made while signed in.
+    session_id uuid REFERENCES auth.sessions ON DELETE CASCADE,
+    -- The first step, as a session's `amr` keeps one.
+    step jsonb NOT NULL,
+    -- The role the first step's client named.
+    account_role text CHECK (char_length(account_role) <= 64),
+    created_at timestamptz NOT NULL
+);
+
+CREATE INDEX second_step_tickets_user_id_idx ON auth.second_step_tickets (user_id);
+CREATE INDEX second_step_tickets_session_id_idx ON auth.second_step_tickets (session_id);
+CREATE INDEX second_step_tickets_created_at_idx ON auth.second_step_tickets (created_at);
 
 CREATE TABLE auth.audit_log_entries (
     id uuid PRIMARY KEY,

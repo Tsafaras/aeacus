@@ -79,32 +79,19 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<PgPool, sqlx::Er
 /// The core's tables: always applied.
 pub const CORE: Migrations = Migrations {
     owner: "core",
-    steps: &[
-        include_str!("../migrations/core/0001_core.sql"),
-        include_str!("../migrations/core/0002_second_step.sql"),
-        include_str!("../migrations/core/0003_ban_without_end.sql"),
-        include_str!("../migrations/core/0004_roles.sql"),
-        include_str!("../migrations/core/0005_no_roles.sql"),
-        include_str!("../migrations/core/0006_session_seen.sql"),
-    ],
+    steps: &[include_str!("../migrations/core/0001_core.sql")],
 };
 
 /// The tables of e-mailed codes ([`aeacus::methods::email_code`]).
 pub const EMAIL_CODE: Migrations = Migrations {
     owner: aeacus::methods::email_code::NAME,
-    steps: &[
-        include_str!("../migrations/email_code/0001_email_codes.sql"),
-        include_str!("../migrations/email_code/0002_again_tries.sql"),
-    ],
+    steps: &[include_str!("../migrations/email_code/0001_email_codes.sql")],
 };
 
 /// The tables of magic links ([`aeacus::methods::magic_link`]).
 pub const MAGIC_LINK: Migrations = Migrations {
     owner: aeacus::methods::magic_link::NAME,
-    steps: &[
-        include_str!("../migrations/magic_link/0001_magic_links.sql"),
-        include_str!("../migrations/magic_link/0002_again_session.sql"),
-    ],
+    steps: &[include_str!("../migrations/magic_link/0001_magic_links.sql")],
 };
 
 /// The tables of the second step by an authenticator app ([`aeacus::methods::totp`]).
@@ -132,11 +119,7 @@ pub const CLIENTS: Migrations = Migrations {
 #[cfg(feature = "oidc")]
 pub const OIDC: Migrations = Migrations {
     owner: aeacus::methods::oidc::NAME,
-    steps: &[
-        include_str!("../migrations/oidc/0001_oidc_flows.sql"),
-        include_str!("../migrations/oidc/0002_flow_again.sql"),
-        include_str!("../migrations/oidc/0003_flow_authenticated_at.sql"),
-    ],
+    steps: &[include_str!("../migrations/oidc/0001_oidc_flows.sql")],
 };
 
 /// Brings the schema up to date: the core's steps ([`CORE`]) and those of each set given (the methods

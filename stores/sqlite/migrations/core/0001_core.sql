@@ -23,11 +23,14 @@ CREATE TABLE auth_users (
     last_sign_in_at INTEGER,
     user_metadata TEXT NOT NULL DEFAULT '{}',
     app_metadata TEXT NOT NULL DEFAULT '{}',
-    banned_until INTEGER,
     -- Made by signing up, not by an admin: deleted if never confirmed.
     signed_up INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    -- Banned, until `banned_until` or with no end: the zero time (0) for a ban with no end, and for a
+    -- user never banned. A timed ban run out bans no one.
+    banned INTEGER NOT NULL DEFAULT 0,
+    banned_until INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 -- One user to an address.
@@ -62,7 +65,13 @@ CREATE TABLE auth_sessions (
     -- The role its client named, told to the hook at every token of it.
     account_role TEXT CHECK (length(account_role) <= 64),
     created_at INTEGER NOT NULL,
-    refreshed_at INTEGER
+    refreshed_at INTEGER,
+    -- Where it was last used from, its sign-in or its latest renewal, each only if the host turned it
+    -- on: a name for what it is on (a browser and a system, the crate's own words, never the client's
+    -- text) and the client's address, whole, as text like the audit log's. What the client says of
+    -- itself: shown to the user, and compared only to tell it of a sign-in from somewhere new.
+    device_name TEXT CHECK (length(device_name) <= 64),
+    address TEXT CHECK (length(address) <= 45)
 ) STRICT;
 
 CREATE INDEX auth_sessions_user_id_idx ON auth_sessions (user_id);

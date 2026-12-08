@@ -123,13 +123,7 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<SqlitePool, sqlx
 /// The core's tables: always applied.
 pub const CORE: Migrations = Migrations {
     owner: "core",
-    steps: &[
-        include_str!("../migrations/core/0001_core.sql"),
-        include_str!("../migrations/core/0002_ban_without_end.sql"),
-        include_str!("../migrations/core/0003_roles.sql"),
-        include_str!("../migrations/core/0004_no_roles.sql"),
-        include_str!("../migrations/core/0005_session_seen.sql"),
-    ],
+    steps: &[include_str!("../migrations/core/0001_core.sql")],
 };
 
 /// The tables of e-mailed codes ([`aeacus::methods::email_code`]).
@@ -169,11 +163,7 @@ pub const CLIENTS: Migrations = Migrations {
 #[cfg(feature = "oidc")]
 pub const OIDC: Migrations = Migrations {
     owner: aeacus::methods::oidc::NAME,
-    steps: &[
-        include_str!("../migrations/oidc/0001_oidc_flows.sql"),
-        include_str!("../migrations/oidc/0002_flow_again.sql"),
-        include_str!("../migrations/oidc/0003_flow_authenticated_at.sql"),
-    ],
+    steps: &[include_str!("../migrations/oidc/0001_oidc_flows.sql")],
 };
 
 /// Brings the tables up to date: the core's steps ([`CORE`]) and those of each set given (the methods
