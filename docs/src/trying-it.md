@@ -25,6 +25,22 @@ Sign in with any made-up address (`demo@example.test`): the code or the link is 
 is traded where it was asked for, with the PKCE verifier kept in that browser's cookie; in the app,
 paste the link into the magic link page rather than opening it from Mailpit in a browser.
 
+The session page lists the user's sessions (`GET /session`), the newest first, and marks this
+browser's. To have more than one, sign in again in a second browser, or in the desktop app beside
+the website. Each has "End it" (`DELETE /session/{id}`), and the page "End all the others"
+(`DELETE /session?scope=others`, off while there is no other); this one's own button is "Sign out",
+which asks no proof. The API refuses
+either without a fresh proof (`insufficient_user_authentication`), and the page then does what an
+app would: it e-mails a code at once and asks for it, and with the code typed it proves the user
+again and ends what was asked, in one step (a passkey does the same, hydrated). A user with a
+second step makes that one on its page first, and asks again. After a proof the buttons work for
+five minutes unasked. The demo keeps a session's device
+name and address (`session_device_name`, `session_address`): the server functions pass the
+browser's `User-Agent` on to the API, and, having no proxy in front, the server writes the
+connection's address into the header it tells aeacus to trust (`x-demo-client-address`), over
+whatever a client sent under that name. On this machine every address is `127.0.0.1`, and the
+desktop app's web view names no browser, so it is listed as `macOS`.
+
 The second step is offered: on the authenticator app page, signed in, prove yourself again with a
 code e-mailed to you (asked for and sent with your access token, so it comes at once, even just after
 signing up; past the hour's e-mails the page says how long to wait), turn it on, scan the QR code (drawn as SVG in the

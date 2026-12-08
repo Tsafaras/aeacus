@@ -7,6 +7,8 @@
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "ssr")]
+use super::checked_id;
 use super::totp::{ProveAgain, SendCode};
 use super::{refusal, refused};
 use crate::webauthn;
@@ -80,13 +82,6 @@ fn credential_of(credential: &str) -> Result<serde_json::Value, ServerFnError> {
     serde_json::from_str(credential).map_err(|_| ServerFnError::new("The device's answer is not JSON."))
 }
 
-/// A passkey's id, which goes into the API's path: a UUID's characters only.
-#[cfg(feature = "ssr")]
-fn checked_id(id: &str) -> Result<&str, ServerFnError> {
-    let uuid = id.len() == 36 && id.chars().all(|char| char.is_ascii_hexdigit() || char == '-');
-    uuid.then_some(id).ok_or_else(|| ServerFnError::new("No such passkey."))
-}
-
 /// A sign-in's challenge, for anyone.
 #[server]
 pub async fn sign_in_challenge() -> Result<Challenge, ServerFnError> {
@@ -106,6 +101,24 @@ pub async fn sign_in(challenge_id: String, credential: String) -> Result<String,
     let body = serde_json::json!({ "challenge_id": challenge_id, "credential": credential_of(&credential)? });
     let answer = api
         .post_json("/passkeys/verify", &body)
+        .await
+        .map_err(ServerFnError::new)?;
+    let (cookies, next) = api.after_first_step(&answer);
+    for cookie in cookies {
+        server::set_cookie(&cookie);
+    }
+    Ok(next.to_owned())
+}
+
+/// The device's answer sent with the access token: the user signed in proved again, a step added to
+/// its session and no new one made. The page to go to.
+#[server]
+pub async fn prove_by_passkey(challenge_id: String, credential: String) -> Result<String, ServerFnError> {
+    use crate::server;
+    let api = server::api()?;
+    let body = serde_json::json!({ "challenge_id": challenge_id, "credential": credential_of(&credential)? });
+    let answer = api
+        .as_user("POST", "/passkeys/verify", &body)
         .await
         .map_err(ServerFnError::new)?;
     let (cookies, next) = api.after_first_step(&answer);
@@ -178,6 +191,13 @@ async fn sign_in_by_device() -> Result<String, String> {
     sign_in(challenge.id, credential).await.map_err(refusal)
 }
 
+/// A fresh proof by the device: the page to go to.
+async fn prove_by_device() -> Result<String, String> {
+    let challenge = sign_in_challenge().await.map_err(refusal)?;
+    let credential = webauthn::get(&challenge.public_key).await.map_err(device_refused)?;
+    prove_by_passkey(challenge.id, credential).await.map_err(refusal)
+}
+
 /// A passkey made by the device and added.
 async fn add_by_device(name: String) -> Result<(), String> {
     let challenge = register_challenge().await.map_err(refusal)?;
@@ -213,6 +233,34 @@ pub fn SignIn() -> impl IntoView {
     view! {
         <Show when=move || hydrated.get() fallback=|| view! { <p>{webauthn::NOTE}</p> }>
             <p><button on:click=click.clone()>"Sign in with a passkey"</button></p>
+        </Show>
+        <p role="alert">{move || error.get()}</p>
+    }
+}
+
+/// "Use a passkey", for a user signed in to prove itself again where a page asks a fresh proof:
+/// `proved` runs once it has. Nothing without the wasm: the page's e-mailed code works there.
+#[component]
+pub fn Again(proved: Callback<()>) -> impl IntoView {
+    let hydrated = hydrated();
+    let error = RwSignal::new(None::<String>);
+    let navigate = leptos_router::hooks::use_navigate();
+    let click = move |_| {
+        let navigate = navigate.clone();
+        error.set(None);
+        leptos::task::spawn_local(async move {
+            match prove_by_device().await {
+                Ok(next) => {
+                    proved.run(());
+                    navigate(&next, Default::default());
+                }
+                Err(refused) => error.set(Some(refused)),
+            }
+        });
+    };
+    view! {
+        <Show when=move || hydrated.get()>
+            <p><button on:click=click.clone()>"Use a passkey"</button></p>
         </Show>
         <p role="alert">{move || error.get()}</p>
     }

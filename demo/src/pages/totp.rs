@@ -62,7 +62,7 @@ pub async fn totp_state() -> Result<State, ServerFnError> {
 
 /// The address in the access token's claims.
 #[cfg(feature = "ssr")]
-fn signed_in_email() -> Option<String> {
+pub(super) fn signed_in_email() -> Option<String> {
     use crate::server;
     let claims = server::claims(&server::access_token()?)?;
     claims["email"].as_str().map(str::to_owned)

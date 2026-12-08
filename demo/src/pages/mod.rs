@@ -11,6 +11,13 @@ pub mod providers;
 pub mod session;
 pub mod totp;
 
+/// An id that goes into the API's path (a passkey's, a session's): a UUID's characters only.
+#[cfg(feature = "ssr")]
+pub fn checked_id(id: &str) -> Result<&str, ServerFnError> {
+    let uuid = id.len() == 36 && id.chars().all(|char| char.is_ascii_hexdigit() || char == '-');
+    uuid.then_some(id).ok_or_else(|| ServerFnError::new("Not an id."))
+}
+
 /// What a server function's refusal says: the API's `detail` and `code`.
 pub fn refusal(error: ServerFnError) -> String {
     match error {

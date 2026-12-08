@@ -75,7 +75,7 @@ fn Home() -> impl IntoView {
             <li><A href="/magic-link">"A link e-mailed and opened"</A></li>
             <li><A href="/passkeys">"A passkey: added once signed in, then signed in with, naming nobody"</A></li>
             <li><A href="/providers">"An account at Google, GitLab or GitHub, which signs someone new up too"</A></li>
-            <li><A href="/session">"The session: its token's claims, and signing out"</A></li>
+            <li><A href="/session">"The session: its token's claims, signing out, and your other sessions, ended from here"</A></li>
             <li><A href="/totp">"A second step by an authenticator app: turned on by a QR code, asked at sign-in"</A></li>
         </ul>
     }
