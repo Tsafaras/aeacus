@@ -39,7 +39,9 @@ name and address (`session_device_name`, `session_address`): the server function
 browser's `User-Agent` on to the API, and, having no proxy in front, the server writes the
 connection's address into the header it tells aeacus to trust (`x-demo-client-address`), over
 whatever a client sent under that name. On this machine every address is `127.0.0.1`, and the
-desktop app's web view names no browser, so it is listed as `macOS`.
+desktop app's web view names no browser, so it is listed as `macOS`. With the name kept, a sign-in from a
+browser none of the user's other sessions is on e-mails the user (`new_device`), as do a wrong
+authenticator code and the sign-in after one: the notices of a suspicious attempt, on as they are by default.
 
 The second step is offered: on the authenticator app page, signed in, prove yourself again with a
 code e-mailed to you (asked for and sent with your access token, so it comes at once, even just after

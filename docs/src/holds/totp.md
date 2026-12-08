@@ -65,6 +65,9 @@
     up in the step that removes the secret and its recovery codes. An admin removes a user's second
     step (`DELETE /admin/users/{id}/totp`: a phone lost; OWASP ASVS 5.0 requirement 6.5.6). Either is
     an audit entry and an e-mail to the user (`Notice`, its `kind` `totp`).
+  - **A wrong code after a first step passed is told to the user**, the first of a run, and so is the
+    sign-in that follows wrong ones (`second_step_failed`, `after_failed_tries`: "A suspicious sign-in
+    attempt is told to the user", under users).
   - **The token says so**: `amr` has the step's `otp` after the first step's (RFC 8176 section 2 names
     `otp` for RFC 4226 and RFC 6238; a recovery code, used once, is one too), and `acr` its one value
     (above).

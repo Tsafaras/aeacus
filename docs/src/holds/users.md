@@ -137,3 +137,33 @@
   user.
   Named as an e-mail method's mailer by mistake, it leaks nothing: that method's codes and links are
   never delivered, and nobody signs in by it.
+- **A suspicious sign-in attempt is told to the user**, by an e-mail of its own template
+  (`Notice::attempt`). No standard asks for it; OWASP ASVS 5.0 requirement 6.3.5, which is guidance,
+  does: "users are notified of suspicious authentication attempts (successful or unsuccessful). This
+  may include authentication attempts from an unusual location or client, partially successful
+  authentication (only one of multiple factors), an authentication attempt after a long period of
+  inactivity or a successful authentication after several unsuccessful attempts." Each of its examples
+  is an event, with a setting of `AuthConfig` that turns it off:
+
+  | `event` | Sent when | Setting, and its default |
+  |---|---|---|
+  | `after_failed_tries` | a proof succeeds after tries that failed where a store counts them: at the same e-mailed code, or at the second step since its last right code or quiet spell | `notify_after_failed_tries`: on |
+  | `after_away` | a session is made and the user's last sign-in is older than the setting | `notify_after_away`: 90 days; none, never |
+  | `second_step_failed` | whoever passed the first step, or is signed in, types a wrong code or recovery code at the second: the first wrong one since a right one or a quiet spell, so once at most in each, however many follow | `notify_second_step_failed`: on |
+  | `new_device` | a session is made on a device (`session_device_name`'s browser and system) that none of the user's other live sessions is on | `notify_new_device`: on, and nothing is told while `session_device_name` is off |
+  | `new_address` | a session is made from an address that none of the user's other live sessions was last used from | `notify_new_address`: off; refused without `session_address` |
+
+  - **The figures are the crate's own.** 6.3.5 says "several" and "a long period" and names no number:
+    any one failed try, and ninety days since the last sign-in (a renewal is not one), are this
+    crate's choice, and a host names its own length.
+  - **Nobody sets one off without a proof of the user's.** Each follows a proof that was checked: a
+    sign-in that succeeded, or a second step tried by whoever passed the first. Someone who knows only
+    an address causes no notice, so none says whether an address has a user, and none floods an inbox:
+    there is one for a sign-in, and one for a run of wrong codes at the second step.
+  - **A new device or address is judged against the user's other live sessions only**, since nothing
+    else is remembered: a user with no other session that kept one is told nothing. A device's name is
+    what the client says of itself, and an address is no location (a phone's changes often, which is
+    why that notice is off by default): where a user signs in from, as a place, is the host's to
+    judge, from the audit log's `ip_address` and its own idea of unusual.
+  - **A code's tries used up tell nothing.** Anyone who knows the address can type wrong codes at one
+    that waits, and it is none of 6.3.5's examples; the audit log has it (`too_many_attempts`).

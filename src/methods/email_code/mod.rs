@@ -382,6 +382,7 @@ impl EmailCode {
             user,
             confirmation,
             code_hash: attempt.code_hash,
+            failed: attempt.attempts.saturating_sub(1),
             confirms,
             not_used: OnceLock::new(),
         })
@@ -395,6 +396,8 @@ struct CodeProof {
     confirmation: bool,
     /// The code's hash as the store keeps it.
     code_hash: Secret<String>,
+    /// The tries at this code before the right one.
+    failed: u32,
     confirms: bool,
     /// Why the store made nothing, once it said.
     not_used: OnceLock<NotUsed>,
@@ -408,6 +411,10 @@ impl Proof for CodeProof {
 
     fn confirms(&self) -> bool {
         self.confirms
+    }
+
+    fn failed_tries(&self) -> u32 {
+        self.failed
     }
 
     async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {

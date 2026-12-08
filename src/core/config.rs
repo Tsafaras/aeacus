@@ -87,6 +87,27 @@ pub struct AuthConfig {
     /// renewal, from [`AuthConfig::client_address_header`], which must be named. Off by default: an
     /// address is personal data, and the host says what it keeps.
     pub session_address: bool,
+    /// Whether a user is e-mailed when a proof of its succeeds after tries that failed, at the same
+    /// e-mailed code or at its second step ([`crate::core::service::Core::notify_attempt`]). On by
+    /// default, and after any one failed try: OWASP ASVS 5.0, 6.3.5, says "several" and names no number,
+    /// so the figure is the crate's own.
+    pub notify_after_failed_tries: bool,
+    /// How long after its last sign-in a user's next one is told to it by e-mail. Ninety days by
+    /// default, the crate's own figure: OWASP ASVS 5.0, 6.3.5, says "a long period of inactivity" and
+    /// names no length. None: never told.
+    #[serde(deserialize_with = "seconds_or_none")]
+    pub notify_after_away: Option<Duration>,
+    /// Whether a user who passed a first step is e-mailed when its second fails: at the first wrong
+    /// code since a right one or a quiet spell, so once at most in each. On by default.
+    pub notify_second_step_failed: bool,
+    /// Whether a user is e-mailed of a sign-in from a device none of its other sessions is on: the
+    /// name [`AuthConfig::session_device_name`] keeps, so nothing is told while that is off, nor to a
+    /// user with no other session that has one. On by default.
+    pub notify_new_device: bool,
+    /// Whether a user is e-mailed of a sign-in from an address none of its other sessions was last used
+    /// from; [`AuthConfig::session_address`] must be on. Off by default: an address is no location, and
+    /// a phone's changes often.
+    pub notify_new_address: bool,
 }
 
 pub(crate) const DAY: i64 = 86_400;
@@ -143,6 +164,11 @@ impl AuthConfig {
             client_address_header: None,
             session_device_name: false,
             session_address: false,
+            notify_after_failed_tries: true,
+            notify_after_away: Some(Duration::days(90)),
+            notify_second_step_failed: true,
+            notify_new_device: true,
+            notify_new_address: false,
         }
     }
 
@@ -231,6 +257,12 @@ impl AuthConfig {
         // Only the header the host trusts says an address: without one there is none to keep.
         if self.session_address && self.client_address_header.is_none() {
             return Err("a session's address is kept only with a client address header".to_owned());
+        }
+        if self.notify_new_address && !self.session_address {
+            return Err("a sign-in from a new address is told only where a session's address is kept".to_owned());
+        }
+        if let Some(away) = self.notify_after_away {
+            within("time away a sign-in is told after", away, DAY, 3650 * DAY)?;
         }
         Ok(())
     }

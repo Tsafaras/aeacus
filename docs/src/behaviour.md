@@ -67,6 +67,13 @@
   the address's interval or the hour's allowance: only the user, or an admin, makes it. Its template's
   variables (`core::service::NOTICE_VARIABLES`): `{{ email }}`, `{{ site_url }}`, `{{ kind }}` (the way
   in's: `email`, or the method's name), `{{ change }}` (`added` or `removed`).
+- The notice of a suspicious sign-in attempt (`Notice::attempt`) is e-mailed once the request is
+  answered, and what it compares is read then too. It takes one of the hour's allowance, and is dropped,
+  with a `warn` in the log, when none is left; it is not held to the address's interval, which the
+  e-mail of the code just tried has claimed. Its template's variables
+  (`core::service::ATTEMPT_VARIABLES`): `{{ email }}`, `{{ site_url }}`, `{{ method }}` (the method the
+  attempt was made with), `{{ event }}` (`after_failed_tries`, `after_away`, `second_step_failed`,
+  `new_device` or `new_address`).
 - A user who removed its address as a way in is not found by the e-mail methods any more (as an address
   without a user), and what was e-mailed to it before stops working at once (OWASP ASVS 5.0 requirement
   6.5.6: a factor "can be revoked"): the store's step that uses up a code, a link's token or a link's

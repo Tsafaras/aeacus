@@ -534,3 +534,45 @@ async fn an_address_is_confirmed_by_a_code_too() {
         .await
         .refused(400, "invalid_request");
 }
+
+// --- what a user is told of (OWASP ASVS 5.0, 6.3.5) ---------------------------------------------------------
+
+#[tokio::test]
+async fn a_sign_in_after_a_wrong_code_is_told_to_the_user_unless_the_host_turns_it_off() {
+    for on in [true, false] {
+        let h = harness!(|config| config.notify_after_failed_tries = on, None);
+        let user = h.user(json!({})).await;
+        h.ask_code(&user.email).await;
+        let code = h.code_to(&user.email);
+        h.verify_code(&user.email, &wrong(&code))
+            .await
+            .refused(401, "code_invalid");
+        // A wrong code alone tells nothing: anyone who knows the address can type one.
+        assert!(h.attempts_to(&user.email).is_empty());
+        h.verify_code(&user.email, &code).await.ok();
+        let told = if on {
+            vec!["after_failed_tries email_code"]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(h.attempts_to(&user.email), told);
+
+        // A code right at the first try tells nothing more.
+        h.advance(61);
+        h.ask_code(&user.email).await;
+        h.verify_code(&user.email, &h.code_to(&user.email)).await.ok();
+        assert_eq!(h.attempts_to(&user.email), told);
+    }
+}
+
+#[tokio::test]
+async fn a_notice_of_an_attempt_counts_against_the_hours_allowance() {
+    // One e-mail in the hour: the code's. The notice finds none left, and is dropped.
+    let h = harness!(|config| config.emails_per_hour = 1, None);
+    let user = h.user(json!({})).await;
+    h.ask_code(&user.email).await;
+    let code = h.code_to(&user.email);
+    h.verify_code(&user.email, &wrong(&code)).await;
+    h.verify_code(&user.email, &code).await.ok();
+    assert!(h.attempts_to(&user.email).is_empty());
+}

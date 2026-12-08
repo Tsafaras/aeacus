@@ -77,7 +77,7 @@ The core has no feature. What a server is made of is optional:
 
 ```rust
 use aeacus::core::ports::{Mailer, SystemClock};
-use aeacus::core::service::{NOTICE_VARIABLES, Notice, Required};
+use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::logout::HttpLogoutReceiver;
 use aeacus::methods::{email_code, magic_link};
@@ -119,10 +119,12 @@ let required = Required {
     keys: Arc::new(JwkKeys::from_json(&jwks, Some(&admin_keys))?),
     // A `core::ports::Background`: on tokio, `runtime::Spawn` (the `tokio` feature), or the host's own.
     background: Arc::new(Spawn),
-    // The e-mail that tells a user a way in was added or removed: not optional.
+    // The e-mail that tells a user a way in was added or removed: not optional. And the one that
+    // tells it of a suspicious sign-in attempt, each of whose events a setting turns off.
     notice: Notice {
         mailer,
         template: EmailTemplate::new("Your ways in", &std::fs::read_to_string("notice.html")?, NOTICE_VARIABLES)?,
+        attempt: EmailTemplate::new("A sign-in attempt", &std::fs::read_to_string("attempt.html")?, ATTEMPT_VARIABLES)?,
     },
 };
 // At least one way to sign in: checked by `build`, with the configuration.
@@ -186,7 +188,7 @@ use std::time::Duration;
 
 use aeacus::core::allow::AllowList;
 use aeacus::core::ports::LogMailer;
-use aeacus::core::service::{NOTICE_VARIABLES, Notice, Required};
+use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::runtime::{Spawn, delete_expired_every};
 use aeacus::store::sqlite::{self, SqliteStore};
@@ -208,6 +210,7 @@ let required = Required {
     notice: Notice {
         mailer: Arc::new(LogMailer),
         template: EmailTemplate::new("Your ways in", "{{ kind }} {{ change }}", NOTICE_VARIABLES)?,
+        attempt: EmailTemplate::new("A sign-in attempt", "{{ event }} {{ method }}", ATTEMPT_VARIABLES)?,
     },
 };
 let service = Arc::new(

@@ -34,6 +34,8 @@ fn unsafe_or_unworkable_settings_are_refused() {
     assert!(refused(|c| c.session_inactivity = Duration::days(366)).contains("unrenewed"));
     assert!(refused(|c| c.session_lifetime = Some(Duration::days(6))).contains("session lifetime"));
     assert!(refused(|c| c.max_sessions = Some(0)).contains("most sessions"));
+    assert!(refused(|c| c.notify_new_address = true).contains("new address"));
+    assert!(refused(|c| c.notify_after_away = Some(Duration::hours(1))).contains("time away"));
     assert!(refused(|c| c.email_interval = Duration::seconds(0)).contains("e-mails"));
     assert!(refused(|c| c.refresh_reuse_interval = Duration::hours(1)).contains("reuse"));
     assert!(refused(|c| c.fresh_proof = Duration::hours(1)).contains("fresh"));

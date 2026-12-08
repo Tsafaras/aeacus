@@ -303,6 +303,8 @@ struct Checked {
     used: Use,
     /// The recovery codes it turns on, as they are shown.
     recovery_codes: Option<Vec<Secret<String>>>,
+    /// The tries before this one, since the last right one or quiet spell.
+    failed: u32,
 }
 
 impl Totp {
@@ -444,13 +446,14 @@ impl Totp {
     /// the same statement and the same comparison.
     async fn check(
         &self,
+        core: &Core,
         user: Option<&User>,
         ticket: Option<&Secret<String>>,
         given: &Given,
         now: DateTime<Utc>,
-        quiet: Duration,
         trail: &mut Trail,
     ) -> Result<Checked, AuthError> {
+        let quiet = core.config.second_step_lifetime;
         let user_id = user.map_or(Uuid::nil(), |user| user.id);
         let recovery = match given {
             Given::Recovery(code) => Some(recovery_hash(code)),
@@ -492,10 +495,23 @@ impl Totp {
             return Err(trail.refuse("too_many_attempts", refused()));
         }
         let code = match (recovery, step) {
-            (Some(hash), _) if known && confirmed => Code::Recovery(hash),
-            (Some(_), _) => return Err(trail.refuse("wrong_code", refused())),
-            (None, Ok(step)) => Code::Step(step),
-            (None, Err(why)) => return Err(trail.refuse(why, refused())),
+            (Some(hash), _) if known && confirmed => Ok(Code::Recovery(hash)),
+            (Some(_), _) => Err("wrong_code"),
+            (None, step) => step.map(Code::Step),
+        };
+        let code = match code {
+            Ok(code) => code,
+            Err(why) => {
+                // The first step was passed, or the user is signed in, and this one failed (OWASP ASVS
+                // 5.0, 6.3.5: "only one of multiple factors"). Told at the first wrong try of a run
+                // only: once at most between two right codes or quiet spells, whoever keeps guessing.
+                if let Some(user) = user.filter(|_| confirmed && attempts == 1)
+                    && core.config.notify_second_step_failed
+                {
+                    core.notify_attempt(user, "second_step_failed", NAME);
+                }
+                return Err(trail.refuse(why, refused()));
+            }
         };
         // The first code typed of a secret turns it on, and its recovery codes are made.
         let recovery_codes = if confirmed { None } else { Some(new_recovery_codes()?) };
@@ -516,7 +532,11 @@ impl Totp {
                 .as_ref()
                 .map(|codes| codes.iter().map(recovery_hash).collect()),
         };
-        Ok(Checked { used, recovery_codes })
+        Ok(Checked {
+            used,
+            recovery_codes,
+            failed: attempts.saturating_sub(1),
+        })
     }
 
     /// `POST /totp/verify`: a code, or a recovery code, with the ticket of the first step, for the
@@ -541,8 +561,8 @@ impl Totp {
         let bearer = caller.as_ref().and(bearer);
         let user = held.as_ref().map(|(_, user)| user).or(caller.as_ref());
         let mut trail = user.map_or_else(Trail::default, |user| Trail::of(user.id));
-        let (now, quiet) = (core.clock.now(), core.config.second_step_lifetime);
-        let checked = self.check(user, ticket.as_ref(), &given, now, quiet, &mut trail).await;
+        let now = core.clock.now();
+        let checked = self.check(core, user, ticket.as_ref(), &given, now, &mut trail).await;
         if matches!(given, Given::Recovery(_)) {
             trail.set("with", "recovery_code");
         }
@@ -553,6 +573,7 @@ impl Totp {
                     user: user.clone(),
                     ticket: held.as_ref().map(|(ticket, _)| ticket.clone()),
                     used: checked.used,
+                    failed: checked.failed,
                 };
                 (Ok(proof), checked.recovery_codes)
             }
@@ -583,9 +604,9 @@ impl Totp {
         let user = core.authenticate(bearer).await?.user;
         let given = Given::of(&request)?;
         let mut trail = Trail::of(user.id).with("by", "user");
-        let (now, quiet) = (core.clock.now(), core.config.second_step_lifetime);
+        let now = core.clock.now();
         let removed = async {
-            let checked = self.check(Some(&user), None, &given, now, quiet, &mut trail).await?;
+            let checked = self.check(core, Some(&user), None, &given, now, &mut trail).await?;
             // A secret never turned on is not turned off by the code that would turn it on.
             if checked.recovery_codes.is_some() {
                 return Err(trail.refuse("no_second_step", refused()));
@@ -633,9 +654,9 @@ impl Totp {
         if matches!(given, Given::Recovery(_)) {
             trail.set("with", "recovery_code");
         }
-        let (now, quiet) = (core.clock.now(), core.config.second_step_lifetime);
+        let now = core.clock.now();
         let renewed = async {
-            let checked = self.check(Some(&user), None, &given, now, quiet, &mut trail).await?;
+            let checked = self.check(core, Some(&user), None, &given, now, &mut trail).await?;
             if checked.recovery_codes.is_some() {
                 return Err(trail.refuse("no_second_step", refused()));
             }
@@ -688,6 +709,8 @@ struct TotpProof {
     /// The ticket it came with, which holds the first step.
     ticket: Option<Ticket>,
     used: Use,
+    /// The tries at the second step before the right one.
+    failed: u32,
 }
 
 #[async_trait]
@@ -702,6 +725,10 @@ impl Proof for TotpProof {
 
     fn follows(&self) -> Option<&Ticket> {
         self.ticket.as_ref()
+    }
+
+    fn failed_tries(&self) -> u32 {
+        self.failed
     }
 
     async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {

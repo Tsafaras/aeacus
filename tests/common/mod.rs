@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use aeacus::core::allow::AllowList;
 use aeacus::core::ports::{Background, ClaimsHook, Clock, Email, LogoutReceiver, Mailer, NoHook, Undelivered, Work};
 use aeacus::core::redirect::Pattern;
-use aeacus::core::service::{NOTICE_VARIABLES, Notice, Required};
+use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::{email_code, magic_link};
 #[cfg(feature = "postgres")]
@@ -719,9 +719,17 @@ pub const CONFIRMATION_SUBJECT: &str = "Confirm your address";
 /// The notice of a way in added or removed: its kind and the change, as `passkey added`.
 pub const NOTICE_SUBJECT: &str = "Your ways in";
 
+/// The notice of a suspicious attempt: its event and the method, as `after_away email_code`.
+pub const ATTEMPT_SUBJECT: &str = "A sign-in attempt";
+
 pub fn notice(mailer: Arc<dyn Mailer>) -> Notice {
     let template = EmailTemplate::new(NOTICE_SUBJECT, "{{ kind }} {{ change }}", NOTICE_VARIABLES).unwrap();
-    Notice { mailer, template }
+    let attempt = EmailTemplate::new(ATTEMPT_SUBJECT, "{{ event }} {{ method }}", ATTEMPT_VARIABLES).unwrap();
+    Notice {
+        mailer,
+        template,
+        attempt,
+    }
 }
 
 impl Harness {
@@ -953,6 +961,15 @@ impl Harness {
         let sent = self.outbox.sent.lock().unwrap();
         let message = sent.iter().rev().find(|message| message.to == email);
         message.expect("no e-mail").clone()
+    }
+
+    /// The notices of a suspicious attempt e-mailed to an address: each `event method`.
+    pub fn attempts_to(&self, email: &str) -> Vec<String> {
+        let sent = self.outbox.sent.lock().unwrap();
+        let notices = sent
+            .iter()
+            .filter(|message| message.to == email && message.subject == ATTEMPT_SUBJECT);
+        notices.map(|message| message.html.expose().clone()).collect()
     }
 
     /// The code of the last e-mail to an address (the test template is the code alone).

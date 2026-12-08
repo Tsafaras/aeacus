@@ -58,7 +58,8 @@ pub struct NewSession {
 /// What is kept of where a session was last used from, its sign-in or its latest renewal: each only
 /// if the host turned it on ([`crate::core::config::AuthConfig::session_device_name`],
 /// [`crate::core::config::AuthConfig::session_address`]). Both are what the client says of itself: shown
-/// to the user, never compared, and deleted with the session.
+/// to the user, compared only to tell it of a sign-in from somewhere new
+/// ([`crate::core::service::Core::notify_attempt`]), never to decide anything, and deleted with the session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Seen {
     /// What the session is on: a browser and a system ([`crate::core::audit::Device::name`]).

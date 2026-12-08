@@ -2599,3 +2599,93 @@ fn es256(typ: Option<&str>, claims: &Value) -> String {
     header.typ = typ.map(str::to_owned);
     jsonwebtoken::encode(&header, claims, &EncodingKey::from_ec_der(der.as_bytes())).unwrap()
 }
+
+// --- what a user is told of a sign-in (OWASP ASVS 5.0, 6.3.5) -----------------------------------------------
+
+#[tokio::test]
+async fn a_sign_in_after_a_long_time_away_is_told_to_the_user() {
+    const DAY: i64 = 86_400;
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    // The first sign-in ever, and one a day short of ninety after it: nothing.
+    h.sign_in(&user).await;
+    h.advance(89 * DAY);
+    h.sign_in(&user).await;
+    assert!(h.attempts_to(&user.email).is_empty());
+    // Past ninety days since the last: told, once.
+    h.advance(91 * DAY);
+    h.sign_in(&user).await;
+    h.sign_in(&user).await;
+    assert_eq!(h.attempts_to(&user.email), ["after_away magic_link"]);
+
+    // The host's own length, or none at all.
+    let h = harness!(
+        |config| config.notify_after_away = Some(chrono::Duration::days(2)),
+        None
+    );
+    let user = h.user(json!({})).await;
+    h.sign_in(&user).await;
+    h.advance(3 * DAY);
+    h.sign_in(&user).await;
+    assert_eq!(h.attempts_to(&user.email).len(), 1);
+    let h = harness!(|config| config.notify_after_away = None, None);
+    let user = h.user(json!({})).await;
+    h.sign_in(&user).await;
+    h.advance(400 * DAY);
+    h.sign_in(&user).await;
+    assert!(h.attempts_to(&user.email).is_empty());
+}
+
+/// A user signs in from Firefox at one address, again from the same, then from Safari at another:
+/// what it was told of.
+async fn told_of_new_places(h: &Harness) -> Vec<String> {
+    let user = h.user(json!({})).await;
+    let home = [("user-agent", FIREFOX), ("x-client-address", "203.0.113.7")];
+    let away = [("user-agent", SAFARI), ("x-client-address", "2001:db8::9")];
+    for from in [home, home, away, away] {
+        // The first has no other session to be compared with, and the second and fourth are as one before.
+        let body = json!({"token": h.generate(&user).await["token"]}).to_string();
+        h.send("POST", "/magic-link/verify", &from, Some(&body)).await.ok();
+    }
+    h.attempts_to(&user.email)
+}
+
+#[tokio::test]
+async fn a_sign_in_from_a_new_device_or_address_is_told_only_where_the_host_keeps_and_asks_for_each() {
+    let header = |config: &mut aeacus::AuthConfig| config.client_address_header = Some("X-Client-Address".to_owned());
+    // Nothing kept of a session: nothing to compare, and nothing told.
+    let h = harness!(header, None);
+    assert!(told_of_new_places(&h).await.is_empty());
+
+    // The device's name kept: a new one is told. The address, kept too, is not unless asked for.
+    let h = harness!(
+        |config| {
+            header(config);
+            config.session_device_name = true;
+            config.session_address = true;
+        },
+        None
+    );
+    assert_eq!(told_of_new_places(&h).await, ["new_device magic_link"]);
+
+    // Both asked for; and the device's turned off.
+    let both = |config: &mut aeacus::AuthConfig| {
+        header(config);
+        config.session_device_name = true;
+        config.session_address = true;
+        config.notify_new_address = true;
+    };
+    let h = harness!(both, None);
+    assert_eq!(
+        told_of_new_places(&h).await,
+        ["new_device magic_link", "new_address magic_link"]
+    );
+    let h = harness!(
+        |config| {
+            both(config);
+            config.notify_new_device = false;
+        },
+        None
+    );
+    assert_eq!(told_of_new_places(&h).await, ["new_address magic_link"]);
+}

@@ -43,7 +43,7 @@ pub struct Core {
     /// The host's say over a token's claims.
     pub hook: Arc<dyn ClaimsHook>,
     /// The limit on e-mails sent, shared by every method.
-    pub email_limiter: EmailLimiter,
+    pub email_limiter: Arc<EmailLimiter>,
     second_step: Option<Arc<dyn SecondStep>>,
     background: Arc<dyn Background>,
     notice: Notice,
@@ -165,6 +165,7 @@ impl AuthServiceBuilder {
         } = required;
         config.validate()?;
         fits(&notice.template, NOTICE_VARIABLES, &[])?;
+        fits(&notice.attempt, ATTEMPT_VARIABLES, &[])?;
         if methods.is_empty() {
             return Err("name at least one way to sign in".to_owned());
         }
@@ -187,7 +188,7 @@ impl AuthServiceBuilder {
         };
         let core = Core {
             logout: Arc::new(logout),
-            email_limiter: EmailLimiter::new(config.emails_per_hour),
+            email_limiter: Arc::new(EmailLimiter::new(config.emails_per_hour)),
             second_step,
             config,
             store,
@@ -212,11 +213,18 @@ pub struct Notice {
     pub mailer: Arc<dyn Mailer>,
     /// Made with [`NOTICE_VARIABLES`].
     pub template: EmailTemplate,
+    /// The e-mail that tells a user of a suspicious sign-in attempt ([`Core::notify_attempt`]), made
+    /// with [`ATTEMPT_VARIABLES`]. Each of its events has a setting of [`AuthConfig`]'s that turns it off.
+    pub attempt: EmailTemplate,
 }
 
 /// The variables the notice's template may use: `change` is `added` or `removed`, `kind` the way in's
 /// ([`Identity::kind`]).
 pub const NOTICE_VARIABLES: &[&str] = &["email", "site_url", "kind", "change"];
+
+/// The variables the template of a suspicious attempt's notice may use: `event` is `after_failed_tries`,
+/// `after_away`, `second_step_failed`, `new_device` or `new_address`, `method` the name of the method the attempt was made with.
+pub const ATTEMPT_VARIABLES: &[&str] = &["email", "site_url", "event", "method"];
 
 /// What a method that vouches for an address (an account at a provider) has checked and used up, for
 /// [`Core::sign_in_vouched`].
@@ -283,6 +291,20 @@ struct Planned {
     grant: Grant,
     signed_in: SignedIn,
     now: DateTime<Utc>,
+    /// A session is made, and the user's last sign-in is older than [`AuthConfig::notify_after_away`].
+    away: bool,
+    /// The session made, and where from: for [`Core::opened`].
+    opened: Option<(Uuid, Seen)>,
+}
+
+type BoxFuture = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Whether a session's device, or address, is one none of the user's other sessions has: false when
+/// it has none itself, or no other session kept one to compare with.
+fn unseen<'a, T: PartialEq + 'a>(new: &Option<T>, others: impl Iterator<Item = &'a Option<T>>) -> bool {
+    let mut others = others.flatten().peekable();
+    new.as_ref()
+        .is_some_and(|new| others.peek().is_some() && others.all(|other| other != new))
 }
 
 /// The audit actions of a proof: what it got, or that it was refused, signing in or signed in already.
@@ -510,11 +532,22 @@ impl Core {
             at: None,
             origin,
         };
-        let Planned { grant, signed_in, now } = self.plan(step, account_role, bearer, trail).await?;
+        let planned = self.plan(step, account_role, bearer, trail).await?;
+        let Planned {
+            grant,
+            signed_in,
+            now,
+            away,
+            opened,
+        } = planned;
         let redeemed = proof.redeem(grant, now).await;
         match redeemed.map_err(store_failed("Database error granting user"))? {
             Some(user) => {
                 tracing::info!(user_id = %user.id, method = method.name(), "proved");
+                self.opened(&user, method.name(), away, opened);
+                if self.config.notify_after_failed_tries && proof.failed_tries() > 0 {
+                    self.notify_attempt(&user, "after_failed_tries", method.name());
+                }
                 Ok(signed_in.of(user))
             }
             // Another request used it up between the check and here.
@@ -633,6 +666,8 @@ impl Core {
                     grant: Grant::Ticket(new),
                     signed_in,
                     now,
+                    away: false,
+                    opened: None,
                 });
             }
         }
@@ -648,7 +683,13 @@ impl Core {
             let signed_in = SignedIn::Step {
                 auth_time: at.timestamp(),
             };
-            return Ok(Planned { grant, signed_in, now });
+            return Ok(Planned {
+                grant,
+                signed_in,
+                now,
+                away: false,
+                opened: None,
+            });
         }
         // The role the first step's client named, when there was a first step before this one.
         let account_role = follows.map_or(account_role, |ticket| ticket.account_role.clone());
@@ -669,11 +710,17 @@ impl Core {
         let minted = self.mint(&user, session.id, &session.steps, method.name(), role, now);
         let (access_token, expires_at) = minted.await?;
         trail.set("session_id", session.id.to_string());
+        // The user as it was found, before the store's step stamps this sign-in.
+        let last = user.last_sign_in_at.zip(self.config.notify_after_away);
+        let away = last.is_some_and(|(last, away)| now - last > away);
+        let opened = Some((session.id, session.seen.clone()));
         let signed_in = self.session(access_token, expires_at, refresh_token, user, now);
         Ok(Planned {
             grant: Grant::Session(session),
             signed_in: SignedIn::Session(Box::new(signed_in)),
             now,
+            away,
+            opened,
         })
     }
 
@@ -834,7 +881,13 @@ impl Core {
                 origin,
             };
             let planned = self.plan(step, account_role.clone(), bearer, trail).await?;
-            let Planned { grant, signed_in, now } = planned;
+            let Planned {
+                grant,
+                signed_in,
+                now,
+                away,
+                opened,
+            } = planned;
             let signing_up = sign_up.is_some();
             let link = Link {
                 kind: kind.to_owned(),
@@ -856,6 +909,7 @@ impl Core {
                 trail.set("sessions_ended", linked.sessions_ended);
             }
             tracing::info!(user_id = %linked.user.id, method = kind, signed_up = linked.signed_up, "proved");
+            self.opened(&linked.user, kind, away, opened);
             return Ok((signed_in.of(linked.user.clone()), linked));
         }
     }
@@ -1032,6 +1086,89 @@ impl Core {
         self.after_answer(async move {
             if let Err(error) = mailer.send(email).await {
                 tracing::error!(%user_id, error, "a notice of a way in could not be sent");
+            }
+        });
+    }
+
+    /// E-mails the user's address that a sign-in attempt looks suspicious, once the request is answered:
+    /// OWASP ASVS 5.0, 6.3.5 ("users are notified of suspicious authentication attempts (successful or
+    /// unsuccessful)"), which is guidance. `event` is one of [`ATTEMPT_VARIABLES`]'s. Called only after
+    /// a proof of the user's, so nobody else sets one off; each takes one of the hour's allowance of
+    /// e-mails, and is dropped when none is left. Not held to the address's interval, which the e-mail
+    /// of the code just tried has claimed.
+    pub fn notify_attempt(&self, user: &User, event: &'static str, method: &str) {
+        let send = self.attempt(user, event, method);
+        self.after_answer(send());
+    }
+
+    /// The notice of an attempt, rendered: what sends it, if the hour's allowance has one left.
+    fn attempt(
+        &self,
+        user: &User,
+        event: &'static str,
+        method: &str,
+    ) -> impl FnOnce() -> BoxFuture + Send + 'static + use<> {
+        let template = &self.notice.attempt;
+        let html = template.render(&[
+            ("email", &user.email),
+            ("site_url", &self.config.site_url),
+            ("event", event),
+            ("method", method),
+        ]);
+        let email = Email {
+            to: user.email.clone(),
+            subject: template.subject().to_owned(),
+            html: Secret::new(html),
+        };
+        let (mailer, limiter) = (self.notice.mailer.clone(), self.email_limiter.clone());
+        let (user_id, now) = (user.id, self.clock.now());
+        move || {
+            Box::pin(async move {
+                if !limiter.allow(now) {
+                    tracing::warn!(%user_id, event, "no notice of an attempt: the hourly e-mail limit is reached");
+                } else if let Err(error) = mailer.send(email).await {
+                    tracing::error!(%user_id, error, event, "a notice of an attempt could not be sent");
+                }
+            })
+        }
+    }
+
+    /// What a session just made may tell its user: that it was away long, and that the session is on
+    /// a device, or from an address, none of its other live sessions is. The others are read once the
+    /// request is answered; a user with none that kept a name, or an address, is told nothing of it.
+    fn opened(&self, user: &User, method: &str, away: bool, opened: Option<(Uuid, Seen)>) {
+        if away {
+            self.notify_attempt(user, "after_away", method);
+        }
+        let config = &self.config;
+        let Some((session_id, seen)) = opened else { return };
+        let device = seen.device_name.filter(|_| config.notify_new_device);
+        let address = seen.address.filter(|_| config.notify_new_address);
+        if device.is_none() && address.is_none() {
+            return;
+        }
+        let new_device = self.attempt(user, "new_device", method);
+        let new_address = self.attempt(user, "new_address", method);
+        let (store, user_id) = (self.store.clone(), user.id);
+        let outlived = config.outlived(self.clock.now());
+        self.after_answer(async move {
+            let kept = match store.sessions(user_id).await {
+                Ok(kept) => kept,
+                Err(error) => {
+                    tracing::error!(%user_id, %error, "the user's other sessions could not be read");
+                    return;
+                }
+            };
+            let others: Vec<Seen> = kept
+                .into_iter()
+                .filter(|kept| kept.id != session_id && outlived.which(kept.created_at, kept.refreshed_at).is_none())
+                .map(|kept| kept.seen)
+                .collect();
+            if unseen(&device, others.iter().map(|seen| &seen.device_name)) {
+                new_device().await;
+            }
+            if unseen(&address, others.iter().map(|seen| &seen.address)) {
+                new_address().await;
             }
         });
     }

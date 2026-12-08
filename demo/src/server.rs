@@ -8,7 +8,7 @@ use std::sync::Arc;
 use aeacus::cookies::SessionCookies;
 use aeacus::core::model::SignedIn;
 use aeacus::core::ports::Mailer;
-use aeacus::core::service::{NOTICE_VARIABLES, Notice, Required};
+use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::oidc::Landing;
 use aeacus::methods::{email_code, magic_link};
@@ -57,6 +57,8 @@ const LINK_EMAIL: &str = "<p><a href=\"{{ link }}\">Sign in to {{ site_url }}</a
 const CONFIRM_EMAIL: &str = "<p><a href=\"{{ link }}\">Confirm {{ email }}</a> for {{ site_url }}. \
     The link is good for {{ lifetime_minutes }} minutes.</p>";
 const NOTICE_EMAIL: &str = "<p>A way in to {{ site_url }} ({{ kind }}) was {{ change }} for {{ email }}.</p>";
+const ATTEMPT_EMAIL: &str = "<p>A sign-in attempt at {{ site_url }} for {{ email }} needs your attention: \
+    {{ event }}, by {{ method }}. If this was not you, end your sessions and check your ways in.</p>";
 
 /// aeacus's API as the server functions call it, and the site it serves.
 #[derive(Clone)]
@@ -408,6 +410,7 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<AuthServic
         notice: Notice {
             mailer: mailer.clone(),
             template: EmailTemplate::new("Your ways in", NOTICE_EMAIL, NOTICE_VARIABLES)?,
+            attempt: EmailTemplate::new("A sign-in attempt", ATTEMPT_EMAIL, ATTEMPT_VARIABLES)?,
         },
     };
     let mut builder = AuthService::builder(auth_config(site), required);

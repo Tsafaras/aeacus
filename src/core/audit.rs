@@ -30,7 +30,8 @@ pub struct Origin {
 /// client's own text is kept, so a name is short and needs no cleaning. The header's grammar is RFC
 /// 9110 section 10.1.5; which product stands for which browser is no standard's, only what browsers
 /// send (MDN, "Browser detection using the user agent string"). It is what the client says of itself:
-/// shown to the user to tell its sessions apart, and never part of a decision.
+/// shown to the user to tell its sessions apart, compared to tell it of a sign-in from a new one, and
+/// never part of a decision.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Device {
     /// The browser, if the header names one known.
