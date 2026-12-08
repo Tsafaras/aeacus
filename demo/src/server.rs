@@ -22,9 +22,13 @@ use aeacus::{
 use axum::Router;
 use axum::body::Body;
 use axum::handler::Handler;
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, SET_COOKIE};
+use std::net::SocketAddr;
+
+use axum::extract::ConnectInfo;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, SET_COOKIE, USER_AGENT};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, Request};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -40,6 +44,9 @@ use crate::pages;
 
 /// Where the API is mounted.
 pub const API: &str = "/auth/v1";
+/// The header the demo writes the connection's address into, as a proxy in front of it would: the one
+/// aeacus is told to trust (`AuthConfig::client_address_header`).
+const CLIENT_ADDRESS: &str = "x-demo-client-address";
 /// The ticket of a first step, while the second waits.
 pub const TICKET_COOKIE: &str = "demo_ticket";
 
@@ -59,9 +66,28 @@ pub struct Api {
     pub service: Arc<AuthService>,
     /// The session's cookies: aeacus's, with its own names and attributes.
     pub cookies: SessionCookies,
+    /// What the browser said of itself, for a call made outside a server function.
+    seen: HeaderMap,
+}
+
+/// What a browser's request says of where it comes from, which the API keeps with a session: its
+/// `User-Agent`, and the address the demo wrote. The API is called in the process, so they are passed on.
+fn seen(headers: &HeaderMap) -> HeaderMap {
+    let passed_on = [USER_AGENT.as_str(), CLIENT_ADDRESS].into_iter();
+    passed_on
+        .filter_map(|name| Some((HeaderName::from_static(name), headers.get(name)?.clone())))
+        .collect()
 }
 
 impl Api {
+    /// The API called for a request that is not a server function's (a link's landing).
+    pub fn for_request(&self, headers: &HeaderMap) -> Self {
+        Self {
+            seen: seen(headers),
+            ..self.clone()
+        }
+    }
+
     /// POSTs to the API: the answer's JSON (null for no body), or the refusal's `detail` and `code`.
     pub async fn post(&self, path: &str, content_type: &str, body: String) -> Result<Value, String> {
         self.send("POST", path, None, content_type, body).await
@@ -88,6 +114,10 @@ impl Api {
             .header(CONTENT_TYPE, content_type);
         if let Some(token) = bearer {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let browser = use_context::<Parts>().map_or_else(|| self.seen.clone(), |parts| seen(&parts.headers));
+        for (name, value) in &browser {
+            request = request.header(name, value);
         }
         let request = request.body(Body::from(body)).map_err(|error| error.to_string())?;
         let Ok(response) = self.router.clone().oneshot(request).await;
@@ -128,7 +158,8 @@ impl Api {
     }
 
     /// The cookies a first step's answer is kept in, and the page to go to: the session's, or, for a
-    /// user with a second step, the ticket and the page that trades it with a code.
+    /// user with a second step, the ticket and the page that trades it with a code. A proof made again
+    /// keeps the cookies as they are.
     pub fn after_first_step(&self, answer: &Value) -> (Vec<String>, &'static str) {
         first_step(&self.cookies, &self.site, answer)
     }
@@ -160,6 +191,8 @@ fn first_step(cookies: &SessionCookies, site: &str, answer: &Value) -> (Vec<Stri
     let lifetime = answer["expires_in"].as_i64().unwrap_or_default();
     match answer["ticket"].as_str() {
         Some(ticket) => (vec![site_cookie(site, TICKET_COOKIE, ticket, lifetime)], "/totp"),
+        // A proof made again while signed in (`{"auth_time"}`): the session is the one the cookies hold.
+        None if answer["access_token"].is_null() => (Vec::new(), "/session"),
         None => (session_cookies(cookies, answer), "/session"),
     }
 }
@@ -280,6 +313,7 @@ pub async fn run() -> Result<(), String> {
         site: site.clone(),
         service: service.clone(),
         cookies: cookies.clone(),
+        seen: HeaderMap::new(),
     };
     let pages = Router::new()
         .leptos_routes_with_context(
@@ -301,12 +335,27 @@ pub async fn run() -> Result<(), String> {
     let app = cookies
         .open(service.clone(), pages)
         .nest(API, cookies.api(service))
-        .fallback_service(leptos_axum::file_and_error_handler(shell).with_state(options));
+        .fallback_service(leptos_axum::file_and_error_handler(shell).with_state(options))
+        .layer(axum::middleware::from_fn(client_address));
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|error| format!("{address}: {error}"))?;
     println!("aeacus demo on {site}");
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app).await.map_err(|error| error.to_string())
+}
+
+/// What a proxy in front of a host does, since the demo has none: the connection's address written
+/// into the header aeacus trusts, in place of whatever the client sent under that name.
+async fn client_address(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Ok(address) = HeaderValue::from_str(&peer.ip().to_string()) {
+        request.headers_mut().insert(CLIENT_ADDRESS, address);
+    }
+    next.run(request).await
 }
 
 /// aeacus's ways to sign in (a code, a link, a passkey, and the providers set up), and the second step offered, on PostgreSQL,
@@ -392,8 +441,15 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<AuthServic
         .build()
 }
 
+/// The settings: the defaults, and a session kept with its device's name and its address, for the
+/// session page to tell sessions apart.
 fn auth_config(site: &str) -> AuthConfig {
-    AuthConfig::new(&format!("{site}{API}"), site, &format!("{site}/resources"))
+    AuthConfig {
+        client_address_header: Some(CLIENT_ADDRESS.to_owned()),
+        session_device_name: true,
+        session_address: true,
+        ..AuthConfig::new(&format!("{site}{API}"), site, &format!("{site}/resources"))
+    }
 }
 
 /// The key the second step's secrets are encrypted under: made at the first start and kept in

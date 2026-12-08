@@ -85,6 +85,7 @@ async fn landing(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> axum::response::Response {
     use crate::server;
+    let api = api.for_request(&headers);
     let query = query.unwrap_or_default();
     let field = |name: &str| {
         url::form_urlencoded::parse(query.as_bytes())
