@@ -1268,9 +1268,7 @@ impl Core {
                 .is_some_and(|all| all.iter().any(|aud| aud == &self.config.audience));
         if !kept.iter().all(same) || !ours || !customized.contains_key("client_id") {
             tracing::error!(user_id = %user.id, "the claims hook removed or changed a claim it must keep");
-            return Err(AuthError::internal(
-                "output claims do not conform to the expected schema",
-            ));
+            return Err(AuthError::internal("The claims hook changed a claim it must keep"));
         }
         Ok(customized)
     }
@@ -1538,18 +1536,13 @@ pub struct RefreshRequest {
     pub account_role: Option<String>,
 }
 
-/// What a user sends to change itself.
+/// What a user sends to change itself. Any other field is refused, not left unused: nothing else of a
+/// user (its address least of all) is the client's to set, and a client is not left to think it was.
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UpdateMeRequest {
     /// Keys of its metadata to set, or with `null` to remove.
     pub user_metadata: Option<Json>,
-    /// Read only to be refused: a user's address, phone and password are not the client's to set.
-    pub email: Option<String>,
-    /// Refused, as `email` is.
-    pub phone: Option<String>,
-    /// Refused, as `email` is.
-    pub password: Option<Secret<String>>,
 }
 
 impl AuthService {
@@ -1821,10 +1814,6 @@ impl AuthService {
         caller: &Authenticated,
         request: UpdateMeRequest,
     ) -> Result<User, AuthError> {
-        let set = |value: &Option<String>| value.as_deref().is_some_and(|value| !value.is_empty());
-        if set(&request.email) || set(&request.phone) || request.password.is_some() {
-            return Err(AuthError::validation("Only user_metadata can be changed"));
-        }
         let Some(data) = request.user_metadata else {
             return Ok(caller.user.clone());
         };

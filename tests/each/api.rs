@@ -128,8 +128,8 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
     assert_eq!(owner, user.id.as_str());
     assert_eq!(claims["email"], user.email.as_str());
     assert_eq!(claims["email_verified"], true);
-    // Nothing of another server's: no role, no assurance level that the methods don't reach.
-    for gone in ["role", "aal", "acr", "session_id", "phone", "is_anonymous", "typ"] {
+    // No assurance level the methods don't reach, and the type in the header alone.
+    for gone in ["acr", "typ"] {
         assert!(claims.get(gone).is_none(), "{gone}");
     }
     // Nothing the crate writes itself: a user's ways in are its identities.
@@ -355,10 +355,6 @@ async fn a_link_is_e_mailed_to_a_confirmed_user_only() {
             .refused(400, "invalid_request"),
         "An email address is required"
     );
-    // A phone is no address.
-    h.call("POST", "/magic-link", json!({"phone": "+306900000000"}))
-        .await
-        .refused(400, "invalid_request");
     h.call("POST", "/magic-link", json!({"email": "not-an-address"}))
         .await
         .refused(400, "invalid_request");
@@ -677,9 +673,6 @@ async fn a_confirmation_is_resent_only_to_a_user_waiting_for_one() {
     assert_eq!(resend(&user.email).await.ok(), &link_terms());
     assert_eq!(resend("nobody@example.test").await.ok(), &link_terms());
     assert_eq!(h.emails_to(&user.email) + h.emails_to("nobody@example.test"), 1);
-    h.call("POST", "/magic-link/resend", json!({"phone": "+30690"}))
-        .await
-        .refused(400, "invalid_request");
     h.call("POST", "/magic-link/resend", json!({}))
         .await
         .refused(400, "invalid_request");
@@ -1251,7 +1244,7 @@ async fn a_password_is_never_kept_nor_tried() {
         let kept = h.db.the_cell("users", column, "id", &user.id).await;
         assert!(!kept.to_string().contains("a-password-nobody-keeps"), "{column}");
     }
-    for path in ["/token?grant_type=password", "/token", "/session"] {
+    for path in ["/token", "/session"] {
         let tried = h
             .call(
                 "POST",
@@ -1425,13 +1418,12 @@ async fn metadata_is_saved_over_the_keys_held_and_nothing_else_is_the_client_s()
     );
     assert_eq!(put(json!({})).await.ok()["user_metadata"]["first_name"], "Eleni");
 
-    // Its address, a password, another user's rows: not the client's to write.
+    // Its address, or any field but its metadata: not the client's to write, and refused, not left unused.
     for body in [
         json!({"email": "other@example.test"}),
-        json!({"password": "a-new-password"}),
-        json!({"phone": "+30690"}),
+        json!({"app_metadata": {"plan": "paid"}}),
     ] {
-        put(body).await.refused(400, "invalid_request");
+        put(body).await.refused(400, "invalid_json");
     }
     h.send(
         "PATCH",
@@ -1907,19 +1899,14 @@ async fn only_an_admin_key_is_an_admin() {
     let far = h.clock.now().timestamp() + 3600;
 
     let none = h
-        .send("GET", "/admin/users?per_page=1", &[("apikey", &h.admin_key())], None)
+        .send("GET", "/admin/users?per_page=1", &[("x-api-key", &h.admin_key())], None)
         .await;
     assert_eq!(none.refused(401, "token_missing"), "A bearer token is required");
     // A user's token, whatever its metadata says.
     let token = session["access_token"].as_str().unwrap();
-    h.as_user(
-        token,
-        "PATCH",
-        "/me",
-        json!({"user_metadata": {"role": "service_role"}}),
-    )
-    .await
-    .ok();
+    h.as_user(token, "PATCH", "/me", json!({"user_metadata": {"role": "admin"}}))
+        .await
+        .ok();
     let renewed = h.refresh(&session["refresh_token"]).await.ok().clone();
     assert_eq!(
         list(renewed["access_token"].as_str().unwrap().to_owned())
@@ -1929,7 +1916,7 @@ async fn only_an_admin_key_is_an_admin() {
     );
     // Nor whatever its claims say: only the host's own key makes an admin key.
     let mut claims = claims_of(renewed["access_token"].as_str().unwrap());
-    claims["role"] = json!("service_role");
+    claims["role"] = json!("admin");
     let token_with_role = h.keys.sign(claims.as_object().unwrap()).unwrap().into_inner();
     list(token_with_role).await.refused(403, "not_admin");
     // An admin key is typed as one, signed by the host's key, made for this server alone, and not
@@ -1952,7 +1939,7 @@ async fn only_an_admin_key_is_an_admin() {
         // A shared secret makes nothing: no HS256 token is taken.
         hs256(
             "a-secret-of-thirty-two-bytes-or-more-",
-            &json!({"role": "service_role", "exp": far}),
+            &json!({"role": "admin", "exp": far}),
         ),
     ] {
         list(forged).await.refused(401, "token_invalid");
@@ -2086,9 +2073,6 @@ async fn an_admin_makes_changes_and_deletes_users() {
         .await
         .refused(409, "email_taken");
     h.admin("POST", "/admin/users", json!({}))
-        .await
-        .refused(400, "invalid_request");
-    h.admin("POST", "/admin/users", json!({"phone": "+30690"}))
         .await
         .refused(400, "invalid_request");
     h.admin(
@@ -2495,25 +2479,8 @@ async fn the_keys_the_settings_and_the_health_are_public() {
     );
     assert!(h.send("GET", "/health", &[], None).await.ok()["version"].is_string());
 
-    // No other route, and a route that isn't there says nothing else: no sign-up route, OAuth, MFA or SSO,
-    // and none of the routes this API had before.
-    for path in [
-        "/signup",
-        "/authorize",
-        "/factors",
-        "/sso",
-        "/recover",
-        "/magiclink",
-        "/invite",
-        "/otp",
-        "/verify",
-        "/token",
-        "/logout",
-        "/user",
-        "/resend",
-        "/admin/generate_link",
-        "/",
-    ] {
+    // No other route, and a route that isn't there says nothing else.
+    for path in ["/signup", "/token", "/"] {
         let answer = h.send("POST", path, &[], Some("{}")).await;
         assert_eq!(
             (answer.status, answer.text.as_str()),

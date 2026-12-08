@@ -58,7 +58,3 @@ newer build migrated it), and when the `auth` schema has tables but no record of
 a run is one transaction that holds the write lock: it applies every step or none, and of two servers
 starting at once the second waits and finds nothing left to do. It refuses a step recorded that the
 build does not know; tables of the host's own in the same file are not its concern.
-
-**There is no upgrade from 0.1.0.** Its schema was another server's (`schema/schema.sql`, 26 tables), made once
-and never changed; `migrate` refuses it. A host on 0.1.0 starts from an empty `auth` schema, and its
-users are made again.

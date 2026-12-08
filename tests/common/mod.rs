@@ -275,7 +275,7 @@ DECLARE
 BEGIN
     SELECT id INTO account FROM public.accounts WHERE auth_user_id = (event ->> 'user_id')::uuid AND role = chosen;
     IF chosen IS NOT NULL AND account IS NULL THEN
-        RETURN jsonb_build_object('error', jsonb_build_object('http_code', 403, 'message', 'No account of this role'));
+        RETURN jsonb_build_object('error', jsonb_build_object('status', 403, 'message', 'No account of this role'));
     END IF;
     claims := claims #- '{user_metadata,first_name}';
     IF account IS NOT NULL THEN

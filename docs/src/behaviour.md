@@ -17,7 +17,10 @@
     PostgreSQL's `timestamptz`. An id is a UUID's 16 bytes (sqlx's `Uuid`), JSON is text, and the tables
     are `STRICT`.
   - **The claims hook.** PostgreSQL's may be a function (`aeacus_postgres::PgFunctionHook`); SQLite has no functions of
-    the host's, so its hook is a `ClaimsHook` in Rust, with the same say.
+    the host's, so its hook is a `ClaimsHook` in Rust, with the same say. The function takes one `jsonb`,
+    `{at, user_id, claims, authentication_method, account_role}`, and answers it with its `claims`
+    changed, or `{"error": {"status", "message"}}`, which is the client's refusal (`hook_refused`). It
+    has two seconds; one that fails, or answers without claims, is a `server_error`.
 - The host names the ways to sign in (`AuthService::builder`), one or both e-mail methods; with none the
   service is refused. Asking for an e-mail answers the method's terms, in seconds, as `GET /settings`
   does: `{"lifetime", "max_attempts", "interval"}` for a code (how long it is good for, the tries it
@@ -61,7 +64,9 @@
   refused and ends the session it made (RFC 6749 section 4.1.2: the server "MUST deny the request and
   SHOULD revoke (when possible) all tokens previously issued based on that authorization code"). Of two
   trades of one code at once, one makes a session and the other is that second use.
-- The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only.
+- The admin API changes no user's e-mail or password; `PATCH /me` changes user metadata only, and refuses
+  a body with any other field (`invalid_json`) rather than leave it unused: a client is not left to
+  think it changed an address.
 - A user's `app_metadata` is the host's: the crate writes nothing in it. Its ways in are its identities.
 - The notice of a way in added or removed (`Notice`) is e-mailed once the request is answered, without
   the address's interval or the hour's allowance: only the user, or an admin, makes it. Its template's

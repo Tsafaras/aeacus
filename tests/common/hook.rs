@@ -31,7 +31,7 @@ impl HostHook {
             .bind(&input.account_role)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|_| AuthError::internal("Error running hook URI"))?;
+            .map_err(|_| AuthError::internal("The claims hook failed"))?;
         if let Some(Value::Object(metadata)) = claims.get_mut("user_metadata") {
             metadata.remove("first_name");
         }
@@ -69,10 +69,8 @@ impl ClaimsHook for HostHook {
                 Ok(claims)
             }
             // Hooks that fail, as the function hook reports its own that say nothing or break.
-            "public.hook_says_nothing" => Err(AuthError::internal(
-                "output claims do not conform to the expected schema",
-            )),
-            _ => Err(AuthError::internal("Error running hook URI")),
+            "public.hook_says_nothing" => Err(AuthError::internal("The claims hook answered without claims")),
+            _ => Err(AuthError::internal("The claims hook failed")),
         }
     }
 }

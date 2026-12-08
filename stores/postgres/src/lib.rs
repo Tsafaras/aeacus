@@ -128,8 +128,8 @@ pub const OIDC: Migrations = Migrations {
 /// starts at once: one migrator runs at a time. Returns how many steps it applied.
 ///
 /// Refuses, changing nothing: a schema that has a step of a set given recorded that this build does not
-/// know (it was migrated by a newer one), and a schema that has tables but no record of migrations (the
-/// schema of 0.1.0, which has no upgrade to this one).
+/// know (it was migrated by a newer one), and a schema that has tables but no record of migrations (it is
+/// not this crate's).
 pub async fn migrate(pool: &PgPool, methods: &[Migrations]) -> Result<usize, StoreError> {
     let mut connection = pool.acquire().await.map_err(failed)?;
     // A session's advisory lock lasts as long as its connection, and sqlx returns a connection to the
@@ -209,8 +209,8 @@ async fn recorded(connection: &mut sqlx::PgConnection) -> Result<HashMap<String,
             .map_err(failed)?;
         if tables > 0 {
             return Err(StoreError::Other(format!(
-                "the {SCHEMA} schema has tables but no record of migrations: it is 0.1.0's, or not this \
-                 crate's, and there is no upgrade from it"
+                "the {SCHEMA} schema has tables but no record of migrations: it is not this crate's, and \
+                 is left as it is"
             )));
         }
         return Ok(HashMap::new());

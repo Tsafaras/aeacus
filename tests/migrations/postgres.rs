@@ -132,23 +132,24 @@ async fn a_step_newer_than_the_build_knows_is_refused_and_nothing_changes() {
     assert!(refused.contains("newer") && refused.contains("core"), "{refused}");
 }
 
-/// 0.1.0 made another server's schema and recorded nothing: there is no way from it, and it is left as it is.
+/// An `auth` schema something else made records no migrations: it is not migrated over, and is left
+/// as it is.
 #[tokio::test]
-async fn the_schema_of_0_1_0_is_refused_and_left_as_it_is() {
+async fn a_schema_with_tables_and_no_record_is_refused_and_left_as_it_is() {
     let pool = empty!();
     sqlx::raw_sql(
-        "CREATE SCHEMA auth; CREATE TABLE auth.users (instance_id uuid, id uuid NOT NULL, aud varchar(255)); \
-         CREATE TABLE auth.one_time_tokens (id uuid NOT NULL)",
+        "CREATE SCHEMA auth; CREATE TABLE auth.users (id uuid NOT NULL, name text); \
+         CREATE TABLE auth.tokens (id uuid NOT NULL)",
     )
     .execute(&pool)
     .await
     .unwrap();
     let refused = migrate(&pool, &BOTH).await.unwrap_err().to_string();
     assert!(
-        refused.contains("no record of migrations") && refused.contains("0.1.0"),
+        refused.contains("no record of migrations") && refused.contains("not this crate's"),
         "{refused}"
     );
-    assert_eq!(tables(&pool).await, ["one_time_tokens", "users"]);
+    assert_eq!(tables(&pool).await, ["tokens", "users"]);
 }
 
 /// Two servers starting at once: each step is applied once, by one of them.

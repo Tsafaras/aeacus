@@ -1,13 +1,12 @@
 //! The claims hook as a PostgreSQL function:
 //! `function(event jsonb) returns jsonb`, called with
-//! `{metadata, user_id, claims, authentication_method, account_role}`,
-//! answering the event with its claims changed, or `{"error": {"http_code", "message"}}`.
+//! `{at, user_id, claims, authentication_method, account_role}`,
+//! answering the event with its claims changed, or `{"error": {"status", "message"}}`.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::types::Json as SqlJson;
 use sqlx::{AssertSqlSafe, PgPool};
-use uuid::Uuid;
 
 use aeacus::core::error::AuthError;
 use aeacus::core::model::{Json, format_time};
@@ -45,7 +44,7 @@ impl PgFunctionHook {
 impl ClaimsHook for PgFunctionHook {
     async fn customize(&self, input: HookInput) -> Result<Json, AuthError> {
         let event = json!({
-            "metadata": {"uuid": Uuid::new_v4(), "time": format_time(&input.at), "name": "customize-access-token"},
+            "at": format_time(&input.at),
             "user_id": input.user_id,
             "claims": input.claims,
             "authentication_method": input.authentication_method,
@@ -53,7 +52,7 @@ impl ClaimsHook for PgFunctionHook {
         });
         let failed = |error: sqlx::Error| {
             tracing::error!(%error, "the claims hook failed");
-            AuthError::internal("Error running hook URI")
+            AuthError::internal("The claims hook failed")
         };
         // In a transaction for the timeout's sake, which is the statement's alone (two seconds).
         let mut tx = self.pool.begin().await.map_err(failed)?;
@@ -76,7 +75,7 @@ impl ClaimsHook for PgFunctionHook {
             .filter(|m| !m.is_empty())
         {
             let status = answer
-                .pointer("/error/http_code")
+                .pointer("/error/status")
                 .and_then(Value::as_u64)
                 .filter(|code| (400..600).contains(code));
             return Err(AuthError {
@@ -91,9 +90,7 @@ impl ClaimsHook for PgFunctionHook {
             Some(Value::Object(claims)) => Ok(claims),
             _ => {
                 tracing::error!("the claims hook answered without claims");
-                Err(AuthError::internal(
-                    "output claims do not conform to the expected schema",
-                ))
+                Err(AuthError::internal("The claims hook answered without claims"))
             }
         }
     }

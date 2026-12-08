@@ -459,6 +459,7 @@
       },
       "UpdateMeRequest": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "user_metadata": {
             "type": "object",
