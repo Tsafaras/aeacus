@@ -77,7 +77,7 @@ The core has no feature. What a server is made of is optional:
 
 ```rust
 use aeacus::core::ports::{Mailer, SystemClock};
-use aeacus::core::service::{NOTICE_VARIABLES, Notice};
+use aeacus::core::service::{NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::logout::HttpLogoutReceiver;
 use aeacus::methods::{email_code, magic_link};
@@ -109,22 +109,26 @@ let link = MagicLink::new(
     MagicLinkSettings::default(), // ten minutes; its code five
 )?;
 let config = AuthConfig::new("https://example.com/auth/v1", "https://example.com", "https://api.example.com");
-let service = AuthService::builder(config)
-    .store(store)
-    .method(Arc::new(code))
-    .method(Arc::new(link))
+// The pieces no service is without: a struct, so that one left out does not compile.
+let required = Required {
+    store: store.clone(),
     // A JWKS of private ES256 keys, kept where the host's other secrets are: `JwkKeys::generate()` makes
     // one. On one server, `JwkKeys::from_file(path, None)` keeps it in a file, made the first time.
     // `admin_keys`: the public half of the host's own key, which signs its admin keys; None for a
     // host that calls the admin's functions in its own process, and serves no `/admin/*`.
-    .keys(Arc::new(JwkKeys::from_json(&jwks, Some(&admin_keys))?))
+    keys: Arc::new(JwkKeys::from_json(&jwks, Some(&admin_keys))?),
     // A `core::ports::Background`: on tokio, `runtime::Spawn` (the `tokio` feature), or the host's own.
-    .background(Arc::new(Spawn))
+    background: Arc::new(Spawn),
     // The e-mail that tells a user a way in was added or removed: not optional.
-    .notice(Notice {
+    notice: Notice {
         mailer,
         template: EmailTemplate::new("Your ways in", &std::fs::read_to_string("notice.html")?, NOTICE_VARIABLES)?,
-    })
+    },
+};
+// At least one way to sign in: checked by `build`, with the configuration.
+let service = AuthService::builder(config, required)
+    .method(Arc::new(code))
+    .method(Arc::new(link))
     // Optional: a back end of the host's to tell when a session ends, any number of them. Over HTTPS
     // with the `logout` feature, or the host's own `core::ports::LogoutReceiver`, in this process.
     .logout_receiver(Arc::new(HttpLogoutReceiver::new("https://api.example.com/logout", None)?))
@@ -182,7 +186,7 @@ use std::time::Duration;
 
 use aeacus::core::allow::AllowList;
 use aeacus::core::ports::LogMailer;
-use aeacus::core::service::{NOTICE_VARIABLES, Notice};
+use aeacus::core::service::{NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::runtime::{Spawn, delete_expired_every};
 use aeacus::store::sqlite::{self, SqliteStore};
@@ -194,19 +198,21 @@ let store = Arc::new(SqliteStore::new(pool));
 // Registered at Google with the redirection URI `https://example.com/auth/v1/oidc/google/callback`.
 let google = Provider::google("<client id>", Secret::new(std::env::var("GOOGLE_CLIENT_SECRET")?));
 let config = AuthConfig::new("https://example.com/auth/v1", "https://example.com", "https://api.example.com");
+let required = Required {
+    store: store.clone(),
+    // The signing key, made in this file at the first start and kept, readable by the owner alone.
+    keys: Arc::new(JwkKeys::from_file(Path::new("signing.jwks"), None)?),
+    background: Arc::new(Spawn),
+    // No mail server, by name: the notice of a way in added or removed is logged, without its body
+    // or its address. Its template is still checked.
+    notice: Notice {
+        mailer: Arc::new(LogMailer),
+        template: EmailTemplate::new("Your ways in", "{{ kind }} {{ change }}", NOTICE_VARIABLES)?,
+    },
+};
 let service = Arc::new(
-    AuthService::builder(config)
-        .store(store.clone())
+    AuthService::builder(config, required)
         .method(Arc::new(Oidc::new(store, OidcSettings::new(vec![google]))?))
-        // The signing key, made in this file at the first start and kept, readable by the owner alone.
-        .keys(Arc::new(JwkKeys::from_file(Path::new("signing.jwks"), None)?))
-        .background(Arc::new(Spawn))
-        // No mail server, by name: the notice of a way in added or removed is logged, without its body
-        // or its address. Its template is still checked.
-        .notice(Notice {
-            mailer: Arc::new(LogMailer),
-            template: EmailTemplate::new("Your ways in", "{{ kind }} {{ change }}", NOTICE_VARIABLES)?,
-        })
         // Sign-up is on by default: only this domain's verified addresses become users.
         .hook(Arc::new(AllowList::new(&["example.com"])?))
         .build()?,

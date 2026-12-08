@@ -11,7 +11,7 @@ use crate::common::*;
 use aeacus::cookies::SessionCookies;
 use aeacus::core::model::Session;
 use aeacus::core::ports::{Keys, Mailer};
-use aeacus::core::service::Authenticated;
+use aeacus::core::service::{Authenticated, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code;
 use aeacus::{AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, Secret};
@@ -536,12 +536,14 @@ async fn a_request_that_could_not_be_checked_is_refused_and_keeps_its_cookies() 
     let template = EmailTemplate::new("E-mail", "{{ code }}", email_code::VARIABLES).unwrap();
     let code = EmailCode::new(store.clone(), mailer.clone(), template, EmailCodeSettings::default()).unwrap();
     let keys = Arc::new(JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap());
-    let service = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE))
-        .store(store)
+    let required = Required {
+        store,
+        keys: keys.clone(),
+        background: Arc::new(Later::default()),
+        notice: notice(mailer),
+    };
+    let service = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE), required)
         .method(Arc::new(code))
-        .keys(keys.clone())
-        .background(Arc::new(Later::default()))
-        .notice(notice(mailer))
         .build()
         .unwrap();
     let service = Arc::new(service);

@@ -18,6 +18,7 @@ use aeacus::core::audit::AuditEntry;
 use aeacus::core::error::StoreError;
 use aeacus::core::model::{Ban, Identity, Json, Ticket, User as Account};
 use aeacus::core::ports::Mailer;
+use aeacus::core::service::Required;
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code::store::{EmailCodeStore, Tried};
 use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed};
@@ -471,17 +472,19 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation, sig
     let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), Some(&super::admin_public())).unwrap();
     let mut config = AuthConfig::new(ISSUER, SITE, AUDIENCE);
     config.sign_up = sign_up;
-    let mut builder = AuthService::builder(config);
+    let required = Required {
+        store: store.clone(),
+        keys: Arc::new(keys),
+        // What the request leaves to do is never run: it comes after the answer, which is all that is judged.
+        background: Arc::new(Later::default()),
+        notice: notice(mailer.clone()),
+    };
+    let mut builder = AuthService::builder(config, required);
     if let Some(second) = parts.iter().find_map(|part| part.second_step(store)) {
         builder = builder.second_step(second);
     }
     let service = builder
-        .store(store.clone())
         .methods(parts.iter().map(|part| part.method(store, mailer.clone())))
-        .keys(Arc::new(keys))
-        // What the request leaves to do is never run: it comes after the answer, which is all that is judged.
-        .background(Arc::new(Later::default()))
-        .notice(notice(mailer.clone()))
         .build();
     Arc::new(service.unwrap())
 }

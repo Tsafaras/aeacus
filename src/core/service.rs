@@ -65,24 +65,48 @@ pub struct Authenticated {
 /// What a service is made of, named piece by piece: see [`AuthService::builder`].
 pub struct AuthServiceBuilder {
     config: AuthConfig,
-    store: Option<Arc<dyn Store>>,
+    required: Required,
     methods: Vec<Arc<dyn SignInMethod>>,
     second_step: Option<Arc<dyn SecondStep>>,
     clock: Arc<dyn Clock>,
-    keys: Option<Arc<dyn Keys>>,
     hook: Arc<dyn ClaimsHook>,
-    background: Option<Arc<dyn Background>>,
-    notice: Option<Notice>,
     logout_receivers: Vec<Arc<dyn LogoutReceiver>>,
 }
 
-impl AuthServiceBuilder {
-    /// Where users, sessions and the audit log are kept. Required.
-    pub fn store(mut self, store: Arc<dyn Store>) -> Self {
-        self.store = Some(store);
-        self
-    }
+/// The pieces no service is without, for [`AuthService::builder`]. A struct, so that one left out does
+/// not compile:
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use aeacus::core::ports::{Background, Keys};
+/// # use aeacus::core::service::{Notice, Required};
+/// # use aeacus::store::Store;
+/// # fn pieces(store: Arc<dyn Store>, keys: Arc<dyn Keys>, background: Arc<dyn Background>, notice: Notice) -> Required {
+/// Required { store, keys, background, notice }
+/// # }
+/// ```
+///
+/// ```compile_fail,E0063
+/// # use std::sync::Arc;
+/// # use aeacus::core::ports::{Background, Keys};
+/// # use aeacus::core::service::{Notice, Required};
+/// # use aeacus::store::Store;
+/// # fn pieces(store: Arc<dyn Store>, keys: Arc<dyn Keys>, background: Arc<dyn Background>, notice: Notice) -> Required {
+/// Required { store, keys, background }
+/// # }
+/// ```
+pub struct Required {
+    /// Where users, sessions and the audit log are kept.
+    pub store: Arc<dyn Store>,
+    /// What signs and verifies tokens.
+    pub keys: Arc<dyn Keys>,
+    /// What runs the work a request leaves to do once it is answered: the library starts no task.
+    pub background: Arc<dyn Background>,
+    /// The e-mail that tells a user a way in was added or removed.
+    pub notice: Notice,
+}
 
+impl AuthServiceBuilder {
     /// A way to sign in, made with its own store, mailer and settings. At least one is required.
     pub fn method(mut self, method: Arc<dyn SignInMethod>) -> Self {
         self.methods.push(method);
@@ -98,25 +122,6 @@ impl AuthServiceBuilder {
     /// The second step, asked after any first one of a user who has it. Without one, none is asked.
     pub fn second_step(mut self, second_step: Arc<dyn SecondStep>) -> Self {
         self.second_step = Some(second_step);
-        self
-    }
-
-    /// What signs and verifies tokens. Required.
-    pub fn keys(mut self, keys: Arc<dyn Keys>) -> Self {
-        self.keys = Some(keys);
-        self
-    }
-
-    /// What runs the work a request leaves to do once it is answered: the library starts no task.
-    /// Required.
-    pub fn background(mut self, background: Arc<dyn Background>) -> Self {
-        self.background = Some(background);
-        self
-    }
-
-    /// The e-mail that tells a user a way in was added or removed. Required.
-    pub fn notice(mut self, notice: Notice) -> Self {
-        self.notice = Some(notice);
         self
     }
 
@@ -139,26 +144,25 @@ impl AuthServiceBuilder {
         self
     }
 
-    /// The service. Refuses a required piece left out, a configuration that isn't safe, no method at
+    /// The service. Refuses a configuration that isn't safe, no method at
     /// all, two methods of one name, a method named as the address's kind of way in (`email`), and a
     /// notice whose template uses a variable it does not have.
     pub fn build(self) -> Result<AuthService, String> {
         let Self {
             config,
-            store,
+            required,
             methods,
             second_step,
             clock,
-            keys,
             hook,
-            background,
-            notice,
             logout_receivers,
         } = self;
-        let store = store.ok_or("name the store")?;
-        let keys = keys.ok_or("name the keys")?;
-        let background = background.ok_or("name what runs the work left after an answer")?;
-        let notice = notice.ok_or("name the notice of a way in added or removed")?;
+        let Required {
+            store,
+            keys,
+            background,
+            notice,
+        } = required;
         config.validate()?;
         fits(&notice.template, NOTICE_VARIABLES, &[])?;
         if methods.is_empty() {
@@ -1387,20 +1391,17 @@ pub struct UpdateMeRequest {
 }
 
 impl AuthService {
-    /// Starts a service for a configuration. The store, the keys, what runs work after an answer, the
-    /// notice and at least one way to sign in must be named before [`AuthServiceBuilder::build`]; the
-    /// clock and the claims hook have defaults.
-    pub fn builder(config: AuthConfig) -> AuthServiceBuilder {
+    /// Starts a service for a configuration and the pieces none is without. At least one way to sign
+    /// in must be named before [`AuthServiceBuilder::build`]; the clock and the claims hook have
+    /// defaults.
+    pub fn builder(config: AuthConfig, required: Required) -> AuthServiceBuilder {
         AuthServiceBuilder {
             config,
-            store: None,
+            required,
             methods: Vec::new(),
             second_step: None,
             clock: Arc::new(SystemClock),
-            keys: None,
             hook: Arc::new(NoHook),
-            background: None,
-            notice: None,
             logout_receivers: Vec::new(),
         }
     }

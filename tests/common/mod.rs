@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use aeacus::core::allow::AllowList;
 use aeacus::core::ports::{Background, ClaimsHook, Clock, Email, LogoutReceiver, Mailer, NoHook, Undelivered, Work};
 use aeacus::core::redirect::Pattern;
-use aeacus::core::service::{NOTICE_VARIABLES, Notice};
+use aeacus::core::service::{NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::{email_code, magic_link};
 #[cfg(feature = "postgres")]
@@ -780,8 +780,13 @@ impl Harness {
         }
         named.extend((methods.others)(&store));
         let time = clock.clone();
-        let notice = notice(mailer.clone());
-        let mut builder = AuthService::builder(config);
+        let required = Required {
+            store: store.clone(),
+            keys: keys.clone(),
+            background: later.clone(),
+            notice: notice(mailer.clone()),
+        };
+        let mut builder = AuthService::builder(config, required);
         if let Some(second) = (methods.second)(&store) {
             builder = builder.second_step(second);
         }
@@ -789,16 +794,7 @@ impl Harness {
         if methods.told {
             builder = builder.logout_receiver(received.clone());
         }
-        let service = builder
-            .store(store)
-            .methods(named)
-            .clock(time)
-            .keys(keys.clone())
-            .hook(hook)
-            .background(later.clone())
-            .notice(notice)
-            .build()
-            .unwrap();
+        let service = builder.methods(named).clock(time).hook(hook).build().unwrap();
         let service = Arc::new(service);
         Some(Self {
             app: aeacus::http::router(service.clone()),

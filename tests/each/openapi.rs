@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::common::*;
 use aeacus::core::ports::Mailer;
+use aeacus::core::service::Required;
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::totp::{Totp, TotpKeys, TotpSettings};
 use aeacus::methods::{email_code, magic_link};
@@ -86,13 +87,15 @@ async fn the_description_and_the_router_have_the_same_routes() {
     let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
     let totp_keys = TotpKeys::new(vec![("test".to_owned(), Secret::new([0; 32]))]).unwrap();
     let totp = Totp::new(store.clone(), totp_keys, TotpSettings::new("Test")).unwrap();
-    let service = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE))
+    let required = Required {
+        store,
+        keys: Arc::new(keys),
+        background: Arc::new(Later::default()),
+        notice: notice(mailer),
+    };
+    let service = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE), required)
         .second_step(Arc::new(totp))
-        .store(store)
         .methods(methods)
-        .keys(Arc::new(keys))
-        .background(Arc::new(Later::default()))
-        .notice(notice(mailer))
         .build()
         .unwrap();
     let service = Arc::new(service);

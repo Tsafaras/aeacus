@@ -13,7 +13,7 @@ use aeacus::core::audit::{Trail, Who};
 use aeacus::core::error::StoreError;
 use aeacus::core::model::User as Account;
 use aeacus::core::ports::Mailer;
-use aeacus::core::service::Core;
+use aeacus::core::service::{Core, Required};
 use aeacus::http::{bearer, origin, parse, refuse, respond};
 use aeacus::methods::magic_link::store::{AfterLink, MagicLinkStore, Redeemed};
 use aeacus::methods::magic_link::{MagicLink, MagicLinkSettings};
@@ -388,12 +388,14 @@ async fn a_host_that_names_no_method_is_refused() {
     let store = Arc::new(unreached_store());
     let make = |methods: Vec<Arc<dyn SignInMethod>>| {
         let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
-        AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE))
-            .store(store.clone())
+        let required = Required {
+            store: store.clone(),
+            keys: Arc::new(keys),
+            background: Arc::new(Later::default()),
+            notice: notice(Arc::new(Outbox::default())),
+        };
+        AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE), required)
             .methods(methods)
-            .keys(Arc::new(keys))
-            .background(Arc::new(Later::default()))
-            .notice(notice(Arc::new(Outbox::default())))
             .build()
             .map(|_| ())
     };

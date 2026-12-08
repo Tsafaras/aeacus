@@ -13,7 +13,7 @@ use crate::common::*;
 use aeacus::core::audit::Trail;
 use aeacus::core::model::AmrEntry;
 use aeacus::core::ports::{Clock, Mailer};
-use aeacus::core::service::{Core, Vouched};
+use aeacus::core::service::{Core, Required, Vouched};
 use aeacus::http::{bearer, no_store, origin, parse, refuse_stale, respond};
 use aeacus::methods::NotUsed;
 use aeacus::methods::email_code::store::EmailCodeStore;
@@ -694,12 +694,14 @@ async fn a_provider_s_routes_tell_nobody_who_has_an_account() {
 #[tokio::test]
 async fn a_method_named_as_the_address_s_kind_is_refused() {
     let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
-    let refused = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE))
-        .store(Arc::new(unreached_store()))
+    let required = Required {
+        store: Arc::new(unreached_store()),
+        keys: Arc::new(keys),
+        background: Arc::new(Later::default()),
+        notice: notice(Arc::new(Outbox::default())),
+    };
+    let refused = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE), required)
         .method(Arc::new(Provider { name: "email" }))
-        .keys(Arc::new(keys))
-        .background(Arc::new(Later::default()))
-        .notice(notice(Arc::new(Outbox::default())))
         .build();
     assert!(refused.err().unwrap().contains("can't be named email"));
 }

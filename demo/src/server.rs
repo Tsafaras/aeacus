@@ -8,7 +8,7 @@ use std::sync::Arc;
 use aeacus::cookies::SessionCookies;
 use aeacus::core::model::SignedIn;
 use aeacus::core::ports::Mailer;
-use aeacus::core::service::{NOTICE_VARIABLES, Notice};
+use aeacus::core::service::{NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::oidc::Landing;
 use aeacus::methods::{email_code, magic_link};
@@ -349,7 +349,19 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<AuthServic
     let passkeys = Passkeys::new(store.clone(), passkey_settings)?;
     let keys = TotpKeys::new(vec![("demo".to_owned(), totp_key()?)])?;
     let totp = Totp::new(store.clone(), keys, TotpSettings::new("aeacus demo"))?;
-    let mut builder = AuthService::builder(auth_config(site));
+    let required = Required {
+        store: store.clone(),
+        // A key made at each start: none is kept in the repository, and an access token of an earlier
+        // run is refused (its refresh token still renews).
+        keys: Arc::new(JwkKeys::from_json(&JwkKeys::generate()?, None)?),
+        // The work a request leaves once answered, on the server's runtime.
+        background: Arc::new(Spawn),
+        notice: Notice {
+            mailer: mailer.clone(),
+            template: EmailTemplate::new("Your ways in", NOTICE_EMAIL, NOTICE_VARIABLES)?,
+        },
+    };
+    let mut builder = AuthService::builder(auth_config(site), required);
     // Each provider the host has a client of its own at (`demo/.env.example`): registered there with
     // the redirection URI `{site}/auth/v1/oidc/{name}/callback`.
     let client = |name: &str| {
@@ -374,19 +386,9 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<AuthServic
     }
     builder
         .second_step(Arc::new(totp))
-        .store(store)
         .method(Arc::new(code))
         .method(Arc::new(link))
         .method(Arc::new(passkeys))
-        // A key made at each start: none is kept in the repository, and an access token of an earlier
-        // run is refused (its refresh token still renews).
-        .keys(Arc::new(JwkKeys::from_json(&JwkKeys::generate()?, None)?))
-        // The work a request leaves once answered, on the server's runtime.
-        .background(Arc::new(Spawn))
-        .notice(Notice {
-            mailer,
-            template: EmailTemplate::new("Your ways in", NOTICE_EMAIL, NOTICE_VARIABLES)?,
-        })
         .build()
 }
 
