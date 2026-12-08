@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 use sqlx::types::Json as SqlJson;
 use sqlx::{AssertSqlSafe, PgPool};
 
-use aeacus::core::error::AuthError;
-use aeacus::core::model::{Json, format_time};
-use aeacus::core::ports::{ClaimsHook, HookInput};
+use crate::core::error::AuthError;
+use crate::core::model::{Json, format_time};
+use crate::core::ports::{ClaimsHook, HookInput};
 
 /// The claims hook as a function of the host's in PostgreSQL.
 #[derive(Debug, Clone)]

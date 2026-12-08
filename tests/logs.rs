@@ -9,5 +9,6 @@ mod common;
 #[path = "each/logs.rs"]
 mod sqlite;
 
+#[cfg(feature = "postgres")]
 #[path = "each/logs.rs"]
 mod postgres;

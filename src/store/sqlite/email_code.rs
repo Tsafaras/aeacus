@@ -10,12 +10,12 @@ use super::identities::has_identity;
 use super::sessions::grant as make;
 use super::users::{confirm, is_there, stamp_email, user};
 use super::{SqliteStore, at, failed, micros};
-use aeacus::core::error::StoreError;
-use aeacus::core::model::{EMAIL, User};
-use aeacus::core::secret::Secret;
-use aeacus::methods::NotUsed;
-use aeacus::methods::email_code::store::{CodeAttempt, EmailCodeStore, Tried};
-use aeacus::store::Grant;
+use crate::core::error::StoreError;
+use crate::core::model::{EMAIL, User};
+use crate::core::secret::Secret;
+use crate::methods::NotUsed;
+use crate::methods::email_code::store::{CodeAttempt, EmailCodeStore, Tried};
+use crate::store::Grant;
 
 #[async_trait]
 impl EmailCodeStore for SqliteStore {

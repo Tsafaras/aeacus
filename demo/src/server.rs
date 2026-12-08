@@ -14,11 +14,11 @@ use aeacus::methods::oidc::Landing;
 use aeacus::methods::{email_code, magic_link};
 use aeacus::runtime::Spawn;
 use aeacus::smtp::SmtpMailer;
+use aeacus::store::postgres::{self, PgStore};
 use aeacus::{
     AuthConfig, AuthError, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Oidc,
     OidcSettings, PasskeySettings, Passkeys, Provider, Secret, Totp, TotpKeys, TotpSettings,
 };
-use aeacus_postgres::{self as postgres, PgStore};
 use axum::Router;
 use axum::body::Body;
 use axum::handler::Handler;

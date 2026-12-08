@@ -10,14 +10,14 @@ use super::identities::has_identity;
 use super::sessions::grant as make;
 use super::users::{confirm, is_there, stamp_email, user};
 use super::{SqliteStore, at, at_or_never, failed, micros};
-use aeacus::core::error::StoreError;
-use aeacus::core::model::{EMAIL, User};
-use aeacus::core::secret::Secret;
-use aeacus::methods::NotUsed;
-use aeacus::methods::magic_link::store::{
+use crate::core::error::StoreError;
+use crate::core::model::{EMAIL, User};
+use crate::core::secret::Secret;
+use crate::methods::NotUsed;
+use crate::methods::magic_link::store::{
     AfterLink, CodeOutcome, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed,
 };
-use aeacus::store::Grant;
+use crate::store::Grant;
 
 /// Ends the session a code made, used again: RFC 6749 section 4.1.2, "SHOULD revoke (when possible) all
 /// tokens previously issued based on that authorization code". Its refresh tokens go with it, and its

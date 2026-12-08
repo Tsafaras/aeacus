@@ -92,8 +92,8 @@ mod on_sqlite {
     use std::sync::Arc;
 
     use aeacus::methods::{email_code, magic_link};
+    use aeacus::store::sqlite::{self, SqliteStore};
     use aeacus::store::{Migrations, testing};
-    use aeacus_sqlite::{self as sqlite, SqliteStore};
     use sqlx::SqlitePool;
 
     use crate::common::sqlite_file;
@@ -117,12 +117,13 @@ mod on_sqlite {
     parts!(sqlite);
 }
 
+#[cfg(feature = "postgres")]
 mod on_postgres {
     use std::sync::Arc;
 
     use aeacus::methods::{email_code, magic_link};
+    use aeacus::store::postgres::{self, PgStore};
     use aeacus::store::{Migrations, testing};
-    use aeacus_postgres::{self as postgres, PgStore};
     use sqlx::PgPool;
     use sqlx::postgres::PgPoolOptions;
 

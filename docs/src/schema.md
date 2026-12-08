@@ -27,14 +27,14 @@ whose numbered steps make it:
 | `oidc` | `oidc_flows` | `id`, `kind` (`sign_in` or `link`), `start_hash` (a link's, until its browser is sent), `state_hash` (null once answered), `browser_hash`, `provider`, `code_challenge` (the app's), `redirect_to`, `again` (started to prove a user again: its code never makes a session), `created_at`, `code_hash`, `code_issued_at`, `subject`, `email`, `email_verified` (the account the provider vouched for, until the code is traded), `code_used_at`, `session_id` (the session a sign-in's code made), `user_id`, `link_session_id` (a link's user and session, the row going with either): hashes only (SHA-256), a row kept until its code would have run out; the provider's tokens never |
 
 A user's rows go with it (`ON DELETE CASCADE`), a session's refresh tokens with the session. The steps
-are SQL files, `stores/<backend>/migrations/<owner>/NNNN_name.sql`, built into the backend's crate,
-and each is a `store::Migrations`: `aeacus_postgres::CORE`, `EMAIL_CODE`, `MAGIC_LINK`, `TOTP`,
-`PASSKEYS`, `OIDC`, `CLIENTS`, and the same names in `aeacus_sqlite`. A step once released never changes; a change is a step
+are SQL files, `migrations/<backend>/<owner>/NNNN_name.sql`, built into the crate, and each is a
+`store::Migrations`: `postgres::CORE`, `EMAIL_CODE`, `MAGIC_LINK`, `TOTP`, `PASSKEYS`, `OIDC`,
+`CLIENTS`, and the same names in `sqlite`. A step once released never changes; a change is a step
 added. Nothing is released yet, so each owner has one step, the tables as they are: the steps of 0.7.0 and
 before were made into it, and a database an earlier build migrated is refused (it has steps recorded
 that this build does not know) and is made again.
 
-`aeacus_postgres::migrate(&pool, methods)` applies the core's steps, always, and those of each set it is
+`store::postgres::migrate(&pool, methods)` applies the core's steps, always, and those of each set it is
 given: the methods the host names, and a method of its own with its own steps. It applies what is not
 recorded in `auth.migrations` yet, in order, each step in a transaction of its own together with its
 record, under an advisory lock, so two servers starting at once apply each step once. The lock is held
@@ -48,13 +48,13 @@ const FAKE: Migrations = Migrations {
     owner: "fake", // its name
     steps: &[include_str!("migrations/postgres/0001_fake_tokens.sql")],
 };
-aeacus_postgres::migrate(&pool, &[aeacus_postgres::EMAIL_CODE, FAKE]).await?;
+postgres::migrate(&pool, &[postgres::EMAIL_CODE, FAKE]).await?;
 ```
 
 It refuses, and changes nothing, when the schema has a step recorded that this build does not know (a
 newer build migrated it), and when the `auth` schema has tables but no record of migrations.
 
-`aeacus_sqlite::migrate(&pool, methods)` does the same for SQLite, recording in `auth_migrations`. All of
+`store::sqlite::migrate(&pool, methods)` does the same for SQLite, recording in `auth_migrations`. All of
 a run is one transaction that holds the write lock: it applies every step or none, and of two servers
 starting at once the second waits and finds nothing left to do. It refuses a step recorded that the
 build does not know; tables of the host's own in the same file are not its concern.

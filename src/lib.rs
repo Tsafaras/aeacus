@@ -8,10 +8,9 @@
 //! framework-free, given everything outside it as a trait: the store ([`store`]), and the clock, the
 //! signing keys, the claims hook and the background ([`core::ports`]). Sign-in methods ([`methods`]) are
 //! units a host builds, each with its store trait, its settings, its e-mail and its routes, and names
-//! to the service; the core makes every session ([`core::service::Core::sign_in`]). A store is a crate
-//! of its own beside this one: `aeacus-postgres` (the store, the schema it works on, the hook as a
-//! function) or `aeacus-sqlite` (the store on a file, with no server). Optional features add what else
-//! a server is made of:
+//! to the service; the core makes every session ([`core::service::Core::sign_in`]). Optional features
+//! add what a server is made of: `postgres` (the store, the schema it works on, the hook as a function),
+//! `sqlite` (the store on a file, with no server),
 //! `smtp` (the mailer), `logout` (telling a back end over HTTPS that a session ended) and `axum` (the
 //! HTTP API as a `Router`, and a session kept in cookies: [`cookies`]); `tokio` adds the glue for a host on tokio (`runtime`), and `testing` the
 //! suite every store must pass ([`store::testing`]) and a session in one call for a host's tests

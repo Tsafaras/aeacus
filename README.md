@@ -20,7 +20,7 @@ session.
 The book in `docs/` is the specification of what the crate does and holds to. It is published as one
 site with the crate's reference, built from the doc comments, and `openapi.json`.
 
-- [Shape](docs/src/shape.md): the three crates, the parts, the features, and settings read from a file.
+- [Shape](docs/src/shape.md): the parts, the features, and settings read from a file.
 - [The API](docs/src/api.md) and [the access token](docs/src/access-token.md).
 - [What it holds to](docs/src/holds.md): the rules, by subject.
 - [The audit log](docs/src/audit-log.md), [behaviour to know](docs/src/behaviour.md) and

@@ -10,11 +10,11 @@ use super::identities::insert;
 use super::sessions::grant as make;
 use super::users::{lock_user, user};
 use super::{PgStore, failed};
-use aeacus::core::error::StoreError;
-use aeacus::core::model::{Identity, User};
-use aeacus::methods::passkeys::NAME;
-use aeacus::methods::passkeys::store::{Challenge, Found, Listed, NewPasskey, PasskeyStore, Use};
-use aeacus::store::Grant;
+use crate::core::error::StoreError;
+use crate::core::model::{Identity, User};
+use crate::methods::passkeys::NAME;
+use crate::methods::passkeys::store::{Challenge, Found, Listed, NewPasskey, PasskeyStore, Use};
+use crate::store::Grant;
 
 fn challenge_of(row: &sqlx::postgres::PgRow) -> Result<Challenge, sqlx::Error> {
     Ok(Challenge {

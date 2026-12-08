@@ -10,13 +10,8 @@
 //!
 //! A time is kept as the microseconds since the epoch, in UTC: an integer, which sorts and compares
 //! as the time does, whatever the host's time zone, and is as fine as PostgreSQL's. An id is a UUID's
-//! 16 bytes, and JSON is text. The claims hook is a [`aeacus::core::ports::ClaimsHook`] the host writes
+//! 16 bytes, and JSON is text. The claims hook is a [`crate::core::ports::ClaimsHook`] the host writes
 //! in Rust.
-
-// The reference is built from the doc comments (`cargo doc`): a public item without one is refused.
-#![deny(missing_docs)]
-// A link between items that leads nowhere fails `cargo doc`, and so `cargo xtask docs`.
-#![deny(rustdoc::broken_intra_doc_links)]
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -26,8 +21,8 @@ use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
-use aeacus::core::error::{DatabaseError, StoreError};
-use aeacus::store::Migrations;
+use crate::core::error::{DatabaseError, StoreError};
+use crate::store::Migrations;
 
 mod audit;
 #[cfg(feature = "clients")]
@@ -123,47 +118,51 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<SqlitePool, sqlx
 /// The core's tables: always applied.
 pub const CORE: Migrations = Migrations {
     owner: "core",
-    steps: &[include_str!("../migrations/core/0001_core.sql")],
+    steps: &[include_str!("../../../migrations/sqlite/core/0001_core.sql")],
 };
 
-/// The tables of e-mailed codes ([`aeacus::methods::email_code`]).
+/// The tables of e-mailed codes ([`crate::methods::email_code`]).
 pub const EMAIL_CODE: Migrations = Migrations {
-    owner: aeacus::methods::email_code::NAME,
-    steps: &[include_str!("../migrations/email_code/0001_email_codes.sql")],
+    owner: crate::methods::email_code::NAME,
+    steps: &[include_str!(
+        "../../../migrations/sqlite/email_code/0001_email_codes.sql"
+    )],
 };
 
-/// The tables of magic links ([`aeacus::methods::magic_link`]).
+/// The tables of magic links ([`crate::methods::magic_link`]).
 pub const MAGIC_LINK: Migrations = Migrations {
-    owner: aeacus::methods::magic_link::NAME,
-    steps: &[include_str!("../migrations/magic_link/0001_magic_links.sql")],
+    owner: crate::methods::magic_link::NAME,
+    steps: &[include_str!(
+        "../../../migrations/sqlite/magic_link/0001_magic_links.sql"
+    )],
 };
 
-/// The tables of the second step by an authenticator app ([`aeacus::methods::totp`]).
+/// The tables of the second step by an authenticator app ([`crate::methods::totp`]).
 #[cfg(feature = "totp")]
 pub const TOTP: Migrations = Migrations {
-    owner: aeacus::methods::totp::NAME,
-    steps: &[include_str!("../migrations/totp/0001_totp.sql")],
+    owner: crate::methods::totp::NAME,
+    steps: &[include_str!("../../../migrations/sqlite/totp/0001_totp.sql")],
 };
 
-/// The tables of passkeys ([`aeacus::methods::passkeys`]).
+/// The tables of passkeys ([`crate::methods::passkeys`]).
 #[cfg(feature = "passkeys")]
 pub const PASSKEYS: Migrations = Migrations {
-    owner: aeacus::methods::passkeys::NAME,
-    steps: &[include_str!("../migrations/passkeys/0001_passkeys.sql")],
+    owner: crate::methods::passkeys::NAME,
+    steps: &[include_str!("../../../migrations/sqlite/passkeys/0001_passkeys.sql")],
 };
 
-/// The tables of users' clients ([`aeacus::methods::clients`]).
+/// The tables of users' clients ([`crate::methods::clients`]).
 #[cfg(feature = "clients")]
 pub const CLIENTS: Migrations = Migrations {
-    owner: aeacus::methods::clients::NAME,
-    steps: &[include_str!("../migrations/clients/0001_clients.sql")],
+    owner: crate::methods::clients::NAME,
+    steps: &[include_str!("../../../migrations/sqlite/clients/0001_clients.sql")],
 };
 
-/// The table of signing in with a provider ([`aeacus::methods::oidc`]).
+/// The table of signing in with a provider ([`crate::methods::oidc`]).
 #[cfg(feature = "oidc")]
 pub const OIDC: Migrations = Migrations {
-    owner: aeacus::methods::oidc::NAME,
-    steps: &[include_str!("../migrations/oidc/0001_oidc_flows.sql")],
+    owner: crate::methods::oidc::NAME,
+    steps: &[include_str!("../../../migrations/sqlite/oidc/0001_oidc_flows.sql")],
 };
 
 /// Brings the tables up to date: the core's steps ([`CORE`]) and those of each set given (the methods

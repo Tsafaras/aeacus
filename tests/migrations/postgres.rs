@@ -3,7 +3,7 @@
 //! untouched.
 
 use aeacus::store::Migrations;
-use aeacus_postgres::{EMAIL_CODE, MAGIC_LINK, migrate};
+use aeacus::store::postgres::{EMAIL_CODE, MAGIC_LINK, migrate};
 use sqlx::PgPool;
 
 use crate::common::*;

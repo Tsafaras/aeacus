@@ -9,11 +9,11 @@ use uuid::Uuid;
 use super::audit::record;
 use super::users::{lock_user, user};
 use super::{PgStore, failed};
-use aeacus::core::audit::{AuditEntry, Who};
-use aeacus::core::error::StoreError;
-use aeacus::core::model::{AmrEntry, Ticket};
-use aeacus::core::secret::Secret;
-use aeacus::store::{
+use crate::core::audit::{AuditEntry, Who};
+use crate::core::error::StoreError;
+use crate::core::model::{AmrEntry, Ticket};
+use crate::core::secret::Secret;
+use crate::store::{
     Ended, Grant, Kept, NewSession, Outlived, RefreshTokenOwner, Rotation, Seen, Sessions, SignOutScope,
 };
 

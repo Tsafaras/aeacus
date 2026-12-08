@@ -4,9 +4,9 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use super::{SqliteStore, failed, micros};
-use aeacus::core::audit::AuditEntry;
-use aeacus::core::error::StoreError;
-use aeacus::store::AuditLog;
+use crate::core::audit::AuditEntry;
+use crate::core::error::StoreError;
+use crate::store::AuditLog;
 
 /// Writes an entry, in the caller's transaction if it has one.
 pub(super) async fn record(executor: impl sqlx::SqliteExecutor<'_>, entry: AuditEntry) -> Result<(), sqlx::Error> {

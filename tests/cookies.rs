@@ -9,5 +9,6 @@ mod common;
 #[path = "each/cookies.rs"]
 mod sqlite;
 
+#[cfg(feature = "postgres")]
 #[path = "each/cookies.rs"]
 mod postgres;

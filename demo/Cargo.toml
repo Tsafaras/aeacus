@@ -15,7 +15,6 @@ crate-type = ["cdylib", "rlib"]
 # binary with it.
 ssr = [
     "dep:aeacus",
-    "dep:aeacus-postgres",
     "dep:async-trait",
     "dep:axum",
     "dep:base64",
@@ -39,8 +38,7 @@ leptos = "0.8.23"
 leptos_router = "0.8.17"
 serde = { version = "1.0.229", features = ["derive"] }
 
-aeacus = { path = "..", features = ["axum", "oidc", "passkeys", "smtp", "tokio", "totp"], optional = true }
-aeacus-postgres = { path = "../stores/postgres", features = ["oidc", "passkeys", "totp"], optional = true }
+aeacus = { path = "..", features = ["axum", "oidc", "passkeys", "postgres", "smtp", "tokio", "totp"], optional = true }
 async-trait = { version = "0.1.92", optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"], optional = true }
 base64 = { version = "0.23.1", optional = true }

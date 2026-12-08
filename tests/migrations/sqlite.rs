@@ -3,7 +3,7 @@
 //! untouched.
 
 use aeacus::store::Migrations;
-use aeacus_sqlite::{EMAIL_CODE, MAGIC_LINK, connect, migrate};
+use aeacus::store::sqlite::{EMAIL_CODE, MAGIC_LINK, connect, migrate};
 use sqlx::SqlitePool;
 
 use crate::common::sqlite_file;
