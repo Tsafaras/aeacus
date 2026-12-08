@@ -147,7 +147,7 @@
 
   | `event` | Sent when | Setting, and its default |
   |---|---|---|
-  | `after_failed_tries` | a proof succeeds after tries that failed where a store counts them: at the same e-mailed code, or at the second step since its last right code or quiet spell | `notify_after_failed_tries`: on |
+  | `after_failed_tries` | an e-mailed code is right after wrong tries at the same code. Not at the second step, whose first wrong try was told as it was made (`second_step_failed`) | `notify_after_failed_tries`: on |
   | `after_away` | a session is made and the user's last sign-in is older than the setting | `notify_after_away`: 90 days; none, never |
   | `second_step_failed` | whoever passed the first step, or is signed in, types a wrong code or recovery code at the second: the first wrong one since a right one or a quiet spell, so once at most in each, however many follow | `notify_second_step_failed`: on |
   | `new_device` | a session is made on a device (`session_device_name`'s browser and system) that none of the user's other live sessions is on | `notify_new_device`: on, and nothing is told while `session_device_name` is off |

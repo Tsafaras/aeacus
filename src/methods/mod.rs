@@ -112,8 +112,9 @@ pub trait Proof: Send + Sync {
     fn follows(&self) -> Option<&Ticket> {
         None
     }
-    /// How many tries failed before this one, where the method's store counts them (an e-mailed code,
-    /// a second step): a user whose proof follows any is told ([`Core::notify_attempt`]).
+    /// How many tries failed before this one, where the method's store counts them (an e-mailed
+    /// code): a user whose proof follows any is told ([`Core::notify_attempt`]). A second step says
+    /// none: its first wrong try was told already.
     fn failed_tries(&self) -> u32 {
         0
     }

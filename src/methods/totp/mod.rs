@@ -303,8 +303,6 @@ struct Checked {
     used: Use,
     /// The recovery codes it turns on, as they are shown.
     recovery_codes: Option<Vec<Secret<String>>>,
-    /// The tries before this one, since the last right one or quiet spell.
-    failed: u32,
 }
 
 impl Totp {
@@ -505,6 +503,7 @@ impl Totp {
                 // The first step was passed, or the user is signed in, and this one failed (OWASP ASVS
                 // 5.0, 6.3.5: "only one of multiple factors"). Told at the first wrong try of a run
                 // only: once at most between two right codes or quiet spells, whoever keeps guessing.
+                // The right code after it tells nothing more: the user has heard of the run.
                 if let Some(user) = user.filter(|_| confirmed && attempts == 1)
                     && core.config.notify_second_step_failed
                 {
@@ -532,11 +531,7 @@ impl Totp {
                 .as_ref()
                 .map(|codes| codes.iter().map(recovery_hash).collect()),
         };
-        Ok(Checked {
-            used,
-            recovery_codes,
-            failed: attempts.saturating_sub(1),
-        })
+        Ok(Checked { used, recovery_codes })
     }
 
     /// `POST /totp/verify`: a code, or a recovery code, with the ticket of the first step, for the
@@ -573,7 +568,6 @@ impl Totp {
                     user: user.clone(),
                     ticket: held.as_ref().map(|(ticket, _)| ticket.clone()),
                     used: checked.used,
-                    failed: checked.failed,
                 };
                 (Ok(proof), checked.recovery_codes)
             }
@@ -709,8 +703,6 @@ struct TotpProof {
     /// The ticket it came with, which holds the first step.
     ticket: Option<Ticket>,
     used: Use,
-    /// The tries at the second step before the right one.
-    failed: u32,
 }
 
 #[async_trait]
@@ -725,10 +717,6 @@ impl Proof for TotpProof {
 
     fn follows(&self) -> Option<&Ticket> {
         self.ticket.as_ref()
-    }
-
-    fn failed_tries(&self) -> u32 {
-        self.failed
     }
 
     async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {

@@ -942,7 +942,7 @@ async fn no_route_tells_who_has_a_second_step() {
 // --- what a user is told of (OWASP ASVS 5.0, 6.3.5) ---------------------------------------------------------
 
 #[tokio::test]
-async fn a_second_step_failed_is_told_once_in_a_run_and_a_sign_in_after_it_too() {
+async fn a_second_step_failed_is_told_once_in_a_run() {
     let h = harness!(|_| {}, None, OFFERED);
     let user = h.user(json!({})).await;
     let on = turn_on(&h, &user).await;
@@ -954,16 +954,15 @@ async fn a_second_step_failed_is_told_once_in_a_run_and_a_sign_in_after_it_too()
         trade(&h, &held, &wrong(&h, &on.secret)).await.refused(401, REFUSED);
     }
     assert_eq!(h.attempts_to(&user.email), ["second_step_failed totp"]);
-    // The right code after them: the sign-in follows tries that failed.
+    // The right code after them tells nothing more: the user has heard of the run.
     trade(&h, &held, &code(&h, &on.secret, 1)).await.ok();
-    let told = ["second_step_failed totp", "after_failed_tries totp"];
-    assert_eq!(h.attempts_to(&user.email), told);
+    assert_eq!(h.attempts_to(&user.email), ["second_step_failed totp"]);
 
     // A right code starts a new run: the next wrong one is told again, a wrong recovery code as a code.
     let held = ticket(&h, &user).await;
     let guess = json!({"ticket": held, "recovery_code": "aaaa-bbbb-cccc"});
     h.call("POST", "/totp/verify", guess).await.refused(401, REFUSED);
-    assert_eq!(h.attempts_to(&user.email).len(), 3);
+    assert_eq!(h.attempts_to(&user.email).len(), 2);
 }
 
 #[tokio::test]

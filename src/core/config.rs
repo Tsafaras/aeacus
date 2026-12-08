@@ -87,8 +87,9 @@ pub struct AuthConfig {
     /// renewal, from [`AuthConfig::client_address_header`], which must be named. Off by default: an
     /// address is personal data, and the host says what it keeps.
     pub session_address: bool,
-    /// Whether a user is e-mailed when a proof of its succeeds after tries that failed, at the same
-    /// e-mailed code or at its second step ([`crate::core::service::Core::notify_attempt`]). On by
+    /// Whether a user is e-mailed when a proof of its succeeds after tries that failed at the same
+    /// e-mailed code ([`crate::core::service::Core::notify_attempt`]); a second step's wrong try is
+    /// told when it is made ([`AuthConfig::notify_second_step_failed`]), and not again. On by
     /// default, and after any one failed try: OWASP ASVS 5.0, 6.3.5, says "several" and names no number,
     /// so the figure is the crate's own.
     pub notify_after_failed_tries: bool,
