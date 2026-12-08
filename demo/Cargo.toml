@@ -4,7 +4,7 @@ version = "0.0.0"
 description = "A host of aeacus to try its ways to sign in by hand, in a browser or the desktop app"
 edition = "2024"
 rust-version = "1.94"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [lib]

@@ -4,7 +4,7 @@ version = "0.0.0"
 description = "The aeacus demo as an app: a Tauri 2 window on the demo server"
 edition = "2024"
 rust-version = "1.94"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 publish = false
 
 # Tauri 2's layout: the app is a library, which a desktop binary (main.rs) runs, and which mobile

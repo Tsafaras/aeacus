@@ -30,3 +30,8 @@ site with the crate's reference, built from the doc comments, and `openapi.json`
 - [Working on it](docs/src/working-on-it.md): the checks a change passes, and the tests.
 
 `cargo xtask docs` builds the site into `target/site` (it needs `mdbook`).
+
+## Licence
+
+Under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT licence](LICENSE-MIT),
+at your choice. A contribution offered for the crate is under both, with no other terms.

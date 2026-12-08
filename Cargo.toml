@@ -17,7 +17,7 @@ default-members = [".", "stores/postgres", "stores/sqlite"]
 version = "0.7.0"
 edition = "2024"
 rust-version = "1.94"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
