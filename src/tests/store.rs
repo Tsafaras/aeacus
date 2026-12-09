@@ -653,7 +653,7 @@ async fn rotation<S: Store + 'static>(store: &Arc<S>) {
     // Used again within the interval of its first use (clients racing): a sibling, nothing revoked.
     let session = signed_in(store, &user, at(0)).await;
     let first = issued(store, &session.refresh_token_hash, 100).await;
-    let sibling = issued(store, &session.refresh_token_hash, 100 + INTERVAL).await;
+    let sibling = issued(store, &session.refresh_token_hash, 100 + INTERVAL - 1).await;
     let owner = store.refresh_token_owner(&first).await.unwrap().unwrap();
     assert_eq!((owner.session_id, owner.user.id), (session.id, user.id));
     issued(store, &first, 120).await;
@@ -664,6 +664,23 @@ async fn rotation<S: Store + 'static>(store: &Arc<S>) {
     assert!(matches!(named.await.unwrap(), Rotation::Issued));
     let owner = store.refresh_token_owner(&next).await.unwrap().unwrap();
     assert_eq!(owner.account_role.as_deref(), Some("role"));
+
+    // With no interval (RFC 9700 section 4.14.2) there is no race, even at the moment of the first use:
+    // the token issued first gives way to the second, as after an answer lost, and is reuse when sent.
+    let strict = signed_in(store, &user, at(0)).await;
+    let mut given = Vec::new();
+    for _ in 0..2 {
+        let next = hash();
+        let (token, none) = (&strict.refresh_token_hash, Duration::zero());
+        let rotated = store.rotate_refresh_token(token, &next, None, &NOWHERE, none, NO_LIMIT, at(100));
+        assert!(matches!(rotated.await.unwrap(), Rotation::Issued));
+        given.push(next);
+    }
+    let (reuse, _) = rotate(store, &given[0], 101).await;
+    assert!(
+        matches!(reuse, Rotation::AlreadyUsed),
+        "with no interval, two tokens of one were both live: {reuse:?}"
+    );
 
     // After the interval, none of its replacements used (the answer was lost): a new token, and the
     // one issued before gives way. That one sent later is reuse: it was revoked without being used.

@@ -7,7 +7,8 @@
 //! `SameSite` and the `__Host-` prefix, those of the draft that is to replace it
 //! (draft-ietf-httpbis-rfc6265bis-22, in the RFC Editor's queue), which browsers follow.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -15,18 +16,31 @@ use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
+use chrono::{DateTime, Duration, Utc};
+use tokio::sync::OnceCell;
 
 use crate::core::audit::Origin;
 use crate::core::config::AuthConfig;
 use crate::core::error::AuthError;
 use crate::core::model::Session;
-use crate::core::secret::Secret;
+use crate::core::secret::{Secret, sha256_hex};
 use crate::core::service::{AuthService, Authenticated, RefreshRequest};
 use crate::http::{bearer, cookie, from_the_host, no_store, origin, refuse};
 
 /// What a browser takes for one cookie, name and value together (RFC 6265 section 6.1: "at least
 /// 4096 bytes per cookie"; OWASP ASVS 5.0, 3.3.5, as guidance).
 const LARGEST: usize = 4096;
+
+/// How long the pair a refresh token was renewed for is handed to the requests that come with that
+/// same token: long enough for the requests one page makes at once to arrive, and no longer. The
+/// crate's own figure: no standard names one.
+const AT_ONCE: i64 = 2;
+
+/// One renewal, and when it was started: what every request that came with its refresh token is given.
+struct Renewal {
+    started: DateTime<Utc>,
+    renewed: OnceCell<Result<Session, AuthError>>,
+}
 
 /// The session's two cookies, as a host names them once and uses them everywhere.
 ///
@@ -48,6 +62,8 @@ pub struct SessionCookies {
     secure: bool,
     refresh_age: i64,
     refusal: Arc<dyn Fn(AuthError) -> Response + Send + Sync>,
+    /// The renewals of the last moments, by the hash of the refresh token each came with.
+    renewals: Arc<Mutex<HashMap<String, Arc<Renewal>>>>,
 }
 
 /// What a layer does with a request nobody is signed in on.
@@ -83,6 +99,7 @@ impl SessionCookies {
             secure,
             refresh_age: config.session_inactivity.num_seconds(),
             refusal: Arc::new(refuse),
+            renewals: Arc::default(),
         }
     }
 
@@ -208,9 +225,9 @@ impl SessionCookies {
     ///   (`cross_site_request`), its cookies left as they are.
     /// - **A session is renewed when its access token ran out** (or its cookie did), as
     ///   `POST /session/refresh` renews one: the refresh token rotated, its reuse detected. The new
-    ///   pair is set on the answer. Two requests racing with one refresh token are each given a
-    ///   pair that is good, within [`AuthConfig::refresh_reuse_interval`]; past it, the rules of
-    ///   reuse hold, as for any client.
+    ///   pair is set on the answer. Requests at once with one refresh token are renewed once, and
+    ///   each given the same pair, for two seconds, by the instance they reach; past that, the
+    ///   rules of reuse hold, as for any client.
     /// - **Cookies that are no good are cleared**, both: a forged token, a client's (`act`), a
     ///   session that ended, a refresh token reused or unknown, a user banned or gone.
     /// - **A request that could not be checked is refused**: when the store cannot be asked the
@@ -253,13 +270,47 @@ impl SessionCookies {
         let (true, Some(refresh_token)) = (renews, refresh) else {
             return Err(refused);
         };
-        let request = RefreshRequest {
-            refresh_token: Some(refresh_token),
-            account_role: None,
-        };
-        let session = service.refresh(from, request).await?;
+        let session = self.renew(service, from, refresh_token).await?;
         let caller = service.authenticate(Some(&session.access_token)).await?;
         Ok((caller, session.access_token.clone(), Some(session)))
+    }
+}
+
+impl SessionCookies {
+    /// Renews a session once for all the requests that come with one refresh token at once. A browser
+    /// sends every request of a page with the same cookie, and a refresh token is good once (RFC 9700
+    /// section 4.14.2): renewed one by one, all but the first would be reuse, and end the session. So
+    /// the first renews, and the others, for [`AT_ONCE`] seconds, are given the pair it got: the same
+    /// pair, so whichever answer the browser keeps last, it holds the one live token, and a thief who
+    /// sent the cookie in that moment holds it too, and is found out at the next renewal. Kept in this
+    /// instance's memory alone: requests at once that reach two instances are the store's to judge.
+    async fn renew(&self, service: &AuthService, from: Origin, token: Secret<String>) -> Result<Session, AuthError> {
+        let now = service.core().clock.now();
+        let renewal = self.renewals.lock().ok().map(|mut renewals| {
+            renewals.retain(|_, renewal| now - renewal.started < Duration::seconds(AT_ONCE));
+            let new = || Renewal {
+                started: now,
+                renewed: OnceCell::new(),
+            };
+            let key = sha256_hex(&token).into_inner();
+            renewals.entry(key).or_insert_with(|| Arc::new(new())).clone()
+        });
+        let renew = || async {
+            let request = RefreshRequest {
+                refresh_token: Some(token.clone()),
+                account_role: None,
+            };
+            match service.refresh(from, request).await {
+                // Not checked: the next request asks again.
+                Err(failed) if failed.status >= 500 => Err(failed),
+                renewed => Ok(renewed),
+            }
+        };
+        match renewal {
+            Some(renewal) => renewal.renewed.get_or_try_init(renew).await?.clone(),
+            // The lock is poisoned: each request renews for itself.
+            None => renew().await?,
+        }
     }
 }
 

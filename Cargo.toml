@@ -18,8 +18,8 @@ postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs-native-roots
 sqlite = ["dep:sqlx", "sqlx/sqlite-bundled"]
 # E-mail over SMTP.
 smtp = ["dep:lettre"]
-# The HTTP API as an axum Router.
-axum = ["dep:axum"]
+# The HTTP API as an axum Router; tokio, which axum runs on, for the cookies' one renewal at a time.
+axum = ["dep:axum", "dep:tokio"]
 # A second step: codes from an authenticator app (RFC 6238), its secrets encrypted under a host's key.
 totp = ["dep:chacha20poly1305", "dep:hmac", "dep:sha1"]
 # Signing in with a passkey (WebAuthn Level 3), its ceremonies those of the webauthn-rs crate.

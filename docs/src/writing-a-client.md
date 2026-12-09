@@ -7,9 +7,22 @@ documentation when there is one.
   `POST /magic-link/session`, then take it out of the address bar. A second trade (a reload, a double
   click, an effect that runs twice) ends the session the first one made, as RFC 6749 section 4.1.2
   asks: a code seen twice may have been stolen.
-- **Keep one refresh token per installation**, and share it between tabs. Two holders renewing with
-  the same token look like a thief and the user; past the reuse interval the session is ended.
-- **A refresh that got no answer may be sent again.** Use the token of the answer that arrives last.
+- **Keep one refresh token per installation, and renew in one place at a time.** A refresh token is
+  good once (RFC 9700 section 4.14.2), and the server allows no interval unless its host names one:
+  two requests renewing with the same token look like a thief and the user, and the session ends at
+  the next renewal of whichever was left with the token that gave way. So:
+  - renew ahead of time, from one place: the session's `expires_at` says when the access token runs
+    out, and a renewal a minute before it, by a timer, keeps requests from finding it run out;
+  - when a request does find it run out (a 401 `token_invalid`), have every such request wait for one
+    renewal and use its answer, not send its own;
+  - between tabs, hold a lock for the renewal (`navigator.locks.request`, the Web Locks API) and keep
+    the tokens where every tab reads them, so the tab that waited finds the new pair and sends nothing;
+  - a host that renders its pages on the server does none of this: the crate's cookies renew once for
+    the requests a browser sends at once (`cookies::SessionCookies`).
+- **A refresh that got no answer may be sent again**, with the same token: while the token it issued was
+  never used, it renews. Use the token of the answer that arrives last.
+- **A 401 `refresh_token_reused` is the end of the session**, and of every token of it: sign the user
+  in again, and send nothing more with what is held.
 - **Sign out by revoking the refresh token** (`POST /session/revoke`, a form with `token`, as any OAuth
   library sends it), then forget both tokens. The answer is 200 whatever the token was; a 500 means
   it may still be good: try again later, as RFC 7009 section 2.2.1 says of a 503.

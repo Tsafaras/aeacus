@@ -865,9 +865,34 @@ async fn a_session_is_renewed_and_its_refresh_token_replaced() {
         .refused(400, "invalid_json");
 }
 
+/// A host that lets a used refresh token renew for ten seconds, for clients that send one twice at once.
+fn with_reuse_interval(config: &mut aeacus::AuthConfig) {
+    config.refresh_reuse_interval = chrono::Duration::seconds(10);
+}
+
+/// The default is RFC 9700 section 4.14.2's: a used token is good for no interval. Two requests at
+/// once with one token leave one live token, the second's, as for an answer lost, and the first's,
+/// which gave way unused, ends the session when it is sent.
+#[tokio::test]
+async fn by_default_a_refresh_token_sent_twice_at_once_leaves_one_live_token() {
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
+    let first = h.refresh(&session["refresh_token"]).await.ok().clone();
+    let second = h.refresh(&session["refresh_token"]).await.ok().clone();
+    let tokens = h.db.refresh_tokens(&user.id).await;
+    assert_eq!(tokens.iter().filter(|(.., revoked)| !revoked).count(), 1);
+    h.refresh(&first["refresh_token"])
+        .await
+        .refused(401, "refresh_token_reused");
+    h.refresh(&second["refresh_token"])
+        .await
+        .refused(401, "refresh_token_invalid");
+}
+
 #[tokio::test]
 async fn a_refresh_token_sent_again_renews_only_as_an_answer_lost() {
-    let h = harness!();
+    let h = harness!(with_reuse_interval, Some("public.token_hook"));
     let user = h.user(json!({})).await;
     let session = h.sign_in(&user).await;
     let live = || async {
@@ -947,7 +972,13 @@ async fn reuse_ends_the_session_for_good() {
 /// order (a token's row, then its session's) would have each wait for the session holding its token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn renewals_and_sign_ins_racing_sign_outs_and_deletions_never_fail() {
-    let h = harness!(|config| config.emails_per_hour = 100_000, Some("public.token_hook"));
+    let h = harness!(
+        |config| {
+            config.emails_per_hour = 100_000;
+            with_reuse_interval(config);
+        },
+        Some("public.token_hook")
+    );
     let either = |answer: &Answer, allowed: &[u16]| {
         assert!(allowed.contains(&answer.status.as_u16()), "{}", answer.text);
     };
@@ -1016,7 +1047,7 @@ async fn renewals_and_sign_ins_racing_sign_outs_and_deletions_never_fail() {
 /// is live: whichever answer a client keeps renews later, long after the reuse interval.
 #[tokio::test(flavor = "multi_thread")]
 async fn renewals_racing_each_get_a_live_refresh_token() {
-    let h = harness!();
+    let h = harness!(with_reuse_interval, Some("public.token_hook"));
     let user = h.user(json!({})).await;
     let session = h.sign_in(&user).await;
     let token = &session["refresh_token"];

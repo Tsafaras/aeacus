@@ -299,7 +299,7 @@ impl Sessions for PgStore {
 
         // Reuse: a used token sent again that is neither racing nor an answer lost, or one revoked
         // without being used. Told before the session's age, so a reuse is always audited as one.
-        let reuse = revoked_at.is_some_and(|first_use| !(used && (now <= first_use + reuse_interval || !child_used)));
+        let reuse = revoked_at.is_some_and(|first_use| !(used && (now < first_use + reuse_interval || !child_used)));
         let ended = outlived.which(created_at, refreshed_at);
         if reuse || ended.is_some() {
             sqlx::query("DELETE FROM sessions WHERE id = $1")
@@ -324,7 +324,7 @@ impl Sessions for PgStore {
                     .map_err(failed)?;
             }
             // Racing: a sibling, nothing revoked. A used token's `revoked_at` is its first use.
-            Some(first_use) if now <= first_use + reuse_interval => {}
+            Some(first_use) if now < first_use + reuse_interval => {}
             // The answer lost: the unused tokens issued from it before give way to the new one.
             Some(_) => {
                 sqlx::query(

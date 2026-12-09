@@ -344,7 +344,8 @@ pub trait Sessions: Send + Sync {
     /// Whose refresh token this is, found by the token's hash.
     async fn refresh_token_owner(&self, token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError>;
     /// Swaps a refresh token for `replacement`, or detects its reuse (the rules: see the Postgres store),
-    /// each named by its hash. With the swap, the session takes `account_role` when one is named, and
+    /// each named by its hash. A used token is given a sibling only before `reuse_interval` has passed
+    /// since its first use: with none, never. With the swap, the session takes `account_role` when one is named, and
     /// `seen` in place of what was kept of where it was last used from, nothing for nothing. A
     /// session past a limit of its age (`outlived`) is ended in the same step and given no token; reuse
     /// is told first.

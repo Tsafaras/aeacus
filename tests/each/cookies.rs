@@ -263,8 +263,10 @@ async fn an_access_token_run_out_is_renewed_and_the_new_cookies_set() {
     ended.refused(401, "refresh_token_invalid");
 }
 
+/// A refresh token is good once, and a browser sends every request of a page with the same cookie:
+/// the layer renews once for them all, and each is given the same pair.
 #[tokio::test]
-async fn two_requests_racing_with_one_run_out_token_are_each_renewed() {
+async fn requests_at_once_with_one_run_out_token_are_renewed_once() {
     let Some((h, session)) = hosted(BACKEND).await else {
         return;
     };
@@ -273,23 +275,28 @@ async fn two_requests_racing_with_one_run_out_token_are_each_renewed() {
     let headers = [("cookie", cookie.as_str())];
     let request = || h.send("GET", "/page", &headers, None);
     let (one, other, third) = tokio::join!(request(), request(), request());
-    // Each holds a pair that is good, whichever the browser keeps last; the session is not ended.
     let mut pairs = Vec::new();
     for answer in [one, other, third] {
         answer.ok();
         pairs.push(set(&answer).unwrap());
     }
-    assert_ne!(pairs[0].1, pairs[1].1);
-    for (access, refresh) in &pairs {
-        let cookie = browser(Some(access), Some(refresh));
-        let passed = h.send("GET", "/page", &[("cookie", &cookie)], None).await;
-        assert_eq!((passed.status.as_u16(), set(&passed)), (200, None));
-    }
+    // One renewal: whichever answer the browser keeps last, it holds the session's one live token.
+    assert!(pairs.iter().all(|pair| pair == &pairs[0]), "{pairs:?}");
+    let renewals = h.audited(&session.user.id.to_string()).await;
+    assert_eq!(renewals.iter().filter(|action| *action == "token_refreshed").count(), 1);
     assert_eq!(sessions(&h, &session).await, 1);
-    // And the one kept renews in its turn.
+    // A request a moment later that still has the old cookie is given the pair too.
+    h.advance(1);
+    assert_eq!(set(&request().await).unwrap(), pairs[0]);
+    // And the pair renews in its turn.
     h.advance(3601);
-    let cookie = browser(None, Some(&pairs[2].1));
+    let cookie = browser(None, Some(&pairs[0].1));
     assert!(set(&h.send("GET", "/page", &[("cookie", &cookie)], None).await).is_some());
+    // Past that moment the old cookie is what it is to any client: a refresh token used already.
+    h.send("GET", "/page", &headers, None)
+        .await
+        .refused(401, "refresh_token_reused");
+    assert_eq!(sessions(&h, &session).await, 0);
 }
 
 #[tokio::test]

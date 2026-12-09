@@ -12,12 +12,18 @@
   none answers a 500 for it.
 - **Refresh token reuse is detected.** A token is revoked as it is first used, and has been used when
   a token was issued from it. A used token sent again:
-  - within the reuse interval of its first use (requests racing), gets a new token, a sibling of the
-    one issued before, and nothing is revoked: only hashes are kept, so that token can't be given again,
-    and every racer holds a live one;
-  - after the interval, while none of the tokens issued from it has been used (the answer was lost),
-    gets a new token, and the unused tokens issued from it before are revoked: a token has one live
-    child at most outside the interval, however often it is sent;
+  - while none of the tokens issued from it has been used (the answer was lost), gets a new token, and
+    the unused tokens issued from it before are revoked: a token has one live child at most, however
+    often it is sent. **A deviation from RFC 9700 section 4.14.2, on purpose**: the RFC has every
+    used token sent again be a breach, and a client whose answer was lost on the way (a phone
+    between two networks) would be signed out for it. Nothing is lost by it: whoever holds the token
+    that gave way sends it at its next renewal, which is reuse, and the session ends then;
+  - within `refresh_reuse_interval` of its first use, if the host names one, gets a new token, a
+    sibling of the one issued before, and nothing is revoked: only hashes are kept, so that token
+    can't be given again, and every sender holds a live one. **There is no interval by default**, as
+    the RFC has none. A host names one (sixty seconds at most) for clients that send one token twice
+    at once and can't be changed, knowing what it gives up: a thief who sends a stolen token within
+    the interval of its owner's renewal holds a live token of its own, and is not found out;
   - otherwise it is reuse, and so is a token that was revoked without being used (one that gave way to
     a newer one): the session is ended, deleted with its refresh tokens, so nothing of it renews, and
     the bearer check refuses its access tokens (`session_ended`). RFC 9700 section 4.14.2: the server
@@ -240,13 +246,21 @@
     is handed the new token. Only a token that is missing, has run out or is not this server's
     is renewed: a client's token (`act`) is refused as everywhere (`client_token`), whatever
     refresh token is beside it.
-  - **Two requests racing with one run-out token are each renewed.** A browser sends them with
-    the same refresh token; within `refresh_reuse_interval` (ten seconds) each is given a pair
-    that is good, the browser keeps whichever answer came last, and nothing is revoked ("Refresh
-    token reuse is detected", above). A request that arrives with the old token after the
-    interval, once the new one was used, is reuse as for any client (RFC 9700 section 4.14.2):
-    the session ends and the cookies are cleared. An answer lost on the way costs nothing: the
-    old token renews again.
+  - **Requests at once with one run-out token are renewed once.** A browser sends every request
+    of a page, and every tab it restores, with the same refresh token, and a refresh token is
+    good once: renewed one by one, all but the first would be reuse. So the layer renews once,
+    and for two seconds gives every request that comes with that token the pair the first got:
+    the same pair, so whichever answer the browser keeps last it holds the session's one live
+    token, and the audit log has one `token_refreshed`. The two seconds are the crate's own
+    figure, no standard's: long enough for what a page sends at once to arrive. A thief who
+    sends the cookie in those seconds is given the pair too, and is found out at the next
+    renewal, the user's or its own, which ends the session. Past them the old cookie is reuse
+    as for any client (RFC 9700 section 4.14.2): the session ends and the cookies are cleared.
+    **The pairs are kept in the instance's memory**, by the hash of the token they were renewed
+    for: requests at once that a balancer sends to two instances are renewed by each, as for an
+    answer lost ("Refresh token reuse is detected", above), and the browser may keep the pair
+    that gave way, which ends the session at its next renewal. A host with several instances
+    sends a browser to one of them (a sticky route), or names a `refresh_reuse_interval`.
   - **Cookies that are no good are cleared, both**, with the refusal: a forged token, a client's,
     a session ended (a ban ends them), a refresh token reused or unknown. `guard` answers the
     host's refusal; `open` passes the request as nobody's; `api` hands the route the access

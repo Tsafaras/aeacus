@@ -54,7 +54,10 @@ pub struct AuthConfig {
     /// The wait between two e-mails to one address, whichever method sends them.
     #[serde(deserialize_with = "seconds")]
     pub email_interval: Duration,
-    /// How long a used refresh token still renews (two requests racing).
+    /// How long a used refresh token still renews, for clients that send one twice at once. None by
+    /// default, as RFC 9700 section 4.14.2 has none: a token is good once. With one, a thief who sends
+    /// a stolen token within it of its owner's renewal holds a live token of its own, unfound; the
+    /// crate's cookies need none (`cookies::SessionCookies` renews once for requests at once).
     #[serde(deserialize_with = "seconds")]
     pub refresh_reuse_interval: Duration,
     /// How recent a proof made while signed in must be for its user to add or remove a way in
@@ -155,7 +158,7 @@ impl AuthConfig {
             session_lifetime: None,
             max_sessions: None,
             email_interval: Duration::seconds(60),
-            refresh_reuse_interval: Duration::seconds(10),
+            refresh_reuse_interval: Duration::zero(),
             fresh_proof: Duration::seconds(300),
             second_step_lifetime: Duration::seconds(300),
             emails_per_hour: 30,
