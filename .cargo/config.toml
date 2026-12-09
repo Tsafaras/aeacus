@@ -3,3 +3,8 @@
 lint = "clippy --workspace --all-targets --all-features -- -D warnings"
 cov = "llvm-cov --all-features --fail-under-lines 85"
 xtask = "run --quiet --package xtask --"
+
+# The tests' PostgreSQL, unless the environment names another (one in Docker, say): the one installed
+# on this machine, as the user who runs them. Set to nothing, the PostgreSQL copies are skipped.
+[env]
+AUTH_TEST_DATABASE_URL = { value = "postgresql://127.0.0.1:5432/postgres", force = false }

@@ -2,8 +2,8 @@
 //! database of the run's own, the backend's store, the host application's claims hook, a trigger and a
 //! foreign key as a host application has them. E-mail goes to an outbox and time is the tests' to move.
 //!
-//! On PostgreSQL it needs `AUTH_TEST_DATABASE_URL`, a superuser's URL (it makes a database): without it
-//! every test's PostgreSQL copy passes without running. Most of these try to break something: a link, a
+//! On PostgreSQL it needs `AUTH_TEST_DATABASE_URL`, a superuser's URL (it makes a database): with no
+//! server there, every test's PostgreSQL copy passes without running. Most of these try to break something: a link, a
 //! code or a refresh token used twice, another browser's verifier, an expired link, a banned user, a
 //! token nobody signed, an account named by its client, more e-mail than allowed. `codes.rs` has codes,
 //! `methods.rs` the methods together and apart, `openapi.rs` the description of the routes.

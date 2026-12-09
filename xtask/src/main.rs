@@ -176,20 +176,23 @@ fn doctor(verbose: bool) -> Result<(), String> {
             }
         })
         .collect();
-    // A warning, not an error: the API's tests pass without running when it isn't set
-    // (docs/src/working-on-it.md).
-    let database = vec![match env::var_os("AUTH_TEST_DATABASE_URL") {
-        Some(_) => Check {
-            status: Status::Ok,
-            text: "AUTH_TEST_DATABASE_URL is set".into(),
-            fix: None,
+    // A warning, not an error: the API's tests pass without running when it names no server
+    // (docs/src/working-on-it.md). Under cargo it is set, to this machine's own, unless the
+    // environment says otherwise (.cargo/config.toml).
+    let database = vec![
+        match env::var_os("AUTH_TEST_DATABASE_URL").filter(|url| !url.is_empty()) {
+            Some(_) => Check {
+                status: Status::Ok,
+                text: "AUTH_TEST_DATABASE_URL is set".into(),
+                fix: None,
+            },
+            None => Check {
+                status: Status::Warning,
+                text: "AUTH_TEST_DATABASE_URL names no server: the API's tests will not run on PostgreSQL".into(),
+                fix: Some("Set it to a PostgreSQL superuser's URL, see docs/src/working-on-it.md".into()),
+            },
         },
-        None => Check {
-            status: Status::Warning,
-            text: "AUTH_TEST_DATABASE_URL is not set: the API's tests will not run".into(),
-            fix: Some("Set it to a PostgreSQL superuser's URL, see docs/src/working-on-it.md".into()),
-        },
-    }];
+    ];
     let categories: [(&str, Vec<Check>); 3] = [
         ("Tools", tools),
         ("Git hooks (prek)", hooks),

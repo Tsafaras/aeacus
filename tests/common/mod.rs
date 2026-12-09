@@ -393,7 +393,8 @@ pub fn sqlite_url(module: &'static str) -> Arc<str> {
 }
 
 /// The run's PostgreSQL server, earlier runs' databases dropped from it once, before any is made: its
-/// URL, or None when the run has no PostgreSQL.
+/// URL, or None when the run has no PostgreSQL, `AUTH_TEST_DATABASE_URL` naming none or none that
+/// answers.
 #[cfg(feature = "postgres")]
 fn server_url() -> Option<&'static str> {
     static URL: OnceLock<Option<String>> = OnceLock::new();
@@ -408,25 +409,26 @@ fn server_url() -> Option<&'static str> {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let admin = PgPool::connect(&server)
-                    .await
-                    .expect("AUTH_TEST_DATABASE_URL names no reachable server");
+                // One try, not a pool's, which waits out its timeout on a server that is not there: the
+                // default names this machine's own (`.cargo/config.toml`), and not every machine has one.
+                let mut admin = PgConnection::connect(&server).await.ok()?;
                 let stale: Vec<String> =
                     sqlx::query_scalar("SELECT datname FROM pg_database WHERE datname LIKE 'aeacus_test_%'")
-                        .fetch_all(&admin)
+                        .fetch_all(&mut admin)
                         .await
                         .unwrap();
                 for old in stale {
                     // An earlier run's, unless it is still running: then it is in use and stays.
                     let _ = sqlx::raw_sql(AssertSqlSafe(format!("DROP DATABASE IF EXISTS {old}")))
-                        .execute(&admin)
+                        .execute(&mut admin)
                         .await;
                 }
-                server
+                Some(server)
             })
         })
         .join()
         .ok()
+        .flatten()
     })
     .as_deref()
 }
@@ -1186,7 +1188,7 @@ impl Db {
             #[cfg(feature = "postgres")]
             Backend::Postgres(module) => {
                 let Some(url) = database_url(module) else {
-                    eprintln!("skipped: AUTH_TEST_DATABASE_URL is not set");
+                    eprintln!("skipped: AUTH_TEST_DATABASE_URL names no PostgreSQL that answers");
                     return None;
                 };
                 Some(Self::Postgres(postgres::connect(&url, 5).await.unwrap()))

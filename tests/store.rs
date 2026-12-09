@@ -130,7 +130,7 @@ mod on_postgres {
     /// A store on an empty database with these methods' tables, its pool as wide as SQLite's.
     async fn store(methods: &[Migrations]) -> Option<(Arc<PgStore>, PgPool)> {
         let Some(narrow) = empty_database().await else {
-            eprintln!("skipped: AUTH_TEST_DATABASE_URL is not set");
+            eprintln!("skipped: AUTH_TEST_DATABASE_URL names no PostgreSQL that answers");
             return None;
         };
         let pool = PgPoolOptions::new()
