@@ -16,6 +16,14 @@ repos:
     hooks:
       - id: conventional-commits
 
+  # No dependency left unused. The hook builds the tool itself: nothing to install. It reads the
+  # code, so it runs on a change to it too, where the last use of a dependency may go.
+  - repo: https://github.com/bnjbvr/cargo-machete
+    rev: v0.10.1
+    hooks:
+      - id: cargo-machete
+        types_or: [rust, toml]
+
   # The checks of docs/src/working-on-it.md; the tests wait for a push, and deny runs on a commit
   # that changes the dependencies.
   - repo: local
