@@ -106,31 +106,31 @@ impl Backend {
     }
 }
 
-/// The store of a test's server, on either backend: each store trait passed on to the backend's own
-/// ([`stored`]).
+/// The store of a test's server, on either backend, with the pool it is on: each store trait passed on
+/// to the backend's own ([`stored`]).
 #[derive(Debug, Clone)]
 pub enum TestStore {
     #[cfg(feature = "postgres")]
-    Postgres(PgStore),
-    Sqlite(SqliteStore),
+    Postgres(PgStore, PgPool),
+    Sqlite(SqliteStore, SqlitePool),
 }
 
 impl TestStore {
-    /// The run's database the store is on, for what a test changes behind its back.
-    pub async fn db(&self) -> Db {
-        let backend = match self {
+    /// The run's database the store is on, for what a test changes behind its back: on the store's own
+    /// pool, since a pool to a call is a connection made to a call.
+    pub fn db(&self) -> Db {
+        match self {
             #[cfg(feature = "postgres")]
-            Self::Postgres(_) => Backend::Postgres,
-            Self::Sqlite(_) => Backend::Sqlite,
-        };
-        Db::open(backend).await.unwrap()
+            Self::Postgres(_, pool) => Db::Postgres(pool.clone()),
+            Self::Sqlite(_, pool) => Db::Sqlite(pool.clone()),
+        }
     }
 }
 
 /// A store that is never reached: for a server that is made, and not asked.
 pub fn unreached_store() -> TestStore {
     let pool = SqlitePool::connect_lazy("sqlite:///nowhere/aeacus.db").unwrap();
-    TestStore::Sqlite(SqliteStore::new(pool))
+    TestStore::Sqlite(SqliteStore::new(pool.clone()), pool)
 }
 
 /// Implements store traits for [`TestStore`], each method passed on to the backend's store: the traits'
@@ -143,8 +143,8 @@ macro_rules! stored {
             $(async fn $name(&self, $($arg: $ty),*) -> $answer {
                 match self {
                     #[cfg(feature = "postgres")]
-                    Self::Postgres(store) => store.$name($($arg),*).await,
-                    Self::Sqlite(store) => store.$name($($arg),*).await,
+                    Self::Postgres(store, _) => store.$name($($arg),*).await,
+                    Self::Sqlite(store, _) => store.$name($($arg),*).await,
                 }
             })*
         }
@@ -1170,8 +1170,8 @@ impl Db {
     pub fn store(&self) -> TestStore {
         match self {
             #[cfg(feature = "postgres")]
-            Self::Postgres(pool) => TestStore::Postgres(PgStore::new(pool.clone())),
-            Self::Sqlite(pool) => TestStore::Sqlite(SqliteStore::new(pool.clone())),
+            Self::Postgres(pool) => TestStore::Postgres(PgStore::new(pool.clone()), pool.clone()),
+            Self::Sqlite(pool) => TestStore::Sqlite(SqliteStore::new(pool.clone()), pool.clone()),
         }
     }
 

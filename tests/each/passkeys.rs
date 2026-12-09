@@ -608,7 +608,7 @@ impl Part for PasskeysPart {
         let method = Passkeys::new(Arc::new(store.clone()), settings()).unwrap();
         let made = method.challenge(Utc::now()).await.unwrap();
         let made = made["challenge_id"].as_str().unwrap();
-        let db = store.db().await;
+        let db = store.db();
         db.delete("passkey_challenges", "id", CHALLENGE).await;
         let postgres = "UPDATE passkey_challenges SET id = $1::uuid WHERE id = $2::uuid";
         let sqlite = "UPDATE auth_passkey_challenges SET id = unhex(replace($1, '-', '')) \
