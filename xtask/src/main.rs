@@ -343,6 +343,9 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(program)
         .args(args)
         .current_dir(ROOT)
+        // `cargo run` sets it for xtask, and a commit's hooks would inherit it: cargo-machete then
+        // takes itself for no cargo subcommand, and its argument `machete` for a path.
+        .env_remove("CARGO_PKG_NAME")
         .output()
         .map_err(|e| format!("{program}: {e}"))?;
     if !out.status.success() {
