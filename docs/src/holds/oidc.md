@@ -12,8 +12,8 @@
     provider (`timeout`, ten seconds; one to sixty); and `roots`, the root certificates (PEM) a
     provider's certificate is checked against in place of the system's, for a provider under the host's
     own authority. A provider has two more settings, for a flow that proves a user again (below):
-    `weak_proof_again` (off), by which a host takes a weaker proof from a provider that cannot or
-    does not say when the user authenticated, and `again_parameters`, what more its authorization endpoint is sent for such a flow;
+    `weak_proof_again` (off, but in `Provider::gitlab`), by which a host takes a weaker proof from a
+    provider that cannot or does not say when the user authenticated, and `again_parameters`, what more its authorization endpoint is sent for such a flow;
     `sign_in_parameters` is what more it is sent for every other flow (a sign-in, a link), and
     `Provider::google` sets `prompt=select_account` in both (OpenID Connect Core section 3.1.2.1: the
     provider "SHOULD prompt the End-User to select a user account"), since a browser holds several
@@ -26,7 +26,8 @@
     email`: [Google's OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect)),
     `Provider::gitlab` (`https://gitlab.com`, `openid email`: [GitLab as an OpenID Connect
     provider](https://docs.gitlab.com/integration/openid_connect_provider/); a GitLab of the host's own is
-    `Provider::openid_connect` with its URL), and `Provider::github`: GitHub's OAuth apps have no ID
+    `Provider { protocol: Protocol::OpenIdConnect { issuer }, ..Provider::gitlab(id, secret) }`, which
+    keeps its proof again, below), and `Provider::github`: GitHub's OAuth apps have no ID
     token, so the account is its user's id (`GET /user`) and the address the one its emails API marks
     `primary`, counted as verified only if it is marked `verified` too (`GET /user/emails`, the scope
     `user:email`; [authorizing OAuth apps](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps),
@@ -65,9 +66,10 @@
       there: the flow is sent with `max_age=60` (OpenID Connect Core section 3.1.2.1: past
       `max_age` "the OP MUST attempt to actively re-authenticate the End-User"). It is the minute
       between clocks that the check below allows, so it lets in nothing the check would not; and
-      not 0, which the section makes "equivalent to prompt=login", because GitLab holds 0 to one
-      second (doorkeeper-openid_connect), finds the sign-in it has just asked for older than that
-      as the user comes back, and asks again for ever. `max_age` is the one sent because of what it lets this server check: with
+      not 0, which the section makes "equivalent to prompt=login", because doorkeeper-openid_connect
+      (GitLab's) holds 0 to one second, finds the sign-in it has just asked for older than that as
+      the user comes back, and asks again for ever. (GitLab can ask for ever at 60 too, for a
+      reason of its own: below.) `max_age` is the one sent because of what it lets this server check: with
       it "the ID Token returned MUST include an auth_time Claim Value" (and section 2: the claim is
       then "REQUIRED"), where `prompt=login` alone promises nothing in the answer. It is sent with
       `claims={"id_token":{"auth_time":{"essential":true}}}` too (section 5.5.1: `auth_time` as
@@ -122,8 +124,9 @@
       The proof is told apart wherever it is recorded: its step's `amr` is
       `oidc:{provider}:session` (above), and its audit entry (`proved_again`) has `"weak": true`.
       `require_fresh_proof` takes it as any proof again: that is what the host turned on.
-    - **A provider with an ID token is held to its `auth_time`** unless the host names
-      `weak_proof_again` for it: nothing else lowers that.
+    - **A provider with an ID token is held to its `auth_time`** unless `weak_proof_again` is
+      named for it, by the host or by its preset (`Provider::gitlab`, below): nothing else lowers
+      that.
     - **Google departs from OpenID Connect Core here.** Its discovery document lists no
       `auth_time` among `claims_supported`, and its ID token has none for `max_age` (sections
       3.1.2.1 and 15.1 ask both of every provider). It gives `auth_time` only for the `claims`
@@ -135,8 +138,33 @@
       browser: a proof again with Google is taken only when that is after the flow was started.
       A host whose app gives no `auth_time` takes the weaker proof from Google, if it chooses to
       (`Provider { weak_proof_again: true, ..Provider::google(id, secret) }`).
+    - **GitLab cannot be held to `auth_time`, so its preset takes the weaker proof.** GitLab
+      (doorkeeper-openid_connect 1.10 in its `Gemfile.lock`) gives the user's `current_sign_in_at`
+      as `auth_time` (`auth_time_from_resource_owner(&:current_sign_in_at)` in its
+      [`config/initializers/doorkeeper_openid_connect.rb`](https://gitlab.com/gitlab-org/gitlab/-/blob/master/config/initializers/doorkeeper_openid_connect.rb)),
+      and records a sign-in there at most once an hour: `User#update_tracked_fields!` writes under
+      `Gitlab::ExclusiveLease.throttle`, whose period is an hour
+      ([`app/models/user.rb`](https://gitlab.com/gitlab-org/gitlab/-/blob/master/app/models/user.rb),
+      [`lib/gitlab/exclusive_lease.rb`](https://gitlab.com/gitlab-org/gitlab/-/blob/master/lib/gitlab/exclusive_lease.rb)).
+      Past `max_age` it signs the user out, shows its sign-in page and sends the user back to the
+      same address, `max_age` still in it: a user whose last sign-in there was recorded within
+      the hour comes back with the same old `auth_time`, is past `max_age` again, and is asked
+      again, for ever, never back at the host. `prompt=login` (section 3.1.2.1: the provider
+      "SHOULD prompt the End-User for reauthentication") is asked once: doorkeeper-openid_connect
+      takes it out of the address the user comes back to (its `return_without_oidc_prompt_param`)
+      and goes on to the code. So `Provider::gitlab` sets `weak_proof_again`, and `prompt=login`
+      in `again_parameters`, and its flow is sent no `max_age` and no `claims`. GitLab makes the
+      user sign in again; but nothing in its answer says so, and whoever holds the browser can
+      take `prompt=login` out of the address on the way. What is taken is the weaker proof above:
+      `oidc:gitlab:session`, `"weak": true`. A fresh `auth_time`, when GitLab happens to give one,
+      is not asked for: one who drops `prompt=login` would not give it, so it raises no bar. A
+      host that knows its GitLab gives the `auth_time` of each sign-in sets `weak_proof_again` to
+      `false` on the preset: `max_age`, `claims` and the check of `auth_time` are back
+      (`prompt=login` stays, and asks for nothing more). Against GitLab as it is, such a flow
+      completes only for a user whose last sign-in there was recorded more than an hour before.
     - `again_parameters` is what more the provider is sent for such a flow, when it has a
-      parameter that makes the user pick the account or act. `Provider::github` sets
+      parameter that makes the user pick the account or act (`Provider::gitlab`'s `prompt=login`,
+      above). `Provider::github` sets
       `prompt=select_account`, which GitHub's documentation says "forces the account picker to
       appear" ([authorizing OAuth apps](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps));
       it documents none that makes the user authenticate, and nothing in its answer says the

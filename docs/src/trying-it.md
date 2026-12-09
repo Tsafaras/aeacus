@@ -71,6 +71,6 @@ each is made); no client's secret is in the repository. The providers page is li
 `/auth/v1/oidc/{provider}/start` and nothing else, plain, with `?intent=again` to prove the user
 again and with `?intent=link` to link the account: the server's `Landing` (`demo/src/server.rs`)
 keeps the session in those cookies, or shows the refusal on the page. GitHub issues no ID token, so
-the demo names `Provider::weak_proof_again` for it. An account whose address no user has signs one up. The flow's cookies are
+the demo names `Provider::weak_proof_again` for it; `Provider::gitlab` takes that proof itself. An account whose address no user has signs one up. The flow's cookies are
 `Secure`: a browser must take those on `http://localhost` (Chrome and Firefox do), and Google refuses
 to sign in inside an embedded web view, so not in the desktop app.

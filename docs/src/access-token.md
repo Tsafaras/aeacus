@@ -15,7 +15,7 @@ A JWT access token as RFC 9068 profiles it, signed with ES256.
 | claim | `iat` | when the token was signed | RFC 9068 section 2.2; RFC 7519 section 4.1.6 |
 | claim | `jti` | a random UUID, new to each token | RFC 9068 section 2.2; RFC 7519 section 4.1.7 |
 | claim | `auth_time` | when the user last proved itself: the session's newest step, the same at every renewal | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 9470 section 6.1 |
-| claim | `amr` | the RFC 8176 value of each step of the session, in the order they were made: `otp` for a code and for a link, `pop` for a passkey; `oidc:{provider}` for an account at a provider, `oidc:{provider}:session` for the weaker proof again a host may take from a provider with no ID token (below) | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2; OpenID Connect EAP ACR Values 1.0 section 3 |
+| claim | `amr` | the RFC 8176 value of each step of the session, in the order they were made: `otp` for a code and for a link, `pop` for a passkey; `oidc:{provider}` for an account at a provider, `oidc:{provider}:session` for the weaker proof again (below) | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 8176 section 2; OpenID Connect EAP ACR Values 1.0 section 3 |
 | claim | `acr` | only when the session has a second step, or a passkey's: the issuer followed by `/acr/second-step` | RFC 9068 section 2.2.1; OpenID Connect Core section 2; RFC 9470 section 6.1 |
 | claim | `sid` | the session's id | OpenID Connect Front-Channel Logout 1.0 section 3 (IANA JWT claims registry) |
 | claim | `email` | the user's address | OpenID Connect Core section 5.1 |
@@ -104,7 +104,8 @@ is a client's, and is allowed only what its `scope` names; one with neither `sid
   from ever being a registered one, none of which has it. RFC 8176 section 1 leaves room for it: its
   values "are not intended to be an exhaustive set", and those who use the claim "will need to
   agree upon the meanings of the values used, which may be context-specific". The weaker proof again
-  of a provider with no ID token (`Provider::weak_proof_again`, below) is `oidc:{provider}:session`:
+  (`Provider::weak_proof_again`: GitLab's by its preset, another provider's if the host says so) is
+  `oidc:{provider}:session`:
   what was shown is a session at the provider, not an authentication, and a resource server that
   asks for more than that reads it there.
 - **No `acr` for one e-mailed step.** OpenID Connect Core section 2 asks for a value with an agreed

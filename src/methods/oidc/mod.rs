@@ -142,11 +142,12 @@ pub struct Provider {
     pub client_secret: Secret<String>,
     /// What is asked of the provider: for OpenID Connect `openid` and `email` at least.
     pub scopes: Vec<String>,
-    /// Off unless the host turns it on: a flow started to prove a user again ([`AuthorizeRequest::again`],
-    /// [`Oidc::start`]) is then taken by the round trip alone. For a provider whose protocol has no ID
-    /// token, which cannot say when the user authenticated, such a flow is otherwise refused; for one
-    /// with an ID token, held to its `auth_time`, which a provider may not give (Google, unless the
-    /// app is verified and asks for it in its settings: [`Provider::google`]).
+    /// Off unless the host turns it on, but for [`Provider::gitlab`], whose `auth_time` cannot be held
+    /// to a flow: a flow started to prove a user again ([`AuthorizeRequest::again`], [`Oidc::start`]) is
+    /// then taken by the round trip alone. For a provider whose protocol has no ID token, which cannot
+    /// say when the user authenticated, such a flow is otherwise refused; for one with an ID token,
+    /// held to its `auth_time`, which a provider may not give (Google, unless the app is verified and
+    /// asks for it in its settings: [`Provider::google`]).
     ///
     /// **It is a weaker proof than every other.** What it shows is a new round trip through the
     /// provider, by the browser that started it, that came back as an account the signed-in user
@@ -204,10 +205,35 @@ impl Provider {
         }
     }
 
-    /// GitLab.com, as OpenID Connect: the issuer `https://gitlab.com` (a GitLab of the host's own is
-    /// [`Provider::openid_connect`] with its URL).
+    /// GitLab.com, as OpenID Connect: the issuer `https://gitlab.com`. A GitLab of the host's own is
+    /// `Provider { protocol: Protocol::OpenIdConnect { issuer }, ..Provider::gitlab(id, secret) }`, which
+    /// keeps what follows.
+    ///
+    /// **A flow that proves a user again takes the weaker proof** ([`Provider::weak_proof_again`] is
+    /// on), sent `prompt=login` and no `max_age`, because GitLab cannot be held to `auth_time`. It gives
+    /// the user's `current_sign_in_at` as `auth_time` (`config/initializers/doorkeeper_openid_connect.rb`),
+    /// which it records at most once an hour (`User#update_tracked_fields!` under
+    /// `Gitlab::ExclusiveLease.throttle`, whose period is an hour: `lib/gitlab/exclusive_lease.rb`).
+    /// Past `max_age` (OpenID Connect Core section 3.1.2.1) it signs the user out and shows its sign-in
+    /// page; the user comes back with `max_age` still in the address, GitLab finds the same old
+    /// `auth_time` and asks again, for ever. `prompt=login` (section 3.1.2.1: the provider "SHOULD
+    /// prompt the End-User for reauthentication") is asked once: doorkeeper-openid_connect, which
+    /// GitLab uses, takes it out of the address the user comes back to. So GitLab makes the user sign
+    /// in again; but its answer does not say so, and whoever holds the browser can take
+    /// `prompt=login` out of the address.
+    /// What is proved is a new round trip through GitLab, by the same browser, back as the same
+    /// account; not that the user typed anything (OWASP ASVS 5.0 requirements 7.5.1 and 7.5.2). Its
+    /// step's `amr` is `oidc:gitlab:session`, and its audit entry says `"weak": true`.
+    ///
+    /// A host that knows its GitLab gives the `auth_time` of each sign-in sets `weak_proof_again` to
+    /// `false` on it: the flow is then sent `max_age` and `claims` too and held to `auth_time`, as for
+    /// any provider with an ID token (`prompt=login` stays, and asks for nothing more).
     pub fn gitlab(client_id: &str, client_secret: Secret<String>) -> Self {
-        Self::openid_connect("gitlab", "https://gitlab.com", client_id, client_secret)
+        Self {
+            weak_proof_again: true,
+            again_parameters: vec![("prompt".to_owned(), "login".to_owned())],
+            ..Self::openid_connect("gitlab", "https://gitlab.com", client_id, client_secret)
+        }
     }
 
     /// GitHub, by OAuth 2.0 and its API, with the scope `user:email`. A flow that proves a user again,
@@ -549,7 +575,8 @@ impl Oidc {
     /// 13). A provider with no ID token cannot say when the user authenticated, so a flow to prove a
     /// user again is refused for it, from the settings: a session still open there would pass for a
     /// proof (OWASP ASVS 5.0 requirements 7.5.1 and 7.5.2 ask that the user authenticate again).
-    /// Unless the host takes the weaker proof from it ([`Provider::weak_proof_again`]).
+    /// Unless the provider is taken at the weaker proof ([`Provider::weak_proof_again`]: the host's
+    /// choice, or [`Provider::gitlab`]'s).
     #[tracing::instrument(skip_all)]
     pub async fn start(
         &self,

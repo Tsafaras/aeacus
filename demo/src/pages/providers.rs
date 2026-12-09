@@ -40,7 +40,9 @@ pub fn Page() -> impl IntoView {
         <p>
             "GitHub issues no ID token, so it cannot say when you authenticated: the demo takes its "
             "weaker proof again (" <code>"Provider::weak_proof_again"</code> "), a new round trip that "
-            "comes back as the account already linked. Linking needs a fresh proof first."
+            "comes back as the account already linked. GitLab's preset takes it too: GitLab does "
+            "not record every sign-in, so its sign-in time cannot be held to the proof. Linking "
+            "needs a fresh proof first."
         </p>
     }
 }

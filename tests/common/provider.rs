@@ -508,6 +508,33 @@ pub const WEAK_ID_TOKEN: Methods = Methods {
     ..Methods::BOTH
 };
 
+/// The same, the provider with an ID token being `Provider::gitlab` at the fake provider's issuer;
+/// `strict`: the host turned its weaker proof again off.
+fn gitlab_preset(store: &Arc<TestStore>, strict: bool) -> Vec<Arc<dyn SignInMethod>> {
+    let mut settings = settings();
+    let good = &settings.providers[0];
+    settings.providers[0] = Provider {
+        name: good.name.clone(),
+        protocol: good.protocol.clone(),
+        ..Provider::gitlab(CLIENT_ID, Secret::new(CLIENT_SECRET.to_owned()))
+    };
+    if strict {
+        settings.providers[0].weak_proof_again = false;
+    }
+    let method = Oidc::new(store.clone(), settings).unwrap();
+    vec![Arc::new(method.landing(Arc::new(Host)))]
+}
+
+pub const GITLAB: Methods = Methods {
+    others: |store| gitlab_preset(store, false),
+    ..Methods::BOTH
+};
+
+pub const GITLAB_STRICT: Methods = Methods {
+    others: |store| gitlab_preset(store, true),
+    ..Methods::BOTH
+};
+
 /// A host that keeps its sessions in the crate's cookies: all it writes of a landing is where the
 /// browser goes. Who is signed in is the trait's own to say, from the cookies the routes take.
 pub struct CookieHost(pub aeacus::cookies::SessionCookies);

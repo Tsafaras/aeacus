@@ -1422,6 +1422,73 @@ async fn a_host_takes_the_weaker_proof_from_a_provider_with_an_id_token_if_it_sa
     assert_eq!((&entry["weak"], &entry["provider"]), (&json!(true), &json!("good")));
 }
 
+/// GitLab gives an `auth_time` it records at most once an hour, and asks for ever past `max_age`: its
+/// preset proves a user again by the weaker proof, with `prompt=login` and no `max_age`, whatever
+/// `auth_time` the ID token has.
+#[tokio::test]
+async fn the_gitlab_preset_proves_a_user_again_by_the_weaker_proof() {
+    let h = harness!(|_| {}, None, GITLAB);
+    let user = h.user(json!({})).await;
+    let sub = Uuid::new_v4().to_string();
+    let session = sign_in(&h, &sub, &user.email, true).await;
+    let mine = token(session.ok());
+    // A sign-in is asked for nothing more.
+    assert!(!start(&h, "good").await.asked.contains_key("prompt"));
+
+    for at in [Some(now(&h) - 3600), None] {
+        let started = start_for(&h, "good", APP_AGAIN).await;
+        assert!(!started.asked.contains_key("max_age"));
+        assert!(!started.asked.contains_key("claims"));
+        assert_eq!(started.asked["prompt"], "login");
+        let code = at_provider(&started, "good", &sub, &[(&user.email, true, true)], Twist::None);
+        authenticated_at(&code, at);
+        let landed = callback(&h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+        let (page, query, _) = landed.landing();
+        assert_eq!(page, LANDING, "{query:?}");
+        let proved = trade_as(&h, &mine, &query["code"], &started.verifier).await;
+        assert!(proved.ok()["auth_time"].is_number(), "{}", proved.text);
+    }
+    let entries = h.audit(&user.id).await;
+    let proofs: Vec<_> = entries.iter().filter(|entry| entry["action"] == "proved_again").collect();
+    assert_eq!(proofs.len(), 2);
+    assert!(proofs.iter().all(|entry| entry["weak"] == json!(true)), "{proofs:?}");
+    let renewed = h.refresh(&session.body["refresh_token"]).await;
+    assert_eq!(claims_of(&token(renewed.ok()))["amr"], json!(["oidc:good:session"]));
+}
+
+/// The GitLab preset, its weaker proof turned off by the host: held to `auth_time` as any provider
+/// with an ID token.
+#[tokio::test]
+async fn the_gitlab_preset_without_the_weaker_proof_is_held_to_auth_time() {
+    let h = harness!(|_| {}, None, GITLAB_STRICT);
+    let user = h.user(json!({})).await;
+    let sub = Uuid::new_v4().to_string();
+    let mine = token(sign_in(&h, &sub, &user.email, true).await.ok());
+    h.advance(30);
+
+    // Before the flow, then since the session's sign-in.
+    for (at, taken) in [(now(&h) - 3600, false), (now(&h) - 20, true)] {
+        let started = start_for(&h, "good", APP_AGAIN).await;
+        assert_eq!(started.asked["max_age"], "60");
+        assert_eq!(
+            started.asked["claims"],
+            r#"{"id_token":{"auth_time":{"essential":true}}}"#
+        );
+        let code = at_provider(&started, "good", &sub, &[(&user.email, true, true)], Twist::None);
+        authenticated_at(&code, Some(at));
+        let landed = callback(&h, "good", &answer(&started, &code, "good"), &started.cookie).await;
+        if !taken {
+            assert_eq!(landed.headers["location"], refused_landing().as_str());
+            continue;
+        }
+        let proved = trade_as(&h, &mine, &landed.landing().1["code"], &started.verifier).await;
+        assert_eq!(proved.ok()["auth_time"], at, "{}", proved.text);
+    }
+    let entries = h.audit(&user.id).await;
+    let entry = entries.iter().find(|entry| entry["action"] == "proved_again").unwrap();
+    assert!(entry["weak"].is_null(), "{entry}");
+}
+
 #[tokio::test]
 async fn a_hosted_user_links_an_account_through_start_and_landing_once_it_proved_itself_again() {
     let h = harness!(|_| {}, None, HOSTED);
