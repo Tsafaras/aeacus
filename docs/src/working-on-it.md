@@ -36,8 +36,9 @@ their hashes and signatures.
   it, as a superuser, `migrate` the `auth` schema in it and drop it at the next run. Without the
   variable the `postgres` copies pass without running, and nothing covers the PostgreSQL store. Their
   time is the way to the server, a request and its answer some ten thousand times in the longest
-  test, and not the server's work: one reached through Docker Desktop's forwarded port is the slow
-  kind, and turning off its `fsync` changes nothing.
+  test, and not the server's work. Any server does: one in Docker, or one installed on the machine,
+  which on macOS is about twice as fast for the whole run, Docker Desktop's forwarded port being the
+  slow way there. Turning off `fsync` changes nothing.
 
 `tests/migrations.rs` and the store suite (`tests/store.rs`) make more databases, one to a test, on
 each backend. The pre-push hook runs `cargo test --all-features`: with the variable set, that is every
@@ -45,7 +46,8 @@ test on both backends. No pipeline runs the tests: the one there is (`.gitlab-ci
 publishes the documentation.
 
 ```sh
-export AUTH_TEST_DATABASE_URL="postgresql://postgres:$POSTGRES_PASSWORD@127.0.0.1:5432/postgres"
+export AUTH_TEST_DATABASE_URL="postgresql://postgres:$POSTGRES_PASSWORD@127.0.0.1:5432/postgres"  # in Docker
+export AUTH_TEST_DATABASE_URL="postgresql://$USER@127.0.0.1:5432/postgres"                         # Homebrew's
 ```
 
 ## The documentation
