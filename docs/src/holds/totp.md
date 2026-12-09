@@ -49,7 +49,7 @@
   - **Every refusal of the step is the same**, `second_step_invalid`, to the byte and after the same
     store calls and the same comparisons: a ticket unknown, used or run out, a code wrong, used or out
     of its steps, the tries spent, no second step. A banned user is told so only with the right code.
-    That a user has a second step is told only to whoever passed the first: `tests/totp.rs` holds every
+    That a user has a second step is told only to whoever passed the first: `tests/each/totp.rs` holds every
     route to it with the harness, the first step's included.
   - **A recovery code** is 120 random bits, shown as six groups of four letters and digits, and stored
     as its SHA-256 alone (OWASP ASVS 5.0 requirement 6.5.2 takes a plain hash to be enough from 112

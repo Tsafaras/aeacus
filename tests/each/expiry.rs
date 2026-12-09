@@ -1,6 +1,6 @@
 //! What has run out is deleted, and nothing else: each rule of `expiry::rules` a second before its
-//! time and a second after, by a clock the tests move. In a test binary of its own, so a database of
-//! its own: a run deletes whatever has run out in the whole database, whoever made it.
+//! time and a second after, by a clock the tests move. In a file of its own, so a database of its
+//! own: a run deletes whatever has run out in the whole database, whoever made it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

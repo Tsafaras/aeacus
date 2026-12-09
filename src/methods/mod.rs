@@ -35,7 +35,7 @@
 //! 3. What is learned after a proof (that a user is banned, that it has a second step) is told only to
 //!    whoever made the proof.
 //!
-//! `tests/leaks.rs` holds every route the server registers to them: each is sent the same request with
+//! `tests/each/leaks.rs` holds every route the server registers to them: each is sent the same request with
 //! the address in each situation (no user, a user, unconfirmed, banned, out of tries, inside its
 //! interval, the hour's allowance spent, the mailer failing), with sign-up on and off, and must answer
 //! the same to the byte after the same store calls, none before a rule 1 answer. A method declares a probe of each of its routes,

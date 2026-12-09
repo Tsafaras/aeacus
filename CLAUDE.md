@@ -55,11 +55,12 @@ No weak methods: no passwords, SMS codes, security questions, implicit flow or s
 - `openapi.json`: the HTTP API. A test holds the router to it.
 - `docs/`: the book (mdbook). `cargo xtask docs` builds it, the crate's reference (`cargo doc`) and
   `openapi.json` into one site, `target/site`. Every public item has a doc comment.
-- `tests/`: the API's tests, from outside, through public items only. A file of `tests/each/` runs on
-  each backend, loaded as modules `sqlite` and `postgres` by its root in `tests/`; a test reads the
-  database through `common::Db`, never in one backend's SQL. A module's own tests are never
-  inline: module `x` of folder `F` (`F/x.rs`, or `F/x/mod.rs`) declares `#[cfg(test)] mod tests;`
-  with `#[path]` to `F/tests/x.rs`.
+- `tests/`: the API's tests, from outside, through public items only. They are one binary,
+  `tests/main.rs` (and `tests/logs.rs`, which listens to its whole process). A file of `tests/each/`
+  runs on each backend, loaded by the root as modules `sqlite` and `postgres`, with a database of its
+  own on each; a test reads the database through `common::Db`, never in one backend's SQL. A
+  module's own tests are never inline: module `x` of folder `F` (`F/x.rs`, or `F/x/mod.rs`) declares
+  `#[cfg(test)] mod tests;` with `#[path]` to `F/tests/x.rs`.
 
 No stubs for what isn't built. No new dependency for a few lines. An account is a "user".
 

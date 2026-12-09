@@ -57,7 +57,7 @@ A method is what a host builds and hands to the service: `EmailCode::new(store, 
 settings)`, `MagicLink::new(store, mailer, sign_in, confirmation, settings)`. It checks its settings and
 its templates when it is made, and brings its routes; the core gives it one thing, `Core::sign_in`:
 "this user has proved itself this way; make the session". A method of the host's own is made the same
-way (`tests/methods.rs` adds one, in a test file, with no change to the core or to `http.rs`).
+way (`tests/each/methods.rs` adds one, in a test file, with no change to the core or to `http.rs`).
 
 The core has no feature. What a server is made of is optional:
 

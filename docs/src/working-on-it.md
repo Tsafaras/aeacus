@@ -17,17 +17,27 @@ cargo xtask docs            # the documentation site; fails on a doc link that l
 `Cargo.toml` and `clippy.toml`).
 
 The API's tests are its contract, with `openapi.json`, and they run against a real database of each
-backend. A file of `tests/each/` is the tests of one part of the API; its root in `tests/` loads it as
-two modules, `sqlite` and `postgres`, so each test runs once on each backend (`sqlite::a_link_is_...`,
-`postgres::a_link_is_...`) and must pass on both with one set of assertions. A test reads what the
-store keeps through `common::Db`, never in a backend's own SQL.
+backend. A file of `tests/each/` is the tests of one part of the API; the root, `tests/main.rs`, loads
+it as two modules, `sqlite` and `postgres`, so each test runs once on each backend
+(`api::sqlite::a_link_is_...`, `api::postgres::a_link_is_...`) and must pass on both with one set of
+assertions. A test reads what the store keeps through `common::Db`, never in a backend's own SQL.
 
-- **SQLite, always.** A database file of the run's own among the system's temporary files, deleted by
+The tests are one binary, so they all run at once and a change is linked once; `cargo test codes::`
+runs one file's, and `cargo test postgres::` one backend's. Each file has a database of its own on
+each backend, made by whichever of its tests asks first: its tests share it with each other, and with
+no other file's. `tests/logs.rs` alone is a binary of its own, since it listens to everything its
+process logs. The dependencies are built optimised (`Cargo.toml`): the tests spend their time in
+their hashes and signatures.
+
+- **SQLite, always.** A database file of the file's own among the system's temporary files, deleted by
   a run an hour later. No server and no variable: `cargo test --features sqlite,axum` runs the API's
   tests with nothing else installed.
 - **PostgreSQL, when `AUTH_TEST_DATABASE_URL` names a server.** They make a database of their own on
   it, as a superuser, `migrate` the `auth` schema in it and drop it at the next run. Without the
-  variable the `postgres` copies pass without running, and nothing covers the PostgreSQL store.
+  variable the `postgres` copies pass without running, and nothing covers the PostgreSQL store. Their
+  time is the way to the server, a request and its answer some ten thousand times in the longest
+  test, and not the server's work: one reached through Docker Desktop's forwarded port is the slow
+  kind, and turning off its `fsync` changes nothing.
 
 `tests/migrations.rs` and the store suite (`tests/store.rs`) make more databases, one to a test, on
 each backend. The pre-push hook runs `cargo test --all-features`: with the variable set, that is every
@@ -47,4 +57,4 @@ from `main`:
   changes its chapter in the same commit.
 - **The Rust reference** (`cargo doc`, under `api/`): made from the doc comments. A public item
   without one does not compile (`missing_docs`).
-- **`openapi.json`**: the HTTP API, which `tests/openapi.rs` holds the router to.
+- **`openapi.json`**: the HTTP API, which `tests/each/openapi.rs` holds the router to.

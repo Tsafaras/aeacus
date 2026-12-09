@@ -6,6 +6,8 @@ edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 publish = false
+# The tests are one binary, `tests/main.rs`, and `tests/logs.rs`: the other files are its modules.
+autotests = false
 
 [workspace]
 members = ["demo", "demo/src-tauri", "xtask"]
@@ -79,79 +81,11 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
 
 [[test]]
-name = "again"
-required-features = ["axum", "sqlite", "totp"]
-
-[[test]]
-name = "api"
-required-features = ["axum", "sqlite"]
-
-[[test]]
-name = "clients"
-required-features = ["axum", "sqlite", "clients"]
-
-[[test]]
-name = "cookies"
-required-features = ["axum", "sqlite", "testing"]
-
-[[test]]
-name = "codes"
-required-features = ["axum", "sqlite"]
-
-[[test]]
-name = "expiry"
-required-features = ["axum", "sqlite"]
-
-[[test]]
-name = "identities"
-required-features = ["axum", "sqlite"]
-
-[[test]]
-name = "leaks"
-required-features = ["axum", "sqlite"]
-
-[[test]]
-name = "logout"
+name = "main"
 required-features = ["axum", "sqlite"]
 
 [[test]]
 name = "logs"
-required-features = ["axum", "sqlite"]
-
-[[test]]
-name = "methods"
-required-features = ["axum", "sqlite"]
-
-[[test]]
-name = "openapi"
-required-features = ["axum", "sqlite", "passkeys", "totp", "oidc", "clients"]
-
-[[test]]
-name = "oidc"
-required-features = ["axum", "sqlite", "oidc", "totp"]
-
-[[test]]
-name = "passkeys"
-required-features = ["axum", "sqlite", "passkeys", "totp"]
-
-[[test]]
-name = "migrations"
-required-features = ["axum", "sqlite"]
-
-[[test]]
-name = "store"
-required-features = ["axum", "sqlite", "testing"]
-
-[[test]]
-name = "totp"
-required-features = ["axum", "sqlite", "totp"]
-
-[[test]]
-name = "settings"
-required-features = ["totp", "passkeys", "oidc", "clients"]
-
-[[test]]
-name = "sign_up"
 required-features = ["axum", "sqlite"]
 
 [lints.rust]

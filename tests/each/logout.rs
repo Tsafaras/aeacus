@@ -1,7 +1,7 @@
 //! The host's back ends are told of every session that ends, however it ended, in a logout token
 //! (OpenID Connect Back-Channel Logout 1.0); one that is away is told later, and the audit log says
-//! what nobody could be told. In a test binary of its own, so a database of its own: whoever tells,
-//! tells of every session that ended in the database.
+//! what nobody could be told. In a file of its own, so a database of its own: whoever tells, tells
+//! of every session that ended in the database.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

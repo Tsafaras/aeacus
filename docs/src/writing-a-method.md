@@ -1,14 +1,14 @@
 # Writing a method
 
 A way to sign in is a type that implements `methods::SignInMethod`, in the crate or in the host's own
-code; the core and the router are not changed to add one. `tests/methods.rs` has a whole one, as short as a method
+code; the core and the router are not changed to add one. `tests/each/methods.rs` has a whole one, as short as a method
 can be. A method gives:
 
 - **its name** (`name`): what a session's steps, the audit log and `GET /settings` call it. Two methods
   of one name are refused when the service is made.
 - **its `amr` value** (`amr`): what a token's `amr` says of it, a value of RFC 8176's registry.
 - **its routes** (`routes`, with the `axum` feature): pairs of a path and a handler, under a prefix of
-  its own. Each must be in `openapi.json`, or `tests/openapi.rs` fails.
+  its own. Each must be in `openapi.json`, or `tests/each/openapi.rs` fails.
 - **its proof**: a type of its own that implements `methods::Proof`: whose it is, and `redeem`, the one
   store call that uses it up and makes what the core grants (`store::Grant`: a session, a ticket for
   the second step, a step of a session that exists), which the method's store passes on as it is given.
@@ -38,7 +38,7 @@ check, the second step, the claims hook, the tokens and the audit entry are the 
 every method. What a method must hold to is under "What it holds to": one refusal for every
 cause, the store deciding what is used once, and no answer that depends on whether an address has a
 user. The rules of that last are written once, in the documentation of `methods` ("What no method
-tells"), and `tests/leaks.rs` holds every route to them: a method supplies its part of the harness
+tells"), and `tests/each/leaks.rs` holds every route to them: a method supplies its part of the harness
 (`common::leaks::Part`: a probe of each route and the rule it is held to, and what it keeps in each
-situation of the address), and a route without a probe fails it. `tests/methods.rs` shows one for a
+situation of the address), and a route without a probe fails it. `tests/each/methods.rs` shows one for a
 method of the host's own.

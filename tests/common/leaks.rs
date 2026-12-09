@@ -8,7 +8,7 @@
 //!
 //! A method supplies its [`Part`]: the method, made on the harness's store and mailer; a probe for each
 //! of its routes; and what of its own it keeps in each situation. The crate's methods' parts are here; a
-//! method of a test's own brings its own (`tests/methods.rs`).
+//! method of a test's own brings its own (`tests/each/methods.rs`).
 
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;

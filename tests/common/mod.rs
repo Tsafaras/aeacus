@@ -1,15 +1,15 @@
-//! What the API's tests share: a database of the run's own on each backend, with the crate's tables and
+//! What the API's tests share: a database of a file's own on each backend, with the crate's tables and
 //! a host application's ties, a server on it with the ways to sign in a test names, an outbox for its
 //! e-mail, a clock to move, and its callers.
 //!
 //! Each test of `each/` runs once on each backend, its file a module `sqlite` and a module `postgres` of
-//! its root ([`Backend::of`]): on SQLite always, in a file of the run's
-//! own, and on PostgreSQL when `AUTH_TEST_DATABASE_URL` names a server. A test reads what the store
+//! the root ([`Backend::of`]), each with a database of its own: on SQLite always, in a file of the
+//! run's own, and on PostgreSQL when `AUTH_TEST_DATABASE_URL` names a server. A test reads what the store
 //! keeps through [`Db`], never in a backend's own SQL.
 
 #![allow(dead_code)] // each test binary uses its own part of this
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -37,10 +37,10 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use p256::pkcs8::EncodePrivateKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-#[cfg(feature = "postgres")]
-use sqlx::PgPool;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{AssertSqlSafe, Row, SqlitePool, TypeInfo, ValueRef};
+#[cfg(feature = "postgres")]
+use sqlx::{Connection, PgConnection, PgPool};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -76,17 +76,18 @@ pub const SITE: &str = "http://localhost:8080";
 pub const AUDIENCE: &str = "https://api.example.test";
 pub const LANDING: &str = "http://localhost:8080/auth/callback";
 
-/// A backend the tests run on.
+/// A backend the tests run on, and the module of tests that runs on it: a copy of a file of `each/`,
+/// which has a database of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     #[cfg(feature = "postgres")]
-    Postgres,
-    Sqlite,
+    Postgres(&'static str),
+    Sqlite(&'static str),
 }
 
 impl Backend {
     /// The backend a copy of the tests runs on, by its module's path: `postgres`, or else `sqlite`.
-    pub const fn of(module: &str) -> Self {
+    pub const fn of(module: &'static str) -> Self {
         let (path, name) = (module.as_bytes(), b"postgres");
         let mut same = path.len() >= name.len();
         let mut at = 0;
@@ -96,13 +97,13 @@ impl Backend {
         }
         match same {
             #[cfg(feature = "postgres")]
-            true => Self::Postgres,
-            _ => Self::Sqlite,
+            true => Self::Postgres(module),
+            _ => Self::Sqlite(module),
         }
     }
 
     pub fn is_postgres(self) -> bool {
-        self != Self::Sqlite
+        !matches!(self, Self::Sqlite(_))
     }
 }
 
@@ -342,10 +343,23 @@ pub fn sqlite_file() -> String {
     format!("sqlite://{}", file.display())
 }
 
-/// The run's SQLite database, made once, with every method's tables and the host application's: its URL.
-pub fn sqlite_url() -> &'static str {
-    static URL: OnceLock<String> = OnceLock::new();
-    URL.get_or_init(|| {
+/// What is made once for each module of tests, whichever of its tests asks first: the others wait for
+/// it, and other modules' are made meanwhile.
+type Made<T> = Mutex<BTreeMap<&'static str, Arc<OnceLock<T>>>>;
+
+fn once_for<T: Clone + Send + Sync + 'static>(
+    made: &'static Made<T>,
+    module: &'static str,
+    make: impl FnOnce() -> T,
+) -> T {
+    let cell = made.lock().unwrap().entry(module).or_default().clone();
+    cell.get_or_init(make).clone()
+}
+
+/// A module's SQLite database, made once, with every method's tables and the host application's: its URL.
+pub fn sqlite_url(module: &'static str) -> Arc<str> {
+    static URLS: Made<Arc<str>> = Mutex::new(BTreeMap::new());
+    once_for(&URLS, module, || {
         // On a thread and a runtime of its own: tests each have theirs, and this outlives them.
         std::thread::spawn(|| {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -370,7 +384,7 @@ pub fn sqlite_url() -> &'static str {
                 assert!(sqlite::migrate(&pool, &methods).await.unwrap() >= 3);
                 sqlx::raw_sql(SQLITE_HOST_APPLICATION).execute(&pool).await.unwrap();
                 pool.close().await;
-                url
+                url.into()
             })
         })
         .join()
@@ -378,9 +392,10 @@ pub fn sqlite_url() -> &'static str {
     })
 }
 
-/// The run's PostgreSQL database, made once: its URL, or None when the run has no PostgreSQL.
+/// The run's PostgreSQL server, earlier runs' databases dropped from it once, before any is made: its
+/// URL, or None when the run has no PostgreSQL.
 #[cfg(feature = "postgres")]
-pub fn database_url() -> Option<&'static str> {
+fn server_url() -> Option<&'static str> {
     static URL: OnceLock<Option<String>> = OnceLock::new();
     URL.get_or_init(|| {
         let server = std::env::var("AUTH_TEST_DATABASE_URL")
@@ -396,7 +411,6 @@ pub fn database_url() -> Option<&'static str> {
                 let admin = PgPool::connect(&server)
                     .await
                     .expect("AUTH_TEST_DATABASE_URL names no reachable server");
-                let name = format!("aeacus_test_{}", Uuid::new_v4().simple());
                 let stale: Vec<String> =
                     sqlx::query_scalar("SELECT datname FROM pg_database WHERE datname LIKE 'aeacus_test_%'")
                         .fetch_all(&admin)
@@ -408,12 +422,42 @@ pub fn database_url() -> Option<&'static str> {
                         .execute(&admin)
                         .await;
                 }
-                sqlx::raw_sql(AssertSqlSafe(format!("CREATE DATABASE {name}")))
-                    .execute(&admin)
-                    .await
-                    .unwrap();
-                let (base, _) = server.rsplit_once('/').unwrap();
-                let url = format!("{base}/{name}");
+                server
+            })
+        })
+        .join()
+        .ok()
+    })
+    .as_deref()
+}
+
+/// A database of a new name made on the run's server: its URL, or None when the run has no PostgreSQL.
+#[cfg(feature = "postgres")]
+async fn new_database() -> Option<String> {
+    let server = server_url()?;
+    let mut admin = PgConnection::connect(server).await.unwrap();
+    let name = format!("aeacus_test_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let (base, _) = server.rsplit_once('/').unwrap();
+    Some(format!("{base}/{name}"))
+}
+
+/// A module's PostgreSQL database, made once: its URL, or None when the run has no PostgreSQL.
+#[cfg(feature = "postgres")]
+pub fn database_url(module: &'static str) -> Option<Arc<str>> {
+    static URLS: Made<Option<Arc<str>>> = Mutex::new(BTreeMap::new());
+    once_for(&URLS, module, || {
+        // On a thread and a runtime of its own: tests each have theirs, and this outlives them.
+        std::thread::spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let url = new_database().await?;
                 let pool = postgres::connect(&url, 2).await.unwrap();
                 // An empty database: migrate makes the schema, the core's tables and both methods'.
                 let methods = [
@@ -430,27 +474,19 @@ pub fn database_url() -> Option<&'static str> {
                 ];
                 assert!(postgres::migrate(&pool, &methods).await.unwrap() >= 3);
                 sqlx::raw_sql(HOST_APPLICATION).execute(&pool).await.unwrap();
-                url
+                pool.close().await;
+                Some(url.into())
             })
         })
         .join()
-        .ok()
+        .unwrap()
     })
-    .as_deref()
 }
 
 /// A database of the caller's own, empty, on the run's server: dropped at the next run with the rest.
 #[cfg(feature = "postgres")]
 pub async fn empty_database() -> Option<PgPool> {
-    let url = database_url()?;
-    let admin = PgPool::connect(url).await.unwrap();
-    let name = format!("aeacus_test_{}", Uuid::new_v4().simple());
-    sqlx::raw_sql(AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let (base, _) = url.rsplit_once('/').unwrap();
-    Some(postgres::connect(&format!("{base}/{name}"), 4).await.unwrap())
+    Some(postgres::connect(&new_database().await?, 4).await.unwrap())
 }
 
 #[derive(Clone, Default)]
@@ -1144,26 +1180,18 @@ pub fn sha256_hex(token: &str) -> String {
 }
 
 impl Db {
-    /// The run's database on a backend; None, and a line to say so, when the run has no PostgreSQL.
+    /// A module's database on its backend; None, and a line to say so, when the run has no PostgreSQL.
     pub async fn open(backend: Backend) -> Option<Self> {
         match backend {
             #[cfg(feature = "postgres")]
-            Backend::Postgres => {
-                let Some(url) = database_url() else {
+            Backend::Postgres(module) => {
+                let Some(url) = database_url(module) else {
                     eprintln!("skipped: AUTH_TEST_DATABASE_URL is not set");
                     return None;
                 };
-                Some(Self::Postgres(postgres::connect(url, 5).await.unwrap()))
+                Some(Self::Postgres(postgres::connect(&url, 5).await.unwrap()))
             }
-            Backend::Sqlite => Some(Self::Sqlite(sqlite::connect(sqlite_url(), 5).await.unwrap())),
-        }
-    }
-
-    pub fn backend(&self) -> Backend {
-        match self {
-            #[cfg(feature = "postgres")]
-            Self::Postgres(_) => Backend::Postgres,
-            Self::Sqlite(_) => Backend::Sqlite,
+            Backend::Sqlite(module) => Some(Self::Sqlite(sqlite::connect(&sqlite_url(module), 5).await.unwrap())),
         }
     }
 

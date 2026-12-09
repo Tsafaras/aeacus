@@ -51,7 +51,7 @@
     whether verification failed because the signature is invalid or because no such user or credential
     is registered"). The library stops at the first check that fails, so a wrong origin is refused
     sooner than a bad signature; neither depends on whose the credential is. A banned user is told so
-    only for a right answer. `tests/passkeys.rs` holds the routes to it with the harness.
+    only for a right answer. `tests/each/passkeys.rs` holds the routes to it with the harness.
   - **What is kept** (`auth.passkeys`): the credential record (section 7.1 step 27: the public key, the
     counter, the flags, as webauthn-rs keeps it), the counter, a name the user gives it, and when it was
     added. It is removed as any way in is (`DELETE /me/identities/{id}`, never the last), and by an admin.
