@@ -1,6 +1,6 @@
 [package]
 name = "aeacus"
-version = "0.7.0"
+version = "0.8.0"
 description = "A sign-in server as a library: e-mailed codes or links, sessions with rotating refresh tokens, ES256 access tokens"
 edition = "2024"
 rust-version = "1.94"
@@ -15,7 +15,11 @@ members = ["demo", "demo/src-tauri", "xtask"]
 [features]
 default = []
 # PostgreSQL: the store, the auth schema it works on, and the claims hook as a function.
-postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs-native-roots"]
+postgres = [
+    "dep:sqlx",
+    "sqlx/postgres",
+    "sqlx/tls-rustls-aws-lc-rs-native-roots",
+]
 # SQLite: the store, the `auth_` tables it works on, in a file and with no server. SQLite is built in.
 sqlite = ["dep:sqlx", "sqlx/sqlite-bundled"]
 # E-mail over SMTP.
@@ -42,41 +46,92 @@ testing = ["dep:tokio", "tokio/rt"]
 
 [dependencies]
 async-trait = "0.1.92"
-axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"], optional = true }
+axum = { version = "0.8.9", default-features = false, features = [
+    "http1",
+    "tokio",
+], optional = true }
 base64 = "0.23.1"
-chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"], optional = true }
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = [
+    "alloc",
+], optional = true }
+chrono = { version = "0.4.45", default-features = false, features = [
+    "clock",
+    "serde",
+    "std",
+] }
 hmac = { version = "0.13.0", optional = true }
-jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
-lettre = { version = "0.11.24", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"], optional = true }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = [
+    "rust_crypto",
+] }
+lettre = { version = "0.11.24", default-features = false, features = [
+    "builder",
+    "hostname",
+    "smtp-transport",
+    "tokio1-rustls",
+    "aws-lc-rs",
+    "rustls-native-certs",
+], optional = true }
 oauth2 = { version = "5.0.0", default-features = false, optional = true }
 openidconnect = { version = "4.1.0", default-features = false, optional = true }
-p256 = { version = "0.14.0", default-features = false, features = ["pkcs8", "std"] }
+p256 = { version = "0.14.0", default-features = false, features = [
+    "pkcs8",
+    "std",
+] }
 rand = "0.10.4"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"], optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "rustls",
+], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 sha1 = { version = "0.11.0", optional = true }
 sha2 = "0.11.1"
-sqlx = { version = "0.9.1", default-features = false, features = ["chrono", "json", "runtime-tokio", "uuid"], optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "chrono",
+    "json",
+    "runtime-tokio",
+    "uuid",
+], optional = true }
 subtle = "2.6.1"
 # One fetch of a provider's or an issuer's discovery document at a time, shared by the sign-ins waiting on it; and the
 # tasks of the store suite; the `tokio` feature's.
-tokio = { version = "1.54.1", default-features = false, features = ["sync"], optional = true }
+tokio = { version = "1.54.1", default-features = false, features = [
+    "sync",
+], optional = true }
 tracing = "0.1.44"
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
-webauthn-rs = { version = "0.6.2", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"], optional = true }
+webauthn-rs = { version = "0.6.2", default-features = false, features = [
+    "conditional-ui",
+    "danger-allow-state-serialisation",
+], optional = true }
 
 [dev-dependencies]
 hyper = { version = "1.12.0", features = ["http1", "server"] }
-hyper-util = { version = "0.1.21", features = ["server", "http1", "tokio", "service"] }
-rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
-tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+hyper-util = { version = "0.1.21", features = [
+    "server",
+    "http1",
+    "tokio",
+    "service",
+] }
+rcgen = { version = "0.14.11", default-features = false, features = [
+    "aws_lc_rs",
+    "pem",
+] }
+tokio = { version = "1.54.1", features = [
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
 tokio-rustls = "0.26.6"
 toml = "1.2.3"
 tower = { version = "0.5.3", features = ["util"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "fmt",
+    "std",
+] }
 webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
 
 [[test]]
