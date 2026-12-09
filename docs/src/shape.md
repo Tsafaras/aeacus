@@ -299,6 +299,12 @@ whose method is `testing`, `amr` `otp`), its user made confirmed if the address 
 banned user, and a user with a second step, which a test signs in through its routes. It is for tests
 alone: without the feature it does not exist, and a server must never be built with it.
 
+A host that issues a token of its own next to the crate's (a key for a caller that can only send a
+fixed header, an invitation) makes it as the crate makes its own: `core::secret::random_hex::<32>()`
+is 256 bits from the operating system's generator, in hex, a `Secret`, and `core::secret::sha256_hex`
+is what to store of it. The hash is SHA-256 in lower-case hex and stays so, since a host's table holds
+it. Keeping such a token, checking it and limiting its use are the host's.
+
 ## Settings from the host's configuration
 
 The settings are built in code, as above. A host that keeps its configuration in a file can read them

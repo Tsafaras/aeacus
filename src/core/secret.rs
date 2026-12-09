@@ -8,15 +8,16 @@ use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 
 /// `N` bytes from the operating system's generator, in hex: a token nothing could work out. None if the
-/// generator fails.
-pub(crate) fn random_hex<const N: usize>() -> Option<Secret<String>> {
+/// generator fails. It makes the crate's own tokens, and a host's that it issues next to them.
+pub fn random_hex<const N: usize>() -> Option<Secret<String>> {
     let mut bytes = [0u8; N];
     SysRng.try_fill_bytes(&mut bytes).ok()?;
     Some(Secret::new(bytes.iter().map(|byte| format!("{byte:02x}")).collect()))
 }
 
-/// What is stored of a token: its SHA-256, in hex. Whoever reads the table holds no token.
-pub(crate) fn sha256_hex(token: &Secret<String>) -> Secret<String> {
+/// What is stored of a token: its SHA-256, in lower-case hex. Whoever reads the table holds no token.
+/// A host stores what this gives, so it gives the same for a token always.
+pub fn sha256_hex(token: &Secret<String>) -> Secret<String> {
     let digest = Sha256::digest(token.expose().as_bytes());
     Secret::new(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
