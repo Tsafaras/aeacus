@@ -34,7 +34,6 @@ dependencies = [
  "sha2 0.11.1",
  "sqlx",
  "subtle",
- "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "toml",

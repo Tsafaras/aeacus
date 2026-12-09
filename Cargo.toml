@@ -60,7 +60,6 @@ sha1 = { version = "0.11.0", optional = true }
 sha2 = "0.11.1"
 sqlx = { version = "0.9.1", default-features = false, features = ["chrono", "json", "runtime-tokio", "uuid"], optional = true }
 subtle = "2.6.1"
-thiserror = "2.0.21"
 # One fetch of a provider's or an issuer's discovery document at a time, shared by the sign-ins waiting on it; and the
 # tasks of the store suite; the `tokio` feature's.
 tokio = { version = "1.54.1", default-features = false, features = ["sync"], optional = true }

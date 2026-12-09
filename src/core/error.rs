@@ -28,15 +28,24 @@ impl DatabaseError {
 }
 
 /// What a store could not do.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone)]
 pub enum StoreError {
     /// The database refused or failed, and said how.
-    #[error("database error {}: {}", .0.code, .0.message)]
     Database(DatabaseError),
     /// Any other failure, in words: a connection lost, a row that could not be read.
-    #[error("{0}")]
     Other(String),
 }
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Database(error) => write!(f, "database error {}: {}", error.code, error.message),
+            Self::Other(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
 
 /// A refusal, or a failure, as the HTTP API answers it.
 #[derive(Debug, Clone, PartialEq, Eq)]

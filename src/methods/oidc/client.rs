@@ -36,9 +36,16 @@ use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for};
 const AUTH_TIME_ESSENTIAL: &str = r#"{"id_token":{"auth_time":{"essential":true}}}"#;
 
 /// A call that went wrong, said for the log: never with what the provider answered.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
+#[derive(Debug)]
 pub(super) struct Failed(String);
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Failed {}
 
 /// What of a discovery document is read besides the crate's fields: RFC 9207 section 3's
 /// `authorization_response_iss_parameter_supported`.
