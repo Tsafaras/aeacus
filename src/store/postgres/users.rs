@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::{Ban, EMAIL, Json, User};
+use crate::store::trace;
 use crate::store::{EmailClaim, NewUser, UserAfter, UserChange, Users};
 
 macro_rules! user_columns {
@@ -41,7 +42,7 @@ fn user_of(row: &sqlx::postgres::PgRow) -> Result<User, sqlx::Error> {
 }
 
 pub(super) async fn user(connection: &mut PgConnection, id: Uuid) -> Result<Option<User>, sqlx::Error> {
-    let row = sqlx::query(concat!("SELECT ", user_columns!(), " FROM users WHERE id = $1"))
+    let row = trace::query(concat!("SELECT ", user_columns!(), " FROM users WHERE id = $1"))
         .bind(id)
         .fetch_optional(&mut *connection)
         .await?;
@@ -53,7 +54,7 @@ pub(super) async fn user(connection: &mut PgConnection, id: Uuid) -> Result<Opti
 /// such a step and the user's deletion, which locks the row first too, wait for each other and never
 /// deadlock. False when the user is gone.
 pub(super) async fn lock_user(connection: &mut PgConnection, id: Uuid) -> Result<bool, sqlx::Error> {
-    let locked: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+    let locked: Option<Uuid> = trace::query_scalar("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
         .bind(id)
         .fetch_optional(&mut *connection)
         .await?;
@@ -69,7 +70,7 @@ pub(super) async fn insert(
     now: DateTime<Utc>,
 ) -> Result<bool, StoreError> {
     let (banned, banned_until) = new.ban.kept();
-    let inserted = sqlx::query(
+    let inserted = trace::query(
         "INSERT INTO users (id, email, app_metadata, user_metadata, created_at, updated_at, banned, \
          banned_until, signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8) ON CONFLICT (email) DO NOTHING",
     )
@@ -96,7 +97,7 @@ pub(super) async fn insert(
 
 /// A user confirmed: the address confirmed.
 pub(super) async fn confirm(connection: &mut PgConnection, id: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE users SET confirmed_at = $2, updated_at = $2 WHERE id = $1")
+    trace::query("UPDATE users SET confirmed_at = $2, updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(now)
         .execute(&mut *connection)
@@ -112,7 +113,7 @@ pub(super) async fn stamp_email(
     id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE users SET email_sent_at = $2, updated_at = $2 WHERE id = $1")
+    trace::query("UPDATE users SET email_sent_at = $2, updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(now)
         .execute(&mut *connection)
@@ -132,12 +133,12 @@ fn split(patch: Json) -> (Value, Vec<String>) {
 #[async_trait]
 impl Users for PgStore {
     async fn user_by_id(&self, id: Uuid) -> Result<Option<User>, StoreError> {
-        let mut connection = self.pool.acquire().await.map_err(failed)?;
+        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
         user(&mut connection, id).await.map_err(failed)
     }
 
     async fn user_by_email(&self, email: &str) -> Result<Option<User>, StoreError> {
-        let row = sqlx::query(concat!(
+        let row = trace::query(concat!(
             "SELECT ",
             user_columns!(),
             // Stored as `input::email` normalised it, and asked for so: equality, not PostgreSQL's lower().
@@ -157,7 +158,7 @@ impl Users for PgStore {
         limit: u64,
     ) -> Result<(Vec<User>, u64), StoreError> {
         // `strpos` finds the text as written: no character of it is a wildcard, as it is to `LIKE`.
-        let rows = sqlx::query(concat!(
+        let rows = trace::query(concat!(
             "SELECT ",
             user_columns!(),
             " FROM users WHERE strpos(email, $1) > 0 \
@@ -172,7 +173,7 @@ impl Users for PgStore {
         .await
         .map_err(failed)?;
         let users = rows.iter().map(user_of).collect::<Result<_, _>>().map_err(failed)?;
-        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE strpos(email, $1) > 0")
+        let total: i64 = trace::query_scalar("SELECT count(*) FROM users WHERE strpos(email, $1) > 0")
             .bind(email)
             .fetch_one(&self.pool)
             .await
@@ -181,18 +182,18 @@ impl Users for PgStore {
     }
 
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         if !insert(&mut tx, &new, now).await? {
             return Ok(None);
         }
         let created = user(&mut tx, new.id).await.map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(created)
     }
 
     async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
-        let found: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
+        let found: Option<Uuid> = trace::query_scalar("SELECT id FROM users WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await
@@ -207,7 +208,7 @@ impl Users for PgStore {
         }
         if let Some(patch) = change.app_metadata {
             let (set, remove) = split(patch);
-            sqlx::query(
+            trace::query(
                 "UPDATE users SET app_metadata = (app_metadata || $2) - $3::text[], updated_at = $4 WHERE id = $1",
             )
             .bind(id)
@@ -220,7 +221,7 @@ impl Users for PgStore {
         }
         if let Some(patch) = change.user_metadata {
             let (set, remove) = split(patch);
-            sqlx::query(
+            trace::query(
                 "UPDATE users SET user_metadata = (user_metadata || $2) - $3::text[], updated_at = $4 WHERE id = $1",
             )
             .bind(id)
@@ -233,7 +234,7 @@ impl Users for PgStore {
         }
         if let Some(ban) = change.ban {
             let (banned, banned_until) = ban.kept();
-            sqlx::query("UPDATE users SET banned = $2, banned_until = $3, updated_at = $4 WHERE id = $1")
+            trace::query("UPDATE users SET banned = $2, banned_until = $3, updated_at = $4 WHERE id = $1")
                 .bind(id)
                 .bind(banned)
                 .bind(banned_until)
@@ -244,7 +245,7 @@ impl Users for PgStore {
             // A ban ends the user's sessions, their refresh tokens with them, in the same step (OWASP
             // ASVS 5.0, 7.4.2): none is left to work again when the ban is over.
             if banned {
-                sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+                trace::query("DELETE FROM sessions WHERE user_id = $1")
                     .bind(id)
                     .execute(&mut *tx)
                     .await
@@ -252,12 +253,12 @@ impl Users for PgStore {
             }
         }
         let updated = user(&mut tx, id).await.map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(updated)
     }
 
     async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError> {
-        let deleted = sqlx::query("DELETE FROM users WHERE id = $1")
+        let deleted = trace::query("DELETE FROM users WHERE id = $1")
             .bind(id)
             .execute(&self.pool)
             .await;
@@ -271,10 +272,10 @@ impl Users for PgStore {
         interval: Duration,
         allowed: &(dyn Fn() -> bool + Sync),
     ) -> Result<EmailClaim, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // One statement: of two requests at once, the second waits for the first's row and then finds the
         // stamp too recent.
-        let claimed: Option<Uuid> = sqlx::query_scalar(
+        let claimed: Option<Uuid> = trace::query_scalar(
             "UPDATE users SET email_sent_at = $2, updated_at = $2 \
              WHERE id = $1 AND (email_sent_at IS NULL OR email_sent_at <= $3) RETURNING id",
         )
@@ -291,7 +292,7 @@ impl Users for PgStore {
         if !allowed() {
             return Ok(EmailClaim::OverAllowance);
         }
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(EmailClaim::Claimed)
     }
 }

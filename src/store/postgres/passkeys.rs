@@ -15,6 +15,7 @@ use crate::core::model::{Identity, User};
 use crate::methods::passkeys::NAME;
 use crate::methods::passkeys::store::{Challenge, Found, Listed, NewPasskey, PasskeyStore, Use};
 use crate::store::Grant;
+use crate::store::trace;
 
 fn challenge_of(row: &sqlx::postgres::PgRow) -> Result<Challenge, sqlx::Error> {
     Ok(Challenge {
@@ -32,7 +33,7 @@ impl PasskeyStore for PgStore {
         state: &serde_json::Value,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        sqlx::query("INSERT INTO passkey_challenges (id, user_id, state, created_at) VALUES ($1, $2, $3, $4)")
+        trace::query("INSERT INTO passkey_challenges (id, user_id, state, created_at) VALUES ($1, $2, $3, $4)")
             .bind(id)
             .bind(user_id)
             .bind(state)
@@ -44,7 +45,7 @@ impl PasskeyStore for PgStore {
     }
 
     async fn challenge(&self, id: Uuid) -> Result<Option<Challenge>, StoreError> {
-        let row = sqlx::query("SELECT state, created_at FROM passkey_challenges WHERE id = $1 AND user_id IS NULL")
+        let row = trace::query("SELECT state, created_at FROM passkey_challenges WHERE id = $1 AND user_id IS NULL")
             .bind(id)
             .fetch_optional(&self.pool)
             .await
@@ -55,7 +56,7 @@ impl PasskeyStore for PgStore {
     async fn take_challenge(&self, id: Uuid, user_id: Uuid) -> Result<Option<Challenge>, StoreError> {
         // The single use: of two answers to one challenge, the second finds no row.
         let row =
-            sqlx::query("DELETE FROM passkey_challenges WHERE id = $1 AND user_id = $2 RETURNING state, created_at")
+            trace::query("DELETE FROM passkey_challenges WHERE id = $1 AND user_id = $2 RETURNING state, created_at")
                 .bind(id)
                 .bind(user_id)
                 .fetch_optional(&self.pool)
@@ -65,8 +66,8 @@ impl PasskeyStore for PgStore {
     }
 
     async fn passkey(&self, credential_id: &str) -> Result<Option<Found>, StoreError> {
-        let mut connection = self.pool.acquire().await.map_err(failed)?;
-        let row = sqlx::query(
+        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
+        let row = trace::query(
             "SELECT identities.user_id, passkeys.credential FROM passkeys \
              JOIN identities ON identities.id = passkeys.identity_id WHERE identities.kind = $1 AND identities.subject = $2",
         )
@@ -83,7 +84,7 @@ impl PasskeyStore for PgStore {
     }
 
     async fn passkeys(&self, user_id: Uuid) -> Result<Vec<Listed>, StoreError> {
-        let rows = sqlx::query(
+        let rows = trace::query(
             "SELECT identities.id, identities.subject, passkeys.name, passkeys.created_at FROM passkeys \
              JOIN identities ON identities.id = passkeys.identity_id WHERE identities.user_id = $1 \
              ORDER BY passkeys.created_at, identities.id",
@@ -112,7 +113,7 @@ impl PasskeyStore for PgStore {
         new: &NewPasskey,
         now: DateTime<Utc>,
     ) -> Result<Option<Identity>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (`lock_user`), as a removal of a way in takes it.
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
             return Ok(None);
@@ -122,7 +123,7 @@ impl PasskeyStore for PgStore {
         let Some(identity) = insert(&mut tx, user_id, NAME, &new.credential_id, now).await? else {
             return Ok(None);
         };
-        sqlx::query(
+        trace::query(
             "INSERT INTO passkeys (identity_id, credential, sign_count, name, created_at) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(identity.id)
@@ -133,12 +134,12 @@ impl PasskeyStore for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(Some(identity))
     }
 
     async fn rename_passkey(&self, user_id: Uuid, id: Uuid, name: &str) -> Result<bool, StoreError> {
-        let renamed = sqlx::query(
+        let renamed = trace::query(
             "UPDATE passkeys SET name = $3 WHERE identity_id = $2 \
              AND identity_id IN (SELECT id FROM identities WHERE user_id = $1)",
         )
@@ -152,14 +153,14 @@ impl PasskeyStore for PgStore {
     }
 
     async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // One lock order: the user's row, then what is the user's (its passkey), then a session. Whatever
         // is found gone below, the transaction is dropped, and nothing is used up.
         if !lock_user(&mut tx, used.user_id).await.map_err(failed)? {
             return Ok(None);
         }
         // The single use: of two answers to one challenge, the second finds no row to delete.
-        let taken = sqlx::query("DELETE FROM passkey_challenges WHERE id = $1 AND user_id IS NULL")
+        let taken = trace::query("DELETE FROM passkey_challenges WHERE id = $1 AND user_id IS NULL")
             .bind(used.challenge_id)
             .execute(&mut *tx)
             .await
@@ -169,7 +170,7 @@ impl PasskeyStore for PgStore {
         }
         // WebAuthn section 7.2 step 22: a counter that is not zero, here or in the answer, must be
         // greater than the one kept; decided under the row's lock, so two answers at once count once.
-        let counted = sqlx::query(
+        let counted = trace::query(
             "UPDATE passkeys SET credential = $3, sign_count = $4 WHERE identity_id = \
              (SELECT id FROM identities WHERE kind = $1 AND subject = $2 AND user_id = $5) \
              AND ($4 > sign_count OR ($4 = 0 AND sign_count = 0))",
@@ -186,12 +187,12 @@ impl PasskeyStore for PgStore {
             return Ok(None);
         }
         let signed_in = user(&mut tx, used.user_id).await.map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(signed_in)
     }
 
     async fn delete_expired_challenges(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
-        let deleted = sqlx::query(
+        let deleted = trace::query(
             "DELETE FROM passkey_challenges WHERE id IN (SELECT id FROM passkey_challenges \
              WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )

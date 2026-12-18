@@ -315,6 +315,7 @@ impl Totp {
 
     /// How many secrets are under each key id: a key can be dropped once none is under it. Those of users who never sign in again stay under their key; an
     /// admin removes their second step to be done with it.
+    #[tracing::instrument(skip_all)]
     pub async fn secrets_by_key(&self) -> Result<Vec<(String, u64)>, StoreError> {
         self.store.count_by_key().await
     }

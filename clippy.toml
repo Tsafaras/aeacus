@@ -1,3 +1,24 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# A store's statement, transaction or connection is made by `store::trace`, which makes it a span
+# (docs/src/traces.md): sqlx's own are refused everywhere else. A path is unknown to a build that has
+# no database, hence `allow-invalid`.
+disallowed-methods = [
+    { path = "sqlx::query", reason = "use store::trace::query, which is a span", allow-invalid = true },
+    { path = "sqlx::query_as", reason = "use store::trace::query_as, which is a span", allow-invalid = true },
+    { path = "sqlx::query_scalar", reason = "use store::trace::query_scalar, which is a span", allow-invalid = true },
+    { path = "sqlx::query_with", reason = "use store::trace::query, which is a span", allow-invalid = true },
+    { path = "sqlx::query_as_with", reason = "use store::trace::query_as, which is a span", allow-invalid = true },
+    { path = "sqlx::query_scalar_with", reason = "use store::trace::query_scalar, which is a span", allow-invalid = true },
+    { path = "sqlx::raw_sql", reason = "use store::trace::script, which is a span", allow-invalid = true },
+    { path = "sqlx::Pool::acquire", reason = "use store::trace::acquire, which is a span", allow-invalid = true },
+    { path = "sqlx::Pool::begin", reason = "use store::trace::begin, which is a span", allow-invalid = true },
+    { path = "sqlx::Pool::begin_with", reason = "use store::trace::begin_with, which is a span", allow-invalid = true },
+    { path = "sqlx::Connection::begin", reason = "use store::trace::begin_on, which is a span", allow-invalid = true },
+    { path = "sqlx::Connection::begin_with", reason = "use store::trace::begin_on, which is a span", allow-invalid = true },
+    { path = "sqlx::Acquire::acquire", reason = "use store::trace::acquire, which is a span", allow-invalid = true },
+    { path = "sqlx::Acquire::begin", reason = "use store::trace::begin, which is a span", allow-invalid = true },
+    { path = "sqlx::Transaction::commit", reason = "use store::trace::commit, which is a span", allow-invalid = true },
+]

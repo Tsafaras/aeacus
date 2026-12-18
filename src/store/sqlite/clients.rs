@@ -14,6 +14,7 @@ use super::{SqliteStore, at, at_or_never, failed, micros};
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::methods::clients::store::{Added, Assertion, Client, ClientStore, Credential, Found, NewClient};
+use crate::store::trace;
 
 macro_rules! columns {
     () => {
@@ -63,7 +64,7 @@ impl ClientStore for SqliteStore {
         }
         // Counted with the user's row held: of requests at once, none adds one more than `most`.
         let held: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM auth_clients WHERE user_id = $1 AND revoked_at IS NULL")
+            trace::query_scalar("SELECT count(*) FROM auth_clients WHERE user_id = $1 AND revoked_at IS NULL")
                 .bind(user_id)
                 .fetch_one(&mut *tx)
                 .await
@@ -75,7 +76,7 @@ impl ClientStore for SqliteStore {
             Credential::Key(jwk) => (Some(SqlJson(jwk)), None, None),
             Credential::Issued { issuer, subject } => (None, Some(issuer), Some(subject)),
         };
-        let row = sqlx::query(concat!(
+        let row = trace::query(concat!(
             "INSERT INTO auth_clients (id, user_id, name, scope, public_key, issuer, subject, created_at, \
              expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
             columns!()
@@ -93,12 +94,12 @@ impl ClientStore for SqliteStore {
         .await
         .map_err(failed)?;
         let client = client_of(&row).map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(Added::Client(client))
     }
 
     async fn clients(&self, user_id: Uuid) -> Result<Vec<Client>, StoreError> {
-        let rows = sqlx::query(concat!(
+        let rows = trace::query(concat!(
             "SELECT ",
             columns!(),
             " FROM auth_clients WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at, id"
@@ -114,8 +115,8 @@ impl ClientStore for SqliteStore {
     }
 
     async fn client(&self, id: Uuid) -> Result<Option<Found>, StoreError> {
-        let mut connection = self.pool.acquire().await.map_err(failed)?;
-        let row = sqlx::query(concat!("SELECT ", columns!(), " FROM auth_clients WHERE id = $1"))
+        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
+        let row = trace::query(concat!("SELECT ", columns!(), " FROM auth_clients WHERE id = $1"))
             .bind(id)
             .fetch_optional(&mut *connection)
             .await
@@ -128,7 +129,7 @@ impl ClientStore for SqliteStore {
 
     async fn revoke_client(&self, user_id: Uuid, id: Uuid, now: DateTime<Utc>) -> Result<Option<Client>, StoreError> {
         // Of two revocations at once, the second finds the client revoked.
-        let row = sqlx::query(concat!(
+        let row = trace::query(concat!(
             "UPDATE auth_clients SET revoked_at = $3 WHERE id = $2 AND user_id = $1 AND revoked_at IS NULL \
              RETURNING ",
             columns!()
@@ -152,7 +153,7 @@ impl ClientStore for SqliteStore {
         let mut tx = self.write().await?;
         // Under the write lock: a revocation at the same moment waits, or is seen. Whatever is found
         // gone below, the transaction is dropped, and nothing is used up.
-        let owner: Option<Uuid> = sqlx::query_scalar(
+        let owner: Option<Uuid> = trace::query_scalar(
             "SELECT user_id FROM auth_clients WHERE id = $1 AND revoked_at IS NULL \
              AND (expires_at IS NULL OR expires_at > $2)",
         )
@@ -164,7 +165,7 @@ impl ClientStore for SqliteStore {
         let Some(owner) = owner else { return Ok(None) };
         if let Some(assertion) = assertion {
             // The single use: of two requests with one assertion, the second finds its `jti` kept.
-            let kept = sqlx::query(
+            let kept = trace::query(
                 "INSERT INTO auth_client_assertions (client_id, jti_hash, expires_at) VALUES ($1, $2, $3) \
                  ON CONFLICT DO NOTHING",
             )
@@ -178,7 +179,7 @@ impl ClientStore for SqliteStore {
                 return Ok(None);
             }
         }
-        sqlx::query("UPDATE auth_clients SET used_at = $2 WHERE id = $1 AND (used_at IS NULL OR used_at < $3)")
+        trace::query("UPDATE auth_clients SET used_at = $2 WHERE id = $1 AND (used_at IS NULL OR used_at < $3)")
             .bind(id)
             .bind(micros(now))
             .bind(micros(stamp_before))
@@ -190,12 +191,12 @@ impl ClientStore for SqliteStore {
         let Some(used) = used.filter(|user| !user.is_banned(now)) else {
             return Ok(None);
         };
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(Some(used))
     }
 
     async fn delete_expired_clients(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
-        let deleted = sqlx::query(
+        let deleted = trace::query(
             "DELETE FROM auth_clients WHERE id IN (SELECT id FROM auth_clients \
              WHERE revoked_at < $1 OR expires_at < $1 LIMIT $2)",
         )
@@ -207,7 +208,7 @@ impl ClientStore for SqliteStore {
     }
 
     async fn delete_expired_assertions(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
-        let deleted = sqlx::query(
+        let deleted = trace::query(
             "DELETE FROM auth_client_assertions WHERE rowid IN (SELECT rowid FROM auth_client_assertions \
              WHERE expires_at < $1 LIMIT $2)",
         )

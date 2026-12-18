@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::{SqliteStore, at, at_or_never, failed, micros};
 use crate::core::error::StoreError;
 use crate::core::model::{Ban, EMAIL, Json, User};
+use crate::store::trace;
 use crate::store::{EmailClaim, NewUser, UserAfter, UserChange, Users};
 
 macro_rules! user_columns {
@@ -35,7 +36,7 @@ fn user_of(row: &SqliteRow) -> Result<User, sqlx::Error> {
 }
 
 pub(super) async fn user(connection: &mut SqliteConnection, id: Uuid) -> Result<Option<User>, sqlx::Error> {
-    let row = sqlx::query(concat!("SELECT ", user_columns!(), " FROM auth_users WHERE id = $1"))
+    let row = trace::query(concat!("SELECT ", user_columns!(), " FROM auth_users WHERE id = $1"))
         .bind(id)
         .fetch_optional(&mut *connection)
         .await?;
@@ -45,7 +46,7 @@ pub(super) async fn user(connection: &mut SqliteConnection, id: Uuid) -> Result<
 /// Whether the user is there, asked by a step that holds the write lock ([`SqliteStore::write`]): the
 /// answer holds until the step ends, as a row's lock makes it hold in PostgreSQL.
 pub(super) async fn is_there(connection: &mut SqliteConnection, id: Uuid) -> Result<bool, sqlx::Error> {
-    let found: Option<Uuid> = sqlx::query_scalar("SELECT id FROM auth_users WHERE id = $1")
+    let found: Option<Uuid> = trace::query_scalar("SELECT id FROM auth_users WHERE id = $1")
         .bind(id)
         .fetch_optional(&mut *connection)
         .await?;
@@ -60,7 +61,7 @@ pub(super) async fn insert(
     now: DateTime<Utc>,
 ) -> Result<bool, StoreError> {
     let (banned, banned_until) = new.ban.kept();
-    let inserted = sqlx::query(
+    let inserted = trace::query(
         "INSERT INTO auth_users (id, email, app_metadata, user_metadata, created_at, updated_at, banned, \
          banned_until, signed_up) VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8) ON CONFLICT (email) DO NOTHING",
     )
@@ -91,7 +92,7 @@ pub(super) async fn confirm(
     id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE auth_users SET confirmed_at = $2, updated_at = $2 WHERE id = $1")
+    trace::query("UPDATE auth_users SET confirmed_at = $2, updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(micros(now))
         .execute(&mut *connection)
@@ -107,7 +108,7 @@ pub(super) async fn stamp_email(
     id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE auth_users SET email_sent_at = $2, updated_at = $2 WHERE id = $1")
+    trace::query("UPDATE auth_users SET email_sent_at = $2, updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(micros(now))
         .execute(&mut *connection)
@@ -131,12 +132,12 @@ fn patched(mut kept: Json, patch: Json) -> Json {
 #[async_trait]
 impl Users for SqliteStore {
     async fn user_by_id(&self, id: Uuid) -> Result<Option<User>, StoreError> {
-        let mut connection = self.pool.acquire().await.map_err(failed)?;
+        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
         user(&mut connection, id).await.map_err(failed)
     }
 
     async fn user_by_email(&self, email: &str) -> Result<Option<User>, StoreError> {
-        let row = sqlx::query(concat!(
+        let row = trace::query(concat!(
             "SELECT ",
             user_columns!(),
             // Stored as `input::email` normalised it, and asked for so: equality.
@@ -157,7 +158,7 @@ impl Users for SqliteStore {
     ) -> Result<(Vec<User>, u64), StoreError> {
         // `instr` finds the text as written: no character of it is a wildcard. The id is a blob, and
         // compares by its bytes, as PostgreSQL's `uuid` does.
-        let rows = sqlx::query(concat!(
+        let rows = trace::query(concat!(
             "SELECT ",
             user_columns!(),
             " FROM auth_users WHERE instr(email, $1) > 0 AND ($2 IS NULL OR (created_at, id) < ($2, $3)) \
@@ -171,7 +172,7 @@ impl Users for SqliteStore {
         .await
         .map_err(failed)?;
         let users = rows.iter().map(user_of).collect::<Result<_, _>>().map_err(failed)?;
-        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_users WHERE instr(email, $1) > 0")
+        let total: i64 = trace::query_scalar("SELECT count(*) FROM auth_users WHERE instr(email, $1) > 0")
             .bind(email)
             .fetch_one(&self.pool)
             .await
@@ -185,7 +186,7 @@ impl Users for SqliteStore {
             return Ok(None);
         }
         let created = user(&mut tx, new.id).await.map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(created)
     }
 
@@ -213,7 +214,7 @@ impl Users for SqliteStore {
         ];
         for (statement, kept, patch) in parts {
             if let Some(patch) = patch {
-                sqlx::query(statement)
+                trace::query(statement)
                     .bind(id)
                     .bind(SqlJson(patched(kept, patch)))
                     .bind(micros(now))
@@ -224,7 +225,7 @@ impl Users for SqliteStore {
         }
         if let Some(ban) = change.ban {
             let (banned, banned_until) = ban.kept();
-            sqlx::query("UPDATE auth_users SET banned = $2, banned_until = $3, updated_at = $4 WHERE id = $1")
+            trace::query("UPDATE auth_users SET banned = $2, banned_until = $3, updated_at = $4 WHERE id = $1")
                 .bind(id)
                 .bind(banned)
                 .bind(micros(banned_until))
@@ -235,7 +236,7 @@ impl Users for SqliteStore {
             // A ban ends the user's sessions, their refresh tokens with them, in the same step (OWASP
             // ASVS 5.0, 7.4.2): none is left to work again when the ban is over.
             if banned {
-                sqlx::query("DELETE FROM auth_sessions WHERE user_id = $1")
+                trace::query("DELETE FROM auth_sessions WHERE user_id = $1")
                     .bind(id)
                     .execute(&mut *tx)
                     .await
@@ -243,12 +244,12 @@ impl Users for SqliteStore {
             }
         }
         let updated = user(&mut tx, id).await.map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(updated)
     }
 
     async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError> {
-        let deleted = sqlx::query("DELETE FROM auth_users WHERE id = $1")
+        let deleted = trace::query("DELETE FROM auth_users WHERE id = $1")
             .bind(id)
             .execute(&self.pool)
             .await;
@@ -265,7 +266,7 @@ impl Users for SqliteStore {
         let mut tx = self.write().await?;
         // Of two requests at once, the second waits for the first's step and then finds the stamp too
         // recent.
-        let claimed: Option<Uuid> = sqlx::query_scalar(
+        let claimed: Option<Uuid> = trace::query_scalar(
             "UPDATE auth_users SET email_sent_at = $2, updated_at = $2 \
              WHERE id = $1 AND (email_sent_at IS NULL OR email_sent_at <= $3) RETURNING id",
         )
@@ -282,7 +283,7 @@ impl Users for SqliteStore {
         if !allowed() {
             return Ok(EmailClaim::OverAllowance);
         }
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(EmailClaim::Claimed)
     }
 }

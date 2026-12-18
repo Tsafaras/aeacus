@@ -16,6 +16,7 @@
   - [Clients](holds/clients.md)
   - [Secrets, limits and settings](holds/limits.md)
 - [The audit log](audit-log.md)
+- [Traces](traces.md)
 - [Behaviour to know](behaviour.md)
 - [The schema](schema.md)
 

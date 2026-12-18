@@ -16,6 +16,7 @@ use crate::core::secret::Secret;
 use crate::methods::NotUsed;
 use crate::methods::email_code::store::{CodeAttempt, EmailCodeStore, Tried};
 use crate::store::Grant;
+use crate::store::trace;
 
 #[async_trait]
 impl EmailCodeStore for PgStore {
@@ -27,13 +28,13 @@ impl EmailCodeStore for PgStore {
         again: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (`lock_user`); a user deleted meanwhile fails the insert's foreign key.
         lock_user(&mut tx, user.id).await.map_err(failed)?;
         // One code of a kind to a user, and one to prove it again beside it, so that a stranger's request
         // for a sign-in code takes no such code away: the one before is gone, and its tries with it. The
         // user's tries at codes that prove it again are kept: a new code is no way round them.
-        sqlx::query(
+        trace::query(
             "INSERT INTO email_codes (user_id, confirmation, code_hash, again, session_id, created_at) \
              VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (user_id, confirmation, again) \
              DO UPDATE SET code_hash = $3, attempts = 0, session_id = $5, created_at = $6",
@@ -51,7 +52,7 @@ impl EmailCodeStore for PgStore {
         if again.is_none() {
             stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
         }
-        tx.commit().await.map_err(failed)
+        trace::commit(tx).await.map_err(failed)
     }
 
     async fn code_attempt(
@@ -66,7 +67,7 @@ impl EmailCodeStore for PgStore {
         // a code that proves the user again, counted for the user as well, across codes (RFC 4226 section
         // 7.3: "across login sessions to prevent attacks based on multiple parallel guessing"). Such a
         // code is reached only by the session that asked for it: any other try is at the code beside it.
-        let row = sqlx::query(
+        let row = trace::query(
             "WITH code AS (UPDATE email_codes SET attempts = LEAST(attempts + 1, 32767) \
              WHERE user_id = $1 AND confirmation = $2 AND again = EXISTS (SELECT 1 FROM email_codes \
              WHERE user_id = $1 AND confirmation = $2 AND again AND session_id = $5) \
@@ -80,6 +81,7 @@ impl EmailCodeStore for PgStore {
              AND session_id IS DISTINCT FROM $5) AS other_session \
              FROM (VALUES (1)) AS one LEFT JOIN code ON true",
         )
+        .summary("UPDATE email_codes INSERT email_code_tries SELECT email_codes")
         .bind(user_id)
         .bind(confirmation)
         .bind(now)
@@ -114,7 +116,7 @@ impl EmailCodeStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<Result<User, NotUsed>, StoreError> {
         let user_id = grant.user_id();
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (`lock_user`), so this and the user's deletion wait for each other.
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
@@ -125,7 +127,7 @@ impl EmailCodeStore for PgStore {
         }
         // The single use: of two requests with one code, the second finds no row to delete.
         let deleted =
-            sqlx::query("DELETE FROM email_codes WHERE user_id = $1 AND confirmation = $2 AND code_hash = $3")
+            trace::query("DELETE FROM email_codes WHERE user_id = $1 AND confirmation = $2 AND code_hash = $3")
                 .bind(user_id)
                 .bind(confirmation)
                 .bind(code_hash.expose())
@@ -141,7 +143,7 @@ impl EmailCodeStore for PgStore {
             "DELETE FROM email_codes WHERE user_id = $1",
             "DELETE FROM email_code_tries WHERE user_id = $1",
         ] {
-            sqlx::query(statement)
+            trace::query(statement)
                 .bind(user_id)
                 .execute(&mut *tx)
                 .await
@@ -155,7 +157,7 @@ impl EmailCodeStore for PgStore {
             return Ok(Err(NotUsed::Gone));
         }
         let signed_in = user(&mut tx, user_id).await.map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(signed_in.ok_or(NotUsed::Gone))
     }
 
@@ -165,7 +167,7 @@ impl EmailCodeStore for PgStore {
         tried_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let codes = sqlx::query(
+        let codes = trace::query(
             "DELETE FROM email_codes WHERE (user_id, confirmation, again) IN (SELECT user_id, confirmation, again \
              FROM email_codes WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
@@ -174,7 +176,7 @@ impl EmailCodeStore for PgStore {
         .execute(&self.pool)
         .await;
         let codes = codes.map_err(failed)?.rows_affected();
-        let tries = sqlx::query(
+        let tries = trace::query(
             "DELETE FROM email_code_tries WHERE user_id IN (SELECT user_id FROM email_code_tries \
              WHERE attempted_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )

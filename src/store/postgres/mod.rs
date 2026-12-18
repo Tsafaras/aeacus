@@ -11,7 +11,7 @@ use sqlx::postgres::{PgConnectOptions, PgDatabaseError, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 
 use crate::core::error::{DatabaseError, StoreError};
-use crate::store::Migrations;
+use crate::store::{Migrations, trace};
 
 mod audit;
 #[cfg(feature = "clients")]
@@ -129,15 +129,16 @@ pub const OIDC: Migrations = Migrations {
 /// Refuses, changing nothing: a schema that has a step of a set given recorded that this build does not
 /// know (it was migrated by a newer one), and a schema that has tables but no record of migrations (it is
 /// not this crate's).
+#[tracing::instrument(skip_all)]
 pub async fn migrate(pool: &PgPool, methods: &[Migrations]) -> Result<usize, StoreError> {
-    let mut connection = pool.acquire().await.map_err(failed)?;
+    let mut connection = trace::acquire(pool).await.map_err(failed)?;
     // A session's advisory lock lasts as long as its connection, and sqlx returns a connection to the
     // pool as it is: were this future dropped while the lock is held, the pooled connection would keep
     // it, and the next migrate wait for ever. Closed when dropped instead, the connection takes the lock
     // with it, whenever this ends.
     connection.close_on_drop();
     // One migrator at a time, should two servers start together.
-    sqlx::query("SELECT pg_advisory_lock(hashtext('aeacus migrations'))")
+    trace::query("SELECT pg_advisory_lock(hashtext('aeacus migrations'))")
         .execute(&mut *connection)
         .await
         .map_err(failed)?;
@@ -161,14 +162,13 @@ async fn apply(connection: &mut sqlx::PgConnection, methods: &[Migrations]) -> R
     }
     // Made only when missing: IF NOT EXISTS still needs CREATE on the database, which the schema's owner
     // may not have.
-    let schema: Option<i32> = sqlx::query_scalar("SELECT 1 FROM pg_namespace WHERE nspname = $1")
+    let schema: Option<i32> = trace::query_scalar("SELECT 1 FROM pg_namespace WHERE nspname = $1")
         .bind(SCHEMA)
         .fetch_optional(&mut *connection)
         .await
         .map_err(failed)?;
     if schema.is_none() {
-        sqlx::raw_sql(AssertSqlSafe(format!("CREATE SCHEMA {SCHEMA}")))
-            .execute(&mut *connection)
+        trace::script(AssertSqlSafe(format!("CREATE SCHEMA {SCHEMA}")), &mut *connection)
             .await
             .map_err(failed)?;
     }
@@ -177,15 +177,15 @@ async fn apply(connection: &mut sqlx::PgConnection, methods: &[Migrations]) -> R
         let done = recorded.get(set.owner).copied().unwrap_or(0);
         for (number, step) in set.steps.iter().enumerate().skip(done) {
             // The step and its record commit together, or neither does.
-            let mut tx = sqlx::Connection::begin(&mut *connection).await.map_err(failed)?;
-            sqlx::raw_sql(*step).execute(&mut *tx).await.map_err(failed)?;
-            sqlx::query("INSERT INTO auth.migrations (owner, step) VALUES ($1, $2)")
+            let mut tx = trace::begin_on(&mut *connection).await.map_err(failed)?;
+            trace::script(*step, &mut *tx).await.map_err(failed)?;
+            trace::query("INSERT INTO auth.migrations (owner, step) VALUES ($1, $2)")
                 .bind(set.owner)
                 .bind(i32::try_from(number + 1).unwrap_or(i32::MAX))
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
-            tx.commit().await.map_err(failed)?;
+            trace::commit(tx).await.map_err(failed)?;
             tracing::info!(owner = set.owner, step = number + 1, "migration applied");
             applied += 1;
         }
@@ -195,13 +195,13 @@ async fn apply(connection: &mut sqlx::PgConnection, methods: &[Migrations]) -> R
 
 /// The last step recorded of each owner; none when the schema has no tables yet.
 async fn recorded(connection: &mut sqlx::PgConnection) -> Result<HashMap<String, usize>, StoreError> {
-    let record: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+    let record: Option<String> = trace::query_scalar("SELECT to_regclass($1)::text")
         .bind("auth.migrations")
         .fetch_one(&mut *connection)
         .await
         .map_err(failed)?;
     if record.is_none() {
-        let tables: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname = $1")
+        let tables: i64 = trace::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname = $1")
             .bind(SCHEMA)
             .fetch_one(&mut *connection)
             .await
@@ -214,7 +214,7 @@ async fn recorded(connection: &mut sqlx::PgConnection) -> Result<HashMap<String,
         }
         return Ok(HashMap::new());
     }
-    let rows: Vec<(String, i32)> = sqlx::query_as("SELECT owner, max(step) FROM auth.migrations GROUP BY owner")
+    let rows: Vec<(String, i32)> = trace::query_as("SELECT owner, max(step) FROM auth.migrations GROUP BY owner")
         .fetch_all(&mut *connection)
         .await
         .map_err(failed)?;

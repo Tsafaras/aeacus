@@ -4,6 +4,9 @@
 //! `logs.rs` is a binary of its own: it listens to everything its process logs.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// A test reads and prepares its database as a host application does, by sqlx: the rule that a statement
+// is a span is the store's (`clippy.toml`).
+#![allow(clippy::disallowed_methods)]
 // One file loaded as a module to a backend: its tests run on each.
 #![allow(clippy::duplicate_mod)]
 

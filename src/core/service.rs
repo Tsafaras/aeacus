@@ -386,6 +386,7 @@ pub(super) fn store_failed(doing: &'static str) -> impl FnOnce(StoreError) -> Au
 impl Core {
     /// Writes an entry of the audit log. If it can't be written, that is logged and the request's answer
     /// stands: what the entry is about has happened.
+    #[tracing::instrument(skip_all)]
     pub async fn record(&self, origin: Origin, action: &'static str, trail: Trail) {
         let entry = AuditEntry {
             at: self.clock.now(),
@@ -457,6 +458,7 @@ impl Core {
 
     /// The ticket a first step left, by its token, while it is good: for the second step to check and
     /// give back with its proof ([`Proof::follows`]). None for one unknown, used or run out.
+    #[tracing::instrument(skip_all)]
     pub async fn ticket(&self, token: &Secret<String>) -> Result<Option<Ticket>, AuthError> {
         let found = self.store.ticket(&sha256_hex(token)).await;
         let found = found.map_err(store_failed("Database error finding the ticket"))?;
@@ -489,6 +491,7 @@ impl Core {
     ///
     /// A second step's proof ([`Factor::Second`]) is taken with the ticket its first step left
     /// ([`Proof::follows`]) or from a user signed in, never alone.
+    #[tracing::instrument(skip_all)]
     pub async fn sign_in<P: Proof>(
         &self,
         origin: Origin,
@@ -765,6 +768,7 @@ impl Core {
     /// grant.
     // The arguments are `sign_in_vouched`'s, and the store's step.
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(name = "sign_in_vouched", skip_all)]
     pub async fn sign_in_vouched_with<F>(
         &self,
         origin: Origin,
@@ -981,6 +985,7 @@ impl Core {
 
     /// The same, for a method that keeps a record of its own with the way in (a passkey's credential):
     /// `add` is the method's store's step that adds both, run only once the fresh proof is checked.
+    #[tracing::instrument(name = "add_identity", skip_all)]
     pub async fn add_identity_with(
         &self,
         origin: Origin,
@@ -1287,6 +1292,7 @@ impl Core {
     /// 2.2.1), and no session is there to end.
     // The arguments are the proof, its refusal, the trail and the store's step.
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all)]
     pub async fn sign_in_client<F>(
         &self,
         origin: Origin,
@@ -1481,6 +1487,7 @@ impl Core {
     /// user's access token never is one, whatever claims its hook gave it (RFC 8725 section 3.12: the
     /// two kinds are told apart by their types and their keys). A caller who is not one leaves an audit entry, with the
     /// user if the bearer was a user's token.
+    #[tracing::instrument(skip_all)]
     pub async fn authorize_admin(&self, origin: Origin, bearer: Option<&Secret<String>>) -> Result<(), AuthError> {
         let mut trail = Trail::default();
         let allowed = self.bearer_claims(bearer).and_then(|verified| {
@@ -1739,6 +1746,7 @@ impl AuthService {
     /// age has ended, and is not among them. OWASP ASVS 5.0, 7.5.2: "users are able to view and
     /// (having authenticated again with at least one factor) terminate any or all currently active
     /// sessions".
+    #[tracing::instrument(skip_all)]
     pub async fn sessions(&self, caller: &Authenticated) -> Result<Value, AuthError> {
         self.sessions_of(caller.user.id, caller.session_id).await
     }
@@ -1839,6 +1847,7 @@ impl AuthService {
     // --- a user's ways in ---------------------------------------------------------------------------
 
     /// `GET /me/identities`, `GET /admin/users/{id}/identities`: a user's ways in, oldest first.
+    #[tracing::instrument(skip_all)]
     pub async fn identities(&self, user_id: Uuid) -> Result<Value, AuthError> {
         let all = self.core.store.identities(user_id).await;
         Ok(json!({ "identities": all.map_err(store_failed("Database error finding ways in"))? }))

@@ -15,6 +15,7 @@ use crate::core::error::StoreError;
 use crate::core::model::Identity;
 use crate::core::secret::Secret;
 use crate::methods::oidc::store::{Account, Answered, Flow, LinkAnswered, NewFlow, NewLink, OidcStore};
+use crate::store::trace;
 use crate::store::{Grant, Link, Linked};
 
 /// What an answered flow's row says.
@@ -44,7 +45,7 @@ macro_rules! answered_columns {
 #[async_trait]
 impl OidcStore for PgStore {
     async fn save_flow(&self, new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError> {
-        sqlx::query(
+        trace::query(
             "INSERT INTO oidc_flows (id, state_hash, browser_hash, provider, code_challenge, redirect_to, again, \
              created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
@@ -63,7 +64,7 @@ impl OidcStore for PgStore {
     }
 
     async fn flow(&self, state_hash: &Secret<String>) -> Result<Option<Flow>, StoreError> {
-        let row = sqlx::query(
+        let row = trace::query(
             "SELECT provider, browser_hash, redirect_to, created_at, user_id, again FROM oidc_flows \
              WHERE state_hash = $1",
         )
@@ -93,7 +94,7 @@ impl OidcStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
         // The single use: of two answers with one state, the second finds no row.
-        let issued = sqlx::query(
+        let issued = trace::query(
             "UPDATE oidc_flows SET state_hash = NULL, code_hash = $2, code_issued_at = $3, subject = $4, email = $5, \
              email_verified = $6, authenticated_at = $7 WHERE state_hash = $1",
         )
@@ -111,7 +112,7 @@ impl OidcStore for PgStore {
     }
 
     async fn answered(&self, code_hash: &Secret<String>) -> Result<Option<Answered>, StoreError> {
-        let row = sqlx::query(concat!(
+        let row = trace::query(concat!(
             "SELECT ",
             answered_columns!(),
             " FROM oidc_flows WHERE code_hash = $1 AND kind = 'sign_in'"
@@ -130,14 +131,14 @@ impl OidcStore for PgStore {
         grant: Grant,
         now: DateTime<Utc>,
     ) -> Result<Option<Linked>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (the one lock order), then the flow: of two trades of one code at once, the
         // second finds it used, and its linking and session are rolled back. The code is remembered, with
         // the session it made; the account is not.
         let Some(linked) = linked(&mut tx, &link, &grant, now).await? else {
             return Ok(None);
         };
-        let used = sqlx::query(
+        let used = trace::query(
             "UPDATE oidc_flows SET code_used_at = $2, session_id = $3, subject = NULL, email = NULL, \
              email_verified = false, authenticated_at = NULL WHERE code_hash = $1 AND kind = 'sign_in' AND code_used_at IS NULL",
         )
@@ -150,13 +151,13 @@ impl OidcStore for PgStore {
         if used.rows_affected() != 1 {
             return Ok(None);
         }
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(Some(linked))
     }
 
     async fn end_reused(&self, code_hash: &Secret<String>) -> Result<u64, StoreError> {
         // Its refresh tokens go with it (ON DELETE CASCADE), and the bearer check refuses its access tokens.
-        let ended = sqlx::query(
+        let ended = trace::query(
             "DELETE FROM sessions WHERE id = (SELECT session_id FROM oidc_flows \
              WHERE code_hash = $1 AND kind = 'sign_in' AND code_used_at IS NOT NULL)",
         )
@@ -168,7 +169,7 @@ impl OidcStore for PgStore {
     }
 
     async fn save_link(&self, new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError> {
-        sqlx::query(
+        trace::query(
             "INSERT INTO oidc_flows (id, kind, start_hash, user_id, link_session_id, provider, code_challenge, \
              redirect_to, created_at) VALUES ($1, 'link', $2, $3, $4, $5, $6, $7, $8)",
         )
@@ -195,7 +196,7 @@ impl OidcStore for PgStore {
         made_after: DateTime<Utc>,
     ) -> Result<Option<Uuid>, StoreError> {
         // The single use: of two browsers sent with one start, the second finds no row.
-        sqlx::query_scalar(
+        trace::query_scalar(
             "UPDATE oidc_flows SET start_hash = NULL, state_hash = $3, browser_hash = $4 \
              WHERE start_hash = $1 AND kind = 'link' AND provider = $2 AND created_at > $5 RETURNING user_id",
         )
@@ -210,7 +211,7 @@ impl OidcStore for PgStore {
     }
 
     async fn answered_link(&self, code_hash: &Secret<String>) -> Result<Option<LinkAnswered>, StoreError> {
-        let row = sqlx::query(concat!(
+        let row = trace::query(concat!(
             "SELECT ",
             answered_columns!(),
             ", user_id, link_session_id FROM oidc_flows WHERE code_hash = $1 AND kind = 'link'"
@@ -238,13 +239,13 @@ impl OidcStore for PgStore {
         subject: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<Identity>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (the one lock order), as a removal of a way in takes it; then the flow:
         // of two finishes of one code at once, the second finds it used.
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
             return Ok(None);
         }
-        let used = sqlx::query(
+        let used = trace::query(
             "UPDATE oidc_flows SET code_used_at = $4, subject = NULL, email = NULL, email_verified = false, \
              authenticated_at = NULL \
              WHERE code_hash = $1 AND kind = 'link' AND user_id = $2 AND link_session_id = $3 \
@@ -264,7 +265,7 @@ impl OidcStore for PgStore {
         let Some(identity) = insert(&mut tx, user_id, crate::methods::oidc::NAME, subject, now).await? else {
             return Ok(None);
         };
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(Some(identity))
     }
 
@@ -274,7 +275,7 @@ impl OidcStore for PgStore {
         issued_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let deleted = sqlx::query(
+        let deleted = trace::query(
             "DELETE FROM oidc_flows WHERE id IN (SELECT id FROM oidc_flows \
              WHERE (code_issued_at IS NULL AND created_at < $1) OR code_issued_at < $2 LIMIT $3 FOR UPDATE SKIP LOCKED)",
         )

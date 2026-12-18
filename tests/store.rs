@@ -3,6 +3,9 @@
 //! with a deliberate fault, which the suite catches.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// A test reads and prepares its database as a host application does, by sqlx: the rule that a statement
+// is a span is the store's (`clippy.toml`).
+#![allow(clippy::disallowed_methods)]
 
 /// The suite's parts, each a test, on the store that `store` makes with the tables of a backend's
 /// methods; a part is skipped when `store` has no database to make one on.

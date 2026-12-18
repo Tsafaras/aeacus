@@ -126,6 +126,7 @@ impl AuthService {
     }
 
     /// `GET /admin/users/{id}`.
+    #[tracing::instrument(skip_all)]
     pub async fn admin_get_user(&self, id: &str) -> Result<User, AuthError> {
         let found = self.core().store.user_by_id(Self::user_id(id)?).await;
         found
@@ -219,6 +220,7 @@ impl AuthService {
 
     /// `GET /admin/users/{id}/sessions`: the user's sessions, as `GET /session` answers them, none
     /// of them `current`.
+    #[tracing::instrument(skip_all)]
     pub async fn admin_sessions(&self, id: &str) -> Result<Value, AuthError> {
         let user = self.admin_get_user(id).await?;
         self.sessions_of(user.id, Uuid::nil()).await
@@ -282,6 +284,7 @@ impl AuthService {
     }
 
     /// `GET /admin/users/{id}/identities`.
+    #[tracing::instrument(skip_all)]
     pub async fn admin_identities(&self, id: &str) -> Result<Value, AuthError> {
         let user = self.admin_get_user(id).await?;
         self.identities(user.id).await
@@ -298,6 +301,7 @@ impl AuthService {
     /// `GET /admin/users`: a page of users whose address holds `email`, any case, newest first and by
     /// id among those made at once, from where `after` (a page's `next`) says: `{"users", "total"}`,
     /// how many hold `email` in all, and `next` unless this page is the last.
+    #[tracing::instrument(skip_all)]
     pub async fn admin_list_users(
         &self,
         email: Option<&str>,

@@ -109,13 +109,11 @@ impl Issuers {
 
     /// A GET of one URL, as JSON: its body and headers, or why not.
     async fn get(&self, url: &Url, why: Why) -> Result<(Vec<u8>, HeaderMap), Why> {
-        let response = self
+        let request = self
             .client
             .get(url.clone())
-            .header(ACCEPT, HeaderValue::from_static("application/json"))
-            .send()
-            .await
-            .map_err(|error| refused(why, error))?;
+            .header(ACCEPT, HeaderValue::from_static("application/json"));
+        let response = crate::calls::send(request).await.map_err(|error| refused(why, error))?;
         if !response.status().is_success() {
             return Err(refused(why, response.status()));
         }

@@ -28,8 +28,9 @@
   uses up neither. An admin's link, e-mailed to nobody, holds the address to its interval too.
 - **Links land only where allowed**: on the site, or a page of the allow list.
 - **Nothing secret is logged.** Tokens, codes, links, hashes, e-mails' bodies and keys are `Secret`s,
-  which print as `[redacted]`; spans record ids and outcomes. `tests/logs.rs` listens to a whole run,
-  the second step's and a provider's routes included, and looks for them.
+  which print as `[redacted]`; spans record ids and outcomes, a statement's its text and never what
+  it was given, a call's where it went and never its query ("Traces"). `tests/logs.rs` listens to a
+  whole run, the second step's and a provider's routes included, and looks for them.
 - **An unsafe configuration is refused** (`AuthConfig::validate`, each method's settings when it is
   made, `JwkKeys::from_json`): no ES256 signing key, an admin key given with its private part, an issuer over plain HTTP
   that isn't local, lifetimes and tries out of range, no method named, two methods of one name, a

@@ -6,6 +6,8 @@ use async_trait::async_trait;
 use lettre::message::Mailbox;
 use lettre::message::header::ContentType;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use tracing::Instrument;
+use tracing::field::{Empty, display};
 
 use crate::core::ports::{Email, Mailer};
 
@@ -13,6 +15,8 @@ use crate::core::ports::{Email, Mailer};
 pub struct SmtpMailer {
     transport: AsyncSmtpTransport<Tokio1Executor>,
     from: Mailbox,
+    /// The server's name and port, for the span of a sending: nothing else of the URL is kept.
+    server: Option<(String, Option<u16>)>,
 }
 
 impl SmtpMailer {
@@ -27,7 +31,14 @@ impl SmtpMailer {
         let from = from
             .parse()
             .map_err(|_| "the sender is not a mailbox (Name <address>)")?;
-        Ok(Self { transport, from })
+        let server = url::Url::parse(smtp_url)
+            .ok()
+            .and_then(|url| Some((url.host_str()?.to_owned(), url.port())));
+        Ok(Self {
+            transport,
+            from,
+            server,
+        })
     }
 }
 
@@ -42,11 +53,35 @@ impl Mailer for SmtpMailer {
             .header(ContentType::TEXT_HTML)
             .body(email.html.into_inner())
             .map_err(|_| "the e-mail could not be composed")?;
-        self.transport
-            .send(message)
-            .await
-            .map(|_| ())
-            .map_err(|error| format!("SMTP: {error}"))
+        // A call out of the process, as a span. OpenTelemetry's semantic conventions have none for
+        // SMTP: these are its general attributes of a client's call ("Server attributes", "Network
+        // attributes", "Recording errors"), and never the recipient, the subject or the body.
+        let (address, port) = self
+            .server
+            .as_ref()
+            .map(|(address, port)| (address.as_str(), *port))
+            .unzip();
+        let span = tracing::info_span!(
+            "smtp.send",
+            otel.kind = "client",
+            network.protocol.name = "smtp",
+            server.address = address,
+            // Signed: `tracing-opentelemetry` exports an unsigned number as text.
+            server.port = port.flatten().map(i64::from),
+            otel.status_code = Empty,
+            error.r#type = Empty,
+        );
+        let sent = self.transport.send(message).instrument(span.clone()).await;
+        if let Err(error) = &sent {
+            span.record("otel.status_code", "ERROR");
+            // The server's reply code, or a name for what kept a reply away.
+            match error.status() {
+                Some(code) => span.record("error.type", display(code)),
+                None if error.is_timeout() => span.record("error.type", "timeout"),
+                None => span.record("error.type", "_OTHER"),
+            };
+        }
+        sent.map(|_| ()).map_err(|error| format!("SMTP: {error}"))
     }
 }
 

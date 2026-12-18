@@ -16,6 +16,7 @@ use crate::core::secret::Secret;
 use crate::methods::NotUsed;
 use crate::methods::email_code::store::{CodeAttempt, EmailCodeStore, Tried};
 use crate::store::Grant;
+use crate::store::trace;
 
 #[async_trait]
 impl EmailCodeStore for SqliteStore {
@@ -32,7 +33,7 @@ impl EmailCodeStore for SqliteStore {
         // One code of a kind to a user, and one to prove it again beside it, so that a stranger's request
         // for a sign-in code takes no such code away: the one before is gone, and its tries with it. The
         // user's tries at codes that prove it again are kept: a new code is no way round them.
-        sqlx::query(
+        trace::query(
             "INSERT INTO auth_email_codes (user_id, confirmation, code_hash, again, session_id, created_at) \
              VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (user_id, confirmation, again) \
              DO UPDATE SET code_hash = $3, attempts = 0, session_id = $5, created_at = $6",
@@ -50,7 +51,7 @@ impl EmailCodeStore for SqliteStore {
         if again.is_none() {
             stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
         }
-        tx.commit().await.map_err(failed)
+        trace::commit(tx).await.map_err(failed)
     }
 
     async fn code_attempt(
@@ -67,7 +68,7 @@ impl EmailCodeStore for SqliteStore {
         // guessing"). Such a code is reached only by the session that asked for it: any other try is at
         // the code beside it.
         let mut tx = self.write().await?;
-        let again: bool = sqlx::query_scalar(
+        let again: bool = trace::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM auth_email_codes \
              WHERE user_id = $1 AND confirmation = $2 AND again = 1 AND session_id = $3)",
         )
@@ -77,7 +78,7 @@ impl EmailCodeStore for SqliteStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(failed)?;
-        let row = sqlx::query(
+        let row = trace::query(
             "UPDATE auth_email_codes SET attempts = MIN(attempts + 1, 32767) \
              WHERE user_id = $1 AND confirmation = $2 AND again = $3 RETURNING code_hash, attempts, created_at",
         )
@@ -88,7 +89,7 @@ impl EmailCodeStore for SqliteStore {
         .await
         .map_err(failed)?;
         let Some(row) = row else {
-            let other_session: bool = sqlx::query_scalar(
+            let other_session: bool = trace::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM auth_email_codes \
                  WHERE user_id = $1 AND confirmation = $2 AND again = 1 AND session_id IS NOT $3)",
             )
@@ -105,7 +106,7 @@ impl EmailCodeStore for SqliteStore {
             });
         };
         let again_attempts: Option<i64> = match again {
-            true => sqlx::query_scalar(
+            true => trace::query_scalar(
                 "INSERT INTO auth_email_code_tries AS tries (user_id, attempts, attempted_at) VALUES ($1, 1, $2) \
                  ON CONFLICT (user_id) DO UPDATE SET attempted_at = $2, \
                  attempts = CASE WHEN tries.attempted_at <= $3 THEN 1 ELSE MIN(tries.attempts + 1, 32767) END \
@@ -126,7 +127,7 @@ impl EmailCodeStore for SqliteStore {
             saved_at: at(&row, "created_at").map_err(failed)?,
             again_attempts: again_attempts.map(|again| u32::try_from(again).unwrap_or(u32::MAX)),
         };
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(Tried::Code(tried))
     }
 
@@ -150,7 +151,7 @@ impl EmailCodeStore for SqliteStore {
         }
         // The single use: of two requests with one code, the second finds no row to delete.
         let deleted =
-            sqlx::query("DELETE FROM auth_email_codes WHERE user_id = $1 AND confirmation = $2 AND code_hash = $3")
+            trace::query("DELETE FROM auth_email_codes WHERE user_id = $1 AND confirmation = $2 AND code_hash = $3")
                 .bind(user_id)
                 .bind(confirmation)
                 .bind(code_hash.expose())
@@ -166,7 +167,7 @@ impl EmailCodeStore for SqliteStore {
             "DELETE FROM auth_email_codes WHERE user_id = $1",
             "DELETE FROM auth_email_code_tries WHERE user_id = $1",
         ] {
-            sqlx::query(statement)
+            trace::query(statement)
                 .bind(user_id)
                 .execute(&mut *tx)
                 .await
@@ -180,7 +181,7 @@ impl EmailCodeStore for SqliteStore {
             return Ok(Err(NotUsed::Gone));
         }
         let signed_in = user(&mut tx, user_id).await.map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(signed_in.ok_or(NotUsed::Gone))
     }
 
@@ -190,7 +191,7 @@ impl EmailCodeStore for SqliteStore {
         tried_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let codes = sqlx::query(
+        let codes = trace::query(
             "DELETE FROM auth_email_codes WHERE (user_id, confirmation, again) IN (SELECT user_id, confirmation, again \
              FROM auth_email_codes WHERE created_at < $1 LIMIT $2)",
         )
@@ -199,7 +200,7 @@ impl EmailCodeStore for SqliteStore {
         .execute(&self.pool)
         .await;
         let codes = codes.map_err(failed)?.rows_affected();
-        let tries = sqlx::query(
+        let tries = trace::query(
             "DELETE FROM auth_email_code_tries WHERE user_id IN (SELECT user_id FROM auth_email_code_tries \
              WHERE attempted_at < $1 LIMIT $2)",
         )

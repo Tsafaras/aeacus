@@ -22,7 +22,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
 use crate::core::error::{DatabaseError, StoreError};
-use crate::store::Migrations;
+use crate::store::{Migrations, trace};
 
 mod audit;
 #[cfg(feature = "clients")]
@@ -54,7 +54,7 @@ impl SqliteStore {
 
     /// A transaction that holds the write lock from its start: a step of several statements.
     async fn write(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
-        self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(failed)
+        trace::begin_with(&self.pool, "BEGIN IMMEDIATE").await.map_err(failed)
     }
 }
 
@@ -173,8 +173,9 @@ pub const OIDC: Migrations = Migrations {
 ///
 /// Refuses, changing nothing, a database that has a step of a set given recorded that this build does
 /// not know (it was migrated by a newer one).
+#[tracing::instrument(skip_all)]
 pub async fn migrate(pool: &SqlitePool, methods: &[Migrations]) -> Result<usize, StoreError> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(failed)?;
+    let mut tx = trace::begin_with(pool, "BEGIN IMMEDIATE").await.map_err(failed)?;
     let sets: Vec<&Migrations> = std::iter::once(&CORE).chain(methods).collect();
     let recorded = recorded(&mut tx).await?;
     // Every refusal before the first change.
@@ -193,8 +194,8 @@ pub async fn migrate(pool: &SqlitePool, methods: &[Migrations]) -> Result<usize,
     for set in sets {
         let done = recorded.get(set.owner).copied().unwrap_or(0);
         for (number, step) in set.steps.iter().enumerate().skip(done) {
-            sqlx::raw_sql(*step).execute(&mut *tx).await.map_err(failed)?;
-            sqlx::query("INSERT INTO auth_migrations (owner, step, applied_at) VALUES ($1, $2, $3)")
+            trace::script(*step, &mut *tx).await.map_err(failed)?;
+            trace::query("INSERT INTO auth_migrations (owner, step, applied_at) VALUES ($1, $2, $3)")
                 .bind(set.owner)
                 .bind(i64::try_from(number + 1).unwrap_or(i64::MAX))
                 .bind(micros(Utc::now()))
@@ -205,21 +206,21 @@ pub async fn migrate(pool: &SqlitePool, methods: &[Migrations]) -> Result<usize,
             applied += 1;
         }
     }
-    tx.commit().await.map_err(failed)?;
+    trace::commit(tx).await.map_err(failed)?;
     Ok(applied)
 }
 
 /// The last step recorded of each owner; none when the database has no record yet.
 async fn recorded(connection: &mut sqlx::SqliteConnection) -> Result<HashMap<String, usize>, StoreError> {
     let record: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_migrations'")
+        trace::query_scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_migrations'")
             .fetch_optional(&mut *connection)
             .await
             .map_err(failed)?;
     if record.is_none() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT owner, max(step) FROM auth_migrations GROUP BY owner")
+    let rows: Vec<(String, i64)> = trace::query_as("SELECT owner, max(step) FROM auth_migrations GROUP BY owner")
         .fetch_all(&mut *connection)
         .await
         .map_err(failed)?;

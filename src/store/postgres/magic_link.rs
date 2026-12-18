@@ -18,13 +18,14 @@ use crate::methods::magic_link::store::{
     AfterLink, CodeOutcome, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed,
 };
 use crate::store::Grant;
+use crate::store::trace;
 
 /// Ends the session a code made, used again: RFC 6749 section 4.1.2, "SHOULD revoke (when possible) all
 /// tokens previously issued based on that authorization code". Its refresh tokens go with it, and its
 /// access tokens are refused by the bearer check, which finds no session.
 async fn end_session(connection: &mut sqlx::PgConnection, session_id: Option<Uuid>) -> Result<(), sqlx::Error> {
     if let Some(session_id) = session_id {
-        sqlx::query("DELETE FROM sessions WHERE id = $1")
+        trace::query("DELETE FROM sessions WHERE id = $1")
             .bind(session_id)
             .execute(&mut *connection)
             .await?;
@@ -43,12 +44,12 @@ impl MagicLinkStore for PgStore {
         again: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (`lock_user`); a user deleted meanwhile fails the insert's foreign key.
         lock_user(&mut tx, user.id).await.map_err(failed)?;
         let flow_id = flow.as_ref().map(|flow| flow.id);
         if let Some(flow) = flow {
-            sqlx::query(
+            trace::query(
                 "INSERT INTO magic_link_flows (id, user_id, code_challenge, created_at, asked_by) \
                  VALUES ($1, $2, $3, $4, $5)",
             )
@@ -63,7 +64,7 @@ impl MagicLinkStore for PgStore {
         }
         // One link of a kind to a user, and one to prove it again beside it, so that a stranger's request
         // for a sign-in link takes no such link away: the one before is gone.
-        sqlx::query(
+        trace::query(
             "INSERT INTO magic_link_tokens (user_id, confirmation, again, token_hash, flow_id, created_at) \
              VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (user_id, confirmation, again) \
              DO UPDATE SET token_hash = $4, flow_id = $5, created_at = $6",
@@ -81,7 +82,7 @@ impl MagicLinkStore for PgStore {
         if again.is_none() {
             stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
         }
-        tx.commit().await.map_err(failed)
+        trace::commit(tx).await.map_err(failed)
     }
 
     async fn link_token(
@@ -89,8 +90,8 @@ impl MagicLinkStore for PgStore {
         confirmation: bool,
         token_hash: &Secret<String>,
     ) -> Result<Option<LinkToken>, StoreError> {
-        let mut connection = self.pool.acquire().await.map_err(failed)?;
-        let row = sqlx::query(
+        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
+        let row = trace::query(
             "SELECT user_id, created_at FROM magic_link_tokens WHERE token_hash = $1 AND confirmation = $2",
         )
         .bind(token_hash.expose())
@@ -112,10 +113,10 @@ impl MagicLinkStore for PgStore {
         then: AfterLink,
         now: DateTime<Utc>,
     ) -> Result<Option<Redeemed>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // Whose it is, unlocked, then the user's row locked first (`lock_user`).
         let owner: Option<Uuid> =
-            sqlx::query_scalar("SELECT user_id FROM magic_link_tokens WHERE token_hash = $1 AND confirmation = $2")
+            trace::query_scalar("SELECT user_id FROM magic_link_tokens WHERE token_hash = $1 AND confirmation = $2")
                 .bind(token_hash.expose())
                 .bind(confirmation)
                 .fetch_optional(&mut *tx)
@@ -130,7 +131,7 @@ impl MagicLinkStore for PgStore {
             return Ok(Some(Redeemed::WayInRemoved));
         }
         // The single use: of two requests with one token, the second finds no row to delete.
-        let flow_id: Option<Option<Uuid>> = sqlx::query_scalar(
+        let flow_id: Option<Option<Uuid>> = trace::query_scalar(
             "DELETE FROM magic_link_tokens WHERE token_hash = $1 AND confirmation = $2 AND user_id = $3 \
              RETURNING flow_id",
         )
@@ -145,7 +146,7 @@ impl MagicLinkStore for PgStore {
             AfterLink::Session(_) => false,
             AfterLink::AuthCode(code_hash) => {
                 let issued =
-                    sqlx::query("UPDATE magic_link_flows SET code_issued_at = $2, auth_code_hash = $3 WHERE id = $1")
+                    trace::query("UPDATE magic_link_flows SET code_issued_at = $2, auth_code_hash = $3 WHERE id = $1")
                         .bind(flow_id)
                         .bind(now)
                         .bind(code_hash.expose())
@@ -160,7 +161,7 @@ impl MagicLinkStore for PgStore {
             }
         };
         // The user's other link, of the other kind, goes too: a link used ends what was asked.
-        sqlx::query("DELETE FROM magic_link_tokens WHERE user_id = $1")
+        trace::query("DELETE FROM magic_link_tokens WHERE user_id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await
@@ -182,7 +183,7 @@ impl MagicLinkStore for PgStore {
             AfterLink::AuthCode(_) if code_issued => Some(Redeemed::AuthCode),
             AfterLink::AuthCode(_) => Some(Redeemed::NoFlow),
         };
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(redeemed)
     }
 
@@ -192,9 +193,9 @@ impl MagicLinkStore for PgStore {
         verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
         now: DateTime<Utc>,
     ) -> Result<Option<CodeTry>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // Whose it is, unlocked; the user's row locked first (`lock_user`), then the flow's.
-        let owner: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM magic_link_flows WHERE auth_code_hash = $1")
+        let owner: Option<Uuid> = trace::query_scalar("SELECT user_id FROM magic_link_flows WHERE auth_code_hash = $1")
             .bind(auth_code_hash.expose())
             .fetch_optional(&mut *tx)
             .await
@@ -203,7 +204,7 @@ impl MagicLinkStore for PgStore {
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
             return Ok(None);
         }
-        let row = sqlx::query(
+        let row = trace::query(
             "SELECT id, code_challenge, code_issued_at, code_used_at, session_id, asked_by FROM magic_link_flows \
              WHERE auth_code_hash = $1 AND user_id = $2 FOR UPDATE",
         )
@@ -226,7 +227,7 @@ impl MagicLinkStore for PgStore {
             CodeOutcome::Verified
         } else {
             // One guess at the verifier: whoever intercepted the code gets no second.
-            sqlx::query("UPDATE magic_link_flows SET code_used_at = $2 WHERE id = $1")
+            trace::query("UPDATE magic_link_flows SET code_used_at = $2 WHERE id = $1")
                 .bind(flow_id)
                 .bind(now)
                 .execute(&mut *tx)
@@ -237,7 +238,7 @@ impl MagicLinkStore for PgStore {
         let Some(user) = user(&mut tx, user_id).await.map_err(failed)? else {
             return Ok(None);
         };
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(Some(CodeTry {
             user,
             code_issued_at,
@@ -253,7 +254,7 @@ impl MagicLinkStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<Result<User, NotUsed>, StoreError> {
         let user_id = grant.user_id();
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
         }
@@ -261,7 +262,7 @@ impl MagicLinkStore for PgStore {
         if !has_identity(&mut tx, user_id, EMAIL).await.map_err(failed)? {
             return Ok(Err(NotUsed::WayInRemoved));
         }
-        let row = sqlx::query(
+        let row = trace::query(
             "SELECT id, code_used_at, session_id FROM magic_link_flows WHERE auth_code_hash = $1 AND user_id = $2 \
              FOR UPDATE",
         )
@@ -279,11 +280,11 @@ impl MagicLinkStore for PgStore {
             end_session(&mut tx, row.try_get("session_id").map_err(failed)?)
                 .await
                 .map_err(failed)?;
-            tx.commit().await.map_err(failed)?;
+            trace::commit(tx).await.map_err(failed)?;
             return Ok(Err(NotUsed::Gone));
         }
         // The row stays, marked with the session it made if it made one, until the code would have run out.
-        sqlx::query("UPDATE magic_link_flows SET code_used_at = $2, session_id = $3 WHERE id = $1")
+        trace::query("UPDATE magic_link_flows SET code_used_at = $2, session_id = $3 WHERE id = $1")
             .bind(flow_id)
             .bind(now)
             .bind(grant.new_session())
@@ -294,12 +295,12 @@ impl MagicLinkStore for PgStore {
             return Ok(Err(NotUsed::Gone));
         }
         let signed_in = user(&mut tx, user_id).await.map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(signed_in.ok_or(NotUsed::Gone))
     }
 
     async fn delete_expired_links(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
-        let deleted = sqlx::query(
+        let deleted = trace::query(
             "DELETE FROM magic_link_tokens WHERE token_hash IN (SELECT token_hash FROM \
              magic_link_tokens WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
@@ -316,7 +317,7 @@ impl MagicLinkStore for PgStore {
         code_issued_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let deleted = sqlx::query(
+        let deleted = trace::query(
             "DELETE FROM magic_link_flows WHERE id IN (SELECT id FROM magic_link_flows WHERE \
              (code_issued_at IS NULL AND created_at < $1) OR code_issued_at < $2 LIMIT $3 FOR UPDATE SKIP LOCKED)",
         )

@@ -184,6 +184,12 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
     }
     // A provider's sign-in, answered and refused, was recorded too.
     #[cfg(feature = "oidc")]
+    // And each call to it was a span, by its method and where it went, its query left out.
+    #[cfg(feature = "oidc")]
+    for expected in ["http.request{", "http.request.method=\"POST\"", "url.full=https://"] {
+        assert!(logged.contains(expected), "{expected:?} is not in the log");
+    }
+    #[cfg(feature = "oidc")]
     for expected in ["a provider answered", "a provider's answer was refused", "wrong_nonce"] {
         assert!(logged.contains(expected), "{expected:?} is not in the log");
     }

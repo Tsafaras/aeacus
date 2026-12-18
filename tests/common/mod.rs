@@ -505,22 +505,101 @@ impl std::io::Write for Captured {
     }
 }
 
-/// Everything this process logs and records in spans, at the most verbose level. A process has one
-/// subscriber, set by whichever test asks first: each then finds its own run in what all logged.
-pub fn captured_log() -> &'static Captured {
-    static CAPTURED: OnceLock<Captured> = OnceLock::new();
+/// A span as a subscriber was given it: its name, its parent's, and its fields, those recorded later
+/// too.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    pub name: &'static str,
+    pub parent: Option<&'static str>,
+    /// Which of the spans seen is the outermost one it is in: itself, if it is in none.
+    pub root: usize,
+    pub fields: BTreeMap<&'static str, String>,
+}
+
+impl tracing::field::Visit for Seen {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.fields.insert(field.name(), format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.fields.insert(field.name(), value.to_owned());
+    }
+}
+
+/// Every span of the process, in the order they were made.
+#[derive(Clone, Default)]
+pub struct Spans(pub Arc<Mutex<Vec<Seen>>>);
+
+/// Where a span is among those seen.
+struct Place(usize);
+
+impl<S> tracing_subscriber::Layer<S> for Spans
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_new_span(
+        &self,
+        attributes: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let span = context.span(id).unwrap();
+        let mut all = self.0.lock().unwrap();
+        let place = all.len();
+        let root = span.scope().from_root().next().filter(|root| root.id() != *id);
+        let mut seen = Seen {
+            name: span.name(),
+            parent: span.parent().map(|parent| parent.name()),
+            root: root.map_or(place, |root| root.extensions().get::<Place>().unwrap().0),
+            fields: BTreeMap::new(),
+        };
+        attributes.record(&mut seen);
+        span.extensions_mut().insert(Place(place));
+        all.push(seen);
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let span = context.span(id).unwrap();
+        let place = span.extensions().get::<Place>().unwrap().0;
+        values.record(&mut self.0.lock().unwrap()[place]);
+    }
+}
+
+/// Everything this process logs and records in spans, at the most verbose level, as lines and as the
+/// spans themselves. A process has one subscriber, set by whichever test asks first: each then finds
+/// its own run in what all logged.
+fn captured() -> &'static (Captured, Spans) {
+    static CAPTURED: OnceLock<(Captured, Spans)> = OnceLock::new();
     CAPTURED.get_or_init(|| {
+        use tracing_subscriber::layer::SubscriberExt;
         let captured = Captured::default();
+        let spans = Spans::default();
         let writer = captured.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
             .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
             .with_ansi(false)
             .with_writer(move || writer.clone())
-            .finish();
+            .finish()
+            .with(spans.clone());
         tracing::subscriber::set_global_default(subscriber).unwrap();
-        captured
+        (captured, spans)
     })
+}
+
+/// The lines of [`captured`].
+pub fn captured_log() -> &'static Captured {
+    &captured().0
+}
+
+/// The spans of [`captured`].
+pub fn captured_spans() -> &'static Spans {
+    &captured().1
 }
 
 pub struct TestClock(pub Mutex<DateTime<Utc>>);
@@ -1417,6 +1496,30 @@ impl Db {
             Self::Sqlite(pool) => sqlite::migrate(pool, &[sqlite::EMAIL_CODE, sqlite::MAGIC_LINK])
                 .await
                 .unwrap(),
+        }
+    }
+
+    /// Runs `migrate` for the e-mail methods on a database of its own, empty: how many steps it applied;
+    /// None when the run has no PostgreSQL.
+    pub async fn migrate_new(backend: Backend) -> Option<usize> {
+        match backend {
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(_) => {
+                let pool = empty_database().await?;
+                Some(
+                    postgres::migrate(&pool, &[postgres::EMAIL_CODE, postgres::MAGIC_LINK])
+                        .await
+                        .unwrap(),
+                )
+            }
+            Backend::Sqlite(_) => {
+                let pool = sqlite::connect(&sqlite_file(), 1).await.unwrap();
+                Some(
+                    sqlite::migrate(&pool, &[sqlite::EMAIL_CODE, sqlite::MAGIC_LINK])
+                        .await
+                        .unwrap(),
+                )
+            }
         }
     }
 

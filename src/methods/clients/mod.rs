@@ -683,6 +683,7 @@ impl Clients {
     /// (its signature, type, issuer, audience, an `exp` not passed), a client's, and its client still
     /// good and its user there and not banned. For a revocation that stops a token at once, at the cost
     /// of a store call: a host's service that checks the token alone takes it until it runs out.
+    #[tracing::instrument(skip_all)]
     pub async fn authenticate(
         &self,
         core: &Core,
@@ -859,6 +860,7 @@ impl Clients {
     }
 
     /// `GET /clients`: the caller's clients not revoked, oldest first: `{"clients": [...]}`.
+    #[tracing::instrument(skip_all)]
     pub async fn list(&self, core: &Core, bearer: Option<&Secret<String>>) -> Result<Value, AuthError> {
         let caller = core.authenticate(bearer).await?;
         self.listed(caller.user.id).await
@@ -893,6 +895,7 @@ impl Clients {
     }
 
     /// `GET /admin/users/{id}/clients`: a user's clients, as `GET /clients`.
+    #[tracing::instrument(skip_all)]
     pub async fn admin_list(&self, core: &Core, user: &str) -> Result<Value, AuthError> {
         let user = self.admins_user(core, user).await?;
         self.listed(user.id).await

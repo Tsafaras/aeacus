@@ -65,13 +65,12 @@ impl LogoutReceiver for HttpLogoutReceiver {
     /// other answer, or none, may pass: it is sent again later.
     async fn ended(&self, logout_token: &Secret<String>) -> Result<(), Undelivered> {
         // A JWT is base64url and dots: nothing of it needs encoding in a form.
-        let sent = self
+        let request = self
             .client
             .post(&self.uri)
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(format!("logout_token={}", logout_token.expose()))
-            .send()
-            .await;
+            .body(format!("logout_token={}", logout_token.expose()));
+        let sent = crate::calls::send(request).await;
         match sent.map(|answer| answer.status()) {
             Ok(StatusCode::OK | StatusCode::NO_CONTENT) => Ok(()),
             Ok(StatusCode::BAD_REQUEST) => Err(Undelivered::Refused("answered 400".to_owned())),

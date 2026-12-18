@@ -13,6 +13,7 @@ use crate::core::audit::{AuditEntry, Who};
 use crate::core::error::StoreError;
 use crate::core::model::{AmrEntry, Ticket};
 use crate::core::secret::Secret;
+use crate::store::trace;
 use crate::store::{
     Ended, Grant, Kept, NewSession, Outlived, RefreshTokenOwner, Rotation, Seen, Sessions, SignOutScope,
 };
@@ -36,7 +37,7 @@ pub(super) async fn grant(
             create_session(connection, new, now).await.map(|()| true)
         }
         Grant::Ticket(new) => {
-            sqlx::query(
+            trace::query(
                 "INSERT INTO second_step_tickets (token_hash, user_id, session_id, step, account_role, created_at) \
                  VALUES ($1, $2, $3, $4, $5, $6)",
             )
@@ -57,7 +58,7 @@ pub(super) async fn grant(
         } => {
             // Each method's newest step is kept: the new ones first, then the others as they were.
             let methods: Vec<&str> = steps.iter().map(|step| step.method.as_str()).collect();
-            let added = sqlx::query(
+            let added = trace::query(
                 "UPDATE sessions SET amr = $3 || COALESCE((SELECT jsonb_agg(step ORDER BY place) \
                  FROM jsonb_array_elements(amr) WITH ORDINALITY AS kept (step, place) \
                  WHERE NOT (step ->> 'method' = ANY($4))), '[]'::jsonb) WHERE id = $1 AND user_id = $2",
@@ -79,7 +80,7 @@ async fn create_session(
     new: &NewSession,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    trace::query(
         "INSERT INTO sessions (id, user_id, amr, account_role, created_at, device_name, address) \
          VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
@@ -92,13 +93,13 @@ async fn create_session(
     .bind(address(&new.seen))
     .execute(&mut *connection)
     .await?;
-    sqlx::query("INSERT INTO refresh_tokens (token_hash, session_id, created_at) VALUES ($1, $2, $3)")
+    trace::query("INSERT INTO refresh_tokens (token_hash, session_id, created_at) VALUES ($1, $2, $3)")
         .bind(new.refresh_token_hash.expose())
         .bind(new.id)
         .bind(now)
         .execute(&mut *connection)
         .await?;
-    sqlx::query("UPDATE users SET last_sign_in_at = $2, updated_at = $2 WHERE id = $1")
+    trace::query("UPDATE users SET last_sign_in_at = $2, updated_at = $2 WHERE id = $1")
         .bind(new.user_id)
         .bind(now)
         .execute(&mut *connection)
@@ -106,7 +107,7 @@ async fn create_session(
     let Some(limit) = new.limit else { return Ok(()) };
     // Past the limit, the sessions last used longest ago give way, never the one just made: a
     // sign-in is not refused for it, or whoever holds one session could lock the user out.
-    let ended: Vec<Uuid> = sqlx::query_scalar(
+    let ended: Vec<Uuid> = trace::query_scalar(
         "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE user_id = $1 AND id <> $2 \
          ORDER BY COALESCE(refreshed_at, created_at) DESC, id OFFSET $3) RETURNING id",
     )
@@ -168,7 +169,7 @@ fn ended(row: &sqlx::postgres::PgRow) -> Result<Ended, sqlx::Error> {
 impl Sessions for PgStore {
     async fn session(&self, session_id: Uuid) -> Result<Option<Kept>, StoreError> {
         let row =
-            sqlx::query("SELECT id, amr, created_at, refreshed_at, device_name, address FROM sessions WHERE id = $1")
+            trace::query("SELECT id, amr, created_at, refreshed_at, device_name, address FROM sessions WHERE id = $1")
                 .bind(session_id)
                 .fetch_optional(&self.pool)
                 .await
@@ -177,7 +178,7 @@ impl Sessions for PgStore {
     }
 
     async fn sessions(&self, user_id: Uuid) -> Result<Vec<Kept>, StoreError> {
-        let rows = sqlx::query(
+        let rows = trace::query(
             "SELECT id, amr, created_at, refreshed_at, device_name, address FROM sessions WHERE user_id = $1 \
              ORDER BY created_at DESC, id",
         )
@@ -189,7 +190,7 @@ impl Sessions for PgStore {
     }
 
     async fn ticket(&self, token_hash: &Secret<String>) -> Result<Option<Ticket>, StoreError> {
-        let row = sqlx::query(
+        let row = trace::query(
             "SELECT user_id, session_id, step, account_role, created_at FROM second_step_tickets WHERE token_hash = $1",
         )
         .bind(token_hash.expose())
@@ -208,8 +209,8 @@ impl Sessions for PgStore {
     }
 
     async fn refresh_token_owner(&self, token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError> {
-        let mut connection = self.pool.acquire().await.map_err(failed)?;
-        let row = sqlx::query(
+        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
+        let row = trace::query(
             "SELECT s.user_id, s.id AS session_id, s.account_role FROM refresh_tokens r \
              JOIN sessions s ON s.id = r.session_id WHERE r.token_hash = $1",
         )
@@ -255,11 +256,11 @@ impl Sessions for PgStore {
         outlived: Outlived,
         now: DateTime<Utc>,
     ) -> Result<Rotation, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // One lock order everywhere: the session, then its tokens. The session is found unlocked, then
         // locked, then the token read again under that lock: a session's renewals happen one at a time.
         let session_id: Option<Uuid> =
-            sqlx::query_scalar("SELECT session_id FROM refresh_tokens WHERE token_hash = $1")
+            trace::query_scalar("SELECT session_id FROM refresh_tokens WHERE token_hash = $1")
                 .bind(token_hash.expose())
                 .fetch_optional(&mut *tx)
                 .await
@@ -267,7 +268,7 @@ impl Sessions for PgStore {
         let Some(session_id) = session_id else {
             return Ok(Rotation::NotFound);
         };
-        let locked = sqlx::query("SELECT created_at, refreshed_at FROM sessions WHERE id = $1 FOR UPDATE")
+        let locked = trace::query("SELECT created_at, refreshed_at FROM sessions WHERE id = $1 FOR UPDATE")
             .bind(session_id)
             .fetch_optional(&mut *tx)
             .await
@@ -278,7 +279,7 @@ impl Sessions for PgStore {
         let created_at = locked.try_get("created_at").map_err(failed)?;
         let refreshed_at = locked.try_get("refreshed_at").map_err(failed)?;
         // Whether a token was issued from it (it was used), and whether one of those was used in turn.
-        let row = sqlx::query(
+        let row = trace::query(
             "SELECT t.id, t.revoked_at, \
              EXISTS (SELECT 1 FROM refresh_tokens c WHERE c.session_id = $2 AND c.parent_hash = $1) AS used, \
              EXISTS (SELECT 1 FROM refresh_tokens c JOIN refresh_tokens g \
@@ -302,12 +303,12 @@ impl Sessions for PgStore {
         let reuse = revoked_at.is_some_and(|first_use| !(used && (now < first_use + reuse_interval || !child_used)));
         let ended = outlived.which(created_at, refreshed_at);
         if reuse || ended.is_some() {
-            sqlx::query("DELETE FROM sessions WHERE id = $1")
+            trace::query("DELETE FROM sessions WHERE id = $1")
                 .bind(session_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
-            tx.commit().await.map_err(failed)?;
+            trace::commit(tx).await.map_err(failed)?;
             return Ok(match ended {
                 Some(which) if !reuse => Rotation::Ended(which),
                 _ => Rotation::AlreadyUsed,
@@ -316,7 +317,7 @@ impl Sessions for PgStore {
         match revoked_at {
             // Its first use.
             None => {
-                sqlx::query("UPDATE refresh_tokens SET revoked_at = $2 WHERE id = $1")
+                trace::query("UPDATE refresh_tokens SET revoked_at = $2 WHERE id = $1")
                     .bind(id)
                     .bind(now)
                     .execute(&mut *tx)
@@ -327,7 +328,7 @@ impl Sessions for PgStore {
             Some(first_use) if now < first_use + reuse_interval => {}
             // The answer lost: the unused tokens issued from it before give way to the new one.
             Some(_) => {
-                sqlx::query(
+                trace::query(
                     "UPDATE refresh_tokens SET revoked_at = $3 WHERE session_id = $1 AND parent_hash = $2 \
                      AND revoked_at IS NULL",
                 )
@@ -339,7 +340,7 @@ impl Sessions for PgStore {
                 .map_err(failed)?;
             }
         }
-        sqlx::query(
+        trace::query(
             "INSERT INTO refresh_tokens (token_hash, session_id, parent_hash, created_at) VALUES ($1, $2, $3, $4)",
         )
         .bind(replacement_hash.expose())
@@ -349,7 +350,7 @@ impl Sessions for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        sqlx::query(
+        trace::query(
             "UPDATE sessions SET refreshed_at = $2, account_role = COALESCE($3, account_role), \
              device_name = $4, address = $5 WHERE id = $1",
         )
@@ -361,7 +362,7 @@ impl Sessions for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(Rotation::Issued)
     }
 
@@ -373,22 +374,22 @@ impl Sessions for PgStore {
             SignOutScope::Local => "DELETE FROM sessions WHERE user_id = $1 AND id = $2",
             SignOutScope::Others => "DELETE FROM sessions WHERE user_id = $1 AND id <> $2",
         };
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
             return Ok(0);
         }
-        let ended = sqlx::query(statement)
+        let ended = trace::query(statement)
             .bind(user_id)
             .bind(session_id)
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(ended.rows_affected())
     }
 
     async fn signed_in_users(&self, made_by: DateTime<Utc>, limit: u32) -> Result<Vec<Uuid>, StoreError> {
-        sqlx::query_scalar("SELECT DISTINCT user_id FROM sessions WHERE created_at <= $1 LIMIT $2")
+        trace::query_scalar("SELECT DISTINCT user_id FROM sessions WHERE created_at <= $1 LIMIT $2")
             .bind(made_by)
             .bind(i64::from(limit))
             .fetch_all(&self.pool)
@@ -403,7 +404,7 @@ impl Sessions for PgStore {
         limit: u32,
     ) -> Result<Vec<Ended>, StoreError> {
         // The rows it can lock at once: another server claiming just then takes others.
-        let rows = sqlx::query(
+        let rows = trace::query(
             "UPDATE ended_sessions SET tries = tries + 1, claimed_at = $1 WHERE session_id IN \
              (SELECT session_id FROM ended_sessions WHERE claimed_at IS NULL OR claimed_at < $2 \
              ORDER BY claimed_at NULLS FIRST LIMIT $3 FOR UPDATE SKIP LOCKED) RETURNING session_id, user_id, tries",
@@ -418,7 +419,7 @@ impl Sessions for PgStore {
     }
 
     async fn forget_ended(&self, session_ids: &[Uuid]) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM ended_sessions WHERE session_id = ANY($1)")
+        trace::query("DELETE FROM ended_sessions WHERE session_id = ANY($1)")
             .bind(session_ids)
             .execute(&self.pool)
             .await

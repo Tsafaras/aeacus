@@ -15,7 +15,8 @@ cargo xtask docs            # the documentation site; fails on a doc link that l
 ```
 
 `unsafe` is forbidden, and `unwrap`, `expect` and `panic!` are denied outside tests (the crate's lints,
-`Cargo.toml` and `clippy.toml`).
+`Cargo.toml` and `clippy.toml`). A statement, a transaction or a pool's connection made by sqlx's own
+functions and not `store::trace`'s is denied too, outside tests: it would be no span ("Traces").
 
 The API's tests are its contract, with `openapi.json`, and they run against a real database of each
 backend. A file of `tests/each/` is the tests of one part of the API; the root, `tests/main.rs`, loads

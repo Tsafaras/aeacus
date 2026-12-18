@@ -11,6 +11,7 @@ use sqlx::{AssertSqlSafe, PgPool};
 use crate::core::error::AuthError;
 use crate::core::model::{Json, format_time};
 use crate::core::ports::{ClaimsHook, HookInput};
+use crate::store::trace;
 
 /// The claims hook as a function of the host's in PostgreSQL.
 #[derive(Debug, Clone)]
@@ -55,17 +56,17 @@ impl ClaimsHook for PgFunctionHook {
             AuthError::internal("The claims hook failed")
         };
         // In a transaction for the timeout's sake, which is the statement's alone (two seconds).
-        let mut tx = self.pool.begin().await.map_err(failed)?;
-        sqlx::query("SET LOCAL statement_timeout = 2000")
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
+        trace::query("SET LOCAL statement_timeout = 2000")
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        let answer: Option<SqlJson<Value>> = sqlx::query_scalar(AssertSqlSafe(self.call.as_str()))
+        let answer: Option<SqlJson<Value>> = trace::query_scalar(AssertSqlSafe(self.call.as_str()))
             .bind(SqlJson(event))
             .fetch_one(&mut *tx)
             .await
             .map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         let mut answer = answer.map(|answer| answer.0).unwrap_or_default();
         // The hook's refusal is the client's answer, with the status and the words the hook chose, under
         // one code, by which a client tells it from the server's own refusals.

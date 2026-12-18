@@ -4,6 +4,7 @@ use async_trait::async_trait;
 
 use super::{SqliteStore, failed, micros};
 use crate::core::error::StoreError;
+use crate::store::trace;
 use crate::store::{Expired, Expiry};
 
 #[async_trait]
@@ -14,7 +15,7 @@ impl Expiry for SqliteStore {
         let deleted =
             match expired {
                 Expired::RevokedRefreshTokens { revoked_before } => {
-                    sqlx::query(
+                    trace::query(
                         "DELETE FROM auth_refresh_tokens WHERE id IN (SELECT id FROM auth_refresh_tokens WHERE revoked_at < $1 \
                      ORDER BY revoked_at LIMIT $2)",
                     )
@@ -24,7 +25,7 @@ impl Expiry for SqliteStore {
                     .await
                 }
                 Expired::SessionsWithoutRefreshToken => {
-                    sqlx::query(
+                    trace::query(
                         "DELETE FROM auth_sessions WHERE id IN (SELECT s.id FROM auth_sessions s WHERE NOT EXISTS \
                      (SELECT 1 FROM auth_refresh_tokens r WHERE r.session_id = s.id) LIMIT $1)",
                     )
@@ -33,7 +34,7 @@ impl Expiry for SqliteStore {
                     .await
                 }
                 Expired::Sessions(outlived) => {
-                    sqlx::query(
+                    trace::query(
                         "DELETE FROM auth_sessions WHERE id IN (SELECT id FROM auth_sessions WHERE created_at < $1 \
                      OR COALESCE(refreshed_at, created_at) < $2 LIMIT $3)",
                     )
@@ -44,7 +45,7 @@ impl Expiry for SqliteStore {
                     .await
                 }
                 Expired::AuditEntries { written_before } => {
-                    sqlx::query(
+                    trace::query(
                         "DELETE FROM auth_audit_log_entries WHERE id IN (SELECT id FROM auth_audit_log_entries WHERE \
                      created_at < $1 LIMIT $2)",
                     )
@@ -55,7 +56,7 @@ impl Expiry for SqliteStore {
                 }
                 // With its rows, by `ON DELETE CASCADE`: its way in, a code or a link it was never sent.
                 Expired::UnconfirmedSignUps { emailed_before } => {
-                    sqlx::query(
+                    trace::query(
                         "DELETE FROM auth_users WHERE id IN (SELECT id FROM auth_users WHERE signed_up = 1 AND confirmed_at IS NULL \
                      AND COALESCE(email_sent_at, created_at) < $1 LIMIT $2)",
                     )
@@ -64,7 +65,7 @@ impl Expiry for SqliteStore {
                     .execute(&self.pool)
                     .await
                 }
-                Expired::Tickets { made_before } => sqlx::query(
+                Expired::Tickets { made_before } => trace::query(
                     "DELETE FROM auth_second_step_tickets WHERE token_hash IN (SELECT token_hash FROM auth_second_step_tickets \
                      WHERE created_at < $1 LIMIT $2)",
                 )

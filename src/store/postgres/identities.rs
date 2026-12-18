@@ -10,6 +10,7 @@ use super::users::{confirm, lock_user, user};
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
 use crate::core::model::{EMAIL, Identity, User};
+use crate::store::trace;
 use crate::store::{Grant, Identities, Link, Linked, Removal};
 
 macro_rules! columns {
@@ -35,7 +36,7 @@ pub(super) async fn has_identity(
     user_id: Uuid,
     kind: &str,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identities WHERE user_id = $1 AND kind = $2)")
+    trace::query_scalar("SELECT EXISTS (SELECT 1 FROM identities WHERE user_id = $1 AND kind = $2)")
         .bind(user_id)
         .bind(kind)
         .fetch_one(&mut *connection)
@@ -52,7 +53,7 @@ pub(super) async fn insert(
     now: DateTime<Utc>,
 ) -> Result<Option<Identity>, StoreError> {
     // A conflict inserts nothing and leaves the transaction usable.
-    let row = sqlx::query(concat!(
+    let row = trace::query(concat!(
         "INSERT INTO identities (id, user_id, kind, subject, created_at) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (kind, subject) DO NOTHING RETURNING ",
         columns!()
@@ -71,13 +72,14 @@ pub(super) async fn insert(
 #[async_trait]
 impl Identities for PgStore {
     async fn user_by_identity(&self, kind: &str, subject: &str) -> Result<Option<User>, StoreError> {
-        let mut connection = self.pool.acquire().await.map_err(failed)?;
-        let owner: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM identities WHERE kind = $1 AND subject = $2")
-            .bind(kind)
-            .bind(subject)
-            .fetch_optional(&mut *connection)
-            .await
-            .map_err(failed)?;
+        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
+        let owner: Option<Uuid> =
+            trace::query_scalar("SELECT user_id FROM identities WHERE kind = $1 AND subject = $2")
+                .bind(kind)
+                .bind(subject)
+                .fetch_optional(&mut *connection)
+                .await
+                .map_err(failed)?;
         match owner {
             Some(id) => user(&mut connection, id).await.map_err(failed),
             None => Ok(None),
@@ -85,7 +87,7 @@ impl Identities for PgStore {
     }
 
     async fn identities(&self, user_id: Uuid) -> Result<Vec<Identity>, StoreError> {
-        let rows = sqlx::query(concat!(
+        let rows = trace::query(concat!(
             "SELECT ",
             columns!(),
             " FROM identities WHERE user_id = $1 ORDER BY created_at, kind <> 'email', id"
@@ -104,30 +106,30 @@ impl Identities for PgStore {
         subject: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<Identity>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (`lock_user`), as a removal takes it: an addition and a removal at once
         // count the same ways in.
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
             return Ok(None);
         }
         let added = insert(&mut tx, user_id, kind, subject, now).await?;
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(added)
     }
 
     async fn remove_identity(&self, user_id: Uuid, id: Uuid) -> Result<Removal, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // Under the user's lock, two removals at once are one after the other: the second counts what
         // the first left, so the last way in is never removed.
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
             return Ok(Removal::NotFound);
         }
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM identities WHERE user_id = $1")
+        let left: i64 = trace::query_scalar("SELECT count(*) FROM identities WHERE user_id = $1")
             .bind(user_id)
             .fetch_one(&mut *tx)
             .await
             .map_err(failed)?;
-        let row = sqlx::query(concat!(
+        let row = trace::query(concat!(
             "SELECT ",
             columns!(),
             " FROM identities WHERE id = $1 AND user_id = $2"
@@ -141,7 +143,7 @@ impl Identities for PgStore {
         if left <= 1 {
             return Ok(Removal::Last);
         }
-        sqlx::query("DELETE FROM identities WHERE id = $1")
+        trace::query("DELETE FROM identities WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await
@@ -150,15 +152,15 @@ impl Identities for PgStore {
         let Some(owner) = user(&mut tx, user_id).await.map_err(failed)? else {
             return Ok(Removal::NotFound);
         };
-        tx.commit().await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
         Ok(Removal::Removed(identity, Box::new(owner)))
     }
 
     async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         let linked = linked(&mut tx, &link, &grant, now).await?;
         if linked.is_some() {
-            tx.commit().await.map_err(failed)?;
+            trace::commit(tx).await.map_err(failed)?;
         }
         Ok(linked)
     }
@@ -183,7 +185,7 @@ pub(super) async fn linked(
     if !lock_user(&mut *tx, user_id).await.map_err(failed)? {
         return Ok(None);
     }
-    let owner: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM identities WHERE kind = $1 AND subject = $2")
+    let owner: Option<Uuid> = trace::query_scalar("SELECT user_id FROM identities WHERE kind = $1 AND subject = $2")
         .bind(&link.kind)
         .bind(&link.subject)
         .fetch_optional(&mut *tx)
@@ -198,7 +200,7 @@ pub(super) async fn linked(
             // Matched by the address: it must still be this user's.
             let Some(email) = &link.email else { return Ok(None) };
             let confirmed: Option<Option<DateTime<Utc>>> =
-                sqlx::query_scalar("SELECT confirmed_at FROM users WHERE id = $1 AND email = $2")
+                trace::query_scalar("SELECT confirmed_at FROM users WHERE id = $1 AND email = $2")
                     .bind(user_id)
                     .bind(email)
                     .fetch_optional(&mut *tx)
@@ -210,7 +212,7 @@ pub(super) async fn linked(
                 // address is confirmed by its owner's proof, and everything attached before goes
                 // (the address itself stays, the owner's). Refresh tokens go with their sessions.
                 confirm(&mut *tx, user_id, now).await.map_err(failed)?;
-                let rows = sqlx::query(concat!(
+                let rows = trace::query(concat!(
                     "DELETE FROM identities WHERE user_id = $1 AND kind <> $2 RETURNING ",
                     columns!()
                 ))
@@ -220,7 +222,7 @@ pub(super) async fn linked(
                 .await
                 .map_err(failed)?;
                 removed = rows.iter().map(identity_of).collect::<Result<_, _>>().map_err(failed)?;
-                let ended = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+                let ended = trace::query("DELETE FROM sessions WHERE user_id = $1")
                     .bind(user_id)
                     .execute(&mut *tx)
                     .await

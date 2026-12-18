@@ -24,6 +24,8 @@
 // A link between items that leads nowhere fails `cargo doc`, and so `cargo xtask docs`.
 #![deny(rustdoc::broken_intra_doc_links)]
 
+#[cfg(any(feature = "oidc", feature = "clients", feature = "logout"))]
+mod calls;
 #[cfg(feature = "axum")]
 pub mod cookies;
 pub mod core;
@@ -36,6 +38,13 @@ pub mod methods;
 pub mod runtime;
 #[cfg(feature = "smtp")]
 pub mod smtp;
+// The calls out of the process are tested by the spans they make.
+#[cfg(all(
+    test,
+    any(feature = "smtp", feature = "oidc", feature = "clients", feature = "logout")
+))]
+#[path = "tests/spans.rs"]
+mod spans;
 pub mod store;
 #[cfg(feature = "testing")]
 pub mod testing;

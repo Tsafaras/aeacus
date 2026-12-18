@@ -494,6 +494,7 @@ impl Passkeys {
     }
 
     /// `GET /passkeys`: the caller's passkeys, oldest first: `{"passkeys": [{"id", "name", "created_at"}]}`.
+    #[tracing::instrument(skip_all)]
     pub async fn list(&self, core: &Core, bearer: Option<&Secret<String>>) -> Result<Value, AuthError> {
         let caller = core.authenticate(bearer).await?;
         let held = self.store.passkeys(caller.user.id).await.map_err(store_failed)?;

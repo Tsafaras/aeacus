@@ -107,9 +107,7 @@ impl<'c> AsyncHttpClient<'c> for To {
                 return Err(Failed(format!("a call to {asked}, which is not {}", self.url)));
             }
             let request = reqwest::Request::try_from(request).map_err(|error| Failed(error.to_string()))?;
-            let response = self
-                .client
-                .execute(request)
+            let response = crate::calls::execute(&self.client, request)
                 .await
                 .map_err(|error| Failed(error.to_string()))?;
             let mut answer = HttpResponse::new(Vec::new());

@@ -4,6 +4,7 @@ use async_trait::async_trait;
 
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
+use crate::store::trace;
 use crate::store::{Expired, Expiry};
 
 #[async_trait]
@@ -15,7 +16,7 @@ impl Expiry for PgStore {
         let deleted =
             match expired {
                 Expired::RevokedRefreshTokens { revoked_before } => {
-                    sqlx::query(
+                    trace::query(
                         "DELETE FROM refresh_tokens WHERE id IN (SELECT id FROM refresh_tokens WHERE revoked_at < $1 \
                      ORDER BY revoked_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
                     )
@@ -25,7 +26,7 @@ impl Expiry for PgStore {
                     .await
                 }
                 Expired::SessionsWithoutRefreshToken => {
-                    sqlx::query(
+                    trace::query(
                         "DELETE FROM sessions WHERE id IN (SELECT s.id FROM sessions s WHERE NOT EXISTS \
                      (SELECT 1 FROM refresh_tokens r WHERE r.session_id = s.id) LIMIT $1 FOR UPDATE OF s SKIP LOCKED)",
                     )
@@ -34,7 +35,7 @@ impl Expiry for PgStore {
                     .await
                 }
                 Expired::Sessions(outlived) => {
-                    sqlx::query(
+                    trace::query(
                         "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE created_at < $1 \
                      OR COALESCE(refreshed_at, created_at) < $2 LIMIT $3 FOR UPDATE SKIP LOCKED)",
                     )
@@ -45,7 +46,7 @@ impl Expiry for PgStore {
                     .await
                 }
                 Expired::AuditEntries { written_before } => {
-                    sqlx::query(
+                    trace::query(
                         "DELETE FROM audit_log_entries WHERE id IN (SELECT id FROM audit_log_entries WHERE \
                      created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
                     )
@@ -56,7 +57,7 @@ impl Expiry for PgStore {
                 }
                 // With its rows, by `ON DELETE CASCADE`: its way in, a code or a link it was never sent.
                 Expired::UnconfirmedSignUps { emailed_before } => {
-                    sqlx::query(
+                    trace::query(
                         "DELETE FROM users WHERE id IN (SELECT id FROM users WHERE signed_up AND confirmed_at IS NULL \
                      AND COALESCE(email_sent_at, created_at) < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
                     )
@@ -65,7 +66,7 @@ impl Expiry for PgStore {
                     .execute(&self.pool)
                     .await
                 }
-                Expired::Tickets { made_before } => sqlx::query(
+                Expired::Tickets { made_before } => trace::query(
                     "DELETE FROM second_step_tickets WHERE token_hash IN (SELECT token_hash FROM second_step_tickets \
                      WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
                 )
