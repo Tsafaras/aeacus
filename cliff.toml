@@ -97,3 +97,7 @@ topo_order_commits = true
 sort_commits = "oldest"
 # Process submodules commits
 recurse_submodules = false
+
+[bump]
+# Below 1.0 a breaking change bumps the minor version: 1.0.0 is tagged by hand, never by a commit.
+breaking_always_bump_major = false
