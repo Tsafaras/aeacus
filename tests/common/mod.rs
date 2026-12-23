@@ -420,7 +420,7 @@ fn server_url() -> Option<&'static str> {
                 .unwrap();
             runtime.block_on(async {
                 // One try, not a pool's, which waits out its timeout on a server that is not there: the
-                // default names this machine's own (`.cargo/config.toml`), and not every machine has one.
+                // default names the repository's own (`compose.yaml`), which may not be up.
                 let mut admin = PgConnection::connect(&server).await.ok()?;
                 let stale: Vec<String> =
                     sqlx::query_scalar("SELECT datname FROM pg_database WHERE datname LIKE 'aeacus_test_%'")

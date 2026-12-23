@@ -69,9 +69,9 @@ No stubs for what isn't built. No new dependency for a few lines. An account is 
 ## Working on it
 
 - The tests' SQLite copies always run, on a temporary file. Their PostgreSQL copies run on
-  the server `AUTH_TEST_DATABASE_URL` names, by default this machine's own (`.cargo/config.toml`), and
-  **skip silently** when none answers there: check that one does, or start a throwaway PostgreSQL and
-  name it; never use another project's database.
+  the server `AUTH_TEST_DATABASE_URL` names, by default this repository's own (`compose.yaml`), and
+  **skip silently** when none answers there: `docker compose up --detach --wait` starts it; never use
+  another project's database.
 - A change passes: `cargo fmt --all --check`, `cargo clippy --all-features --all-targets -- -D warnings`,
   a build of each feature alone, `cargo test --all-features`, `cargo deny check`.
 - `unsafe`, `unwrap`, `expect`, `panic`, `todo` and `dbg!` are denied.

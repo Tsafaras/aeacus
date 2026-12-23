@@ -36,9 +36,10 @@ their hashes and signatures.
   tests with nothing else installed.
 - **PostgreSQL, when `AUTH_TEST_DATABASE_URL` names a server that answers.** They make a database of
   their own on it, as a superuser, `migrate` the `auth` schema in it and drop it at the next run.
-  Unless the environment sets it, the variable names the server installed on this machine, on its
-  usual port, as the user who runs the tests (`.cargo/config.toml`): Homebrew's, say, with nothing to
-  set. With no server there, or the variable set to nothing, the `postgres` copies pass without
+  Unless the environment sets it, the variable names this repository's own server
+  (`.cargo/config.toml`), a container that `docker compose up --detach --wait` starts (`compose.yaml`).
+  Its port, 26739, was picked at random: on the usual one, 5432, or near it, another project's database
+  may answer. With no server there, or the variable set to nothing, the `postgres` copies pass without
   running, and nothing covers the PostgreSQL store. Their
   time is the way to the server, a request and its answer some ten thousand times in the longest
   test, and not the server's work. Any server does: one in Docker, or one installed on the machine,
@@ -51,8 +52,9 @@ every test on both backends. No pipeline runs the tests: the one there is (`.git
 publishes the documentation.
 
 ```sh
-# Another server than this machine's own: one in Docker, say.
-export AUTH_TEST_DATABASE_URL="postgresql://postgres:$POSTGRES_PASSWORD@127.0.0.1:5432/postgres"
+docker compose up --detach --wait   # the tests' PostgreSQL; `docker compose down --volumes` removes it
+# Another server than the repository's own: one installed on this machine, say.
+export AUTH_TEST_DATABASE_URL="postgresql://$USER@127.0.0.1:$PORT/postgres"
 ```
 
 ## The documentation
