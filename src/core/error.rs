@@ -163,18 +163,17 @@ impl AuthError {
         Self::new(500, "server_error", message)
     }
 
-    /// A claims hook's refusal, as the client and the audit log are told it: one of the crate's own codes
-    /// is not the hook's to have. `server_error` stays: a hook says by it that it failed.
+    /// A claims hook's refusal, as the client and the audit log are told it: `hook_refused` if it has no
+    /// code, or one of the crate's own, which is not the hook's to have. `server_error` stays: a hook says
+    /// by it that it failed.
     pub(crate) fn refused_by_hook(mut self) -> Self {
-        if let Some(code) = self.code
-            && code != "server_error"
-            && OWN_CODES.contains(&code)
-        {
+        let code = self.code.get_or_insert(HOOK_REFUSED);
+        if *code != "server_error" && OWN_CODES.contains(code) {
             tracing::warn!(
-                code,
+                code = *code,
                 "the claims hook refused with a code of the crate's own: answered as {HOOK_REFUSED}"
             );
-            self.code = Some(HOOK_REFUSED);
+            *code = HOOK_REFUSED;
         }
         self
     }
