@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use aeacus::core::allow::AllowList;
-use aeacus::core::ports::{Background, ClaimsHook, Clock, Email, LogoutReceiver, Mailer, NoHook, Undelivered, Work};
+use aeacus::core::ports::{
+    Background, ClaimsHook, Clock, Email, LogoutReceiver, Mailer, NoHook, SystemClock, Undelivered, Work,
+};
 use aeacus::core::redirect::Pattern;
 use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
@@ -879,7 +881,8 @@ impl Harness {
         // Off unless a test turns it on: with it off, only an admin makes users.
         config.sign_up = false;
         configure(&mut config);
-        let clock = Arc::new(TestClock(Mutex::new(Utc::now())));
+        // To the microsecond, as the stores keep a time: a nanosecond more is past a limit reached exactly.
+        let clock = Arc::new(TestClock(Mutex::new(SystemClock.now())));
         let outbox = Arc::new(Outbox::default());
         let keys = Arc::new(JwkKeys::from_json(&Secret::new(JWKS.to_owned()), Some(&admin_public())).unwrap());
         let hook: Arc<dyn ClaimsHook> = match hook {
