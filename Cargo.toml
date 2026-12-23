@@ -1,6 +1,6 @@
 [package]
 name = "aeacus"
-version = "0.9.1"
+version = "0.9.2"
 description = "A sign-in server as a library: e-mailed codes or links, sessions with rotating refresh tokens, ES256 access tokens"
 edition = "2024"
 rust-version = "1.94"
