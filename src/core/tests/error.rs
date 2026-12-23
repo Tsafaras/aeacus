@@ -25,3 +25,28 @@ fn only_errors_raised_on_purpose_are_shown() {
     let shown = AuthError::from_store(StoreError::Database(database("P0001")), "Error updating user");
     assert_eq!(shown.database, Some(Box::new(database("P0001"))));
 }
+
+#[test]
+fn a_hook_s_refusal_is_never_under_one_of_the_crate_s_codes() {
+    let answered = |code| AuthError::forbidden(code, "No").refused_by_hook();
+    assert_eq!(answered("account_closed"), AuthError::forbidden("account_closed", "No"));
+    for code in OWN_CODES.into_iter().filter(|code| *code != "server_error") {
+        assert_eq!(answered(code), AuthError::forbidden("hook_refused", "No"), "{code}");
+    }
+    // A hook that failed says so.
+    let failed = AuthError::internal("The claims hook failed");
+    assert_eq!(failed.clone().refused_by_hook(), failed);
+}
+
+/// The book's list is what a client reads: a code added to it is the crate's own here too.
+#[test]
+fn the_crate_s_own_codes_are_the_book_s() {
+    let book = include_str!("../../../docs/src/api.md");
+    let list = book.split("`code` is what a client switches on:").nth(1).unwrap();
+    let list = list.split(". ").next().unwrap();
+    let codes: Vec<&str> = list.split('`').skip(1).step_by(2).collect();
+    assert!(codes.len() > 30);
+    for code in codes.into_iter().filter(|code| *code != HOOK_REFUSED) {
+        assert!(OWN_CODES.contains(&code), "{code}");
+    }
+}

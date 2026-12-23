@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sqlx::types::Json as SqlJson;
 use sqlx::{AssertSqlSafe, PgPool};
 
-use crate::core::error::AuthError;
+use crate::core::error::{AuthError, HOOK_REFUSED, OWN_CODES};
 use crate::core::model::{Json, format_time};
 use crate::core::ports::{ClaimsHook, HookInput};
 use crate::store::trace;
@@ -27,55 +27,6 @@ fn is_identifier(part: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
-
-/// The code of a hook's refusal that names none of its own.
-const REFUSED: &str = "hook_refused";
-
-/// The crate's own codes, which a hook's refusal can't take: a client tells by the code whether the
-/// server refused or the host did, and the audit log leaves out a request that was malformed.
-const OWN: [&str; 41] = [
-    "client_not_found",
-    "client_revoked",
-    "client_token",
-    "code_invalid",
-    "email_taken",
-    "identity_linked",
-    "identity_not_found",
-    "identity_taken",
-    "insufficient_user_authentication",
-    "invalid_client",
-    "invalid_grant",
-    "invalid_json",
-    "invalid_request",
-    "invalid_scope",
-    "invalid_target",
-    "last_identity",
-    "link_invalid",
-    "link_without_flow",
-    "no_user",
-    "not_admin",
-    "not_public",
-    "other_user",
-    "passkey_invalid",
-    "provider_invalid",
-    "provider_not_found",
-    "provider_unavailable",
-    "refresh_token_invalid",
-    "refresh_token_reused",
-    "second_step_invalid",
-    "second_step_not_found",
-    "second_step_on",
-    "server_error",
-    "session_ended",
-    "session_not_found",
-    "token_invalid",
-    "token_missing",
-    "too_many_clients",
-    "too_many_emails",
-    "unsupported_grant_type",
-    "user_banned",
-    "user_not_found",
-];
 
 /// How many codes of hooks are kept, and how long each may be: a hook has a few, written in it.
 const MAX_CODES: usize = 64;
@@ -98,18 +49,19 @@ fn kept(code: &str) -> Option<&'static str> {
 }
 
 /// The code a hook named for its refusal: a plain name that isn't the crate's own, else `hook_refused`.
+/// The core holds every hook to the last, but for `server_error`, which a function that refuses can't say.
 fn refusal_code(named: Option<&Value>) -> &'static str {
     let Some(named) = named.filter(|named| !named.is_null()) else {
-        return REFUSED;
+        return HOOK_REFUSED;
     };
     let code = named
         .as_str()
-        .filter(|code| code.len() <= MAX_CODE_LENGTH && is_identifier(code) && !OWN.contains(code))
+        .filter(|code| code.len() <= MAX_CODE_LENGTH && is_identifier(code) && !OWN_CODES.contains(code))
         .and_then(kept);
     code.unwrap_or_else(|| {
         // Not the code itself: it is whatever the host's function wrote there.
-        tracing::warn!("the claims hook's refusal named a code it can't have: answered as {REFUSED}");
-        REFUSED
+        tracing::warn!("the claims hook's refusal named a code it can't have: answered as {HOOK_REFUSED}");
+        HOOK_REFUSED
     })
 }
 

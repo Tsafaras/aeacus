@@ -1509,6 +1509,12 @@ async fn a_session_is_for_the_role_its_client_named_and_the_hook_accepted() {
             .await
             .contains(&"sign_in_refused:account_closed".to_owned())
     );
+    // One of the crate's own it can't have: this one would be left out of the audit log as malformed.
+    let borrowed = h.sign_in_as(&user, "borrowed").await;
+    assert_eq!(borrowed.refused(403, "hook_refused"), "Not by this role");
+    let told = h.told(&user.id).await;
+    let refused = told.iter().filter(|said| *said == "sign_in_refused:hook_refused");
+    assert_eq!(refused.count(), 2, "{told:?}");
 
     // Refused at a renewal, the session keeps its refresh token and its role.
     h.refresh_as(&as_student["refresh_token"], "teacher")

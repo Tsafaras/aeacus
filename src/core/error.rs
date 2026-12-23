@@ -47,6 +47,56 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// The code of a claims hook's refusal that has none of its own.
+pub(crate) const HOOK_REFUSED: &str = "hook_refused";
+
+/// The crate's own codes, which a claims hook's refusal can't have: a client tells by the code whether the
+/// server refused or the host did, the audit log leaves out a request that was malformed, and a refresh
+/// token used again is logged as a theft.
+pub(crate) const OWN_CODES: [&str; 41] = [
+    "client_not_found",
+    "client_revoked",
+    "client_token",
+    "code_invalid",
+    "email_taken",
+    "identity_linked",
+    "identity_not_found",
+    "identity_taken",
+    "insufficient_user_authentication",
+    "invalid_client",
+    "invalid_grant",
+    "invalid_json",
+    "invalid_request",
+    "invalid_scope",
+    "invalid_target",
+    "last_identity",
+    "link_invalid",
+    "link_without_flow",
+    "no_user",
+    "not_admin",
+    "not_public",
+    "other_user",
+    "passkey_invalid",
+    "provider_invalid",
+    "provider_not_found",
+    "provider_unavailable",
+    "refresh_token_invalid",
+    "refresh_token_reused",
+    "second_step_invalid",
+    "second_step_not_found",
+    "second_step_on",
+    "server_error",
+    "session_ended",
+    "session_not_found",
+    "token_invalid",
+    "token_missing",
+    "too_many_clients",
+    "too_many_emails",
+    "unsupported_grant_type",
+    "user_banned",
+    "user_not_found",
+];
+
 /// A refusal, or a failure, as the HTTP API answers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthError {
@@ -111,6 +161,22 @@ impl AuthError {
     /// 500 `server_error`: a failure of the server's, with no details of it.
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(500, "server_error", message)
+    }
+
+    /// A claims hook's refusal, as the client and the audit log are told it: one of the crate's own codes
+    /// is not the hook's to have. `server_error` stays: a hook says by it that it failed.
+    pub(crate) fn refused_by_hook(mut self) -> Self {
+        if let Some(code) = self.code
+            && code != "server_error"
+            && OWN_CODES.contains(&code)
+        {
+            tracing::warn!(
+                code,
+                "the claims hook refused with a code of the crate's own: answered as {HOOK_REFUSED}"
+            );
+            self.code = Some(HOOK_REFUSED);
+        }
+        self
     }
 
     /// A store's failure during `doing` ("Error updating user"): logged here, once, and answered as a

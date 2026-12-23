@@ -54,10 +54,13 @@
   opened in a browser names none.
 - The hook's refusal keeps the hook's status and its message, as `detail`, under the `code` the hook
   named, so that a client can tell the host's reasons apart; without one, under `hook_refused`. The hook
-  is asked only after a proof, so its reasons are told to the user they are about. A function's code is a
-  plain name (lower-case letters, digits, `_`, 64 characters at most, 64 codes to a process) and none of
-  the crate's own; any other is answered as `hook_refused`, with a warning in the log. A `ClaimsHook` in
-  Rust answers an `AuthError`, whose code is not checked: it should keep to the same rule.
+  is asked only after a proof, so its reasons are told to the user they are about. No hook refuses under
+  one of the crate's own codes, a function or a `ClaimsHook` in Rust: a client would act on what did not
+  happen, and the audit log would leave the refusal out as a malformed request (`invalid_request`) or
+  tell of a theft (`refresh_token_reused`). Such a code is answered as `hook_refused`, with a warning in
+  the log. Only `server_error` stays, of a hook in Rust, which says by it that it failed. A function's code
+  is a plain name too (lower-case letters, digits, `_`, 64 characters at most, 64 codes to a process), or
+  is answered the same way; the form of a code in Rust is not checked.
 - PKCE with `S256` only, spelled exactly so (RFC 7636 section 4.3; `plain`, and `s256`, are refused). A
   link's code is made when its link is opened, 256 random bits (RFC 6749 section 10.10), and the store
   keeps only its SHA-256; it is good for `MagicLinkSettings::code_lifetime` (300 seconds, 600 at most:

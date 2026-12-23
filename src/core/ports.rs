@@ -83,7 +83,9 @@ pub struct HookInput {
 /// The host application's say over a token's claims, each time one is issued.
 #[async_trait]
 pub trait ClaimsHook: Send + Sync {
-    /// The claims to sign, or a refusal, which is passed on to the client.
+    /// The claims to sign, or a refusal, which is passed on to the client under the hook's own code. One of
+    /// the crate's codes is answered as `hook_refused`, but for `server_error` ([`AuthError::internal`]),
+    /// by which a hook says that it failed.
     async fn customize(&self, input: HookInput) -> Result<Json, AuthError>;
 }
 

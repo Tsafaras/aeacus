@@ -57,16 +57,3 @@ fn a_refusal_with_no_code_it_may_have_is_hook_refused() {
         assert_eq!(refused.1, Some("hook_refused"), "{code}");
     }
 }
-
-/// The book's list is what a client reads: a code added to it is the crate's own here too.
-#[test]
-fn the_crate_s_own_codes_are_the_book_s() {
-    let book = include_str!("../../../../docs/src/api.md");
-    let list = book.split("`code` is what a client switches on:").nth(1).unwrap();
-    let list = list.split(". ").next().unwrap();
-    let codes: Vec<&str> = list.split('`').skip(1).step_by(2).collect();
-    assert!(codes.len() > 30);
-    for code in codes.into_iter().filter(|code| *code != REFUSED) {
-        assert!(OWN.contains(&code), "{code}");
-    }
-}

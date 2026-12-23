@@ -1263,7 +1263,7 @@ impl Core {
             account_role: account_role.map(str::to_owned),
             at: now,
         };
-        let customized = self.hook.customize(input).await?;
+        let customized = self.hook.customize(input).await.map_err(AuthError::refused_by_hook)?;
         let same = |name: &&str| customized.get(*name) == claims.get(*name);
         // The hook may name more audiences, but ours stays among them: the bearer check holds to it.
         let audience = customized.get("aud");
