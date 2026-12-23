@@ -282,6 +282,10 @@ DECLARE
     chosen text := event ->> 'account_role';
     account uuid;
 BEGIN
+    IF chosen = 'closed' THEN
+        RETURN jsonb_build_object('error',
+            jsonb_build_object('status', 403, 'message', 'This account is closed', 'code', 'account_closed'));
+    END IF;
     SELECT id INTO account FROM public.accounts WHERE auth_user_id = (event ->> 'user_id')::uuid AND role = chosen;
     IF chosen IS NOT NULL AND account IS NULL THEN
         RETURN jsonb_build_object('error', jsonb_build_object('status', 403, 'message', 'No account of this role'));

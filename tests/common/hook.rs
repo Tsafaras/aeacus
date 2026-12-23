@@ -23,7 +23,7 @@ impl HostHook {
     }
 
     /// Keeps names out of tokens, names the user's account of the role its session is for, and refuses
-    /// a role the user has no account of.
+    /// a role the user has no account of, or, under a code of its own, the role `closed`.
     async fn token_hook(&self, input: HookInput) -> Result<Json, AuthError> {
         let mut claims = input.claims;
         let account: Option<Uuid> = sqlx::query_scalar("SELECT id FROM accounts WHERE auth_user_id = $1 AND role = $2")
@@ -34,6 +34,9 @@ impl HostHook {
             .map_err(|_| AuthError::internal("The claims hook failed"))?;
         if let Some(Value::Object(metadata)) = claims.get_mut("user_metadata") {
             metadata.remove("first_name");
+        }
+        if input.account_role.as_deref() == Some("closed") {
+            return Err(AuthError::forbidden("account_closed", "This account is closed"));
         }
         match (input.account_role, account) {
             (Some(_), None) => Err(AuthError {

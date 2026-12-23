@@ -1501,6 +1501,14 @@ async fn a_session_is_for_the_role_its_client_named_and_the_hook_accepted() {
     let refused = h.sign_in_as(&user, "teacher").await;
     assert_eq!(refused.refused(403, "hook_refused"), "No account of this role");
     h.sign_in_as(&user, "Teacher!").await.refused(400, "invalid_request");
+    // A refusal the hook gave a code of its own has it, in the audit log too.
+    let closed = h.sign_in_as(&user, "closed").await;
+    assert_eq!(closed.refused(403, "account_closed"), "This account is closed");
+    assert!(
+        h.told(&user.id)
+            .await
+            .contains(&"sign_in_refused:account_closed".to_owned())
+    );
 
     // Refused at a renewal, the session keeps its refresh token and its role.
     h.refresh_as(&as_student["refresh_token"], "teacher")

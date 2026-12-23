@@ -19,7 +19,7 @@
   - **The claims hook.** PostgreSQL's may be a function (`PgFunctionHook`); SQLite has no functions of
     the host's, so its hook is a `ClaimsHook` in Rust, with the same say. The function takes one `jsonb`,
     `{at, user_id, claims, authentication_method, account_role}`, and answers it with its `claims`
-    changed, or `{"error": {"status", "message"}}`, which is the client's refusal (`hook_refused`). It
+    changed, or `{"error": {"status", "message", "code"?}}`, which is the client's refusal. It
     has two seconds; one that fails, or answers without claims, is a `server_error`.
 - The host names the ways to sign in (`AuthService::builder`), one or both e-mail methods; with none the
   service is refused. Asking for an e-mail answers the method's terms, in seconds, as `GET /settings`
@@ -52,7 +52,12 @@
   session's from then on). It is a short plain word (lower-case letters, digits, `_`), kept with the
   session and told to the hook at every token of it; what roles there are is the hook's to say. A link
   opened in a browser names none.
-- The hook's refusal keeps the hook's status and its message, as `detail`, under `hook_refused`.
+- The hook's refusal keeps the hook's status and its message, as `detail`, under the `code` the hook
+  named, so that a client can tell the host's reasons apart; without one, under `hook_refused`. The hook
+  is asked only after a proof, so its reasons are told to the user they are about. A function's code is a
+  plain name (lower-case letters, digits, `_`, 64 characters at most, 64 codes to a process) and none of
+  the crate's own; any other is answered as `hook_refused`, with a warning in the log. A `ClaimsHook` in
+  Rust answers an `AuthError`, whose code is not checked: it should keep to the same rule.
 - PKCE with `S256` only, spelled exactly so (RFC 7636 section 4.3; `plain`, and `s256`, are refused). A
   link's code is made when its link is opened, 256 random bits (RFC 6749 section 10.10), and the store
   keeps only its SHA-256; it is good for `MagicLinkSettings::code_lifetime` (300 seconds, 600 at most:

@@ -116,8 +116,8 @@ one is its `detail`:
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`, `session_not_found`,
 `identity_taken`, `identity_linked`, `last_identity`, `hook_refused`, `too_many_emails`, `too_many_clients`, `client_token`,
 `client_revoked`, `client_not_found`, `invalid_client`, `invalid_scope`, `invalid_target`,
-`unsupported_grant_type`, `server_error`. A refusal that must not tell its causes apart is the
-same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
+`unsupported_grant_type`, `server_error`. The host's claims hook may refuse with codes of its own, beside these. A refusal that
+must not tell its causes apart is the same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
 that is not the JSON asked for is told where and of what kind, not with the parser's words, which
 would quote it. A database's own refusal is told under `database` (`{"code", "message", "detail"?,
 "hint"?}`) of a `server_error` only when a function of the host application (a trigger's) raised it on
