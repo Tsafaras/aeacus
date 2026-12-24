@@ -1,0 +1,182 @@
+# A release, in two steps. Run by hand, `propose` commits the next version to a branch, for a pull request.
+# Once `main` has a version with no tag, which merging that does, it is published to crates.io and tagged.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version, where the commits can't say it: 1.0.0, or a candidate for it"
+        required: false
+        type: string
+  push:
+    branches: [main]
+    paths: &paths
+      - Cargo.toml
+      - .github/workflows/release.yml
+  # Only to see that the crate still packs.
+  pull_request:
+    paths: *paths
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+# An action is named by its commit: a tag can be moved. rustup reads the toolchain from
+# rust-toolchain.toml.
+jobs:
+  propose:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commits since the last tag, and the tags.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: git-cliff@2.14.2
+          fallback: none
+      - name: Set the version
+        id: set
+        env:
+          NAMED: ${{ inputs.version }}
+        run: |
+          version=${NAMED:-$(git cliff --bumped-version)}
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::not a version: $version"
+            exit 1
+          fi
+          # git-cliff gives back the last tag when nothing since it bumps the version.
+          if [ -n "$(git tag --list "$version")" ]; then
+            echo "::error::nothing to release since $version"
+            exit 1
+          fi
+          sed --in-place "0,/^version = .*/s//version = \"$version\"/" Cargo.toml
+          cargo update --workspace
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # Through the API, by which GitHub signs the commit.
+      - name: Commit it to a branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.set.outputs.version }}
+        run: |
+          branch="release/$VERSION"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" --silent --raw-field ref="refs/heads/$branch" --raw-field sha="$GITHUB_SHA"
+          jq --null-input \
+            --arg repository "$GITHUB_REPOSITORY" --arg branch "$branch" --arg head "$GITHUB_SHA" \
+            --arg title "chore(release): $VERSION" \
+            --rawfile manifest Cargo.toml --rawfile lock Cargo.lock \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { url } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repository, branchName: $branch},
+                expectedHeadOid: $head,
+                message: {headline: $title},
+                fileChanges: {additions: [
+                  {path: "Cargo.toml", contents: ($manifest | @base64)},
+                  {path: "Cargo.lock", contents: ($lock | @base64)}
+                ]}
+              }}
+            }' | gh api graphql --input -
+          # A person opens it: the checks of one opened by a workflow wait for approval.
+          {
+            echo "[Open the pull request]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$branch?expand=1). Merging it publishes:"
+            echo
+            git cliff --unreleased --tag "$VERSION"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Builds the crate as packed, apart from the job that may publish: a build runs the dependencies' code.
+  pack:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      # Cargo.toml's version, if it is not released yet.
+      version: ${{ steps.unreleased.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo publish --locked --all-features --dry-run
+      - id: unreleased
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq --raw-output '.packages[] | select(.name == "aeacus") | .version')
+          tag=$(git ls-remote --tags origin "refs/tags/$version")
+          if [ -z "$tag" ]; then
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish:
+    needs: pack
+    if: github.event_name == 'push' && needs.pack.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Proves to crates.io which workflow this is, for a token of some minutes: none is kept here.
+      id-token: write
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/aeacus/${{ needs.pack.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # So that a run that stopped before the tag can be run again.
+      - name: See if it is there already
+        id: there
+        env:
+          VERSION: ${{ needs.pack.outputs.version }}
+        run: |
+          if cargo info "aeacus@$VERSION" --registry crates-io; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.there.outputs.already != 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      # Not built again: `pack` did, with no token within reach.
+      - if: steps.there.outputs.already != 'true'
+        run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  # Last: a tag can't be moved, so it is given only to what was published.
+  tag:
+    needs: [pack, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: git-cliff@2.14.2
+          fallback: none
+      - name: Tag it, and say what changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.pack.outputs.version }}
+          CANDIDATE: ${{ contains(needs.pack.outputs.version, '-') }}
+        run: |
+          git cliff --unreleased --tag "$VERSION" |
+            gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --prerelease="$CANDIDATE" --notes-file -

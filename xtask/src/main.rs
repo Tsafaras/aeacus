@@ -5,8 +5,6 @@
 //! - `cargo xtask dev [--stop]`: the demo's services and its site, up or down.
 //! - `cargo xtask docs`: builds the documentation site into `target/site`.
 //! - `cargo xtask floors`: builds and tests the crate on the lowest versions it says it works with.
-//! - `cargo xtask release`: bumps the version from the commits since the last tag (git-cliff),
-//!   commits and tags. Pushing is left to you.
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -67,8 +65,6 @@ enum Task {
     Docs,
     /// Build and test the crate on the lowest Rust, PostgreSQL and dependencies it says it works with
     Floors,
-    /// Bump the version with git-cliff, commit and tag
-    Release,
 }
 
 fn main() -> ExitCode {
@@ -78,7 +74,6 @@ fn main() -> ExitCode {
         Task::Dev { stop } => dev(stop),
         Task::Docs => docs(),
         Task::Floors => floors(),
-        Task::Release => release(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -124,16 +119,11 @@ struct Check {
 
 fn doctor(verbose: bool) -> Result<(), String> {
     // (what, command that succeeds when it's there and prints its version, how to get it)
-    let tools: [(&str, &[&str], &str); 5] = [
+    let tools: [(&str, &[&str], &str); 4] = [
         (
             "prek",
             &["prek", "--version"],
             "brew install prek` or `cargo install --locked prek",
-        ),
-        (
-            "git-cliff",
-            &["git-cliff", "--version"],
-            "brew install git-cliff` or `cargo install git-cliff",
         ),
         (
             "cargo-deny",
@@ -453,32 +443,6 @@ fn copy_to(copy: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn release() -> Result<(), String> {
-    if !run("git", &["status", "--porcelain"])?.is_empty() {
-        return Err("the working tree is not clean".into());
-    }
-    let version = run("git", &["cliff", "--bumped-version"])?;
-    // git-cliff gives back the last tag when nothing since it bumps the version.
-    if !run("git", &["tag", "--list", &version])?.is_empty() {
-        return Err(format!("nothing to release since {version}"));
-    }
-
-    let manifest = fs::read_to_string(MANIFEST).map_err(|e| e.to_string())?;
-    let old = manifest
-        .lines()
-        .find(|l| l.starts_with("version = "))
-        .ok_or("no version in Cargo.toml")?;
-    let manifest = manifest.replacen(old, &format!("version = \"{version}\""), 1);
-    fs::write(MANIFEST, manifest).map_err(|e| e.to_string())?;
-
-    run("cargo", &["update", "--offline", "--package", "aeacus"])?;
-    run("git", &["add", "Cargo.toml", "Cargo.lock"])?;
-    run("git", &["commit", "--message", &format!("chore(release): {version}")])?;
-    run("git", &["tag", "--annotate", &version, "--message", &version])?;
-    println!("{OK}released {version}{OK:#}; publish it with: git push --follow-tags");
-    Ok(())
-}
-
 /// Runs a command from the repository's root, giving back its trimmed stdout.
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
     run_in(ROOT, program, args)
@@ -489,9 +453,6 @@ fn run_in(folder: &str, program: &str, args: &[&str]) -> Result<String, String> 
     let out = Command::new(program)
         .args(args)
         .current_dir(folder)
-        // `cargo run` sets it for xtask, and a commit's hooks would inherit it: cargo-machete then
-        // takes itself for no cargo subcommand, and its argument `machete` for a path.
-        .env_remove("CARGO_PKG_NAME")
         .output()
         .map_err(|e| format!("{program}: {e}"))?;
     if !out.status.success() {

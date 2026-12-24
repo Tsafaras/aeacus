@@ -44,6 +44,18 @@ Rust and PostgreSQL supported, and every dependency at its lowest. GitHub runs i
 some four minutes. When an advisory fails it, raise that version to the first without. When the checks pass on a newer
 PostgreSQL or SQLite, write it in [What it runs on](versions.md).
 
+## A release
+
+GitHub makes it, in two steps:
+
+1. Run the `release` workflow. It commits the new version to a branch, and links to the pull request to open for it.
+2. Merge that pull request. The version is published to crates.io, then tagged, with a GitHub release that says what
+   changed.
+
+The version comes from the commits since the last one. None calls for 1.0.0, or for a candidate for it: those are named
+to the workflow. A published version is never replaced, and its tag never moves: a mistake is yanked, and put right in
+the next.
+
 ## The documentation
 
 `cargo xtask docs` builds one site into `target/site`, which GitHub Pages publishes from `main`:
