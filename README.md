@@ -2,6 +2,15 @@
 
 # aeacus
 
+[![crates.io](https://img.shields.io/crates/v/aeacus)](https://crates.io/crates/aeacus)
+[![CI](https://github.com/Tsafaras/aeacus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Tsafaras/aeacus/actions/workflows/ci.yml?query=branch%3Amain)
+[![Docs](https://github.com/Tsafaras/aeacus/actions/workflows/docs.yml/badge.svg?branch=main)](https://tsafaras.github.io/aeacus/)
+[![MSRV](https://img.shields.io/crates/msrv/aeacus?label=MSRV)](https://tsafaras.github.io/aeacus/versions.html)
+[![prek](https://raw.githubusercontent.com/j178/prek/main/docs/assets/badge.svg)](https://github.com/j178/prek)
+[![Conventional Commits](https://img.shields.io/badge/Conventional%20Commits-1.0.0-%23FE5196?logo=conventionalcommits&logoColor=white)](https://www.conventionalcommits.org/en/v1.0.0/)
+[![Dependencies](https://deps.rs/repo/github/Tsafaras/aeacus/status.svg)](https://deps.rs/repo/github/Tsafaras/aeacus)
+[![Licence](https://img.shields.io/crates/l/aeacus?label=licence)](#licence)
+
 A sign-in library for Rust servers. It runs inside your own application, on your own database, and
 gives it strong ways to sign in, sessions and an HTTP API.
 
