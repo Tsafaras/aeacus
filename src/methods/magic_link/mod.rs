@@ -262,7 +262,7 @@ impl MagicLink {
         bearer: &Secret<String>,
     ) -> Result<Value, AuthError> {
         let asked = self.asked(core, request, referer)?;
-        let Some(caller) = caller(core, bearer, &asked.email).await else {
+        let Some(caller) = caller(core, bearer, &asked.email).await? else {
             return Ok(self.ask(core, origin, asked, false));
         };
         let mut trail = Trail::of(caller.0.id).with("method", NAME).with("again", true);
@@ -467,8 +467,11 @@ impl MagicLink {
         } else {
             match input::role(request.account_role) {
                 Ok(role) => {
-                    let session = session_of(core, bearer).await;
-                    (self.check_code(core, code, &verifier, session, &mut trail).await, role)
+                    let proof = match session_of(core, bearer).await {
+                        Ok(session) => self.check_code(core, code, &verifier, session, &mut trail).await,
+                        Err(failed) => Err(failed),
+                    };
+                    (proof, role)
                 }
                 Err(refused) => (Err(refused), None),
             }

@@ -51,7 +51,7 @@ use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
 use crate::core::model::{Ban, EMAIL, Factor, Json, Ticket, User};
 use crate::core::secret::Secret;
-use crate::core::service::Core;
+use crate::core::service::{Authenticated, Core};
 use crate::store::{EmailClaim, Grant, NewUser};
 use uuid::Uuid;
 
@@ -182,26 +182,43 @@ pub(crate) struct Recipient {
     pub again: Option<Uuid>,
 }
 
+/// The user a bearer signs in; None for one invalid, expired, of a session ended or a user banned. A store
+/// that failed has not said so of it, and is told as the failure it is.
+async fn signed_in(core: &Core, bearer: &Secret<String>) -> Result<Option<Authenticated>, AuthError> {
+    match core.authenticate(Some(bearer)).await {
+        Err(refused) if !refused.is_failure() => Ok(None),
+        asked => asked.map(Some),
+    }
+}
+
 /// The session of a valid bearer: the only one a proof asked for to prove the user again is taken with.
-/// None for a bearer missing, invalid, expired, of a session ended or a user banned.
-pub(crate) async fn session_of(core: &Core, bearer: Option<&Secret<String>>) -> Option<Uuid> {
-    Some(core.authenticate(Some(bearer?)).await.ok()?.session_id)
+/// None for a bearer missing, or that signs nobody in.
+pub(crate) async fn session_of(core: &Core, bearer: Option<&Secret<String>>) -> Result<Option<Uuid>, AuthError> {
+    let Some(bearer) = bearer else { return Ok(None) };
+    Ok(signed_in(core, bearer).await?.map(|caller| caller.session_id))
 }
 
 /// The caller of a request for an e-mail, when it is signed in and asks for one to its own address as
 /// a way in, to prove itself again: the user of a valid bearer, and its session. None for any other
-/// request, which is anyone's: a bearer missing, invalid, expired, of a session ended or a user banned,
-/// or another address.
-pub(crate) async fn caller(core: &Core, bearer: &Secret<String>, email: &str) -> Option<(User, Uuid)> {
-    let caller = core.authenticate(Some(bearer)).await.ok()?;
+/// request, which is anyone's: a bearer that signs nobody in, or another address.
+pub(crate) async fn caller(
+    core: &Core,
+    bearer: &Secret<String>,
+    email: &str,
+) -> Result<Option<(User, Uuid)>, AuthError> {
+    let Some(caller) = signed_in(core, bearer).await? else {
+        return Ok(None);
+    };
     // Another address is not looked up: the answer to it is anyone's, made before the store is asked
     // about it.
     if caller.user.email != email {
-        return None;
+        return Ok(None);
     }
     // By the address as a way in: a code to an address that is none would not prove the user.
-    let found = core.store.user_by_identity(EMAIL, email).await.ok()??;
-    (found.id == caller.user.id).then_some((found, caller.session_id))
+    let found = core.store.user_by_identity(EMAIL, email).await;
+    let found = found.map_err(|error| AuthError::from_store(error, "Database error loading user"))?;
+    let own = found.filter(|found| found.id == caller.user.id);
+    Ok(own.map(|found| (found, caller.session_id)))
 }
 
 /// An e-mail to the caller signed in, to prove itself again: no interval, which is for strangers'
