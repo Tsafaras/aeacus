@@ -54,7 +54,7 @@ exceptions = [
 ]
 
 [licenses.private]
-# This crate is not published.
+# The demo and xtask, which are not published.
 ignore = true
 
 [bans]

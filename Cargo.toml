@@ -6,7 +6,22 @@ edition = "2024"
 # sqlx 0.9 asks for it (docs/src/versions.md).
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
-publish = false
+# crates.io makes the README's links and logo from it.
+repository = "https://github.com/Tsafaras/aeacus"
+homepage = "https://tsafaras.github.io/aeacus"
+keywords = ["authentication", "passkeys", "oidc", "totp", "axum"]
+categories = ["authentication", "web-programming"]
+# What only work on the repository needs.
+exclude = [
+    "/.*",
+    "/CLAUDE.md",
+    "/cliff.toml",
+    "/clippy.toml",
+    "/compose.yaml",
+    "/deny.toml",
+    "/rust-toolchain.toml",
+    "/rustfmt.toml",
+]
 # The tests are one binary, `tests/main.rs`, and `tests/logs.rs`: the other files are its modules.
 autotests = false
 
@@ -171,6 +186,10 @@ dbg_macro = "deny"
 # signatures of others (a PostgreSQL connection's handshake, a key, a passkey).
 [profile.dev.package."*"]
 opt-level = 2
+
+# docs.rs builds no feature unless told, and the reference links to items of several.
+[package.metadata.docs.rs]
+all-features = true
 
 [package.metadata.cargo-machete]
 # Not called: see its comment.
