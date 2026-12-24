@@ -1,9 +1,6 @@
 # The reference
 
-Two references are made from the code and published beside this book. Neither is written by hand.
+- [The Rust API](api/aeacus/index.html): every public item, built from its doc comments by `cargo doc`.
+- [The HTTP API](openapi.json): `openapi.json` (OpenAPI 3.1), written by hand and held to the router by a test.
 
-- [The Rust API](api/aeacus/index.html): every public item of the crate, from its doc comments
-  (`cargo doc`). The library refuses a public item without one.
-- [The HTTP API](openapi.json): `openapi.json` (OpenAPI 3.1), which a test holds the router to.
-
-Both links work in the built site (`cargo xtask docs`), not in the repository.
+Both links work in the built site, not in the repository.

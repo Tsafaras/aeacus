@@ -1,6 +1,8 @@
 # What it holds to
 
-The rules the crate keeps, each with the standard or the guidance it comes from, by subject:
+The rules the crate keeps, by subject, each with the standard it comes from. A standard (IETF, W3C,
+OpenID Foundation) binds. OWASP ASVS 5.0 and NIST are guidance: they are followed where the standards
+are silent, and cited as such. A deviation is always named, with its reason.
 
 - [Users and their ways in](holds/users.md)
 - [Tokens and admins](holds/tokens.md)
