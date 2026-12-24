@@ -13,7 +13,7 @@ use crate::common::totp::{KEY, code_at, totp, totp_with, unbase32};
 use crate::common::*;
 use aeacus::core::model::{AmrEntry, User as Account};
 use aeacus::core::ports::{Clock, Mailer};
-use aeacus::methods::totp::store::{Code, Sealed, TotpStore, Use};
+use aeacus::methods::totp::store::{Code, Confirm, Sealed, TotpStore, Use};
 use aeacus::store::{Grant, NewTicket};
 use aeacus::{SecondStep, Secret, SignInMethod};
 use async_trait::async_trait;
@@ -907,7 +907,10 @@ impl Part for TotpPart {
             sealed: sealed.secret,
             code: Code::Step(1),
             ticket_hash: None,
-            confirm: Some(vec![Secret::new("0".repeat(64))]),
+            confirm: Some(Confirm {
+                recovery_codes: vec![Secret::new("0".repeat(64))],
+                entry: entry("second_step_on"),
+            }),
             reseal: None,
         };
         let waiting = Grant::Ticket(NewTicket {
@@ -916,6 +919,7 @@ impl Part for TotpPart {
             session_id: None,
             step: AmrEntry::default(),
             account_role: None,
+            entry: entry("second_step_asked"),
         });
         assert!(TotpStore::redeem(store, used, waiting, now).await.unwrap().is_some());
         assert!(store.is_on(user.id).await.unwrap());

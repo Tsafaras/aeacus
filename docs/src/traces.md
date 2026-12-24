@@ -18,8 +18,8 @@ the statements under it.
 
 Each operation of the service and of a method is a span named as its function is: `authenticate`,
 `refresh`, `sign_in`, `verify`, `sign_out`, `admin_update_user` and the rest. A method's operation that
-ends in the core's is the parent of the core's (`verify`, then `sign_in`), and an audit entry's
-statement is under `record`. An operation's span has no field, or the id of the user it is about:
+ends in the core's is the parent of the core's (`verify`, then `sign_in`). The statement of an audit
+entry is among those of the step it tells of; a refusal's, which no step made, is under `record`. An operation's span has no field, or the id of the user it is about:
 never an address, a code, a token or a key.
 
 ## Statements

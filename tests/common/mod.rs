@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use aeacus::core::allow::AllowList;
+use aeacus::core::audit::{AuditEntry, Who};
+use aeacus::core::model::Json;
 use aeacus::core::ports::{
     Background, ClaimsHook, Clock, Email, LogoutReceiver, Mailer, NoHook, SystemClock, Undelivered, Work,
 };
@@ -139,6 +141,18 @@ pub fn unreached_store() -> TestStore {
     TestStore::Sqlite(SqliteStore::new(pool.clone()), pool)
 }
 
+/// An audit entry for a step a test asks of the store itself, about nobody.
+pub fn entry(action: &'static str) -> AuditEntry {
+    AuditEntry {
+        at: Utc::now(),
+        action,
+        who: Who::Unknown,
+        reason: None,
+        details: Json::new(),
+        address: None,
+    }
+}
+
 /// Implements store traits for [`TestStore`], each method passed on to the backend's store: the traits'
 /// methods are listed as `fn name(arg: Type) -> Answer;`.
 #[macro_export]
@@ -165,6 +179,7 @@ macro_rules! stored {
 #[allow(unused_imports)]
 mod stored_types {
     pub use aeacus::Secret;
+    pub use aeacus::core::audit::AuditEntry;
     pub use aeacus::core::error::StoreError;
     pub use aeacus::core::model::{Identity, User};
     pub use aeacus::store::{Grant, Link, Linked};
@@ -186,8 +201,8 @@ mod totp_stored {
             fn save_secret(user_id: Uuid, sealed: &Sealed, now: DateTime<Utc>) -> Result<bool, StoreError>;
             fn attempt(user_id: Uuid, recovery_hash: Option<&Secret<String>>, now: DateTime<Utc>, quiet_before: DateTime<Utc>) -> Result<Option<Attempt>, StoreError>;
             fn redeem(used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
-            fn replace_recovery_codes(used: Use, hashes: Vec<Secret<String>>, now: DateTime<Utc>) -> Result<bool, StoreError>;
-            fn remove(user_id: Uuid, used: Option<Use>, now: DateTime<Utc>) -> Result<bool, StoreError>;
+            fn replace_recovery_codes(used: Use, hashes: Vec<Secret<String>>, now: DateTime<Utc>, entry: AuditEntry) -> Result<bool, StoreError>;
+            fn remove(user_id: Uuid, used: Option<Use>, now: DateTime<Utc>, entry: AuditEntry) -> Result<bool, StoreError>;
             fn delete_unconfirmed(made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
             fn count_by_key() -> Result<Vec<(String, u64)>, StoreError>;
         }
@@ -209,8 +224,8 @@ mod passkeys_stored {
             fn take_challenge(id: Uuid, user_id: Uuid) -> Result<Option<Challenge>, StoreError>;
             fn passkey(credential_id: &str) -> Result<Option<Found>, StoreError>;
             fn passkeys(user_id: Uuid) -> Result<Vec<Listed>, StoreError>;
-            fn add_passkey(user_id: Uuid, new: &NewPasskey, now: DateTime<Utc>) -> Result<Option<Identity>, StoreError>;
-            fn rename_passkey(user_id: Uuid, id: Uuid, name: &str) -> Result<bool, StoreError>;
+            fn add_passkey(user_id: Uuid, new: &NewPasskey, now: DateTime<Utc>, entry: AuditEntry) -> Result<Option<Identity>, StoreError>;
+            fn rename_passkey(user_id: Uuid, id: Uuid, name: &str, entry: AuditEntry) -> Result<bool, StoreError>;
             fn redeem(used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
             fn delete_expired_challenges(made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
         }
@@ -229,14 +244,14 @@ mod oidc_stored {
         OidcStore {
             fn save_flow(new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError>;
             fn flow(state_hash: &Secret<String>) -> Result<Option<Flow>, StoreError>;
-            fn issue_code(state_hash: &Secret<String>, code_hash: &Secret<String>, account: &Account, now: DateTime<Utc>) -> Result<bool, StoreError>;
+            fn issue_code(state_hash: &Secret<String>, code_hash: &Secret<String>, account: &Account, now: DateTime<Utc>, entry: AuditEntry) -> Result<bool, StoreError>;
             fn answered(code_hash: &Secret<String>) -> Result<Option<Answered>, StoreError>;
             fn redeem(code_hash: &Secret<String>, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
-            fn end_reused(code_hash: &Secret<String>) -> Result<u64, StoreError>;
+            fn end_reused(code_hash: &Secret<String>, now: DateTime<Utc>) -> Result<u64, StoreError>;
             fn save_link(new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError>;
             fn start_link(start_hash: &Secret<String>, provider: &str, state_hash: &Secret<String>, browser_hash: &Secret<String>, made_after: DateTime<Utc>) -> Result<Option<Uuid>, StoreError>;
             fn answered_link(code_hash: &Secret<String>) -> Result<Option<LinkAnswered>, StoreError>;
-            fn add_linked(code_hash: &Secret<String>, user_id: Uuid, session_id: Uuid, subject: &str, now: DateTime<Utc>) -> Result<Option<Identity>, StoreError>;
+            fn add_linked(code_hash: &Secret<String>, user_id: Uuid, session_id: Uuid, subject: &str, now: DateTime<Utc>, entry: AuditEntry) -> Result<Option<Identity>, StoreError>;
             fn delete_expired_flows(unanswered_before: DateTime<Utc>, issued_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
         }
     }
@@ -252,11 +267,11 @@ mod clients_stored {
 
     crate::recorded! {
         ClientStore {
-            fn add_client(user_id: Uuid, new: &NewClient, most: u32, now: DateTime<Utc>) -> Result<Added, StoreError>;
+            fn add_client(user_id: Uuid, new: &NewClient, most: u32, now: DateTime<Utc>, entry: AuditEntry) -> Result<Added, StoreError>;
             fn clients(user_id: Uuid) -> Result<Vec<Client>, StoreError>;
             fn client(id: Uuid) -> Result<Option<Found>, StoreError>;
-            fn revoke_client(user_id: Uuid, id: Uuid, now: DateTime<Utc>) -> Result<Option<Client>, StoreError>;
-            fn use_client(id: Uuid, assertion: Option<&Assertion>, now: DateTime<Utc>, stamp_before: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+            fn revoke_client(user_id: Uuid, id: Uuid, now: DateTime<Utc>, entry: AuditEntry) -> Result<Option<Client>, StoreError>;
+            fn use_client(id: Uuid, assertion: Option<&Assertion>, now: DateTime<Utc>, stamp_before: DateTime<Utc>, entry: AuditEntry) -> Result<Option<User>, StoreError>;
             fn delete_expired_clients(before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
             fn delete_expired_assertions(before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
         }

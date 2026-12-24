@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use super::{NewPasskey, PasskeyStore, Use};
 use crate::core::model::User;
-use crate::store::testing::{alive, at, at_once, hash, long_ago, new_session, step, user};
+use crate::store::testing::{
+    alive, at, at_once, entry, forget_entries, hash, long_ago, new_session, step, user, wrote,
+};
 use crate::store::{Grant, Removal, Store};
 
 /// A passkey added to a user, its counter at `sign_count`: its credential's id.
@@ -22,7 +24,7 @@ async fn passkey<S: PasskeyStore>(store: &S, user: &User, sign_count: u32) -> St
         sign_count,
         name: "a key".to_owned(),
     };
-    let added = store.add_passkey(user.id, &new, at(0)).await.unwrap();
+    let added = store.add_passkey(user.id, &new, at(0), entry()).await.unwrap();
     assert!(added.is_some(), "a passkey was not added");
     new.credential_id
 }
@@ -58,6 +60,7 @@ pub async fn suite<S: Store + PasskeyStore + 'static>(store: Arc<S>) {
     counted_once(&store).await;
     challenge_taken_once(&store).await;
     one_users(&store).await;
+    entries(&*store).await;
     expiry(&*store).await;
 }
 
@@ -107,6 +110,7 @@ async fn used_once<S: Store + PasskeyStore + 'static>(store: &Arc<S>) {
         user_id: user.id,
         session_id: Uuid::new_v4(),
         steps: vec![step("passkeys", 1)],
+        entry: entry(),
     };
     let used = answer(&user, asked, &credential, 7);
     assert!(store.redeem(used.clone(), steps, at(1)).await.unwrap().is_none());
@@ -176,7 +180,7 @@ async fn one_users<S: Store + PasskeyStore + 'static>(store: &Arc<S>) {
     let added = at_once(|task| {
         let (store, new) = (store.clone(), new.clone());
         let owner = if task % 2 == 0 { one.id } else { other.id };
-        async move { store.add_passkey(owner, &new, at(1)).await.unwrap() }
+        async move { store.add_passkey(owner, &new, at(1), entry()).await.unwrap() }
     })
     .await;
     assert_eq!(added.iter().flatten().count(), 1, "one credential was added twice");
@@ -192,7 +196,8 @@ async fn one_users<S: Store + PasskeyStore + 'static>(store: &Arc<S>) {
     );
     let found = store.passkey(&new.credential_id).await.unwrap();
     assert_eq!(found.map(|found| found.user.id), Some(owner));
-    assert!(store.add_passkey(Uuid::new_v4(), &new, at(1)).await.unwrap().is_none());
+    let nobody = store.add_passkey(Uuid::new_v4(), &new, at(1), entry()).await;
+    assert!(nobody.unwrap().is_none());
 
     // Shown to its user, and named by its user only.
     let listed = store.passkeys(owner).await.unwrap();
@@ -203,20 +208,47 @@ async fn one_users<S: Store + PasskeyStore + 'static>(store: &Arc<S>) {
     );
     assert_eq!(listed[0].credential_id, new.credential_id);
     assert!(store.passkeys(stranger).await.unwrap().is_empty());
-    assert!(
-        !store.rename_passkey(stranger, way.id, "theirs").await.unwrap(),
-        "a stranger named a passkey"
-    );
-    assert!(store.rename_passkey(owner, way.id, "second").await.unwrap());
+    let rename = |user, name| store.rename_passkey(user, way.id, name, entry());
+    assert!(!rename(stranger, "theirs").await.unwrap(), "a stranger named a passkey");
+    assert!(rename(owner, "second").await.unwrap());
     assert_eq!(store.passkeys(owner).await.unwrap()[0].name, "second");
 
     // The passkey goes with its way in.
-    let removed = store.remove_identity(owner, way.id).await.unwrap();
+    let removed = store.remove_identity(owner, way.id, entry()).await.unwrap();
     assert!(matches!(removed, Removal::Removed(..)));
     assert!(
         store.passkey(&new.credential_id).await.unwrap().is_none(),
         "a passkey outlived its way in"
     );
+}
+
+/// A passkey added, named and used each writes its audit entry in the step that does it, and a step that
+/// did nothing writes none.
+async fn entries<S: Store + PasskeyStore>(store: &S) {
+    let user = user(store).await;
+    forget_entries(store).await;
+    let new = NewPasskey {
+        credential_id: hash().into_inner(),
+        credential: Value::Null,
+        sign_count: 5,
+        name: "first".to_owned(),
+    };
+    let add = || store.add_passkey(user.id, &new, at(0), entry());
+    let way = add().await.unwrap().expect("a passkey added");
+    wrote(store, 1, "a passkey added").await;
+    assert!(add().await.unwrap().is_none());
+    wrote(store, 0, "no passkey added").await;
+    for (id, entries) in [(way.id, 1), (Uuid::new_v4(), 0)] {
+        let named = store.rename_passkey(user.id, id, "second", entry()).await.unwrap();
+        assert_eq!(named, entries == 1);
+        wrote(store, entries, "a passkey named").await;
+    }
+    let asked = challenge(store).await;
+    for entries in [1, 0] {
+        let used = answer(&user, asked, &new.credential_id, 6);
+        assert_eq!(redeemed(store, used).await, entries == 1);
+        wrote(store, entries, "a passkey used").await;
+    }
 }
 
 async fn expiry<S: Store + PasskeyStore>(store: &S) {

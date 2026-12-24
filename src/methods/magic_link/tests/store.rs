@@ -12,7 +12,9 @@ use super::{AfterLink, CodeOutcome, MagicLinkStore, NewFlow, Redeemed};
 use crate::core::model::{EMAIL, User};
 use crate::core::secret::Secret;
 use crate::methods::NotUsed;
-use crate::store::testing::{alive, at, at_once, hash, long_ago, new_session, signed_in, step, unconfirmed, user};
+use crate::store::testing::{
+    alive, at, at_once, entry, forget_entries, hash, long_ago, new_session, signed_in, step, unconfirmed, user, wrote,
+};
 use crate::store::{Grant, Store};
 
 fn session(user: &User) -> AfterLink {
@@ -26,9 +28,10 @@ async fn opened<S: MagicLinkStore>(store: &S, user: &User, now: i64) -> (Secret<
         id: Uuid::new_v4(),
         code_challenge: challenge.clone(),
     };
-    let saved = store.save_link_token(user, false, &token, Some(flow), None, at(now));
+    let saved = store.save_link_token(user, false, &token, Some(flow), None, at(now), None);
     saved.await.unwrap();
-    let issued = store.redeem_link_token(false, &token, false, AfterLink::AuthCode(code.clone()), at(now));
+    let then = AfterLink::AuthCode(code.clone(), entry());
+    let issued = store.redeem_link_token(false, &token, false, then, at(now));
     assert!(
         matches!(issued.await.unwrap(), Some(Redeemed::AuthCode)),
         "a link gave no code"
@@ -46,6 +49,7 @@ async fn tried<S: MagicLinkStore>(store: &S, code: &Secret<String>, verifies: bo
 pub async fn suite<S: Store + MagicLinkStore + 'static>(store: Arc<S>) {
     token_used_once(&store).await;
     code_traded_once(&store).await;
+    entries(&*store).await;
     one_guess(&*store).await;
     replaced(&*store).await;
     not_used(&*store).await;
@@ -57,7 +61,7 @@ async fn token_used_once<S: Store + MagicLinkStore + 'static>(store: &Arc<S>) {
     let user = user(&**store).await;
     let (sign_in, confirmation) = (hash(), hash());
     for (kind, token) in [(false, &sign_in), (true, &confirmation)] {
-        let saved = store.save_link_token(&user, kind, token, None, None, at(0));
+        let saved = store.save_link_token(&user, kind, token, None, None, at(0), None);
         saved.await.unwrap();
     }
     let uses = at_once(|_| {
@@ -115,6 +119,43 @@ async fn code_traded_once<S: Store + MagicLinkStore + 'static>(store: &Arc<S>) {
     assert_eq!(tried(&**store, &code, true, 13).await, CodeOutcome::UsedBefore);
 }
 
+/// A link saved by an admin, one opened, and its code traded or used again each writes its audit entry in
+/// the step that does it, and a step that did nothing writes none.
+async fn entries<S: Store + MagicLinkStore>(store: &S) {
+    let (user, token) = (user(store).await, hash());
+    forget_entries(store).await;
+    // One e-mailed is said once it is sent, by whoever sends it.
+    for (given, entries) in [(None, 0), (Some(entry()), 1)] {
+        let saved = store.save_link_token(&user, false, &token, None, None, at(0), given);
+        saved.await.unwrap();
+        wrote(store, entries, "a link saved").await;
+    }
+    let then = AfterLink::AuthCode(hash(), entry());
+    let opened_alone = store.redeem_link_token(false, &token, false, then, at(1));
+    assert!(matches!(opened_alone.await.unwrap(), Some(Redeemed::NoFlow)));
+    wrote(store, 0, "a link that gave no code").await;
+    let used = store.redeem_link_token(false, &token, false, session(&user), at(1));
+    assert!(used.await.unwrap().is_some());
+    wrote(store, 1, "a link used").await;
+
+    // Its code used again ends the session it made, once, whichever step finds it out.
+    for by_the_try in [false, true] {
+        let (_, code) = opened(store, &user, 10).await;
+        wrote(store, 1, "a link opened").await;
+        let trade = || store.redeem_auth_code(&code, Grant::Session(new_session(user.id)), at(11));
+        assert!(trade().await.unwrap().is_ok());
+        wrote(store, 1, "a code traded").await;
+        for ended in [1, 0] {
+            if by_the_try {
+                assert_eq!(tried(store, &code, true, 12).await, CodeOutcome::UsedBefore);
+            } else {
+                assert!(trade().await.unwrap().is_err());
+            }
+            wrote(store, ended, "a code used again").await;
+        }
+    }
+}
+
 async fn one_guess<S: Store + MagicLinkStore>(store: &S) {
     // A code tried with a wrong verifier is used up by the try.
     let user = user(store).await;
@@ -141,7 +182,7 @@ async fn replaced<S: Store + MagicLinkStore>(store: &S) {
             id: Uuid::new_v4(),
             code_challenge: hash(),
         };
-        let saved = store.save_link_token(owner, false, &token, Some(flow), asked_by, at(now));
+        let saved = store.save_link_token(owner, false, &token, Some(flow), asked_by, at(now), None);
         saved.await.unwrap();
     };
     let found = |token: Secret<String>| async move { store.link_token(false, &token).await.unwrap() };
@@ -164,7 +205,8 @@ async fn replaced<S: Store + MagicLinkStore>(store: &S) {
     assert_eq!(stamped, Some(at(60)));
     assert_eq!(found(second).await.map(|link| link.saved_at), Some(at(60)));
     let code = hash();
-    let issued = store.redeem_link_token(false, &again, false, AfterLink::AuthCode(code.clone()), at(71));
+    let then = AfterLink::AuthCode(code.clone(), entry());
+    let issued = store.redeem_link_token(false, &again, false, then, at(71));
     assert!(matches!(issued.await.unwrap(), Some(Redeemed::AuthCode)));
     let tried = store.try_auth_code(&code, &|_| true, at(72)).await.unwrap();
     assert_eq!(tried.and_then(|tried| tried.asked_by), Some(asked_by));
@@ -172,7 +214,7 @@ async fn replaced<S: Store + MagicLinkStore>(store: &S) {
     // A confirmation's link confirms the address in the step that uses it.
     let user = unconfirmed(store).await;
     let token = hash();
-    let saved = store.save_link_token(&user, true, &token, None, None, at(0));
+    let saved = store.save_link_token(&user, true, &token, None, None, at(0), None);
     saved.await.unwrap();
     let used = store.redeem_link_token(true, &token, true, session(&user), at(5));
     let Some(Redeemed::Session(confirmed)) = used.await.unwrap() else {
@@ -184,11 +226,11 @@ async fn replaced<S: Store + MagicLinkStore>(store: &S) {
 async fn not_used<S: Store + MagicLinkStore>(store: &S) {
     let user = user(store).await;
     let token = hash();
-    let saved = store.save_link_token(&user, false, &token, None, None, at(0));
+    let saved = store.save_link_token(&user, false, &token, None, None, at(0), None);
     saved.await.unwrap();
     let kept = || async { store.link_token(false, &token).await.unwrap().is_some() };
     // Asked for a code, and no flow waits for one: nothing is used up.
-    let then = AfterLink::AuthCode(hash());
+    let then = AfterLink::AuthCode(hash(), entry());
     let used = store.redeem_link_token(false, &token, false, then, at(1));
     assert!(matches!(used.await.unwrap(), Some(Redeemed::NoFlow)));
     assert!(kept().await, "a link that gave no code was used up");
@@ -197,6 +239,7 @@ async fn not_used<S: Store + MagicLinkStore>(store: &S) {
         user_id: user.id,
         session_id: Uuid::new_v4(),
         steps: vec![step("magic_link", 1)],
+        entry: entry(),
     });
     let used = store.redeem_link_token(false, &token, false, then, at(1));
     assert!(used.await.unwrap().is_none());
@@ -204,12 +247,12 @@ async fn not_used<S: Store + MagicLinkStore>(store: &S) {
 
     // The address is no longer a way in: no link e-mailed to it works, nor its code.
     let (_, code) = opened(store, &user, 2).await;
-    let saved = store.save_link_token(&user, false, &token, None, None, at(3));
+    let saved = store.save_link_token(&user, false, &token, None, None, at(3), None);
     saved.await.unwrap();
     signed_in(store, &user, at(3)).await;
     let ways = store.identities(user.id).await.unwrap();
     let address = ways.iter().find(|way| way.kind == EMAIL).unwrap();
-    store.remove_identity(user.id, address.id).await.unwrap();
+    store.remove_identity(user.id, address.id, entry()).await.unwrap();
     let used = store.redeem_link_token(false, &token, false, session(&user), at(4));
     assert!(
         matches!(used.await.unwrap(), Some(Redeemed::WayInRemoved)),
@@ -230,10 +273,10 @@ async fn expiry<S: Store + MagicLinkStore>(store: &S) {
             id: Uuid::new_v4(),
             code_challenge: hash(),
         };
-        let saved = store.save_link_token(user, false, &token, Some(flow), None, long_ago(0));
+        let saved = store.save_link_token(user, false, &token, Some(flow), None, long_ago(0), None);
         saved.await.unwrap();
         if user.id == opened.id {
-            let then = AfterLink::AuthCode(code.clone());
+            let then = AfterLink::AuthCode(code.clone(), entry());
             let issued = store.redeem_link_token(false, &token, false, then, long_ago(100));
             assert!(matches!(issued.await.unwrap(), Some(Redeemed::AuthCode)));
         }

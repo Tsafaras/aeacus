@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{Identity, User};
 use crate::store::Grant;
@@ -70,7 +71,8 @@ pub struct Use {
     pub sign_count: u32,
 }
 
-/// What passkeys keep: ceremonies' states, and each passkey's record. Each backend implements it.
+/// What passkeys keep: ceremonies' states, and each passkey's record. Each backend implements it. A step
+/// given an `entry` writes it in the audit log if it is done, and not otherwise.
 #[async_trait]
 pub trait PasskeyStore: Send + Sync {
     /// Keeps a ceremony's state until it is answered: a user's registration, or a sign-in's (None).
@@ -90,15 +92,17 @@ pub trait PasskeyStore: Send + Sync {
     /// A user's passkeys, oldest first.
     async fn passkeys(&self, user_id: Uuid) -> Result<Vec<Listed>, StoreError>;
     /// Adds a passkey to a user, the way in and its record in one step under the user's lock: None
-    /// when the credential is a user's already, or the user is gone.
+    /// when the credential is a user's already, or the user is gone. `entry` is written about the way in
+    /// added ([`AuditEntry::about`]).
     async fn add_passkey(
         &self,
         user_id: Uuid,
         new: &NewPasskey,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError>;
     /// Names a user's passkey: whether it has one of that id.
-    async fn rename_passkey(&self, user_id: Uuid, id: Uuid, name: &str) -> Result<bool, StoreError>;
+    async fn rename_passkey(&self, user_id: Uuid, id: Uuid, name: &str, entry: AuditEntry) -> Result<bool, StoreError>;
     /// Uses the sign-in's challenge up, sets the passkey's record and counter, and makes what is granted,
     /// in one step: None when the challenge is gone, the passkey is gone, or its counter moved past the
     /// answer's meanwhile (a counter that is not zero only goes up: WebAuthn section 6.1.1).

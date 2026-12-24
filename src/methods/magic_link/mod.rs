@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient, session_of};
+use super::{CODE_REUSED, NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient, session_of};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, seconds, within};
 use crate::core::error::{AuthError, StoreError};
@@ -342,7 +342,15 @@ impl MagicLink {
         });
         let token = Secret::new(format!("{PKCE_PREFIX}{}", new_token()?.expose()));
         self.store
-            .save_link_token(&to.user, confirmation, &sha256_hex(&token), flow, to.again, to.now)
+            .save_link_token(
+                &to.user,
+                confirmation,
+                &sha256_hex(&token),
+                flow,
+                to.again,
+                to.now,
+                None,
+            )
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending magic link email"))?;
         let link = action_link(&core.config.issuer, token.expose(), confirmation, &page);
@@ -389,11 +397,9 @@ impl MagicLink {
         let token = token.filter(|token| !token.expose().is_empty());
         let token = token.ok_or_else(|| AuthError::validation("A token is required"))?;
         let page = core.landing_page(redirect_to, referer);
-        let mut trail = Trail::default();
-        let issued = self.issue_code(core, confirmation, &token, &mut trail).await;
-        trail.set("method", NAME);
-        core.outcome(origin, "link_opened", "sign_in_refused", trail, &issued)
-            .await;
+        let mut trail = Trail::default().with("method", NAME);
+        let issued = self.issue_code(core, origin, confirmation, &token, &mut trail).await;
+        core.refused(origin, "sign_in_refused", trail, &issued).await;
         let location = match issued {
             Ok(code) => landing(&page, &[("code", code.expose())]),
             Err(refusal) => {
@@ -422,6 +428,7 @@ impl MagicLink {
     async fn issue_code(
         &self,
         core: &Core,
+        origin: Origin,
         confirmation: bool,
         token: &Secret<String>,
         trail: &mut Trail,
@@ -431,7 +438,8 @@ impl MagicLink {
         // RFC 6749 section 10.10: 256 random bits, far past the 2^-128 guess bound. Made now, as the link
         // is opened, so the store never holds it, only its hash.
         let code = random_hex::<32>().ok_or_else(|| AuthError::internal("Error generating a link's code"))?;
-        let (then, now) = (AfterLink::AuthCode(sha256_hex(&code)), core.clock.now());
+        let entry = core.entry(origin, "link_opened", trail.clone());
+        let (then, now) = (AfterLink::AuthCode(sha256_hex(&code), entry), core.clock.now());
         let redeemed = self
             .store
             .redeem_link_token(confirmation, &checked.token_hash, checked.confirms, then, now)
@@ -503,7 +511,7 @@ impl MagicLink {
         let tried = tried.ok_or_else(|| trail.refuse("no_flow", invalid_grant()))?;
         trail.who = Who::User(tried.user.id);
         let refused = match (tried.outcome, tried.code_issued_at) {
-            (CodeOutcome::UsedBefore, _) => "code_reused",
+            (CodeOutcome::UsedBefore, _) => CODE_REUSED,
             (CodeOutcome::WrongVerifier, _) => "wrong_verifier",
             // A code is good from when its link was opened, and never before.
             (CodeOutcome::Verified, None) => "link_not_opened",
@@ -613,9 +621,10 @@ impl MagicLink {
             .map_err(|error| AuthError::from_store(error, failed))?;
         let user = found.ok_or_else(no_user)?;
         let redirect_to = core.landing_page(request.redirect_to.as_deref(), None);
-        let token = new_token()?;
+        let (token, now) = (new_token()?, core.clock.now());
+        let entry = core.entry(origin, "link_generated", Trail::of(user.id).with("by", "admin"));
         self.store
-            .save_link_token(&user, false, &sha256_hex(&token), None, None, core.clock.now())
+            .save_link_token(&user, false, &sha256_hex(&token), None, None, now, Some(entry))
             .await
             .map_err(|error| AuthError::from_store(error, "Database error updating user for recovery"))?;
         let user = core
@@ -625,8 +634,6 @@ impl MagicLink {
             .map_err(|error| AuthError::from_store(error, failed))?
             .ok_or_else(no_user)?;
         tracing::info!(user_id = %user.id, "link generated");
-        core.record(origin, "link_generated", Trail::of(user.id).with("by", "admin"))
-            .await;
         Ok(GeneratedLink {
             user,
             token,

@@ -8,10 +8,12 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::types::Json as SqlJson;
 use uuid::Uuid;
 
+use super::audit::record;
 use super::identities::insert;
 use super::sessions::grant as make;
 use super::users::{is_there, user};
 use super::{SqliteStore, at, failed, micros};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{Identity, User};
 use crate::methods::passkeys::NAME;
@@ -118,6 +120,7 @@ impl PasskeyStore for SqliteStore {
         user_id: Uuid,
         new: &NewPasskey,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock, as a removal of a way in is.
@@ -140,12 +143,13 @@ impl PasskeyStore for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
+        record(&mut *tx, &entry.about(&identity)).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(Some(identity))
     }
 
-    async fn rename_passkey(&self, user_id: Uuid, id: Uuid, name: &str) -> Result<bool, StoreError> {
-        let turn = self.turn().await.map_err(failed)?;
+    async fn rename_passkey(&self, user_id: Uuid, id: Uuid, name: &str, entry: AuditEntry) -> Result<bool, StoreError> {
+        let mut tx = self.write().await.map_err(failed)?;
         let renamed = trace::query(
             "UPDATE auth_passkeys SET name = $3 WHERE identity_id = $2 \
              AND identity_id IN (SELECT id FROM auth_identities WHERE user_id = $1)",
@@ -153,10 +157,15 @@ impl PasskeyStore for SqliteStore {
         .bind(user_id)
         .bind(id)
         .bind(name)
-        .execute(&turn)
+        .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        Ok(renamed.rows_affected() == 1)
+        if renamed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
     }
 
     async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {

@@ -10,8 +10,8 @@ use crate::core::error::StoreError;
 use crate::store::AuditLog;
 use crate::store::trace::{self, On};
 
-/// Writes an entry, in the caller's transaction if it has one.
-pub(super) async fn record<'c, E>(on: E, entry: AuditEntry) -> Result<(), sqlx::Error>
+/// Writes an entry, in the transaction of the step it tells of, or by itself.
+pub(super) async fn record<'c, E>(on: E, entry: &AuditEntry) -> Result<(), sqlx::Error>
 where
     E: On<Executor: Executor<'c, Database = Postgres>>,
 {
@@ -29,6 +29,6 @@ where
 #[async_trait]
 impl AuditLog for PgStore {
     async fn record_audit(&self, entry: AuditEntry) -> Result<(), StoreError> {
-        record(&self.pool, entry).await.map_err(failed)
+        record(&self.pool, &entry).await.map_err(failed)
     }
 }

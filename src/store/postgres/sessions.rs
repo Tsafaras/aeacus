@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::audit::record;
 use super::users::{lock_user, user};
 use super::{PgStore, failed};
-use crate::core::audit::{AuditEntry, Who};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{AmrEntry, Ticket};
 use crate::core::secret::Secret;
@@ -19,9 +19,23 @@ use crate::store::{
 };
 
 /// What a proof's use makes, in the transaction that uses it up, the user's row locked: a session, a
-/// ticket for the second step, or steps of a session that exists. False when that session is no longer
-/// there, or not the user's: the caller then makes nothing, and its transaction is dropped.
+/// ticket for the second step, or steps of a session that exists; and its entry in the audit log. False
+/// when that session is no longer there, or not the user's: the caller then makes nothing, and its
+/// transaction is dropped.
 pub(super) async fn grant(
+    connection: &mut PgConnection,
+    grant: &Grant,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let made = make(connection, grant, now).await?;
+    if made {
+        record(&mut *connection, grant.entry()).await?;
+    }
+    Ok(made)
+}
+
+/// The same without its entry, for the linking step, which writes its own around it.
+pub(super) async fn make(
     connection: &mut PgConnection,
     grant: &Grant,
     now: DateTime<Utc>,
@@ -55,6 +69,7 @@ pub(super) async fn grant(
             user_id,
             session_id,
             steps,
+            entry: _,
         } => {
             // Each method's newest step is kept: the new ones first, then the others as they were.
             let methods: Vec<&str> = steps.iter().map(|step| step.method.as_str()).collect();
@@ -117,19 +132,8 @@ async fn create_session(
     .fetch_all(&mut *connection)
     .await?;
     for session_id in ended {
-        let details = [("session_id", session_id), ("for_session", new.id)];
-        let entry = AuditEntry {
-            at: now,
-            action: "session_ended",
-            who: Who::User(new.user_id),
-            reason: Some("too_many_sessions"),
-            details: details
-                .into_iter()
-                .map(|(name, id)| (name.to_owned(), id.to_string().into()))
-                .collect(),
-            address: None,
-        };
-        record(&mut *connection, entry).await?;
+        let entry = AuditEntry::session_ended(new.user_id, session_id, "too_many_sessions", now);
+        record(&mut *connection, &entry.with("for_session", new.id.to_string())).await?;
     }
     Ok(())
 }
@@ -255,6 +259,7 @@ impl Sessions for PgStore {
         reuse_interval: Duration,
         outlived: Outlived,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Rotation, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // One lock order everywhere: the session, then its tokens. The session is found unlocked, then
@@ -308,11 +313,15 @@ impl Sessions for PgStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
-            trace::commit(tx).await.map_err(failed)?;
-            return Ok(match ended {
+            let rotation = match ended {
                 Some(which) if !reuse => Rotation::Ended(which),
                 _ => Rotation::AlreadyUsed,
-            });
+            };
+            if let Some(entry) = rotation.entry(entry) {
+                record(&mut *tx, &entry).await.map_err(failed)?;
+            }
+            trace::commit(tx).await.map_err(failed)?;
+            return Ok(rotation);
         }
         match revoked_at {
             // Its first use.
@@ -362,11 +371,20 @@ impl Sessions for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
+        if let Some(entry) = Rotation::Issued.entry(entry) {
+            record(&mut *tx, &entry).await.map_err(failed)?;
+        }
         trace::commit(tx).await.map_err(failed)?;
         Ok(Rotation::Issued)
     }
 
-    async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError> {
+    async fn sign_out(
+        &self,
+        user_id: Uuid,
+        session_id: Uuid,
+        scope: SignOutScope,
+        entry: AuditEntry,
+    ) -> Result<u64, StoreError> {
         // The user's row first, as every step that ends a session takes it (`lock_user`); a session's
         // refresh tokens go with it (ON DELETE CASCADE).
         let statement = match scope {
@@ -384,6 +402,9 @@ impl Sessions for PgStore {
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
+        if let Some(entry) = scope.entry(entry, ended.rows_affected()) {
+            record(&mut *tx, &entry).await.map_err(failed)?;
+        }
         trace::commit(tx).await.map_err(failed)?;
         Ok(ended.rows_affected())
     }

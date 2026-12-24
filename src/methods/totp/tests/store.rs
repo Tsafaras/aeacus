@@ -8,10 +8,12 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use super::{Attempt, Code, Sealed, TotpStore, Use};
+use super::{Attempt, Code, Confirm, Sealed, TotpStore, Use};
 use crate::core::model::User;
 use crate::core::secret::Secret;
-use crate::store::testing::{TASKS, alive, at, at_once, grant, hash, long_ago, new_session, step, user};
+use crate::store::testing::{
+    TASKS, alive, at, at_once, entry, forget_entries, grant, hash, long_ago, new_session, step, user, wrote,
+};
 use crate::store::{Grant, NewTicket, Store};
 
 /// A secret as it is kept, under a key of the check's own.
@@ -34,6 +36,14 @@ fn right(user: &User, sealed: &Sealed, code: Code) -> Use {
     }
 }
 
+/// What a secret's first code turns on: these recovery codes, as their hashes.
+fn confirm(recovery_codes: Vec<Secret<String>>) -> Option<Confirm> {
+    Some(Confirm {
+        recovery_codes,
+        entry: entry(),
+    })
+}
+
 async fn attempt<S: TotpStore>(store: &S, user: &User, recovery: Option<&Secret<String>>, now: i64) -> Attempt {
     let attempt = store.attempt(user.id, recovery, at(now), at(now - 3600));
     attempt.await.unwrap().expect("the user has a secret")
@@ -51,7 +61,7 @@ async fn turned_on<S: Store + TotpStore>(store: &S) -> (User, Sealed, Vec<Secret
     let (user, secret, codes) = (user(store).await, sealed(), vec![hash(), hash(), hash()]);
     assert!(store.save_secret(user.id, &secret, at(0)).await.unwrap());
     let mut first = right(&user, &secret, Code::Step(100));
-    first.confirm = Some(codes.clone());
+    first.confirm = confirm(codes.clone());
     assert!(redeemed(store, first).await, "a secret's first code did not confirm it");
     (user, secret, codes)
 }
@@ -63,6 +73,7 @@ pub async fn suite<S: Store + TotpStore + 'static>(store: Arc<S>) {
     tries_at_once(&store).await;
     secrets(&*store).await;
     recovery_codes(&*store).await;
+    entries(&*store).await;
     expiry(&*store).await;
 }
 
@@ -71,7 +82,7 @@ async fn used_once<S: Store + TotpStore + 'static>(store: &Arc<S>) {
     let (user, secret) = (user(&**store).await, sealed());
     assert!(store.save_secret(user.id, &secret, at(0)).await.unwrap());
     let mut first = right(&user, &secret, Code::Step(100));
-    first.confirm = Some(vec![hash()]);
+    first.confirm = confirm(vec![hash()]);
     let confirmed = at_once(|_| {
         let (store, first) = (store.clone(), first.clone());
         async move { redeemed(&*store, first).await }
@@ -130,6 +141,7 @@ async fn ticket_used_once<S: Store + TotpStore + 'static>(store: &Arc<S>) {
         session_id: None,
         step: step("first", 0),
         account_role: None,
+        entry: entry(),
     };
     assert!(
         grant(&**store, &user, Grant::Ticket(ticket.clone()), at(0))
@@ -157,6 +169,7 @@ async fn ticket_used_once<S: Store + TotpStore + 'static>(store: &Arc<S>) {
         user_id: user.id,
         session_id: Uuid::new_v4(),
         steps: vec![step("totp", 1)],
+        entry: entry(),
     };
     let used = right(&user, &secret, Code::Step(300));
     assert!(store.redeem(used.clone(), steps, at(1)).await.unwrap().is_none());
@@ -212,18 +225,18 @@ async fn secrets<S: Store + TotpStore>(store: &S) {
         !redeemed(store, right(&user, &first, Code::Step(100))).await,
         "a secret replaced was confirmed"
     );
-    let mut confirm = right(&user, &second, Code::Step(100));
-    confirm.confirm = Some(vec![hash()]);
-    assert!(redeemed(store, confirm.clone()).await);
+    let mut first = right(&user, &second, Code::Step(100));
+    first.confirm = confirm(vec![hash()]);
+    assert!(redeemed(store, first.clone()).await);
     assert!(store.is_on(user.id).await.unwrap());
     // One confirmed is kept: not confirmed again, nor replaced.
-    confirm.code = Code::Step(101);
-    assert!(!redeemed(store, confirm).await, "a secret was confirmed twice");
+    first.code = Code::Step(101);
+    assert!(!redeemed(store, first).await, "a secret was confirmed twice");
     assert!(
-        !store.save_secret(user.id, &first, at(2)).await.unwrap(),
+        !store.save_secret(user.id, &sealed(), at(2)).await.unwrap(),
         "a confirmed secret was replaced"
     );
-    assert!(!store.save_secret(Uuid::new_v4(), &first, at(2)).await.unwrap());
+    assert!(!store.save_secret(Uuid::new_v4(), &sealed(), at(2)).await.unwrap());
     let kept = attempt(store, &user, None, 3).await;
     assert_eq!(
         (kept.sealed, kept.confirmed, kept.last_step),
@@ -248,38 +261,28 @@ async fn secrets<S: Store + TotpStore>(store: &S) {
     );
 
     // Removed by the user only with a try that is good; by an admin without.
-    assert!(
-        !store
-            .remove(user.id, Some(right(&user, &newest, Code::Step(200))), at(5))
-            .await
-            .unwrap()
-    );
+    let remove = |used| store.remove(user.id, Some(used), at(5), entry());
+    assert!(!remove(right(&user, &newest, Code::Step(200))).await.unwrap());
     assert!(
         store.is_on(user.id).await.unwrap(),
         "a second step was removed by a code used"
     );
-    assert!(
-        store
-            .remove(user.id, Some(right(&user, &newest, Code::Step(201))), at(5))
-            .await
-            .unwrap()
-    );
+    assert!(remove(right(&user, &newest, Code::Step(201))).await.unwrap());
     assert!(!store.is_on(user.id).await.unwrap());
     assert_eq!(store.recovery_codes_left(user.id).await.unwrap(), None);
     let (user, ..) = turned_on(store).await;
-    assert!(store.remove(user.id, None, at(5)).await.unwrap());
-    assert!(!store.remove(user.id, None, at(5)).await.unwrap());
+    assert!(store.remove(user.id, None, at(5), entry()).await.unwrap());
+    assert!(!store.remove(user.id, None, at(5), entry()).await.unwrap());
 }
 
 async fn recovery_codes<S: Store + TotpStore>(store: &S) {
     let (user, secret, old) = turned_on(store).await;
     let new = vec![hash(), hash()];
     // New ones in place of all the user's, only with a try that is good.
-    let stale = right(&user, &secret, Code::Step(100));
-    assert!(!store.replace_recovery_codes(stale, new.clone(), at(1)).await.unwrap());
+    let replace = |used| store.replace_recovery_codes(used, new.clone(), at(1), entry());
+    assert!(!replace(right(&user, &secret, Code::Step(100))).await.unwrap());
     assert_eq!(store.recovery_codes_left(user.id).await.unwrap(), Some(3));
-    let used = right(&user, &secret, Code::Step(200));
-    assert!(store.replace_recovery_codes(used, new.clone(), at(1)).await.unwrap());
+    assert!(replace(right(&user, &secret, Code::Step(200))).await.unwrap());
     assert_eq!(store.recovery_codes_left(user.id).await.unwrap(), Some(2));
     assert!(
         !redeemed(store, right(&user, &secret, Code::Recovery(old[0].clone()))).await,
@@ -291,13 +294,40 @@ async fn recovery_codes<S: Store + TotpStore>(store: &S) {
     assert!(!redeemed(store, right(&other, &theirs, Code::Recovery(new[1].clone()))).await);
 }
 
+/// A second step turned on, used, given new recovery codes and removed each writes its audit entry in the
+/// step that does it, and a step that did nothing writes none.
+async fn entries<S: Store + TotpStore>(store: &S) {
+    let (user, secret) = (user(store).await, sealed());
+    assert!(store.save_secret(user.id, &secret, at(0)).await.unwrap());
+    forget_entries(store).await;
+    let try_at = |step| right(&user, &secret, Code::Step(step));
+    let mut first = try_at(100);
+    first.confirm = confirm(vec![hash()]);
+    assert!(redeemed(store, first).await);
+    wrote(store, 2, "a sign-in that turned a second step on").await;
+    for (step, entries) in [(200, 1), (200, 0)] {
+        assert_eq!(redeemed(store, try_at(step)).await, entries == 1);
+        wrote(store, entries, "a code used").await;
+    }
+    for (step, entries) in [(300, 1), (300, 0)] {
+        let renewed = store.replace_recovery_codes(try_at(step), vec![hash()], at(1), entry());
+        assert_eq!(renewed.await.unwrap(), entries == 1);
+        wrote(store, entries, "recovery codes renewed").await;
+    }
+    for entries in [1, 0] {
+        let removed = store.remove(user.id, None, at(2), entry()).await.unwrap();
+        assert_eq!(removed, entries == 1);
+        wrote(store, entries, "a second step removed").await;
+    }
+}
+
 async fn expiry<S: Store + TotpStore>(store: &S) {
     let (never, confirmed, secret) = (user(store).await, user(store).await, sealed());
     for user in [&never, &confirmed] {
         assert!(store.save_secret(user.id, &secret, long_ago(0)).await.unwrap());
     }
     let mut first = right(&confirmed, &secret, Code::Step(100));
-    first.confirm = Some(Vec::new());
+    first.confirm = confirm(Vec::new());
     assert!(redeemed(store, first).await);
     // A secret never confirmed, by when it was made: never one confirmed.
     let deleted = |made| async move { store.delete_unconfirmed(long_ago(made), 10).await.unwrap() };

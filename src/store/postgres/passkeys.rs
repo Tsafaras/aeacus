@@ -6,10 +6,12 @@ use chrono::{DateTime, Utc};
 use sqlx::Row;
 use uuid::Uuid;
 
+use super::audit::record;
 use super::identities::insert;
 use super::sessions::grant as make;
 use super::users::{lock_user, user};
 use super::{PgStore, failed};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{Identity, User};
 use crate::methods::passkeys::NAME;
@@ -112,6 +114,7 @@ impl PasskeyStore for PgStore {
         user_id: Uuid,
         new: &NewPasskey,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (`lock_user`), as a removal of a way in takes it.
@@ -134,11 +137,13 @@ impl PasskeyStore for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
+        record(&mut *tx, &entry.about(&identity)).await.map_err(failed)?;
         trace::commit(tx).await.map_err(failed)?;
         Ok(Some(identity))
     }
 
-    async fn rename_passkey(&self, user_id: Uuid, id: Uuid, name: &str) -> Result<bool, StoreError> {
+    async fn rename_passkey(&self, user_id: Uuid, id: Uuid, name: &str, entry: AuditEntry) -> Result<bool, StoreError> {
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         let renamed = trace::query(
             "UPDATE passkeys SET name = $3 WHERE identity_id = $2 \
              AND identity_id IN (SELECT id FROM identities WHERE user_id = $1)",
@@ -146,10 +151,15 @@ impl PasskeyStore for PgStore {
         .bind(user_id)
         .bind(id)
         .bind(name)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        Ok(renamed.rows_affected() == 1)
+        if renamed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
+        Ok(true)
     }
 
     async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {

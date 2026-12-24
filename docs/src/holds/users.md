@@ -32,8 +32,8 @@
   answered as above. Another address is never looked up for it, and the bearer check depends on the
   token alone.
 - **One way to a session.** A method checks its proof and hands it to `Core::sign_in`, which refuses a
-  banned user, signs the token (the hook having its say), has the proof used up as the session is made,
-  and writes the audit entry. A method has no other way to a session; its proof is its own type, taken
+  banned user, signs the token (the hook having its say), and has the proof used up as the session is
+  made and its audit entry written, in one step. A method has no other way to a session; its proof is its own type, taken
   only by its own routes, so a proof made for one method is never accepted by another.
 - **A second step is asked there, once, for every way in.** When the host names one
   (`AuthServiceBuilder::second_step`) and the user has it, a first step makes no session: the store's

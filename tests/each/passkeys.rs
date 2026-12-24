@@ -632,7 +632,8 @@ impl Part for PasskeysPart {
             sign_count: 0,
             name: "Phone".to_owned(),
         };
-        assert!(store.add_passkey(user.id, &new, Utc::now()).await.unwrap().is_some());
+        let added = store.add_passkey(user.id, &new, Utc::now(), entry("identity_added"));
+        assert!(added.await.unwrap().is_some());
     }
 }
 

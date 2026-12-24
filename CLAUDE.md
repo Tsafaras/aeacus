@@ -36,6 +36,8 @@ No weak methods: no passwords, SMS codes, security questions, implicit flow or s
   log says which.
 - What is good once is used up by the store in one atomic step, in the same step that makes the
   session. Tries are counted by the store before anything is compared.
+- What is done and its audit entry are one step of the store, which is given the entry (`Core::entry`) and
+  writes it only if it did something. A refusal is no step: `Core::refused` writes it after.
 - Only hashes of codes, tokens and keys are stored. Secrets are `Secret`s and reach no log.
 - A proof made for one method is never accepted by another.
 

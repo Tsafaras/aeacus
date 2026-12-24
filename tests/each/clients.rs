@@ -850,7 +850,8 @@ impl Part for ClientsPart {
             credential: Credential::Key(public(STRANGER_JWKS)),
             expires_at: None,
         };
-        let added = store.add_client(user.id, &keyed, 20, Utc::now()).await;
+        let added = store.add_client(user.id, &keyed, 20, Utc::now(), entry("client_added"));
+        let added = added.await;
         assert!(added.unwrap().client().is_some());
         #[cfg(feature = "oidc")]
         {
@@ -862,7 +863,8 @@ impl Part for ClientsPart {
                 },
                 ..keyed
             };
-            let added = store.add_client(user.id, &job, 20, Utc::now()).await;
+            let added = store.add_client(user.id, &job, 20, Utc::now(), entry("client_added"));
+            let added = added.await;
             assert!(added.unwrap().client().is_some());
         }
     }

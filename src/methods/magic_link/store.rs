@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::core::secret::Secret;
@@ -59,8 +60,9 @@ pub struct LinkToken {
 pub enum AfterLink {
     /// What the core grants: a session, or what stands for one.
     Session(Grant),
-    /// The auth code of the link's flow is issued: only its hash is kept.
-    AuthCode(Secret<String>),
+    /// The auth code of the link's flow is issued: only its hash is kept. With the entry of the audit log
+    /// that says so, written in the same step.
+    AuthCode(Secret<String>, AuditEntry),
 }
 
 /// What became of a link's token.
@@ -82,7 +84,10 @@ pub trait MagicLinkStore: Send + Sync {
     /// Replaces the user's link of this kind with the new token's hash and its flow if any, and stamps
     /// the user's last e-mail, but for a link asked for to prove the user again (`again`, the session
     /// that asked), which is outside the address's interval, kept beside the user's sign-in link, and
-    /// its flow bound to that session.
+    /// its flow bound to that session. `entry` is an admin's link's, written in the audit log in the same
+    /// step; an e-mailed one's says that it was sent, which is after it.
+    // The arguments are what is kept of the link, and its entry.
+    #[allow(clippy::too_many_arguments)]
     async fn save_link_token(
         &self,
         user: &User,
@@ -91,6 +96,7 @@ pub trait MagicLinkStore: Send + Sync {
         flow: Option<NewFlow>,
         again: Option<Uuid>,
         now: DateTime<Utc>,
+        entry: Option<AuditEntry>,
     ) -> Result<(), StoreError>;
     /// The token of this hash and kind, with its user, if it is there.
     async fn link_token(
@@ -112,7 +118,8 @@ pub trait MagicLinkStore: Send + Sync {
     /// A try at a link's code, decided under the flow's lock before anything else: `verifies` says whether
     /// the challenge kept is the verifier's, and a code tried with a wrong one is used up, so a code allows
     /// one guess. A code used before is refused, and the session it made, if any, ended (RFC 6749 section
-    /// 4.1.2). None when no flow has this code.
+    /// 4.1.2), which the audit log is told in the same step ([`AuditEntry::session_ended`],
+    /// [`crate::methods::CODE_REUSED`]). None when no flow has this code.
     async fn try_auth_code(
         &self,
         auth_code_hash: &Secret<String>,
@@ -120,8 +127,9 @@ pub trait MagicLinkStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Option<CodeTry>, StoreError>;
     /// Uses the code up, once, and makes what is granted (a session, mostly): `Gone` when the code is no longer there or was
-    /// used, and then the session it made is ended (RFC 6749 section 4.1.2); `WayInRemoved`, using
-    /// nothing up, when the user no longer has its address as a way in, decided under the user's lock.
+    /// used, and then the session it made is ended, as [`MagicLinkStore::try_auth_code`] ends it;
+    /// `WayInRemoved`, using nothing up, when the user no longer has its address as a way in, decided under
+    /// the user's lock.
     async fn redeem_auth_code(
         &self,
         auth_code_hash: &Secret<String>,

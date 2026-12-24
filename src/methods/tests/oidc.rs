@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::methods::oidc::store::{Answered, Flow, LinkAnswered};
 use crate::store::{Grant, Link, Linked};
@@ -20,6 +21,7 @@ impl OidcStore for Nowhere {
         _: &Secret<String>,
         _: &Account,
         _: DateTime<Utc>,
+        _: AuditEntry,
     ) -> Result<bool, StoreError> {
         Ok(false)
     }
@@ -35,7 +37,7 @@ impl OidcStore for Nowhere {
     ) -> Result<Option<Linked>, StoreError> {
         Ok(None)
     }
-    async fn end_reused(&self, _: &Secret<String>) -> Result<u64, StoreError> {
+    async fn end_reused(&self, _: &Secret<String>, _: DateTime<Utc>) -> Result<u64, StoreError> {
         Ok(0)
     }
     async fn save_link(&self, _: &NewLink, _: DateTime<Utc>) -> Result<(), StoreError> {
@@ -61,6 +63,7 @@ impl OidcStore for Nowhere {
         _: Uuid,
         _: &str,
         _: DateTime<Utc>,
+        _: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         Ok(None)
     }

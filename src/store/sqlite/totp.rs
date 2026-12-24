@@ -5,9 +5,11 @@ use chrono::{DateTime, Utc};
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
+use super::audit::record;
 use super::sessions::grant as make;
 use super::users::{is_there, user};
 use super::{SqliteStore, failed, micros};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::core::secret::Secret;
@@ -189,13 +191,14 @@ impl TotpStore for SqliteStore {
                 return Ok(None);
             }
         }
-        if let Some(recovery) = &used.confirm {
-            add_recovery_codes(&mut tx, used.user_id, recovery)
-                .await
-                .map_err(failed)?;
-        }
         if !make(&mut tx, &grant, now).await.map_err(failed)? {
             return Ok(None);
+        }
+        if let Some(turned_on) = &used.confirm {
+            add_recovery_codes(&mut tx, used.user_id, &turned_on.recovery_codes)
+                .await
+                .map_err(failed)?;
+            record(&mut *tx, &turned_on.entry).await.map_err(failed)?;
         }
         let signed_in = user(&mut *tx, used.user_id).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
@@ -207,6 +210,7 @@ impl TotpStore for SqliteStore {
         used: Use,
         hashes: Vec<Secret<String>>,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<bool, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // The old codes stop in the step that makes the new: whatever is found gone, nothing changes.
@@ -223,11 +227,18 @@ impl TotpStore for SqliteStore {
         add_recovery_codes(&mut tx, used.user_id, &hashes)
             .await
             .map_err(failed)?;
+        record(&mut *tx, &entry).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(true)
     }
 
-    async fn remove(&self, user_id: Uuid, used: Option<Use>, now: DateTime<Utc>) -> Result<bool, StoreError> {
+    async fn remove(
+        &self,
+        user_id: Uuid,
+        used: Option<Use>,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<bool, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(false);
@@ -243,8 +254,12 @@ impl TotpStore for SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
+        if removed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        record(&mut *tx, &entry).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
-        Ok(removed.rows_affected() == 1)
+        Ok(true)
     }
 
     async fn delete_unconfirmed(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {

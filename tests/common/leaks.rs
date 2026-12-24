@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{AUDIENCE, Backend, Db, ISSUER, JWKS, Later, Outbox, SITE, TestStore, notice};
+use super::{AUDIENCE, Backend, Db, ISSUER, JWKS, Later, Outbox, SITE, TestStore, entry, notice};
 
 /// What the address a probe names is, or what is true of the server, when the probe is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,9 +205,14 @@ recorded! {
         fn user_by_id(id: Uuid) -> Result<Option<Account>, StoreError>;
         fn user_by_email(email: &str) -> Result<Option<Account>, StoreError>;
         fn list_users(email: &str, after: Option<UserAfter>, limit: u64) -> Result<(Vec<Account>, u64), StoreError>;
-        fn create_user(new: NewUser, now: DateTime<Utc>) -> Result<Option<Account>, StoreError>;
-        fn update_user(id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<Account>, StoreError>;
-        fn delete_user(id: Uuid) -> Result<bool, StoreError>;
+        fn create_user(new: NewUser, now: DateTime<Utc>, entry: AuditEntry) -> Result<Option<Account>, StoreError>;
+        fn update_user(
+            id: Uuid,
+            change: UserChange,
+            now: DateTime<Utc>,
+            entry: AuditEntry
+        ) -> Result<Option<Account>, StoreError>;
+        fn delete_user(id: Uuid, entry: AuditEntry) -> Result<bool, StoreError>;
         fn claim_email(
             id: Uuid,
             now: DateTime<Utc>,
@@ -222,9 +227,10 @@ recorded! {
             user_id: Uuid,
             kind: &str,
             subject: &str,
-            now: DateTime<Utc>
+            now: DateTime<Utc>,
+            entry: AuditEntry
         ) -> Result<Option<Identity>, StoreError>;
-        fn remove_identity(user_id: Uuid, id: Uuid) -> Result<Removal, StoreError>;
+        fn remove_identity(user_id: Uuid, id: Uuid, entry: AuditEntry) -> Result<Removal, StoreError>;
         fn link_identity(link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
     }
     Sessions {
@@ -239,9 +245,15 @@ recorded! {
             seen: &aeacus::store::Seen,
             reuse_interval: Duration,
             outlived: Outlived,
-            now: DateTime<Utc>
+            now: DateTime<Utc>,
+            entry: AuditEntry
         ) -> Result<Rotation, StoreError>;
-        fn sign_out(user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError>;
+        fn sign_out(
+            user_id: Uuid,
+            session_id: Uuid,
+            scope: SignOutScope,
+            entry: AuditEntry
+        ) -> Result<u64, StoreError>;
         fn signed_in_users(made_by: DateTime<Utc>, limit: u32) -> Result<Vec<Uuid>, StoreError>;
         fn claim_ended(now: DateTime<Utc>, claimed_before: DateTime<Utc>, limit: u32) -> Result<Vec<Ended>, StoreError>;
         fn forget_ended(session_ids: &[Uuid]) -> Result<(), StoreError>;
@@ -287,7 +299,8 @@ recorded! {
             token_hash: &Secret<String>,
             flow: Option<NewFlow>,
             again: Option<Uuid>,
-            now: DateTime<Utc>
+            now: DateTime<Utc>,
+            entry: Option<AuditEntry>
         ) -> Result<(), StoreError>;
         fn link_token(confirmation: bool, token_hash: &Secret<String>) -> Result<Option<LinkToken>, StoreError>;
         fn redeem_link_token(
@@ -495,7 +508,7 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
     let store = Arc::new(Recording::new(db.store()));
     let base = &store.inner;
     if let Some(before) = base.user_by_email(email).await.unwrap() {
-        base.delete_user(before.id).await.unwrap();
+        base.delete_user(before.id, entry("probed")).await.unwrap();
     }
     let now = Utc::now();
     let user = match situation {
@@ -514,7 +527,7 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
                 },
                 signed_up: false,
             };
-            base.create_user(new, now).await.unwrap()
+            base.create_user(new, now, entry("probed")).await.unwrap()
         }
     };
     if let (Situation::InInterval, Some(user)) = (situation, &user) {

@@ -2,6 +2,9 @@
 //! The entries answer two questions: whether someone tried to get in, and why someone who should get
 //! in can't.
 //!
+//! An entry of something done is written by the store's step that does it, so neither is there without
+//! the other. An entry of a refusal, which changed nothing, is written after it.
+//!
 //! An entry holds its time, its action, the user's id where there is one, a reason where something
 //! was refused, and a few plain details (a session's id, the names of the keys changed). It never
 //! holds a token, a code, a link or an e-mail's text: a [`crate::Secret`] can't be written into one.
@@ -14,7 +17,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::core::model::Json;
+use crate::core::model::{Identity, Json};
 
 /// Where a request came from: the client's address, if the host trusts a header to say it, and what
 /// the client says it is.
@@ -96,8 +99,8 @@ pub enum Who {
     Address(String),
 }
 
-/// What a use case learns on its way, for the entry written when it ends.
-#[derive(Debug, Default)]
+/// What a use case learns on its way, for its entry.
+#[derive(Debug, Clone, Default)]
 pub struct Trail {
     /// Who the entry is about.
     pub who: Who,
@@ -134,7 +137,8 @@ impl Trail {
     }
 }
 
-/// An entry as a store keeps it.
+/// An entry as a store keeps it. A step that changes something is given its own, made by the core
+/// ([`crate::core::service::Core::entry`]), and writes it if it is done.
 #[derive(Debug, Clone)]
 pub struct AuditEntry {
     /// The entry's time.
@@ -152,6 +156,31 @@ pub struct AuditEntry {
 }
 
 impl AuditEntry {
+    /// The entry of a session the store ends by itself, `reason` saying why, for the step that ends it.
+    pub fn session_ended(user_id: Uuid, session_id: Uuid, reason: &'static str, now: DateTime<Utc>) -> Self {
+        let trail = Trail::of(user_id).with("session_id", session_id.to_string());
+        Self {
+            at: now,
+            action: "session_ended",
+            who: trail.who,
+            reason: Some(reason),
+            details: trail.details,
+            address: None,
+        }
+    }
+
+    /// The same entry with a detail added, one that only the store's step knows.
+    pub fn with(mut self, name: &str, value: impl Into<Value>) -> Self {
+        self.details.insert(name.to_owned(), value.into());
+        self
+    }
+
+    /// The same entry about a way in, which the step that adds or removes it knows.
+    pub fn about(self, identity: &Identity) -> Self {
+        self.with("kind", identity.kind.as_str())
+            .with("identity_id", identity.id.to_string())
+    }
+
     /// The entry's JSON: `action`, then `user_id` or `email`, `reason`, and the details.
     pub fn payload(&self) -> Value {
         let mut payload = self.details.clone();

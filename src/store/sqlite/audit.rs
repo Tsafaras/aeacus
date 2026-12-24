@@ -10,8 +10,8 @@ use crate::core::error::StoreError;
 use crate::store::AuditLog;
 use crate::store::trace::{self, On};
 
-/// Writes an entry, in the caller's transaction or in its turn.
-pub(super) async fn record<'c, E>(on: E, entry: AuditEntry) -> Result<(), sqlx::Error>
+/// Writes an entry, in the transaction of the step it tells of, or in its turn.
+pub(super) async fn record<'c, E>(on: E, entry: &AuditEntry) -> Result<(), sqlx::Error>
 where
     E: On<Executor: Executor<'c, Database = Sqlite>>,
 {
@@ -30,6 +30,6 @@ where
 impl AuditLog for SqliteStore {
     async fn record_audit(&self, entry: AuditEntry) -> Result<(), StoreError> {
         let turn = self.turn().await.map_err(failed)?;
-        record(&turn, entry).await.map_err(failed)
+        record(&turn, &entry).await.map_err(failed)
     }
 }

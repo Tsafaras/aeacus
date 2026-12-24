@@ -165,7 +165,8 @@
   feared read: the sessions made by the time of the request, a user at a time, each under the user's
   lock as any sign-out is, so none is skipped for being renewed just then and no request waits for
   the whole of it. A sign-in made while it runs is a new session, which may stay. Both answer how
-  many ended, and leave an audit entry (`signed_out` with `by: admin`; `all_signed_out`). As after
+  many ended, and leave an audit entry for each user (`signed_out` with `by: admin`); everyone's leaves
+  one more, for the whole (`all_signed_out`). As after
   any revocation, the crate's own check refuses the sessions' access tokens at once, and the host's
   back ends are told (above).
 - **A ban ends the user's sessions.** OWASP ASVS 5.0, 7.4.2: "the application terminates all active

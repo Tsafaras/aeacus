@@ -7,9 +7,15 @@
 // is a span is the store's (`clippy.toml`).
 #![allow(clippy::disallowed_methods)]
 
-use aeacus::core::model::{Ban, Json};
-use aeacus::store::NewUser;
+use aeacus::Secret;
+use aeacus::core::error::StoreError;
+use aeacus::core::model::{Ban, Json, User};
+use aeacus::methods::email_code::store::EmailCodeStore;
+use aeacus::store::{Grant, NewSession, NewUser, Seen, SignOutScope, Store, Users};
+use chrono::Utc;
 use uuid::Uuid;
+
+use crate::common::entry;
 
 /// A user to make, its address confirmed.
 fn new_user(email: &str) -> NewUser {
@@ -24,6 +30,70 @@ fn new_user(email: &str) -> NewUser {
     }
 }
 
+/// The user made.
+async fn make(store: &impl Users, email: &str) -> Result<Option<User>, StoreError> {
+    store
+        .create_user(new_user(email), Utc::now(), entry("user_created"))
+        .await
+}
+
+/// The hash of a secret nobody was given.
+fn hash() -> Secret<String> {
+    Secret::new(format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()))
+}
+
+/// A session to make for a user.
+fn new_session(user_id: Uuid) -> NewSession {
+    NewSession {
+        id: Uuid::new_v4(),
+        user_id,
+        refresh_token_hash: hash(),
+        steps: Vec::new(),
+        account_role: None,
+        limit: None,
+        seen: Seen::default(),
+        entry: entry("signed_in"),
+    }
+}
+
+/// A sign-in, a sign-out and a deletion on a database that takes no audit entry until `taken_again`: none
+/// is done, for what is done and its entry are one step, and nothing of them is left behind.
+async fn nothing_is_done_without_its_entry<S>(
+    store: &S,
+    refused: impl Future<Output = ()>,
+    taken_again: impl Future<Output = ()>,
+) where
+    S: Store + EmailCodeStore,
+{
+    let now = Utc::now();
+    let user = store.create_user(new_user("user@example.test"), now, entry("user_created"));
+    let user = user.await.unwrap().unwrap();
+    let sign_in = async |code: &Secret<String>| {
+        let session = new_session(user.id);
+        let id = session.id;
+        let made = store.redeem_code(false, code, false, Grant::Session(session), now);
+        made.await.map(|made| made.map(|_| id))
+    };
+    let (first, second) = (hash(), hash());
+    store.save_code(&user, false, &first, None, now).await.unwrap();
+    let session = sign_in(&first).await.unwrap().unwrap();
+    store.save_code(&user, false, &second, None, now).await.unwrap();
+    let sign_out = || store.sign_out(user.id, session, SignOutScope::Local, entry("signed_out"));
+
+    refused.await;
+    assert!(sign_in(&second).await.is_err(), "a sign-in with no entry");
+    assert!(sign_out().await.is_err(), "a sign-out with no entry");
+    let deleted = store.delete_user(user.id, entry("user_deleted")).await;
+    assert!(deleted.is_err(), "a deletion with no entry");
+    let kept = store.sessions(user.id).await.unwrap();
+    assert_eq!(kept.len(), 1, "the session made before, and no other");
+
+    taken_again.await;
+    assert!(sign_in(&second).await.unwrap().is_ok(), "the code was used up");
+    assert_eq!(sign_out().await.unwrap(), 1);
+    assert!(store.delete_user(user.id, entry("user_deleted")).await.unwrap());
+}
+
 /// Every write that answers from the row it wrote and has no transaction of its own, on a database whose
 /// commits fail from `commits_fail` on: none may answer as if it were done.
 #[cfg(all(feature = "clients", feature = "oidc", feature = "passkeys", feature = "totp"))]
@@ -35,26 +105,16 @@ where
         + aeacus::methods::passkeys::store::PasskeyStore
         + aeacus::methods::totp::store::TotpStore,
 {
-    use aeacus::Secret;
     use aeacus::core::model::EMAIL;
     use aeacus::methods::clients::store::{Credential, NewClient};
     use aeacus::methods::oidc::store::NewLink;
     use aeacus::methods::totp::store::Sealed;
-    use aeacus::store::{Grant, Link, NewSession, Seen};
+    use aeacus::store::Link;
 
-    let hash = || Secret::new(format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
-    let (now, before) = (chrono::Utc::now(), chrono::Utc::now() - chrono::Duration::hours(1));
-    let user = store.create_user(new_user("user@example.test"), now).await;
-    let user = user.unwrap().unwrap();
-    let session = NewSession {
-        id: Uuid::new_v4(),
-        user_id: user.id,
-        refresh_token_hash: hash(),
-        steps: Vec::new(),
-        account_role: None,
-        limit: None,
-        seen: Seen::default(),
-    };
+    let (now, before) = (Utc::now(), Utc::now() - chrono::Duration::hours(1));
+    let user = store.create_user(new_user("user@example.test"), now, entry("user_created"));
+    let user = user.await.unwrap().unwrap();
+    let session = new_session(user.id);
     let own = Link {
         kind: EMAIL.to_owned(),
         subject: user.email.clone(),
@@ -92,18 +152,13 @@ where
         credential: Credential::Key(serde_json::json!({})),
         expires_at: None,
     };
-    assert!(
-        store
-            .add_client(user.id, &client, 1, now)
-            .await
-            .unwrap()
-            .client()
-            .is_some()
-    );
+    let added = store.add_client(user.id, &client, 1, now, entry("client_added"));
+    assert!(added.await.unwrap().client().is_some());
 
     commits_fail.await;
     let (state, browser) = (hash(), hash());
     let start = store.start_link(&link.start_hash, "provider", &state, &browser, before);
+    let revoke = store.revoke_client(user.id, client.id, now, entry("client_revoked"));
     let refused = [
         (
             "a try counted",
@@ -114,10 +169,7 @@ where
             store.take_challenge(challenge, user.id).await.is_err(),
         ),
         ("a link started", start.await.is_err()),
-        (
-            "a client revoked",
-            store.revoke_client(user.id, client.id, now).await.is_err(),
-        ),
+        ("a client revoked", revoke.await.is_err()),
     ];
     let answered: Vec<&str> = refused
         .iter()
@@ -211,6 +263,19 @@ macro_rules! parts {
             crate::store::a_row_not_committed_is_not_answered(&*store, commits_fail).await;
         }
 
+        /// An audit log that can't be written stops what it would tell of, and loses nothing of it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn what_cannot_be_told_is_not_done() {
+            let Some((store, pool)) = store(&[$backend::EMAIL_CODE]).await else {
+                return;
+            };
+            let run = async |sql: &'static str| {
+                sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+            };
+            let (refused, taken_again) = (run(ENTRIES_REFUSED), run(ENTRIES_TAKEN));
+            crate::store::nothing_is_done_without_its_entry(&*store, refused, taken_again).await;
+        }
+
         /// The suite must fail a store whose code can be used twice, and say so.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_store_whose_code_can_be_used_twice_fails_the_suite() {
@@ -238,11 +303,10 @@ mod on_sqlite {
     use aeacus::methods::{email_code, magic_link};
     use aeacus::store::sqlite::{self, SqliteStore};
     use aeacus::store::{Migrations, Users, testing};
-    use chrono::Utc;
     use sqlx::SqlitePool;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
-    use super::new_user;
+    use super::make;
     use crate::common::{TestStore, sqlite_file, sqlite_pool};
 
     /// A store on an empty database file with these methods' tables: a store to each call, and a pool
@@ -269,8 +333,7 @@ mod on_sqlite {
         let write = |n| {
             let (store, email) = (store.clone(), email(n));
             tokio::spawn(async move {
-                let made = store.create_user(new_user(&email), Utc::now()).await;
-                made.unwrap().unwrap();
+                make(&store, &email).await.unwrap().unwrap();
             })
         };
         let writers: Vec<_> = (0..6).map(write).collect();
@@ -300,16 +363,16 @@ mod on_sqlite {
         let pool = sqlite_pool(&sqlite_file(), 2).await;
         sqlite::migrate(&pool, &[]).await.unwrap();
         let store = SqliteStore::new(pool.clone());
-        let make = |email| {
+        let made = |email| {
             let store = store.clone();
-            tokio::spawn(async move { store.create_user(new_user(email), Utc::now()).await })
+            tokio::spawn(async move { make(&store, email).await })
         };
         let things = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM things").fetch_one(&pool);
 
         let mut mine = store.write().await.unwrap();
         let table = sqlx::query("CREATE TABLE things (id INTEGER)");
         table.execute(&mut *mine).await.unwrap();
-        let waiting = make("after@example.test");
+        let waiting = made("after@example.test");
         tokio::task::yield_now().await;
         assert!(store.user_by_email("after@example.test").await.unwrap().is_none());
         assert!(!waiting.is_finished());
@@ -322,7 +385,7 @@ mod on_sqlite {
         let mut dropped = store.write().await.unwrap();
         insert().execute(&mut *dropped).await.unwrap();
         drop(dropped);
-        assert!(make("next@example.test").await.unwrap().unwrap().is_some());
+        assert!(made("next@example.test").await.unwrap().unwrap().is_some());
         assert_eq!(things().await.unwrap(), 1);
     }
 
@@ -343,20 +406,25 @@ mod on_sqlite {
         let store = SqliteStore::new(pool.clone());
 
         let held = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        let late = store.create_user(new_user("late@example.test"), Utc::now()).await;
+        let late = make(&store, "late@example.test").await;
         assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");
         held.rollback().await.unwrap();
         let mine = store.write().await.unwrap();
-        let late = store.create_user(new_user("late@example.test"), Utc::now()).await;
+        let late = make(&store, "late@example.test").await;
         assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");
         drop(mine);
         let held = pool.acquire().await.unwrap();
         let late = store.user_by_email("late@example.test").await;
         assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");
         drop(held);
-        let made = store.create_user(new_user("late@example.test"), Utc::now()).await;
+        let made = make(&store, "late@example.test").await;
         assert!(made.unwrap().is_some());
     }
+
+    /// An audit log that takes no entry, as a full disk or a host's own rule makes it, and one that does.
+    const ENTRIES_REFUSED: &str = "
+        CREATE TRIGGER refused BEFORE INSERT ON auth_audit_log_entries BEGIN SELECT RAISE(ABORT, 'refused'); END";
+    const ENTRIES_TAKEN: &str = "DROP TRIGGER refused";
 
     /// The fault: a code deleted is put back, so the step that uses it up leaves it there.
     const CODE_KEPT: &str = "
@@ -389,12 +457,11 @@ mod on_postgres {
     use aeacus::methods::{email_code, magic_link};
     use aeacus::store::postgres::{self, PgStore};
     use aeacus::store::{Migrations, Users, testing};
-    use chrono::Utc;
     use sqlx::PgPool;
     use sqlx::postgres::PgPoolOptions;
 
-    use super::new_user;
-    use crate::common::empty_database;
+    use super::make;
+    use crate::common::{empty_database, entry};
 
     /// A store on an empty database with these methods' tables, its pool as wide as SQLite's.
     async fn store(methods: &[Migrations]) -> Option<(Arc<PgStore>, PgPool)> {
@@ -416,7 +483,7 @@ mod on_postgres {
     #[tokio::test]
     async fn a_store_that_cannot_be_asked_now_says_so() {
         let Some((store, pool)) = store(&[]).await else { return };
-        let user = store.create_user(new_user("user@example.test"), Utc::now()).await;
+        let user = make(&*store, "user@example.test").await;
         let id = user.unwrap().unwrap().id;
 
         // The deletion waits for the user's row, and its connection is ended meanwhile.
@@ -425,7 +492,7 @@ mod on_postgres {
         lock.execute(&mut *held).await.unwrap();
         let deleting = tokio::spawn({
             let store = store.clone();
-            async move { store.delete_user(id).await }
+            async move { store.delete_user(id, entry("user_deleted")).await }
         });
         let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
                    WHERE datname = current_database() AND wait_event_type = 'Lock'";
@@ -445,6 +512,10 @@ mod on_postgres {
         let late = store.user_by_email("user@example.test").await;
         assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");
     }
+
+    /// An audit log that takes no entry, as a full disk or a host's own rule makes it, and one that does.
+    const ENTRIES_REFUSED: &str = "ALTER TABLE auth.audit_log_entries ADD CONSTRAINT refused CHECK (false) NOT VALID";
+    const ENTRIES_TAKEN: &str = "ALTER TABLE auth.audit_log_entries DROP CONSTRAINT refused";
 
     /// The fault: a code deleted is put back, so the step that uses it up leaves it there.
     const CODE_KEPT: &str = r#"

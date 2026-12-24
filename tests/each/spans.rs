@@ -177,10 +177,11 @@ async fn a_wait_for_the_turn_to_write_is_a_span() {
     let all = captured_spans();
     let run = tracing::info_span!("a traced wait");
     let held = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let nobody = || store.delete_user(Uuid::new_v4(), entry("user_deleted"));
     // The first has its turn at once and waits in its statement for the host's transaction to end.
     let (one, two, end) = tokio::join!(
-        store.delete_user(Uuid::new_v4()).instrument(run.clone()),
-        store.delete_user(Uuid::new_v4()).instrument(run.clone()),
+        nobody().instrument(run.clone()),
+        nobody().instrument(run.clone()),
         held.rollback()
     );
     assert!(!one.unwrap() && !two.unwrap());

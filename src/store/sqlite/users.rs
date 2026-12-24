@@ -7,7 +7,9 @@ use sqlx::types::Json as SqlJson;
 use sqlx::{Executor, Row, Sqlite, SqliteConnection};
 use uuid::Uuid;
 
+use super::audit::record;
 use super::{SqliteStore, at, at_or_never, failed, micros};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{Ban, EMAIL, Json, User};
 use crate::store::trace::{self, On};
@@ -183,17 +185,29 @@ impl Users for SqliteStore {
         Ok((users, total as u64))
     }
 
-    async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn create_user(
+        &self,
+        new: NewUser,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<Option<User>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         if !insert(&mut tx, &new, now).await? {
             return Ok(None);
         }
         let created = user(&mut *tx, new.id).await.map_err(failed)?;
+        record(&mut *tx, &entry).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(created)
     }
 
-    async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn update_user(
+        &self,
+        id: Uuid,
+        change: UserChange,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<Option<User>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         let Some(found) = user(&mut *tx, id).await.map_err(failed)? else {
             return Ok(None);
@@ -247,17 +261,23 @@ impl Users for SqliteStore {
             }
         }
         let updated = user(&mut *tx, id).await.map_err(failed)?;
+        record(&mut *tx, &entry).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(updated)
     }
 
-    async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError> {
-        let turn = self.turn().await.map_err(failed)?;
+    async fn delete_user(&self, id: Uuid, entry: AuditEntry) -> Result<bool, StoreError> {
+        let mut tx = self.write().await.map_err(failed)?;
         let deleted = trace::query("DELETE FROM auth_users WHERE id = $1")
             .bind(id)
-            .execute(&turn)
+            .execute(&mut *tx)
             .await;
-        Ok(deleted.map_err(failed)?.rows_affected() > 0)
+        if deleted.map_err(failed)?.rows_affected() == 0 {
+            return Ok(false);
+        }
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
     }
 
     async fn claim_email(

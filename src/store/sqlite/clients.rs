@@ -9,8 +9,10 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::types::Json as SqlJson;
 use uuid::Uuid;
 
+use super::audit::record;
 use super::users::{is_there, user};
 use super::{SqliteStore, at, at_or_never, failed, micros};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::methods::clients::store::{Added, Assertion, Client, ClientStore, Credential, Found, NewClient};
@@ -56,6 +58,7 @@ impl ClientStore for SqliteStore {
         new: &NewClient,
         most: u32,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Added, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock, as the user's deletion is.
@@ -94,6 +97,7 @@ impl ClientStore for SqliteStore {
         .await
         .map_err(failed)?;
         let client = client_of(&row).map_err(failed)?;
+        record(&mut *tx, &entry).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(Added::Client(client))
     }
@@ -127,8 +131,14 @@ impl ClientStore for SqliteStore {
         Ok(found.map(|user| Found { client, user }))
     }
 
-    async fn revoke_client(&self, user_id: Uuid, id: Uuid, now: DateTime<Utc>) -> Result<Option<Client>, StoreError> {
-        let turn = self.turn().await.map_err(failed)?;
+    async fn revoke_client(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<Option<Client>, StoreError> {
+        let mut tx = self.write().await.map_err(failed)?;
         // Of two revocations at once, the second finds the client revoked.
         let row = trace::query(concat!(
             "UPDATE auth_clients SET revoked_at = $3 WHERE id = $2 AND user_id = $1 AND revoked_at IS NULL \
@@ -138,10 +148,14 @@ impl ClientStore for SqliteStore {
         .bind(user_id)
         .bind(id)
         .bind(micros(now))
-        .fetch_optional(&turn)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
-        row.as_ref().map(client_of).transpose().map_err(failed)
+        let Some(row) = row else { return Ok(None) };
+        let client = client_of(&row).map_err(failed)?;
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(Some(client))
     }
 
     async fn use_client(
@@ -150,6 +164,7 @@ impl ClientStore for SqliteStore {
         assertion: Option<&Assertion>,
         now: DateTime<Utc>,
         stamp_before: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<User>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock: a revocation at the same moment waits, or is seen. Whatever is found
@@ -192,6 +207,7 @@ impl ClientStore for SqliteStore {
         let Some(used) = used.filter(|user| !user.is_banned(now)) else {
             return Ok(None);
         };
+        record(&mut *tx, &entry).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(Some(used))
     }

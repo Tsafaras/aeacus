@@ -15,8 +15,8 @@
   - **How long a write waits on SQLite.** The writers of one `SqliteStore` take turns, in the order they
     came, and hold no connection meanwhile. So a write waits for those before it and no more, and as
     each is on the disk before it is answered (`synchronous=FULL`: a code used up stays used up if the
-    power goes), the disk's time to sync sets how many there are in a second. A renewal is two writes,
-    itself and its audit entry: at 5 ms a sync 100 renewals a second at most, at 20 ms 25. A write
+    power goes), the disk's time to sync sets how many there are in a second. A renewal is one write,
+    its audit entry in it: at 5 ms a sync 200 renewals a second at most, at 20 ms 50. A write
     whose turn has not come in the pool's `acquire_timeout` (`connect`'s is five seconds) fails, and the
     request with it, as a `503`: the disk is asked for more than it does. One whose turn has come may
     wait as long again for a connection, if reads hold them all, and then for a writer without a turn.

@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::Identity;
 use crate::core::secret::Secret;
@@ -111,21 +112,23 @@ pub struct LinkAnswered {
     pub session_id: Uuid,
 }
 
-/// What sign-ins with a provider keep: their flows. Each backend implements it.
+/// What sign-ins with a provider keep: their flows. Each backend implements it. A step given an `entry`
+/// writes it in the audit log if it is done, and not otherwise.
 #[async_trait]
 pub trait OidcStore: Send + Sync {
     /// Keeps a flow as its browser is sent to the provider.
     async fn save_flow(&self, new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError>;
     /// The flow of a state's hash, while the state is not used: left as it is.
     async fn flow(&self, state_hash: &Secret<String>) -> Result<Option<Flow>, StoreError>;
-    /// Uses the state up, once, in one statement, and keeps with its flow the code's hash and the account
-    /// the provider vouched for: whether the state was still there.
+    /// Uses the state up, once, and keeps with its flow the code's hash and the account the provider vouched
+    /// for, in one step: whether the state was still there.
     async fn issue_code(
         &self,
         state_hash: &Secret<String>,
         code_hash: &Secret<String>,
         account: &Account,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<bool, StoreError>;
     /// The sign-in's flow of a code's hash, used or not, until it is deleted: left as it is.
     async fn answered(&self, code_hash: &Secret<String>) -> Result<Option<Answered>, StoreError>;
@@ -141,8 +144,9 @@ pub trait OidcStore: Send + Sync {
     ) -> Result<Option<Linked>, StoreError>;
     /// Ends the session a sign-in's code that was traded made, with its refresh tokens: how many (RFC
     /// 6749 section 4.1.2: a code used twice "SHOULD revoke (when possible) all tokens previously issued
-    /// based on that authorization code").
-    async fn end_reused(&self, code_hash: &Secret<String>) -> Result<u64, StoreError>;
+    /// based on that authorization code"). The audit log is told in the same step
+    /// ([`AuditEntry::session_ended`], [`crate::methods::CODE_REUSED`]).
+    async fn end_reused(&self, code_hash: &Secret<String>, now: DateTime<Utc>) -> Result<u64, StoreError>;
     /// Keeps a link's flow as a user signed in starts it.
     async fn save_link(&self, new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError>;
     /// Uses a link's start up, once, in one statement, if it is for this provider and was made after
@@ -160,7 +164,8 @@ pub trait OidcStore: Send + Sync {
     async fn answered_link(&self, code_hash: &Secret<String>) -> Result<Option<LinkAnswered>, StoreError>;
     /// Uses a link's code up, if it is still unused and the user's and the session's, and adds the
     /// account to the user as a way in, in one step under the user's lock: None, using nothing up, when
-    /// the code is gone or used, or the account is a user's already.
+    /// the code is gone or used, or the account is a user's already. `entry` is written about the way in
+    /// added ([`AuditEntry::about`]).
     async fn add_linked(
         &self,
         code_hash: &Secret<String>,
@@ -168,6 +173,7 @@ pub trait OidcStore: Send + Sync {
         session_id: Uuid,
         subject: &str,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError>;
     /// Deletes flows never answered, made before `unanswered_before`, and flows whose code was issued
     /// before `issued_before`, `limit` at most, in one short step that waits for no row another request

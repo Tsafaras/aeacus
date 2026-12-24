@@ -173,6 +173,11 @@ impl NotUsed {
     }
 }
 
+/// The reason of a session ended, and of the refusal, when a code that made one is used again: RFC 6749
+/// section 4.1.2, "SHOULD revoke (when possible) all tokens previously issued based on that authorization
+/// code".
+pub const CODE_REUSED: &str = "code_reused";
+
 /// Who an e-mail asked for goes to.
 pub(crate) struct Recipient {
     pub user: User,
@@ -268,7 +273,7 @@ pub(crate) async fn recipient(
             tracing::warn!("the hourly e-mail limit is reached");
             return trail.refuse("hourly_limit", Ok(None));
         }
-        let made = sign_up_user(core, email, now).await;
+        let made = sign_up_user(core, origin, email, now, trail).await;
         if !matches!(made, Ok(Some(_))) {
             // No user made, so no e-mail sent: of two requests at once, the one that finds the address
             // taken is answered as any user is, and takes the allowance again only if it sends one.
@@ -277,8 +282,6 @@ pub(crate) async fn recipient(
         let made = made?;
         if let Some(user) = made {
             trail.who = Who::User(user.id);
-            let entry = Trail::of(user.id).with("method", trail.details.get("method").cloned().unwrap_or_default());
-            core.record(origin, "signed_up", entry).await;
             // Its interval, claimed with the allowance already taken: given back if a request at the same
             // moment, which found the user just made, claimed the interval first and sends the e-mail.
             let claimed = claimed(core, user, now, &|| true, trail).await;
@@ -308,8 +311,15 @@ pub(crate) async fn recipient(
 }
 
 /// A user made for an address by signing up, unconfirmed, with the address as its way in: None when
-/// the address is taken, by a request at the same moment or by a user that removed it as a way in.
-async fn sign_up_user(core: &Core, email: &str, now: DateTime<Utc>) -> Result<Option<User>, AuthError> {
+/// the address is taken, by a request at the same moment or by a user that removed it as a way in. Its
+/// audit entry names the request's method, as its trail does.
+async fn sign_up_user(
+    core: &Core,
+    origin: Origin,
+    email: &str,
+    now: DateTime<Utc>,
+    trail: &Trail,
+) -> Result<Option<User>, AuthError> {
     let new = NewUser {
         id: Uuid::new_v4(),
         email: email.to_owned(),
@@ -319,7 +329,9 @@ async fn sign_up_user(core: &Core, email: &str, now: DateTime<Utc>) -> Result<Op
         ban: Ban::None,
         signed_up: true,
     };
-    let made = core.store.create_user(new, now).await;
+    let method = trail.details.get("method").cloned().unwrap_or_default();
+    let entry = core.entry(origin, "signed_up", Trail::of(new.id).with("method", method));
+    let made = core.store.create_user(new, now, entry).await;
     let made = made.map_err(|error| AuthError::from_store(error, "Database error signing up"))?;
     if let Some(user) = &made {
         tracing::info!(user_id = %user.id, "signed up");

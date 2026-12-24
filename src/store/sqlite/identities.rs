@@ -6,9 +6,11 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
-use super::sessions::grant as make;
+use super::audit::record;
+use super::sessions::make;
 use super::users::{confirm, is_there, user};
 use super::{SqliteStore, at, failed, micros};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{EMAIL, Identity, User};
 use crate::store::trace;
@@ -106,6 +108,7 @@ impl Identities for SqliteStore {
         kind: &str,
         subject: &str,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock, as a removal is: an addition and a removal at once
@@ -113,12 +116,15 @@ impl Identities for SqliteStore {
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(None);
         }
-        let added = insert(&mut tx, user_id, kind, subject, now).await?;
+        let Some(added) = insert(&mut tx, user_id, kind, subject, now).await? else {
+            return Ok(None);
+        };
+        record(&mut *tx, &entry.about(&added)).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
-        Ok(added)
+        Ok(Some(added))
     }
 
-    async fn remove_identity(&self, user_id: Uuid, id: Uuid) -> Result<Removal, StoreError> {
+    async fn remove_identity(&self, user_id: Uuid, id: Uuid, entry: AuditEntry) -> Result<Removal, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock, two removals at once are one after the other: the second counts what
         // the first left, so the last way in is never removed.
@@ -153,6 +159,7 @@ impl Identities for SqliteStore {
         let Some(owner) = user(&mut *tx, user_id).await.map_err(failed)? else {
             return Ok(Removal::NotFound);
         };
+        record(&mut *tx, &entry.about(&identity)).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(Removal::Removed(identity, Box::new(owner)))
     }
@@ -193,7 +200,7 @@ pub(super) async fn linked(
             .fetch_optional(&mut *tx)
             .await
             .map_err(failed)?;
-    let (mut added, mut removed, mut sessions_ended) = (None, Vec::new(), 0);
+    let (mut added, mut removed, mut sessions_ended) = (None, Vec::new(), None);
     match owner {
         // A way in of the user's already, whichever way it was found: a sign-in, nothing linked.
         Some(owner) if owner == user_id => {}
@@ -229,7 +236,7 @@ pub(super) async fn linked(
                     .execute(&mut *tx)
                     .await
                     .map_err(failed)?;
-                sessions_ended = ended.rows_affected();
+                sessions_ended = Some(ended.rows_affected());
             }
             added = insert(&mut *tx, user_id, &link.kind, &link.subject, now).await?;
             if added.is_none() {
@@ -243,11 +250,15 @@ pub(super) async fn linked(
     let Some(user) = user(&mut *tx, user_id).await.map_err(failed)? else {
         return Ok(None);
     };
-    Ok(Some(Linked {
+    let linked = Linked {
         user,
         added,
         removed,
         sessions_ended,
         signed_up: link.sign_up.is_some(),
-    }))
+    };
+    for entry in linked.entries(grant.entry()) {
+        record(&mut *tx, &entry).await.map_err(failed)?;
+    }
+    Ok(Some(linked))
 }
