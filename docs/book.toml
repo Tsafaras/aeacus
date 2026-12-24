@@ -5,4 +5,4 @@ title = "aeacus"
 language = "en"
 
 [output.html]
-git-repository-url = "https://gitlab.com/arcadia-utopia/aeacus"
+git-repository-url = "https://github.com/Tsafaras/aeacus"

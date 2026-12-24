@@ -1,6 +1,6 @@
 //! A sign-in library for Rust servers: strong ways to sign in, sessions and an HTTP API, on the host's own
-//! database. The [book](https://arcadia-utopia.gitlab.io/aeacus/) is the specification of what it does;
-//! [Getting started](https://arcadia-utopia.gitlab.io/aeacus/getting-started.html) has a whole server.
+//! database. The [book](https://tsafaras.github.io/aeacus/) is the specification of what it does;
+//! [Getting started](https://tsafaras.github.io/aeacus/getting-started.html) has a whole server.
 //!
 //! - [`core`]: [`AuthService`], and what every way to sign in shares. It depends on no framework, and is
 //!   given everything outside it as a trait ([`core::ports`]).

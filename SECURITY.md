@@ -2,15 +2,8 @@
 
 ## Reporting a vulnerability
 
-Please do not open a public issue. Report it privately, either way:
-
-- **With a GitLab account**, [open a confidential issue][issue]. The link ticks "Turn on
-  confidentiality" for you; check that it is still ticked before you create the issue.
-- **Without one**, e-mail
-  <contact-project+arcadia-utopia-aeacus-90031775-issue-@incoming.gitlab.com>. It opens a confidential
-  ticket, and the answers come to you by e-mail.
-
-Only the project's own members can read either.
+Please do not open a public issue. [Report it privately on GitHub][report]: only you and the project's
+maintainers can read it.
 
 Say which version and features you use, on which database, what an attacker can do, and how to
 reproduce it.
@@ -30,5 +23,5 @@ Only the latest release gets security fixes.
 The fix is made in private and released, and then the details are published, with credit to you if you
 want it. Please keep them to yourself until then.
 
-[issue]: https://gitlab.com/arcadia-utopia/aeacus/-/issues/new?issue[confidential]=true
-[holds]: https://arcadia-utopia.gitlab.io/aeacus/holds.html
+[report]: https://github.com/Tsafaras/aeacus/security/advisories/new
+[holds]: https://tsafaras.github.io/aeacus/holds.html
