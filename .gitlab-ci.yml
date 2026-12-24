@@ -9,10 +9,9 @@ include:
       job-image: rust:1.99.1
       build-command: cargo xtask docs
       output-dir: target/site
-      # The book and its introduction, the crate's reference, the HTTP API, and what builds them.
+      # The book, the crate's reference, the HTTP API, and what builds them.
       paths:
         - docs/**/*
-        - README.md
         - src/**/*
         - Cargo.toml
         - Cargo.lock

@@ -1,20 +1,16 @@
-//! A sign-in server as a library: users who sign up by e-mail or are made by an admin, who sign in by
-//! e-mail (a code typed into the app, a link opened and its code traded for a session with PKCE, or
-//! both), sessions renewed with rotating refresh tokens, ES256 access tokens whose claims a hook of the
-//! host application completes.
-//! Its tables are in PostgreSQL's `auth` schema, or in a SQLite file, named `auth_`.
+//! A sign-in library for Rust servers: strong ways to sign in, sessions and an HTTP API, on the host's own
+//! database. The [book](https://arcadia-utopia.gitlab.io/aeacus/) is the specification of what it does;
+//! [Getting started](https://arcadia-utopia.gitlab.io/aeacus/getting-started.html) has a whole server.
 //!
-//! Three parts. The core ([`core`]) is [`AuthService`] and everything every way to sign in shares,
-//! framework-free, given everything outside it as a trait: the store ([`store`]), and the clock, the
-//! signing keys, the claims hook and the background ([`core::ports`]). Sign-in methods ([`methods`]) are
-//! units a host builds, each with its store trait, its settings, its e-mail and its routes, and names
-//! to the service; the core makes every session ([`core::service::Core::sign_in`]). Optional features
-//! add what a server is made of: `postgres` (the store, the schema it works on, the hook as a function),
-//! `sqlite` (the store on a file, with no server),
-//! `smtp` (the mailer), `logout` (telling a back end over HTTPS that a session ended) and `axum` (the
-//! HTTP API as a `Router`, and a session kept in cookies: [`cookies`]); `tokio` adds the glue for a host on tokio (`runtime`), and `testing` the
-//! suite every store must pass ([`store::testing`]) and a session in one call for a host's tests
-//! (`testing::sign_in`).
+//! - [`core`]: [`AuthService`], and what every way to sign in shares. It depends on no framework, and is
+//!   given everything outside it as a trait ([`core::ports`]).
+//! - [`methods`]: the ways to sign in, each a unit with its settings, its routes and its store trait.
+//! - [`store`]: what a database must do, and the two there are, behind the `postgres` and `sqlite` features.
+//! - [`http`]: the API as an axum `Router`; [`cookies`]: a session kept in the browser's cookies. Both are
+//!   behind `axum`.
+//!
+//! Each other feature adds one piece: `totp`, `passkeys`, `oidc`, `clients`, `smtp`, `logout`, `tokio` and,
+//! for tests alone, `testing`.
 //!
 //! Tokens, codes, links and keys are [`Secret`]s: they have no `Display`, and their `Debug` says
 //! nothing, so they reach no log line or span.
