@@ -1,10 +1,13 @@
 # Writing a store
 
+This is for work on the crate, a backend added or changed. A host uses one of the two there are
+("Behaviour to know").
+
 A store is a type that implements the core's traits (`store::Users`, `Identities`, `Sessions`,
-`AuditLog`, `Expiry`: together `store::Store`) and the store trait of each method the host names. The
-crate's security rests on what a store does in one step, and a store that gets one subtly wrong still
-signs users in. So **a store must pass the suite**, the crate's own and one a host writes: it is
-written against the traits, with no database, behind the `testing` feature.
+`AuditLog`, `Expiry`: together `store::Store`) and the store trait of each method. The crate's security
+rests on what a store does in one step, and a store that gets one subtly wrong still signs users in. So
+**a store must pass the suite**: it is written against the traits, with no database, behind the
+`testing` feature.
 
 - `store::testing::suite(store)`: the core's part. One user to an address and one owner to a way in,
   whoever asks first; an address's interval claimed once; never a user's last way in removed; an
@@ -27,23 +30,8 @@ written against the traits, with no database, behind the `testing` feature.
 A check fails by panicking, as a test does, and says what the store got wrong. What is done at once is
 done by `store::testing::TASKS` tasks: run the suite on a runtime with more than one thread, with a
 pool wide enough for them to meet in the store. Give it a store of its own, because it deletes what
-has run out, whoever made it:
+has run out, whoever made it.
 
-```toml
-[dev-dependencies]
-aeacus = { version = "...", features = ["testing"] }
-```
-
-```rust
-#[tokio::test(flavor = "multi_thread")]
-async fn my_store_passes_the_suite() {
-    let store = Arc::new(MyStore::new(/* a database of the test's own */));
-    aeacus::store::testing::suite(store.clone()).await;
-    aeacus::methods::email_code::store::testing::suite(store.clone()).await;
-    aeacus::methods::magic_link::store::testing::suite(store).await;
-}
-```
-
-`tests/store.rs` runs it on `PgStore`, a part to a database, and on a store with a deliberate fault
-(a code deleted is put back, so it can be used twice), which the suite must fail. A method added to the
-crate brings its part; a backend added passes them all.
+`tests/store.rs` runs it on each backend's store, a part to a database, and on a store with a deliberate
+fault (a code deleted is put back, so it can be used twice), which the suite must fail. A method added to
+the crate brings its part; a backend added passes them all.

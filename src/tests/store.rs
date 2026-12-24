@@ -1,7 +1,6 @@
 //! The suite every store must pass: what the crate's security rests on, checked against the store
-//! traits and no database. A backend runs it on its own store, and a host on a store it wrote:
-//! [`suite`] for the core's traits, and each method's part beside its store trait
-//! (`methods::*::store::testing::suite`).
+//! traits and no database. Each backend runs it on its own store: [`suite`] for the core's traits, and
+//! each method's part beside its store trait (`methods::*::store::testing::suite`).
 //!
 //! A check fails by panicking, as a test does, with what the store got wrong. Each makes the users it
 //! needs, so the suite runs beside itself; but give it a store of its own, because it deletes what

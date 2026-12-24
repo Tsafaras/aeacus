@@ -73,7 +73,7 @@ The core has no feature. What a server is made of is optional:
 | `oidc` | `methods::oidc`: signing in with an account at a provider (`Oidc`), by the `openidconnect` and `oauth2` crates over `reqwest` with rustls (below) |
 | `clients` | `methods::clients`: a user's clients (`Clients`), proving themselves by a key of their own or by a token of an issuer the host trusts, whose keys are fetched over `reqwest` with rustls (below) |
 | `tokio` | `runtime`: for a host on tokio, `Spawn`, a `Background` that spawns each work, and `delete_expired_every`, which runs `AuthService::delete_expired` at once and then every so often. The core itself starts no task and picks no runtime |
-| `testing` | `store::testing` and each method's `store::testing`: the suite every store must pass ("Writing a store"), for a backend's tests and a host's own store; `testing::sign_in`, a session for an address in one call, for a host's tests alone (below) |
+| `testing` | `store::testing` and each method's `store::testing`: the suite every store must pass ("Writing a store"), for the backends' tests; `testing::sign_in`, a session for an address in one call, for a host's tests alone (below) |
 
 ```rust
 use aeacus::core::ports::{Mailer, SystemClock};
@@ -377,8 +377,7 @@ feature on, in the `dev` profile:
   change anywhere costs 15 s as one crate; split, it cost 11 s in the core or a method and 3 to 4 s
   in a store.
 - **Nothing would have to become public**: the stores use no item of the crate that is `pub(crate)`
-  or narrower from outside themselves, so a host's own store is already written as the crate's two
-  are ("Writing a store").
+  or narrower from outside themselves.
 
 A split by method was not tried: each store implements each method's store trait, so every store
 would depend on every method behind the same features there are now.

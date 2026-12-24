@@ -95,8 +95,6 @@ A statement, a transaction's start and commit and a connection from the pool are
 `Transaction::commit` and their kin) anywhere else in the crate, so a statement that is not a span
 does not pass the checks. The tests are exempt: they read and prepare a database as a host does.
 
-A store a host writes itself ("Writing a store") is traced by the host.
-
 ## Calls out of the process
 
 A call over HTTP (a provider's discovery document, keys, token and UserInfo endpoints, GitHub's API, an

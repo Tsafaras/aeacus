@@ -24,10 +24,10 @@
 
 - [Writing a client](writing-a-client.md)
 - [Writing a method](writing-a-method.md)
-- [Writing a store](writing-a-store.md)
 - [Trying it by hand](trying-it.md)
 
 # Reference
 
 - [The reference](reference.md)
 - [Working on it](working-on-it.md)
+  - [Writing a store](writing-a-store.md)

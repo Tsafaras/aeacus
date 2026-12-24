@@ -25,9 +25,10 @@ site with the crate's reference, built from the doc comments, and `openapi.json`
 - [What it holds to](docs/src/holds.md): the rules, by subject.
 - [The audit log](docs/src/audit-log.md), [behaviour to know](docs/src/behaviour.md) and
   [the schema](docs/src/schema.md).
-- Writing [a client](docs/src/writing-a-client.md), [a method](docs/src/writing-a-method.md) or
-  [a store](docs/src/writing-a-store.md); [trying it by hand](docs/src/trying-it.md).
-- [Working on it](docs/src/working-on-it.md): the checks a change passes, and the tests.
+- Writing [a client](docs/src/writing-a-client.md) or [a method](docs/src/writing-a-method.md);
+  [trying it by hand](docs/src/trying-it.md).
+- [Working on it](docs/src/working-on-it.md): the checks a change passes, and the tests; and
+  [writing a store](docs/src/writing-a-store.md), for another backend.
 
 `cargo xtask docs` builds the site into `target/site` (it needs `mdbook`).
 

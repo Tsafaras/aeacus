@@ -1,8 +1,9 @@
 # Behaviour to know
 
-- There are two backends, PostgreSQL and SQLite, and every way to sign in is on both. Each passes the
-  store suite ("Writing a store"), and the API's tests run on both, with the same answers to the byte.
-  They differ in what a host sees of the database, not in what a client sees:
+- There are two backends, PostgreSQL and SQLite, and every way to sign in is on both. A host uses one of
+  them: a store of its own is not supported. Each passes the store suite ("Writing a store"), and the
+  API's tests run on both, with the same answers to the byte. They differ in what a host sees of the
+  database, not in what a client sees:
   - **Where the tables are.** PostgreSQL: in the `auth` schema. SQLite has no schemas: the tables are
     named `auth_` (`auth_users`), in a file the host may share with its own tables, which may refer to
     `auth_users (id)` as they would to `auth.users`.

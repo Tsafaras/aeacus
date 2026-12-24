@@ -40,8 +40,8 @@ clients = ["dep:reqwest", "dep:tokio"]
 logout = ["dep:reqwest"]
 # For a host on tokio: a `Background` that spawns, and `delete_expired` run every so often.
 tokio = ["dep:tokio", "tokio/rt", "tokio/time"]
-# The suite every store must pass (`store::testing`, and each method's part), for a backend's tests
-# and a host's own store.
+# The suite every store must pass (`store::testing`, and each method's part), for the backends'
+# tests; and a session in one call, for a host's tests (`testing::sign_in`).
 testing = ["dep:tokio", "tokio/rt"]
 
 [dependencies]
