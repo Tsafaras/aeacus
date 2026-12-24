@@ -3,15 +3,15 @@
 //! untouched.
 
 use aeacus::store::Migrations;
-use aeacus::store::sqlite::{EMAIL_CODE, MAGIC_LINK, connect, migrate};
+use aeacus::store::sqlite::{EMAIL_CODE, MAGIC_LINK, migrate};
 use sqlx::SqlitePool;
 
-use crate::common::sqlite_file;
+use crate::common::{sqlite_file, sqlite_pool};
 
 const BOTH: [Migrations; 2] = [EMAIL_CODE, MAGIC_LINK];
 
 async fn empty() -> SqlitePool {
-    connect(&sqlite_file(), 4).await.unwrap()
+    sqlite_pool(&sqlite_file(), 4).await
 }
 
 async fn tables(pool: &SqlitePool) -> Vec<String> {

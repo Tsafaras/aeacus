@@ -97,12 +97,12 @@ mod on_sqlite {
     use aeacus::store::{Migrations, testing};
     use sqlx::SqlitePool;
 
-    use crate::common::sqlite_file;
+    use crate::common::{sqlite_file, sqlite_pool};
 
     /// A store on an empty database file with these methods' tables, its pool wide enough for the
     /// suite's tasks to meet in the database, not in the pool.
     async fn store(methods: &[Migrations]) -> Option<(Arc<SqliteStore>, SqlitePool)> {
-        let pool = sqlite::connect(&sqlite_file(), testing::TASKS as u32).await.unwrap();
+        let pool = sqlite_pool(&sqlite_file(), testing::TASKS as u32).await;
         sqlite::migrate(&pool, methods).await.unwrap();
         Some((Arc::new(SqliteStore::new(pool.clone())), pool))
     }

@@ -39,7 +39,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use p256::pkcs8::EncodePrivateKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::sqlite::SqliteRow;
+use sqlx::sqlite::{SqliteRow, SqliteSynchronous};
 use sqlx::{AssertSqlSafe, Row, SqlitePool, TypeInfo, ValueRef};
 #[cfg(feature = "postgres")]
 use sqlx::{Connection, PgConnection, PgPool};
@@ -353,6 +353,19 @@ pub fn sqlite_file() -> String {
     format!("sqlite://{}", file.display())
 }
 
+/// A pool on a test's file, as a host opens one (`sqlite::connect`), but for a commit, which does not
+/// wait for the disk: a test's data need not outlive the machine. Each test has a pool of its own on a
+/// file it shares, and SQLite has no order for their writers: on a slow disk one could find the lock
+/// taken until it failed.
+pub async fn sqlite_pool(url: &str, connections: u32) -> SqlitePool {
+    let pool = sqlite::connect(url, connections).await.unwrap();
+    let options = pool.connect_options().as_ref().clone();
+    pool.set_connect_options(options.synchronous(SqliteSynchronous::Off));
+    // The connection it has already.
+    sqlx::raw_sql("PRAGMA synchronous = OFF").execute(&pool).await.unwrap();
+    pool
+}
+
 /// What is made once for each module of tests, whichever of its tests asks first: the others wait for
 /// it, and other modules' are made meanwhile.
 type Made<T> = Mutex<BTreeMap<&'static str, Arc<OnceLock<T>>>>;
@@ -378,7 +391,7 @@ pub fn sqlite_url(module: &'static str) -> Arc<str> {
                 .unwrap();
             runtime.block_on(async {
                 let url = sqlite_file();
-                let pool = sqlite::connect(&url, 1).await.unwrap();
+                let pool = sqlite_pool(&url, 1).await;
                 let methods = [
                     sqlite::EMAIL_CODE,
                     sqlite::MAGIC_LINK,
@@ -1283,7 +1296,7 @@ impl Db {
                 };
                 Some(Self::Postgres(postgres::connect(&url, 5).await.unwrap()))
             }
-            Backend::Sqlite(module) => Some(Self::Sqlite(sqlite::connect(&sqlite_url(module), 5).await.unwrap())),
+            Backend::Sqlite(module) => Some(Self::Sqlite(sqlite_pool(&sqlite_url(module), 5).await)),
         }
     }
 
@@ -1524,7 +1537,7 @@ impl Db {
                 )
             }
             Backend::Sqlite(_) => {
-                let pool = sqlite::connect(&sqlite_file(), 1).await.unwrap();
+                let pool = sqlite_pool(&sqlite_file(), 1).await;
                 Some(
                     sqlite::migrate(&pool, &[sqlite::EMAIL_CODE, sqlite::MAGIC_LINK])
                         .await

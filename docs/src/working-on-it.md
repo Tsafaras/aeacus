@@ -33,8 +33,9 @@ process logs. The dependencies are built optimised (`Cargo.toml`): the tests spe
 their hashes and signatures.
 
 - **SQLite, always.** A database file of the file's own among the system's temporary files, deleted by
-  a run an hour later. No server and no variable: `cargo test --features sqlite,axum` runs the API's
-  tests with nothing else installed.
+  a run an hour later. A commit does not wait for the disk (`common::sqlite_pool`), so a slow one
+  neither slows the tests nor fails them. No server and no variable:
+  `cargo test --features sqlite,axum` runs the API's tests with nothing else installed.
 - **PostgreSQL, when `AUTH_TEST_DATABASE_URL` names a server that answers.** They make a database of
   their own on it, as a superuser, `migrate` the `auth` schema in it and drop it at the next run.
   Unless the environment sets it, the variable names this repository's own server
