@@ -21,6 +21,7 @@ The book in `docs/` is the specification of what the crate does and holds to. It
 site with the crate's reference, built from the doc comments, and `openapi.json`.
 
 - [Shape](docs/src/shape.md): the parts, the features, and settings read from a file.
+- [What it runs on](docs/src/versions.md): the versions of Rust, the databases and `axum`.
 - [The API](docs/src/api.md) and [the access token](docs/src/access-token.md).
 - [What it holds to](docs/src/holds.md): the rules, by subject.
 - [The audit log](docs/src/audit-log.md), [behaviour to know](docs/src/behaviour.md) and
