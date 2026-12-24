@@ -43,6 +43,15 @@ jobs:
           mkdir "$RUNNER_TEMP/bin"
           tar -xzf "$RUNNER_TEMP/mdbook.tar.gz" -C "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      # The dependencies, built. Not target/doc: the page of an item since removed would be published.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug
+          key: docs-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: docs-${{ hashFiles('rust-toolchain.toml') }}-
       # rustup reads the toolchain from rust-toolchain.toml.
       - run: cargo xtask docs
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
