@@ -111,7 +111,7 @@ one is its `detail`:
 ```
 
 `code` is what a client switches on: `invalid_request`, `invalid_json`, `token_missing`,
-`token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
+`token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `cross_site_request`, `code_invalid`, `second_step_invalid`, `second_step_on`, `second_step_not_found`,
 `passkey_invalid`, `link_invalid`, `link_without_flow`, `provider_not_found`, `provider_unavailable`, `invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`,
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`, `session_not_found`,
 `identity_taken`, `identity_linked`, `last_identity`, `hook_refused`, `too_many_emails`, `too_many_clients`, `client_token`,
