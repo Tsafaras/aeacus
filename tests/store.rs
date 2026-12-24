@@ -7,6 +7,23 @@
 // is a span is the store's (`clippy.toml`).
 #![allow(clippy::disallowed_methods)]
 
+use aeacus::core::model::{Ban, Json};
+use aeacus::store::NewUser;
+use uuid::Uuid;
+
+/// A user to make, its address confirmed.
+fn new_user(email: &str) -> NewUser {
+    NewUser {
+        id: Uuid::new_v4(),
+        email: email.to_owned(),
+        confirmed: true,
+        user_metadata: Json::new(),
+        app_metadata: Json::new(),
+        ban: Ban::None,
+        signed_up: false,
+    }
+}
+
 /// Every write that answers from the row it wrote and has no transaction of its own, on a database whose
 /// commits fail from `commits_fail` on: none may answer as if it were done.
 #[cfg(all(feature = "clients", feature = "oidc", feature = "passkeys", feature = "totp"))]
@@ -19,25 +36,16 @@ where
         + aeacus::methods::totp::store::TotpStore,
 {
     use aeacus::Secret;
-    use aeacus::core::model::{Ban, EMAIL, Json};
+    use aeacus::core::model::EMAIL;
     use aeacus::methods::clients::store::{Credential, NewClient};
     use aeacus::methods::oidc::store::NewLink;
     use aeacus::methods::totp::store::Sealed;
-    use aeacus::store::{Grant, Link, NewSession, NewUser, Seen};
-    use uuid::Uuid;
+    use aeacus::store::{Grant, Link, NewSession, Seen};
 
     let hash = || Secret::new(format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
     let (now, before) = (chrono::Utc::now(), chrono::Utc::now() - chrono::Duration::hours(1));
-    let new = NewUser {
-        id: Uuid::new_v4(),
-        email: "user@example.test".to_owned(),
-        confirmed: true,
-        user_metadata: Json::new(),
-        app_metadata: Json::new(),
-        ban: Ban::None,
-        signed_up: false,
-    };
-    let user = store.create_user(new, now).await.unwrap().unwrap();
+    let user = store.create_user(new_user("user@example.test"), now).await;
+    let user = user.unwrap().unwrap();
     let session = NewSession {
         id: Uuid::new_v4(),
         user_id: user.id,
@@ -225,14 +233,13 @@ mod on_sqlite {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use aeacus::core::model::{Ban, Json};
     use aeacus::methods::{email_code, magic_link};
     use aeacus::store::sqlite::{self, SqliteStore};
-    use aeacus::store::{Migrations, NewUser, Users, testing};
+    use aeacus::store::{Migrations, Users, testing};
     use chrono::Utc;
     use sqlx::SqlitePool;
-    use uuid::Uuid;
 
+    use super::new_user;
     use crate::common::{TestStore, sqlite_file, sqlite_pool};
 
     /// A store on an empty database file with these methods' tables: a store to each call, and a pool
@@ -259,16 +266,8 @@ mod on_sqlite {
         let write = |n| {
             let (store, email) = (store.clone(), email(n));
             tokio::spawn(async move {
-                let new = NewUser {
-                    id: Uuid::new_v4(),
-                    email,
-                    confirmed: true,
-                    user_metadata: Json::new(),
-                    app_metadata: Json::new(),
-                    ban: Ban::None,
-                    signed_up: false,
-                };
-                store.create_user(new, Utc::now()).await.unwrap().unwrap();
+                let made = store.create_user(new_user(&email), Utc::now()).await;
+                made.unwrap().unwrap();
             })
         };
         let writers: Vec<_> = (0..6).map(write).collect();
