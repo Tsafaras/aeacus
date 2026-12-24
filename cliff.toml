@@ -99,5 +99,6 @@ sort_commits = "oldest"
 recurse_submodules = false
 
 [bump]
-# Below 1.0 a breaking change bumps the minor version: 1.0.0 is tagged by hand, never by a commit.
+# Below 1.0 a breaking change bumps the minor version: no commit reaches 1.0.0, which is named to
+# the release workflow (.github/workflows/release.yml).
 breaking_always_bump_major = false
