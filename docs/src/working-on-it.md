@@ -12,7 +12,7 @@ cargo cov                   # the tests, failing under 85 % of lines
 cargo xtask docs            # the documentation site; needs mdbook, and fails on a doc link that leads nowhere
 ```
 
-The hooks run the first two on a commit and the tests on a push. **No pipeline runs the tests**: the one there is
+The hooks run the first two on a commit and the tests on a push. **No workflow runs the tests**: the one there is
 builds the documentation.
 
 `unsafe` is forbidden. `unwrap`, `expect` and `panic!` are denied outside tests, and so is a statement not made by
@@ -46,7 +46,7 @@ PostgreSQL or SQLite, write it in [What it runs on](versions.md).
 
 ## The documentation
 
-`cargo xtask docs` builds one site into `target/site`, published from `main`:
+`cargo xtask docs` builds one site into `target/site`, which GitHub Pages publishes from `main`:
 
 - **this book** (`docs/`, mdbook), the specification. A change to what the code does changes its chapter in the same
   commit;
