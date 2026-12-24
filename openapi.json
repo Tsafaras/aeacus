@@ -3,7 +3,7 @@
   "info": {
     "title": "aeacus",
     "version": "0.1.0",
-    "description": "Sign-in by an e-mailed code or a magic link, sessions renewed with rotating refresh tokens, ES256 access tokens. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`, `/passkeys`, `/oidc`, `/clients`, `/admin/users/{id}/clients`) exist only when the host names that method, and those of the second step (`/totp`, `/admin/users/{id}/totp`) only when it names one; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) of type `about:blank`, its `title` the HTTP status phrase, its `detail` the occurrence's words, and its `code` what a client switches on. Every answer of a route that can carry a token or a code, refusals included, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1)."
+    "description": "The HTTP API of the aeacus sign-in library. Paths are relative to wherever the host puts the API. The routes of a sign-in method (`/email-code`, `/magic-link`, `/admin/magic-links`, `/passkeys`, `/oidc`, `/clients`, `/admin/users/{id}/clients`) exist only when the host names that method, and those of the second step (`/totp`, `/admin/users/{id}/totp`) only when it names one; any route that does not exist is a 404 with no body. Every refusal is an RFC 9457 problem (`application/problem+json`) of type `about:blank`, its `title` the HTTP status phrase, its `detail` the occurrence's words, and its `code` what a client switches on. Every answer of a route that can carry a token or a code, refusals included, has `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1)."
   },
   "components": {
     "securitySchemes": {
@@ -260,7 +260,7 @@
         "properties": {
           "access_token": {
             "type": "string",
-            "description": "An RFC 9068 JWT access token: header `alg` ES256, `kid`, `typ` `at+jwt`; claims `iss`, `exp`, `aud`, `sub`, `client_id`, `iat`, `jti`, `auth_time`, `amr` (RFC 8176 values), `acr` (only with a second step), `sid`, `email`, `app_metadata`, `user_metadata`, and what the host's hook adds. The README has the table."
+            "description": "An RFC 9068 JWT access token: header `alg` ES256, `kid`, `typ` `at+jwt`; claims `iss`, `exp`, `aud`, `sub`, `client_id`, `iat`, `jti`, `auth_time`, `amr` (each step's value), `acr` (only with a second step or a passkey), `sid`, `email`, `email_verified`, `app_metadata`, `user_metadata`, and what the host's hook adds. The book has the table (\"The access token\")."
           },
           "token_type": {
             "const": "bearer"
@@ -1295,7 +1295,7 @@
           },
           "client_assertion": {
             "type": "string",
-            "description": "`client_credentials`'s: a JWT signed by the client's key with ES256, typed `client-authentication+jwt` or not typed; `iss` and `sub` the client's id, `aud` this server's issuer alone, an `exp` at most an hour ahead, and a `jti`: good once."
+            "description": "`client_credentials`'s: a JWT signed by the client's key with ES256, typed `client-authentication+jwt`, `JWT` or not typed; `iss` and `sub` the client's id, `aud` this server's issuer alone, an `exp` at most an hour ahead, and a `jti`: good once."
           },
           "client_id": {
             "type": "string",
@@ -1410,7 +1410,7 @@
     },
     "/session/refresh": {
       "post": {
-        "summary": "A session renewed; its refresh token replaced. A used refresh token sent again outside the rules of reuse (README) ends the session: `refresh_token_reused`.",
+        "summary": "A session renewed; its refresh token replaced. A used refresh token sent again outside the rules of reuse (the book, \"Refresh tokens\") ends the session: `refresh_token_reused`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2498,7 +2498,7 @@
     },
     "/magic-link/open": {
       "get": {
-        "summary": "The link opened in a browser: a redirect to the landing page with `code` in the query, or with RFC 6749 section 4.1.2.1's `error` (`access_denied`, `invalid_request` or `server_error`), `error_description`, and the crate's own `error_code`, in the query. Never a token in the URL; an admin's link, which has no PKCE flow, is refused here and not used up.",
+        "summary": "The link opened in a browser: a redirect to the landing page with `code` in the query, or with RFC 6749 section 4.1.2.1's `error` (`access_denied`, `server_error` or `temporarily_unavailable`), `error_description`, and the crate's own `error_code`, in the query. Never a token in the URL; an admin's link, which has no PKCE flow, is refused here and not used up.",
         "tags": [
           "magic_link"
         ],
@@ -2587,6 +2587,9 @@
             }
           },
           "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
             "$ref": "#/components/responses/Problem"
           },
           "403": {
@@ -3287,7 +3290,7 @@
     },
     "/oidc/{provider}/authorize": {
       "get": {
-        "summary": "A sign-in with a provider started by the app: a redirect to the provider's authorization endpoint (the authorization code flow, with `state`, PKCE `S256` and, for OpenID Connect, `nonce`), and a cookie, `aeacus_oidc`, that ties the sign-in to the browser (`HttpOnly`, `Secure`, `SameSite=Lax`). The app gives its own PKCE challenge, which the code it lands with is traded against. The page it lands on is `redirect_to` if the allow list has it, else the site. With `intent=again` the flow is to prove a user again, and its code is traded at `POST /oidc/session` with that user's token.",
+        "summary": "A sign-in with a provider started by the app: a redirect to the provider's authorization endpoint (the authorization code flow, with `state`, PKCE `S256` and, for OpenID Connect, `nonce`), and a cookie, `aeacus_oidc`, that ties the sign-in to the browser (`HttpOnly`, `Secure`, `SameSite=Lax`). The app gives its own PKCE challenge, which the code it lands with is traded against. The page it lands on is `redirect_to` if the allow list has it, else the page the request came from if that is, else the site. With `intent=again` the flow is to prove a user again, and its code is traded at `POST /oidc/session` with that user's token.",
         "tags": [
           "oidc"
         ],
