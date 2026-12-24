@@ -48,6 +48,10 @@ and every dependency at its lowest. It takes some four minutes. Run it before a 
 in `Cargo.toml`. When an advisory fails it, raise that version to the first without. When the checks pass on a newer Rust,
 PostgreSQL or SQLite, write it in [What it runs on](versions.md).
 
+Dependabot opens the pull requests that raise `Cargo.lock`, the pinned Rust and the workflows' actions: each week, for
+versions a week old, and at once for one that fixes a vulnerability (`.github/dependabot.yml`). It leaves `Cargo.toml`
+alone but for a version outside the range there.
+
 ## The documentation
 
 `cargo xtask docs` builds one site into `target/site`, which GitHub Pages publishes from `main`:
