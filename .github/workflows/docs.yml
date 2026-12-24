@@ -20,6 +20,11 @@ on:
     paths: *paths
   workflow_dispatch:
 
+# As ci.yml's: a newer push to a pull request stops the run of the one before.
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
