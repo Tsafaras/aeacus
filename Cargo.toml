@@ -94,7 +94,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
 ], optional = true }
 subtle = "2.6.1"
 # One fetch of a provider's or an issuer's discovery document at a time, shared by the sign-ins waiting on it; and the
-# tasks of the store suite; the `tokio` feature's.
+# tasks of the store suite; the SQLite store's writers, one at a time; the `tokio` feature's.
 tokio = { version = "1.54.1", default-features = false, features = [
     "sync",
 ], optional = true }
