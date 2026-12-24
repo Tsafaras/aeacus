@@ -1,6 +1,6 @@
 [package]
 name = "aeacus"
-version = "0.9.2"
+version = "0.10.0"
 description = "A sign-in library for Rust servers: strong ways to sign in, sessions and an HTTP API, on your own database"
 edition = "2024"
 # sqlx 0.9 asks for it (docs/src/versions.md).
