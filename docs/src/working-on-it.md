@@ -16,6 +16,9 @@ The hooks run the first two on a commit and the tests on a push. On GitHub, a pu
 them all but `cargo cov` (`.github/workflows/`), and build each feature alone. The tests run there on Linux, on both
 databases, and on macOS, on SQLite.
 
+`main` takes a commit only when `lint`, `test-linux` and `test-macos` have passed on it, so a change gets there by a pull
+request, on top of `main`'s latest.
+
 `unsafe` is forbidden. `unwrap`, `expect` and `panic!` are denied outside tests, and so is a statement not made by
 `store::trace` ([Traces](traces.md)).
 
@@ -44,6 +47,10 @@ checks above run on the newest; `cargo xtask floors` runs them on the lowest: th
 and every dependency at its lowest. It takes some four minutes. Run it before a release and after a change to a version
 in `Cargo.toml`. When an advisory fails it, raise that version to the first without. When the checks pass on a newer Rust,
 PostgreSQL or SQLite, write it in [What it runs on](versions.md).
+
+Dependabot opens the pull requests that raise `Cargo.lock`, the pinned Rust and the workflows' actions: each week, for
+versions a week old, and at once for one that fixes a vulnerability (`.github/dependabot.yml`). It leaves `Cargo.toml`
+alone but for a version outside the range there.
 
 ## The documentation
 

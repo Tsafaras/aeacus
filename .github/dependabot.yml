@@ -1,0 +1,49 @@
+# New versions, once a week, when they are a week old: by then a hijacked release has likely been found. One
+# that fixes a vulnerability doesn't wait: its pull request comes with its alert, by the repository's
+# settings.
+version: 2
+
+updates:
+  # Cargo.toml asks for the lowest version that works. Dependabot's own way with a crate is ours: it changes
+  # that only for a version it doesn't allow yet.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    # Cargo.lock holds the newest of every crate, not only of those Cargo.toml names.
+    allow:
+      - dependency-type: all
+    # All that should break nothing in one pull request, and each that may in its own.
+    groups:
+      compatible:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build
+      include: scope
+
+  # The versions of mdbook, cargo-deny, cargo-machete and PostgreSQL in the workflows are not seen: those
+  # are raised by hand.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+      include: scope
