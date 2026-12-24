@@ -6,7 +6,7 @@ on:
   push:
     branches: [main]
     # The book, the crate's reference, the HTTP API, and what builds them.
-    paths: &paths
+    paths:
       - docs/**
       - src/**
       - Cargo.toml
@@ -16,8 +16,8 @@ on:
       - xtask/**
       - .cargo/config.toml
       - .github/workflows/docs.yml
+  # Each one: `main` asks for `build`, and would wait for ever for a workflow left out by `paths`.
   pull_request:
-    paths: *paths
   workflow_dispatch:
 
 # As ci.yml's: a newer push to a pull request stops the run of the one before.

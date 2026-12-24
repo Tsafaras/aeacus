@@ -29,7 +29,30 @@ defaults:
 # An action is named by its commit: a tag can be moved. rustup reads the toolchain from
 # rust-toolchain.toml.
 jobs:
+  # Whether only Markdown changed, which the checks below don't read. `main` asks for each of them: one left
+  # out by its `if` counts as passed, where a workflow left out by `paths` would be waited for, for ever.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      markdown_only: ${{ steps.diff.outputs.markdown_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge, a pull request's or the one pushed, and `main` before it.
+          fetch-depth: 2
+          persist-credentials: false
+      # A test reads api.md (src/core/tests/error.rs).
+      - id: diff
+        run: |
+          if git diff --quiet HEAD^ HEAD -- . ':!*.md' && git diff --quiet HEAD^ HEAD -- docs/src/api.md; then
+            echo "markdown_only=true" >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
+    needs: changes
+    # `!cancelled()`, here and below: if `changes` fails the checks run, and are not skipped, so passed.
+    if: ${{ !cancelled() && needs.changes.outputs.markdown_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -59,6 +82,8 @@ jobs:
           done
 
   test-linux:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.markdown_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -93,6 +118,8 @@ jobs:
   # On SQLite alone: GitHub runs services on Linux only. The documentation's examples are run here, which
   # `cargo cov` leaves out.
   test-macos:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.markdown_only != 'true' }}
     runs-on: macos-26
     timeout-minutes: 30
     env:
@@ -106,6 +133,8 @@ jobs:
 
   # A change can need more than the lowest versions without touching one. PostgreSQL's is compose.yaml's.
   floors:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.markdown_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
