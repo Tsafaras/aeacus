@@ -12,6 +12,7 @@ impl Expiry for SqliteStore {
     /// Each batch is one short statement: a request waits for it no longer than for another request.
     async fn delete_expired(&self, expired: Expired, limit: u32) -> Result<u64, StoreError> {
         let limit = i64::from(limit);
+        let _turn = self.turn().await?;
         let deleted =
             match expired {
                 Expired::RevokedRefreshTokens { revoked_before } => {

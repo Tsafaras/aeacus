@@ -170,9 +170,10 @@ is the host's own `core::ports::ClaimsHook` in Rust (or none).
 ```rust
 use aeacus::store::sqlite::{self, SqliteStore};
 
-// The file is made if it is missing. WAL mode, a five-second wait for another writer, foreign keys on.
+// The file is made if it is missing. WAL mode, a five-second wait to write, foreign keys on.
 let pool = sqlite::connect("sqlite://auth.db", 5).await?;
 sqlite::migrate(&pool, &[sqlite::EMAIL_CODE, sqlite::MAGIC_LINK]).await?;
+// One store for the file: its writers take turns.
 let store = Arc::new(SqliteStore::new(pool.clone()));
 let app = Router::new().nest("/auth/v1", aeacus::http::router(Arc::new(service)));
 ```

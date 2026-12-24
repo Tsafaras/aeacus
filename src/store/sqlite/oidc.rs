@@ -45,6 +45,7 @@ macro_rules! answered_columns {
 #[async_trait]
 impl OidcStore for SqliteStore {
     async fn save_flow(&self, new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError> {
+        let _turn = self.turn().await?;
         trace::query(
             "INSERT INTO auth_oidc_flows (id, state_hash, browser_hash, provider, code_challenge, redirect_to, again, \
              created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -93,6 +94,7 @@ impl OidcStore for SqliteStore {
         account: &Account,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
+        let _turn = self.turn().await?;
         // The single use: of two answers with one state, the second finds no row.
         let issued = trace::query(
             "UPDATE auth_oidc_flows SET state_hash = NULL, code_hash = $2, code_issued_at = $3, subject = $4, email = $5, \
@@ -131,7 +133,7 @@ impl OidcStore for SqliteStore {
         grant: Grant,
         now: DateTime<Utc>,
     ) -> Result<Option<Linked>, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // Under the write lock: of two trades of one code at once, the
         // second finds it used, and its linking and session are rolled back. The code is remembered, with
         // the session it made; the account is not.
@@ -156,6 +158,7 @@ impl OidcStore for SqliteStore {
     }
 
     async fn end_reused(&self, code_hash: &Secret<String>) -> Result<u64, StoreError> {
+        let _turn = self.turn().await?;
         // Its refresh tokens go with it (ON DELETE CASCADE), and the bearer check refuses its access tokens.
         let ended = trace::query(
             "DELETE FROM auth_sessions WHERE id = (SELECT session_id FROM auth_oidc_flows \
@@ -169,6 +172,7 @@ impl OidcStore for SqliteStore {
     }
 
     async fn save_link(&self, new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError> {
+        let _turn = self.turn().await?;
         trace::query(
             "INSERT INTO auth_oidc_flows (id, kind, start_hash, user_id, link_session_id, provider, code_challenge, \
              redirect_to, created_at) VALUES ($1, 'link', $2, $3, $4, $5, $6, $7, $8)",
@@ -195,6 +199,7 @@ impl OidcStore for SqliteStore {
         browser_hash: &Secret<String>,
         made_after: DateTime<Utc>,
     ) -> Result<Option<Uuid>, StoreError> {
+        let _turn = self.turn().await?;
         // The single use: of two browsers sent with one start, the second finds no row.
         trace::query_scalar(
             "UPDATE auth_oidc_flows SET start_hash = NULL, state_hash = $3, browser_hash = $4 \
@@ -239,7 +244,7 @@ impl OidcStore for SqliteStore {
         subject: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<Identity>, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // Under the write lock, as a removal of a way in is:
         // of two finishes of one code at once, the second finds it used.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
@@ -275,6 +280,7 @@ impl OidcStore for SqliteStore {
         issued_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
+        let _turn = self.turn().await?;
         let deleted = trace::query(
             "DELETE FROM auth_oidc_flows WHERE id IN (SELECT id FROM auth_oidc_flows \
              WHERE (code_issued_at IS NULL AND created_at < $1) OR code_issued_at < $2 LIMIT $3)",

@@ -57,7 +57,7 @@ impl ClientStore for SqliteStore {
         most: u32,
         now: DateTime<Utc>,
     ) -> Result<Added, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // Under the write lock, as the user's deletion is.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(Added::NoUser);
@@ -128,6 +128,7 @@ impl ClientStore for SqliteStore {
     }
 
     async fn revoke_client(&self, user_id: Uuid, id: Uuid, now: DateTime<Utc>) -> Result<Option<Client>, StoreError> {
+        let _turn = self.turn().await?;
         // Of two revocations at once, the second finds the client revoked.
         let row = trace::query(concat!(
             "UPDATE auth_clients SET revoked_at = $3 WHERE id = $2 AND user_id = $1 AND revoked_at IS NULL \
@@ -150,7 +151,7 @@ impl ClientStore for SqliteStore {
         now: DateTime<Utc>,
         stamp_before: DateTime<Utc>,
     ) -> Result<Option<User>, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // Under the write lock: a revocation at the same moment waits, or is seen. Whatever is found
         // gone below, the transaction is dropped, and nothing is used up.
         let owner: Option<Uuid> = trace::query_scalar(
@@ -196,6 +197,7 @@ impl ClientStore for SqliteStore {
     }
 
     async fn delete_expired_clients(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+        let _turn = self.turn().await?;
         let deleted = trace::query(
             "DELETE FROM auth_clients WHERE id IN (SELECT id FROM auth_clients \
              WHERE revoked_at < $1 OR expires_at < $1 LIMIT $2)",
@@ -208,6 +210,7 @@ impl ClientStore for SqliteStore {
     }
 
     async fn delete_expired_assertions(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+        let _turn = self.turn().await?;
         let deleted = trace::query(
             "DELETE FROM auth_client_assertions WHERE rowid IN (SELECT rowid FROM auth_client_assertions \
              WHERE expires_at < $1 LIMIT $2)",

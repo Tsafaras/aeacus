@@ -20,8 +20,9 @@ postgres = [
     "sqlx/postgres",
     "sqlx/tls-rustls-aws-lc-rs-native-roots",
 ]
-# SQLite: the store, the `auth_` tables it works on, in a file and with no server. SQLite is built in.
-sqlite = ["dep:sqlx", "sqlx/sqlite-bundled"]
+# SQLite: the store, the `auth_` tables it works on, in a file and with no server. SQLite is built in;
+# tokio, which sqlx runs on, for the writers' turns.
+sqlite = ["dep:sqlx", "dep:tokio", "sqlx/sqlite-bundled", "tokio/time"]
 # E-mail over SMTP.
 smtp = ["dep:lettre"]
 # The HTTP API as an axum Router; tokio, which axum runs on, for the cookies' one renewal at a time.

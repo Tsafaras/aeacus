@@ -44,7 +44,7 @@ impl MagicLinkStore for SqliteStore {
         again: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // A user deleted meanwhile fails the insert's foreign key.
         let flow_id = flow.as_ref().map(|flow| flow.id);
         if let Some(flow) = flow {
@@ -112,7 +112,7 @@ impl MagicLinkStore for SqliteStore {
         then: AfterLink,
         now: DateTime<Utc>,
     ) -> Result<Option<Redeemed>, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // Whose it is, and whether that user is still there.
         let owner: Option<Uuid> = trace::query_scalar(
             "SELECT user_id FROM auth_magic_link_tokens WHERE token_hash = $1 AND confirmation = $2",
@@ -194,7 +194,7 @@ impl MagicLinkStore for SqliteStore {
         verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
         now: DateTime<Utc>,
     ) -> Result<Option<CodeTry>, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // Whose it is, and whether that user is still there; then the flow.
         let owner: Option<Uuid> =
             trace::query_scalar("SELECT user_id FROM auth_magic_link_flows WHERE auth_code_hash = $1")
@@ -256,7 +256,7 @@ impl MagicLinkStore for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Result<User, NotUsed>, StoreError> {
         let user_id = grant.user_id();
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
         }
@@ -302,6 +302,7 @@ impl MagicLinkStore for SqliteStore {
     }
 
     async fn delete_expired_links(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+        let _turn = self.turn().await?;
         let deleted = trace::query(
             "DELETE FROM auth_magic_link_tokens WHERE token_hash IN (SELECT token_hash FROM \
              auth_magic_link_tokens WHERE created_at < $1 LIMIT $2)",
@@ -319,6 +320,7 @@ impl MagicLinkStore for SqliteStore {
         code_issued_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
+        let _turn = self.turn().await?;
         let deleted = trace::query(
             "DELETE FROM auth_magic_link_flows WHERE id IN (SELECT id FROM auth_magic_link_flows WHERE \
              (code_issued_at IS NULL AND created_at < $1) OR code_issued_at < $2 LIMIT $3)",

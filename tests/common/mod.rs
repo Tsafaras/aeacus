@@ -116,6 +116,9 @@ pub enum TestStore {
     #[cfg(feature = "postgres")]
     Postgres(PgStore, PgPool),
     Sqlite(SqliteStore, SqlitePool),
+    /// SQLite's, a store to each call, as calls of as many processes: the writers of one store take turns
+    /// in it, and these meet in the database.
+    SqliteApart(SqlitePool),
 }
 
 impl TestStore {
@@ -125,7 +128,7 @@ impl TestStore {
         match self {
             #[cfg(feature = "postgres")]
             Self::Postgres(_, pool) => Db::Postgres(pool.clone()),
-            Self::Sqlite(_, pool) => Db::Sqlite(pool.clone()),
+            Self::Sqlite(_, pool) | Self::SqliteApart(pool) => Db::Sqlite(pool.clone()),
         }
     }
 }
@@ -148,6 +151,9 @@ macro_rules! stored {
                     #[cfg(feature = "postgres")]
                     Self::Postgres(store, _) => store.$name($($arg),*).await,
                     Self::Sqlite(store, _) => store.$name($($arg),*).await,
+                    Self::SqliteApart(pool) => {
+                        aeacus::store::sqlite::SqliteStore::new(pool.clone()).$name($($arg),*).await
+                    }
                 }
             })*
         }

@@ -29,8 +29,10 @@ rests on what a store does in one step, and a store that gets one subtly wrong s
 
 A check fails by panicking, as a test does, and says what the store got wrong. What is done at once is
 done by `store::testing::TASKS` tasks: run the suite on a runtime with more than one thread, with a
-pool wide enough for them to meet in the store. Give it a store of its own, because it deletes what
-has run out, whoever made it.
+pool wide enough for them to meet in the database. The writers of one `SqliteStore` wait for each other
+before they get there, so `tests/store.rs` makes one for each call: a step must hold against another
+process too, which shares no store. Give the suite a database of its own, because it deletes what has
+run out, whoever made it.
 
 `tests/store.rs` runs it on each backend's store, a part to a database, and on a store with a deliberate
 fault (a code deleted is put back, so it can be used twice), which the suite must fail. A method added to

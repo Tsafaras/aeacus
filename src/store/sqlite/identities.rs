@@ -107,7 +107,7 @@ impl Identities for SqliteStore {
         subject: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<Identity>, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // Under the write lock, as a removal is: an addition and a removal at once
         // count the same ways in.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
@@ -119,7 +119,7 @@ impl Identities for SqliteStore {
     }
 
     async fn remove_identity(&self, user_id: Uuid, id: Uuid) -> Result<Removal, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // Under the write lock, two removals at once are one after the other: the second counts what
         // the first left, so the last way in is never removed.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
@@ -158,7 +158,7 @@ impl Identities for SqliteStore {
     }
 
     async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         let linked = linked(&mut tx, &link, &grant, now).await?;
         if linked.is_some() {
             trace::commit(tx).await.map_err(failed)?;

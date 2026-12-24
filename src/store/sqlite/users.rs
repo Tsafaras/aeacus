@@ -181,7 +181,7 @@ impl Users for SqliteStore {
     }
 
     async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         if !insert(&mut tx, &new, now).await? {
             return Ok(None);
         }
@@ -191,7 +191,7 @@ impl Users for SqliteStore {
     }
 
     async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         let Some(found) = user(&mut tx, id).await.map_err(failed)? else {
             return Ok(None);
         };
@@ -249,6 +249,7 @@ impl Users for SqliteStore {
     }
 
     async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError> {
+        let _turn = self.turn().await?;
         let deleted = trace::query("DELETE FROM auth_users WHERE id = $1")
             .bind(id)
             .execute(&self.pool)
@@ -263,7 +264,7 @@ impl Users for SqliteStore {
         interval: Duration,
         allowed: &(dyn Fn() -> bool + Sync),
     ) -> Result<EmailClaim, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // Of two requests at once, the second waits for the first's step and then finds the stamp too
         // recent.
         let claimed: Option<Uuid> = trace::query_scalar(

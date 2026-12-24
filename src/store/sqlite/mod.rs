@@ -5,8 +5,13 @@
 //!
 //! SQLite has one writer at a time and no row locks. A step that is one statement is atomic as it is;
 //! a step of several is a transaction that takes the write lock at its start (`BEGIN IMMEDIATE`), so
-//! what it reads holds until it ends, and another writer waits for it ([`connect`]'s busy timeout)
-//! and is never failed by it. Dropped before its commit, a transaction changes nothing.
+//! what it reads holds until it ends. Dropped before its commit, a transaction changes nothing.
+//!
+//! A store's writers wait for each other in the store, in the order they came, and one at a time asks
+//! SQLite for the lock. SQLite alone has no such order: a writer that finds the lock taken sleeps and
+//! looks again, up to 100 ms later, so of several that keep coming one can find it taken every time
+//! until [`connect`]'s busy timeout fails it. That wait is left for what the store can't see: another
+//! process on the file, or the host's own writes.
 //!
 //! A time is kept as the microseconds since the epoch, in UTC: an integer, which sorts and compares
 //! as the time does, whatever the host's time zone, and is as fine as PostgreSQL's. An id is a UUID's
@@ -15,11 +20,13 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::core::error::{DatabaseError, StoreError};
 use crate::store::{Migrations, trace};
@@ -40,21 +47,40 @@ mod sessions;
 mod totp;
 mod users;
 
-/// The store on the `auth_` tables.
+/// The store on the `auth_` tables. Its writers take turns, and so do its clones': a host makes one for
+/// a file.
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    /// Held by the one that writes. Tokio's gives it to those waiting in the order they asked.
+    turn: Arc<Mutex<()>>,
 }
 
 impl SqliteStore {
     /// A store on this pool. The tables are made by [`migrate`].
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            turn: Arc::default(),
+        }
     }
 
-    /// A transaction that holds the write lock from its start: a step of several statements.
-    async fn write(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
-        trace::begin_with(&self.pool, "BEGIN IMMEDIATE").await.map_err(failed)
+    /// The turn to write, which every write has until it ends: a step that is one statement takes it
+    /// here, one of several with its transaction ([`Self::write`]). It is waited for before a
+    /// connection is taken, so that the writers waiting leave the pool's to the readers, and no longer
+    /// than the pool lets a connection be waited for.
+    async fn turn(&self) -> Result<MutexGuard<'_, ()>, StoreError> {
+        trace::turn(&self.turn, self.pool.options().get_acquire_timeout())
+            .await
+            .map_err(failed)
+    }
+
+    /// A transaction that holds the write lock from its start, and its turn: a step of several
+    /// statements. The turn is first, so that a transaction dropped ends before it is given up.
+    async fn write(&self) -> Result<(MutexGuard<'_, ()>, Transaction<'static, Sqlite>), StoreError> {
+        let turn = self.turn().await?;
+        let tx = trace::begin_with(&self.pool, "BEGIN IMMEDIATE").await.map_err(failed)?;
+        Ok((turn, tx))
     }
 }
 
@@ -100,8 +126,9 @@ fn at_or_never(row: &SqliteRow, column: &str) -> Result<Option<DateTime<Utc>>, s
 }
 
 /// A pool on the database of a URL (`sqlite://auth.db`), the file made if it is missing. Each
-/// connection is in WAL mode, so readers never wait for the writer, and waits five seconds for another
-/// writer before it fails; foreign keys are enforced.
+/// connection is in WAL mode, so readers never wait for the writer, and waits five seconds for a writer
+/// that is not the store's own (another process, the host's) before it fails; foreign keys are
+/// enforced. A commit is on the disk before it is answered (SQLite's `synchronous=FULL`).
 pub async fn connect(url: &str, max_connections: u32) -> Result<SqlitePool, sqlx::Error> {
     let options = SqliteConnectOptions::from_str(url)?
         .create_if_missing(true)

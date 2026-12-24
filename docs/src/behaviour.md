@@ -9,10 +9,24 @@
     `auth_users (id)` as they would to `auth.users`.
   - **How a step is atomic.** PostgreSQL: row locks, in one order. SQLite has one writer at a time: a
     step of several statements is a transaction that takes the write lock at its start (`BEGIN
-    IMMEDIATE`), so what it reads holds until it ends; another writer waits for it, up to `connect`'s
-    busy timeout of five seconds, and readers never wait (WAL mode). So `delete_expired`, which on
-    PostgreSQL skips the rows a request holds, on SQLite waits its turn like any writer, a batch at a
-    time.
+    IMMEDIATE`), so what it reads holds until it ends, and readers never wait (WAL mode). So
+    `delete_expired`, which on PostgreSQL skips the rows a request holds, on SQLite waits its turn like
+    any writer, a batch at a time.
+  - **How long a write waits on SQLite.** The writers of one `SqliteStore` take turns, in the order they
+    came, and hold no connection meanwhile. So a write waits for those before it and no more, and as
+    each is on the disk before it is answered (`synchronous=FULL`: a code used up stays used up if the
+    power goes), the disk's time to sync sets how many there are in a second. A renewal is two writes,
+    itself and its audit entry: at 5 ms a sync some 60 renewals a second, at 20 ms some 20. A write
+    whose turn has not come in the pool's `acquire_timeout` (`connect`'s is five seconds) fails, and the
+    request with it, as a `500`: the disk is asked for more than it does.
+
+    Writers that are not that store's have no turn: another process on the file, the host's own
+    statements, a second `SqliteStore`. They and the store wait for each other as SQLite has it, by
+    looking again up to every 100 ms, in no order. One that finds the lock taken each time for five
+    seconds fails with `database is locked` (code 5), though each write it waited for was short. So a
+    host makes one store for a file and clones it, keeps its own transactions in the file short, starts
+    one that will write with `BEGIN IMMEDIATE` (one that reads first and then writes can fail at once,
+    which no timeout helps), and uses PostgreSQL to run several servers.
   - **What a value is kept as.** On SQLite a time is the microseconds since the epoch, in UTC, as an
     integer: it sorts and compares as the time does whatever the host's time zone, and is as fine as
     PostgreSQL's `timestamptz`. An id is a UUID's 16 bytes (sqlx's `Uuid`), JSON is text, and the tables

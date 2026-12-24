@@ -18,12 +18,16 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::future::Future;
+#[cfg(feature = "sqlite")]
+use std::time::Duration;
 
 use sqlx::pool::PoolConnection;
 use sqlx::query::{Query, QueryAs, QueryScalar};
 use sqlx::{
     Connection, Database, Encode, Error, Executor, FromRow, IntoArguments, Pool, SqlSafeStr, SqlStr, Transaction, Type,
 };
+#[cfg(feature = "sqlite")]
+use tokio::sync::{Mutex, MutexGuard};
 use tracing::field::Empty;
 use tracing::{Instrument, Span};
 
@@ -164,6 +168,27 @@ pub(crate) async fn acquire<DB: System>(pool: &Pool<DB>) -> Result<PoolConnectio
         error.r#type = Empty,
     );
     traced(span, pool.acquire()).await
+}
+
+/// A writer's turn, waited for so long at most: a span for the wait, and none when the turn is free. The
+/// conventions name no such span; its fields are theirs.
+#[cfg(feature = "sqlite")]
+pub(crate) async fn turn(turn: &Mutex<()>, at_most: Duration) -> Result<MutexGuard<'_, ()>, Error> {
+    // Never ahead of those waiting: a turn given up goes to the first of them.
+    if let Ok(turn) = turn.try_lock() {
+        return Ok(turn);
+    }
+    let span = tracing::info_span!(
+        "db.write.turn",
+        db.system.name = <sqlx::Sqlite as System>::SYSTEM,
+        otel.status_code = Empty,
+        error.r#type = Empty,
+    );
+    traced(span, async {
+        let late = |_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no turn to write in time");
+        Ok(tokio::time::timeout(at_most, turn.lock()).await.map_err(late)?)
+    })
+    .await
 }
 
 /// `Pool::begin`, traced. The span is the wait for a connection and the `BEGIN` together: sqlx has

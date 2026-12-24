@@ -10,8 +10,11 @@ use crate::harness;
 use crate::common::*;
 use aeacus::Secret;
 use aeacus::core::secret::sha256_hex;
+use aeacus::store::Users;
+use aeacus::store::sqlite::{self, SqliteStore};
 use serde_json::json;
 use tracing::Instrument;
+use uuid::Uuid;
 
 /// The backend this copy of the tests runs on: its module's name.
 const BACKEND: Backend = Backend::of(module_path!());
@@ -158,6 +161,38 @@ async fn a_request_is_a_span_and_its_statements_are_spans_under_it() {
             assert!(!value.contains(&code), "the code is in {name} of {}", span.name);
         }
     }
+}
+
+/// Two of a SQLite store's writers at once: the second's wait for its turn is a span, and the first, which
+/// waits for none, has no such span.
+#[tokio::test]
+async fn a_wait_for_the_turn_to_write_is_a_span() {
+    // PostgreSQL's writers take none.
+    if BACKEND.is_postgres() {
+        return;
+    }
+    let pool = sqlite_pool(&sqlite_file(), 3).await;
+    sqlite::migrate(&pool, &[]).await.unwrap();
+    let store = SqliteStore::new(pool.clone());
+    let all = captured_spans();
+    let run = tracing::info_span!("a traced wait");
+    let held = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    // The first has its turn at once and waits in its statement for the host's transaction to end.
+    let (one, two, end) = tokio::join!(
+        store.delete_user(Uuid::new_v4()).instrument(run.clone()),
+        store.delete_user(Uuid::new_v4()).instrument(run.clone()),
+        held.rollback()
+    );
+    assert!(!one.unwrap() && !two.unwrap());
+    end.unwrap();
+    let all = all.0.lock().unwrap();
+    let waits: Vec<&Seen> = all
+        .iter()
+        .filter(|span| span.name == "db.write.turn" && span.parent == Some("a traced wait"))
+        .collect();
+    assert_eq!(waits.len(), 1, "{waits:#?}");
+    assert_eq!(waits[0].fields["db.system.name"], "sqlite");
+    assert!(!waits[0].fields.contains_key("otel.status_code"), "{waits:#?}");
 }
 
 /// A migration of an empty database, traced: `migrate` is a span, and every statement of it a span

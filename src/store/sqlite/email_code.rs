@@ -28,7 +28,7 @@ impl EmailCodeStore for SqliteStore {
         again: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // A user deleted meanwhile fails the insert's foreign key.
         // One code of a kind to a user, and one to prove it again beside it, so that a stranger's request
         // for a sign-in code takes no such code away: the one before is gone, and its tries with it. The
@@ -67,7 +67,7 @@ impl EmailCodeStore for SqliteStore {
         // 4226 section 7.3: "across login sessions to prevent attacks based on multiple parallel
         // guessing"). Such a code is reached only by the session that asked for it: any other try is at
         // the code beside it.
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         let again: bool = trace::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM auth_email_codes \
              WHERE user_id = $1 AND confirmation = $2 AND again = 1 AND session_id = $3)",
@@ -140,7 +140,7 @@ impl EmailCodeStore for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Result<User, NotUsed>, StoreError> {
         let user_id = grant.user_id();
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // Under the write lock, this and the user's deletion are one after the other.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
@@ -191,6 +191,7 @@ impl EmailCodeStore for SqliteStore {
         tried_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
+        let _turn = self.turn().await?;
         let codes = trace::query(
             "DELETE FROM auth_email_codes WHERE (user_id, confirmation, again) IN (SELECT user_id, confirmation, again \
              FROM auth_email_codes WHERE created_at < $1 LIMIT $2)",

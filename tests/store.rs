@@ -91,20 +91,72 @@ macro_rules! parts {
 
 mod on_sqlite {
     use std::sync::Arc;
+    use std::time::Duration;
 
+    use aeacus::core::model::{Ban, Json};
     use aeacus::methods::{email_code, magic_link};
     use aeacus::store::sqlite::{self, SqliteStore};
-    use aeacus::store::{Migrations, testing};
+    use aeacus::store::{Migrations, NewUser, Users, testing};
+    use chrono::Utc;
     use sqlx::SqlitePool;
+    use uuid::Uuid;
 
-    use crate::common::{sqlite_file, sqlite_pool};
+    use crate::common::{TestStore, sqlite_file, sqlite_pool};
 
-    /// A store on an empty database file with these methods' tables, its pool wide enough for the
-    /// suite's tasks to meet in the database, not in the pool.
-    async fn store(methods: &[Migrations]) -> Option<(Arc<SqliteStore>, SqlitePool)> {
+    /// A store on an empty database file with these methods' tables: a store to each call, and a pool
+    /// wide enough, for the suite's tasks to meet in the database, not in a store's turns or in the pool.
+    async fn store(methods: &[Migrations]) -> Option<(Arc<TestStore>, SqlitePool)> {
         let pool = sqlite_pool(&sqlite_file(), testing::TASKS as u32).await;
         sqlite::migrate(&pool, methods).await.unwrap();
-        Some((Arc::new(SqliteStore::new(pool.clone())), pool))
+        Some((Arc::new(TestStore::SqliteApart(pool.clone())), pool))
+    }
+
+    /// SQLite has no order for its writers: one that keeps finding the lock taken fails, however short
+    /// the others' writes. A store's take turns, and those waiting hold no connection a reader needs.
+    #[tokio::test]
+    async fn a_store_s_writers_take_turns_and_leave_a_connection_to_readers() {
+        let url = sqlite_file();
+        let pool = sqlite_pool(&url, 2).await;
+        sqlite::migrate(&pool, &[]).await.unwrap();
+        let store = SqliteStore::new(pool.clone());
+        let email = |n: usize| format!("writer-{n}@example.test");
+
+        // Another process writes: the first of the store's writers waits for it, the others for theirs.
+        let other = sqlite_pool(&url, 1).await;
+        let held = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let write = |n| {
+            let (store, email) = (store.clone(), email(n));
+            tokio::spawn(async move {
+                let new = NewUser {
+                    id: Uuid::new_v4(),
+                    email,
+                    confirmed: true,
+                    user_metadata: Json::new(),
+                    app_metadata: Json::new(),
+                    ban: Ban::None,
+                    signed_up: false,
+                };
+                store.create_user(new, Utc::now()).await.unwrap().unwrap();
+            })
+        };
+        let writers: Vec<_> = (0..6).map(write).collect();
+        // This runtime has one thread, and starts them in this order.
+        tokio::task::yield_now().await;
+
+        let read = tokio::time::timeout(Duration::from_secs(2), store.user_by_email("nobody@example.test"));
+        assert!(
+            read.await.expect("a reader waited for the writers").unwrap().is_none(),
+            "nobody has that address"
+        );
+        held.rollback().await.unwrap();
+        for writer in writers {
+            writer.await.unwrap();
+        }
+        let written: Vec<String> = sqlx::query_scalar("SELECT email FROM auth_users ORDER BY rowid")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(written, (0..6).map(email).collect::<Vec<_>>());
     }
 
     /// The fault: a code deleted is put back, so the step that uses it up leaves it there.

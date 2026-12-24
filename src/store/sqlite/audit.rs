@@ -25,6 +25,7 @@ pub(super) async fn record(executor: impl sqlx::SqliteExecutor<'_>, entry: Audit
 #[async_trait]
 impl AuditLog for SqliteStore {
     async fn record_audit(&self, entry: AuditEntry) -> Result<(), StoreError> {
+        let _turn = self.turn().await?;
         record(&self.pool, entry).await.map_err(failed)
     }
 }

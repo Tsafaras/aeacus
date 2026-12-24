@@ -261,7 +261,7 @@ impl Sessions for SqliteStore {
         outlived: Outlived,
         now: DateTime<Utc>,
     ) -> Result<Rotation, StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         // Under the write lock: a session's renewals happen one at a time.
         let session_id: Option<Uuid> =
             trace::query_scalar("SELECT session_id FROM auth_refresh_tokens WHERE token_hash = $1")
@@ -377,7 +377,7 @@ impl Sessions for SqliteStore {
             SignOutScope::Local => "DELETE FROM auth_sessions WHERE user_id = $1 AND id = $2",
             SignOutScope::Others => "DELETE FROM auth_sessions WHERE user_id = $1 AND id <> $2",
         };
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(0);
         }
@@ -406,6 +406,7 @@ impl Sessions for SqliteStore {
         claimed_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<Ended>, StoreError> {
+        let _turn = self.turn().await?;
         let rows = trace::query(
             "UPDATE auth_ended_sessions SET tries = tries + 1, claimed_at = $1 WHERE session_id IN \
              (SELECT session_id FROM auth_ended_sessions WHERE claimed_at IS NULL OR claimed_at < $2 \
@@ -421,7 +422,7 @@ impl Sessions for SqliteStore {
     }
 
     async fn forget_ended(&self, session_ids: &[Uuid]) -> Result<(), StoreError> {
-        let mut tx = self.write().await?;
+        let (_turn, mut tx) = self.write().await?;
         for session_id in session_ids {
             trace::query("DELETE FROM auth_ended_sessions WHERE session_id = $1")
                 .bind(session_id)
