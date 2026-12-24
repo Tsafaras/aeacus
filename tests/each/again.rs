@@ -386,6 +386,52 @@ async fn a_link_to_prove_oneself_again_is_traded_only_with_the_session_that_aske
     assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
 }
 
+/// A store that fails as it is asked whose session a bearer is has not said that it is nobody's: a right
+/// code or link is not refused as wrong, nor a request to prove oneself again answered as a stranger's.
+#[tokio::test]
+async fn a_caller_that_could_not_be_looked_up_is_not_taken_for_a_stranger() {
+    let h = open!();
+    let (user, session) = signed_up(&h).await;
+    let mine = token(&session);
+    let sid = claims_of(&mine)["sid"].as_str().unwrap().to_owned();
+    ask_code_again(&h, &mine, &user.email).await.ok();
+    let code = h.code_to(&user.email);
+    let (verifier, challenge) = pkce();
+    let link = json!({"email": user.email, "code_challenge": challenge, "code_challenge_method": "S256"});
+    h.as_user(&mine, "POST", "/magic-link", link.clone()).await.ok();
+    let (_, query, _) = h.open(&h.link_to(&user.email)).await.landing();
+    let traded = json!({"code": query["code"], "code_verifier": verifier});
+    let sent = h.emails_to(&user.email);
+
+    // The session's row can't be read.
+    let steps = h.db.the_cell("sessions", "amr", "id", &sid).await;
+    let set = async |steps: &str| {
+        let postgres = "UPDATE auth.sessions SET amr = $1::jsonb WHERE id = $2::uuid";
+        let sqlite = "UPDATE auth_sessions SET amr = $1 WHERE id = unhex(replace($2, '-', ''))";
+        assert_eq!(h.db.execute(postgres, sqlite, &[steps, &sid]).await, 1);
+    };
+    set("\"no steps\"").await;
+    for (path, body) in [
+        ("/email-code/verify", json!({"email": user.email, "code": code})),
+        ("/magic-link/session", traded.clone()),
+        ("/email-code", json!({"email": user.email})),
+        ("/magic-link", link),
+    ] {
+        let failed = h.as_user(&mine, "POST", path, body).await;
+        failed.refused(500, "server_error");
+    }
+    assert_eq!(h.emails_to(&user.email), sent);
+    assert_eq!(other_session(&h, &user).await, 0);
+
+    // Neither proof was used up by it.
+    let steps = steps.as_str().map_or_else(|| steps.to_string(), str::to_owned);
+    set(&steps).await;
+    let proved = json!({"auth_time": h.clock.now().timestamp()});
+    assert_eq!(verify_again(&h, &mine, &user.email, &code).await.ok(), &proved);
+    let by_link = h.as_user(&mine, "POST", "/magic-link/session", traded).await;
+    assert_eq!(by_link.ok(), &proved);
+}
+
 /// OWASP ASVS 5.0, 7.5.2: "users are able to view and (having authenticated again with at least one
 /// factor) terminate any or all currently active sessions".
 #[tokio::test]

@@ -205,7 +205,7 @@ impl EmailCode {
         bearer: &Secret<String>,
     ) -> Result<Value, AuthError> {
         let email = input::email(&text(request.email))?;
-        let Some(caller) = caller(core, bearer, &email).await else {
+        let Some(caller) = caller(core, bearer, &email).await? else {
             return Ok(self.ask(core, origin, email, false));
         };
         let mut trail = Trail::of(caller.0.id).with("method", NAME).with("again", true);
@@ -301,10 +301,10 @@ impl EmailCode {
                     // Nothing typed is not a try.
                     None => Err(AuthError::validation("A code is required")),
                     Some(code) => match input::email(&text(request.email)) {
-                        Ok(email) => {
-                            let session = session_of(core, bearer).await;
-                            self.check(core, &email, &code, confirmation, session, &mut trail).await
-                        }
+                        Ok(email) => match session_of(core, bearer).await {
+                            Ok(session) => self.check(core, &email, &code, confirmation, session, &mut trail).await,
+                            Err(failed) => Err(failed),
+                        },
                         Err(refused) => Err(refused),
                     },
                 };

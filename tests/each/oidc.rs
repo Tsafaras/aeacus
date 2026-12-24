@@ -450,6 +450,8 @@ async fn the_code_is_traded_once_and_only_with_the_app_s_verifier() {
     let mut reused = h.db.audit_log().await;
     reused.retain(|entry| entry["reason"] == "code_reused" && entry["method"] == "oidc");
     assert!(reused.iter().any(|e| e["sessions_ended"] == 1), "{reused:?}");
+    let told = h.told(&user.id).await;
+    assert!(told.contains(&"session_ended:code_reused".to_owned()), "{told:?}");
     // Nothing of the account is kept once its code is traded, but hashes.
     let left = h.db.count("oidc_flows", "subject", &account("trader")).await;
     assert_eq!(left, 0);

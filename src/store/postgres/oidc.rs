@@ -8,12 +8,15 @@ use sqlx::Row;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
+use super::audit::record;
 use super::identities::{insert, linked};
 use super::users::lock_user;
 use super::{PgStore, failed};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::Identity;
 use crate::core::secret::Secret;
+use crate::methods::CODE_REUSED;
 use crate::methods::oidc::store::{Account, Answered, Flow, LinkAnswered, NewFlow, NewLink, OidcStore};
 use crate::store::trace;
 use crate::store::{Grant, Link, Linked};
@@ -92,7 +95,9 @@ impl OidcStore for PgStore {
         code_hash: &Secret<String>,
         account: &Account,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<bool, StoreError> {
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The single use: of two answers with one state, the second finds no row.
         let issued = trace::query(
             "UPDATE oidc_flows SET state_hash = NULL, code_hash = $2, code_issued_at = $3, subject = $4, email = $5, \
@@ -105,10 +110,15 @@ impl OidcStore for PgStore {
         .bind(&account.email)
         .bind(account.email_verified)
         .bind(account.authenticated_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        Ok(issued.rows_affected() == 1)
+        if issued.rows_affected() == 0 {
+            return Ok(false);
+        }
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
+        Ok(true)
     }
 
     async fn answered(&self, code_hash: &Secret<String>) -> Result<Option<Answered>, StoreError> {
@@ -155,17 +165,24 @@ impl OidcStore for PgStore {
         Ok(Some(linked))
     }
 
-    async fn end_reused(&self, code_hash: &Secret<String>) -> Result<u64, StoreError> {
+    async fn end_reused(&self, code_hash: &Secret<String>, now: DateTime<Utc>) -> Result<u64, StoreError> {
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // Its refresh tokens go with it (ON DELETE CASCADE), and the bearer check refuses its access tokens.
         let ended = trace::query(
             "DELETE FROM sessions WHERE id = (SELECT session_id FROM oidc_flows \
-             WHERE code_hash = $1 AND kind = 'sign_in' AND code_used_at IS NOT NULL)",
+             WHERE code_hash = $1 AND kind = 'sign_in' AND code_used_at IS NOT NULL) RETURNING user_id, id",
         )
         .bind(code_hash.expose())
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
-        Ok(ended.rows_affected())
+        let Some(ended) = ended else { return Ok(0) };
+        let user_id = ended.try_get("user_id").map_err(failed)?;
+        let session_id = ended.try_get("id").map_err(failed)?;
+        let entry = AuditEntry::session_ended(user_id, session_id, CODE_REUSED, now);
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
+        Ok(1)
     }
 
     async fn save_link(&self, new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError> {
@@ -238,6 +255,7 @@ impl OidcStore for PgStore {
         session_id: Uuid,
         subject: &str,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (the one lock order), as a removal of a way in takes it; then the flow:
@@ -265,6 +283,7 @@ impl OidcStore for PgStore {
         let Some(identity) = insert(&mut tx, user_id, crate::methods::oidc::NAME, subject, now).await? else {
             return Ok(None);
         };
+        record(&mut *tx, &entry.about(&identity)).await.map_err(failed)?;
         trace::commit(tx).await.map_err(failed)?;
         Ok(Some(identity))
     }

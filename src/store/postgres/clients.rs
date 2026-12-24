@@ -8,8 +8,10 @@ use sqlx::Row;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
+use super::audit::record;
 use super::users::{lock_user, user};
 use super::{PgStore, failed};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::methods::clients::store::{Added, Assertion, Client, ClientStore, Credential, Found, NewClient};
@@ -55,6 +57,7 @@ impl ClientStore for PgStore {
         new: &NewClient,
         most: u32,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Added, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (`lock_user`), as its deletion takes it.
@@ -92,6 +95,7 @@ impl ClientStore for PgStore {
         .await
         .map_err(failed)?;
         let client = client_of(&row).map_err(failed)?;
+        record(&mut *tx, &entry).await.map_err(failed)?;
         trace::commit(tx).await.map_err(failed)?;
         Ok(Added::Client(client))
     }
@@ -125,7 +129,14 @@ impl ClientStore for PgStore {
         Ok(found.map(|user| Found { client, user }))
     }
 
-    async fn revoke_client(&self, user_id: Uuid, id: Uuid, now: DateTime<Utc>) -> Result<Option<Client>, StoreError> {
+    async fn revoke_client(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<Option<Client>, StoreError> {
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // Of two revocations at once, the second finds the client revoked.
         let row = trace::query(concat!(
             "UPDATE clients SET revoked_at = $3 WHERE id = $2 AND user_id = $1 AND revoked_at IS NULL \
@@ -135,10 +146,14 @@ impl ClientStore for PgStore {
         .bind(user_id)
         .bind(id)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
-        row.as_ref().map(client_of).transpose().map_err(failed)
+        let Some(row) = row else { return Ok(None) };
+        let client = client_of(&row).map_err(failed)?;
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
+        Ok(Some(client))
     }
 
     async fn use_client(
@@ -147,6 +162,7 @@ impl ClientStore for PgStore {
         assertion: Option<&Assertion>,
         now: DateTime<Utc>,
         stamp_before: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<User>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The client's row locked while it is good: a revocation at the same moment waits, or is seen.
@@ -189,6 +205,7 @@ impl ClientStore for PgStore {
         let Some(used) = used.filter(|user| !user.is_banned(now)) else {
             return Ok(None);
         };
+        record(&mut *tx, &entry).await.map_err(failed)?;
         trace::commit(tx).await.map_err(failed)?;
         Ok(Some(used))
     }

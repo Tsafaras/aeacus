@@ -19,13 +19,17 @@ can be. A method gives:
   (`SignInMethod::delete_expired`, a batch at a time with `core::expiry::in_batches`). What the trait
   must do in one step (what is used once, what is counted) it states as its part of the store suite
   (`email_code::store::testing::suite`, "Writing a store"), which every backend's store then passes.
+  A step that changes something a user or an admin would ask after takes its audit entry too
+  (`core::audit::AuditEntry`, made by `Core::entry`) and writes it with the change; a `Grant` has its
+  own. The refusal of one is written after, by `Core::refused`.
 - **its tables**: a `store::Migrations` of its own per backend, the numbered steps that make them,
   which the host passes to `migrate` (below).
 - **its settings** (`settings`): what a client may read of it, the same for everyone.
 - **its kind of way in**, if it adds one (a passkey, an account at a provider): identities of the kind of
   its name, which it finds with `Identities::user_by_identity` and adds while signed in with
   `Core::add_identity` (a fresh proof is asked first), or `Core::add_identity_with` when its store keeps a
-  record of its own with the way in, added in the same step (a passkey's credential). The core does not know the kind. A method that
+  record of its own with the way in, added in the same step, with the audit entry it is given (a passkey's
+  credential). The core does not know the kind. A method that
   vouches for an address (a provider) signs in with `Core::sign_in_vouched` and a `Vouched` (the account,
   the address, whether the provider verified it, and the step's `amr` if not the method's), never by
   matching addresses itself; with `Core::sign_in_vouched_with` when its store uses a proof of its own up

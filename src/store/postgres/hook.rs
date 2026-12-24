@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sqlx::types::Json as SqlJson;
 use sqlx::{AssertSqlSafe, PgPool};
 
-use crate::core::error::{AuthError, HOOK_REFUSED, OWN_CODES};
+use crate::core::error::{AuthError, HOOK_REFUSED, OWN_CODES, StoreError};
 use crate::core::model::{Json, format_time};
 use crate::core::ports::{ClaimsHook, HookInput};
 use crate::store::trace;
@@ -49,7 +49,7 @@ fn kept(code: &str) -> Option<&'static str> {
 }
 
 /// The code a hook named for its refusal: a plain name that isn't the crate's own, else `hook_refused`.
-/// The core holds every hook to the last, but for `server_error`, which a function that refuses can't say.
+/// The core holds every hook to the last, but for a failure's, which a function that refuses can't say.
 fn refusal_code(named: Option<&Value>) -> &'static str {
     let Some(named) = named.filter(|named| !named.is_null()) else {
         return HOOK_REFUSED;
@@ -108,7 +108,10 @@ impl ClaimsHook for PgFunctionHook {
         });
         let failed = |error: sqlx::Error| {
             tracing::error!(%error, "the claims hook failed");
-            AuthError::internal("The claims hook failed")
+            match super::failed(error) {
+                StoreError::Unavailable(_) => AuthError::unavailable("The claims hook could not be asked"),
+                StoreError::Database(_) | StoreError::Other(_) => AuthError::internal("The claims hook failed"),
+            }
         };
         // In a transaction for the timeout's sake, which is the statement's alone (two seconds).
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;

@@ -165,7 +165,8 @@
   feared read: the sessions made by the time of the request, a user at a time, each under the user's
   lock as any sign-out is, so none is skipped for being renewed just then and no request waits for
   the whole of it. A sign-in made while it runs is a new session, which may stay. Both answer how
-  many ended, and leave an audit entry (`signed_out` with `by: admin`; `all_signed_out`). As after
+  many ended, and leave an audit entry for each user (`signed_out` with `by: admin`); everyone's leaves
+  one more, for the whole (`all_signed_out`). As after
   any revocation, the crate's own check refuses the sessions' access tokens at once, and the host's
   back ends are told (above).
 - **A ban ends the user's sessions.** OWASP ASVS 5.0, 7.4.2: "the application terminates all active
@@ -266,7 +267,7 @@
     host's refusal; `open` passes the request as nobody's; `api` hands the route the access
     token it came with, so that the route says why, as of a bearer.
   - **A request that could not be checked is never passed, and never taken for a sign-out.**
-    When the store cannot be asked, every layer answers the server's failure (a 500 problem),
+    When the store cannot be asked, every layer answers the server's failure (a 503 problem, or a 500),
     keeps the cookies, and does not ask the host's refusal: a database that is down sends
     nobody to the sign-in page, and signs nobody out.
   - **An answer to a caller its cookies named is not stored**: `Cache-Control: no-store`, unless

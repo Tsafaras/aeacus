@@ -192,7 +192,7 @@ async fn prepared(h: &Harness) -> (User, Value) {
     let id = user.id.parse().unwrap();
     let maker = named(&user, "maker");
     store
-        .add_identity(id, PROVIDER, &maker, Utc::now())
+        .add_identity(id, PROVIDER, &maker, Utc::now(), entry("identity_added"))
         .await
         .unwrap()
         .unwrap();
@@ -602,6 +602,7 @@ async fn a_code_is_not_used_up_once_its_address_is_no_way_in() {
         account_role: None,
         limit: None,
         seen: Seen::default(),
+        entry: entry("signed_in"),
     });
     let (store, hash) = (h.store(), Secret::new(hash));
     let redeemed = store.redeem_code(false, &hash, false, session, Utc::now());

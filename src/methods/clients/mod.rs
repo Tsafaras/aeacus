@@ -423,10 +423,10 @@ impl Clients {
             .map(|delegated| delegated.scope.clone())
             .unwrap_or_default();
         let store = self.store.clone();
-        let redeem = move |now: DateTime<Utc>| async move {
+        let redeem = move |entry, now: DateTime<Utc>| async move {
             let Some((id, assertion)) = used else { return Ok(None) };
             let stamp_before = now - Duration::seconds(STAMP_EVERY);
-            store.use_client(id, Some(&assertion), now, stamp_before).await
+            store.use_client(id, Some(&assertion), now, stamp_before, entry).await
         };
         let issued = core.sign_in_client(origin, self, delegated, assertion_refused(), trail, redeem);
         Ok(answer(issued.await?, &scope, false))
@@ -582,9 +582,9 @@ impl Clients {
             .map(|delegated| delegated.scope.clone())
             .unwrap_or_default();
         let store = self.store.clone();
-        let redeem = move |now: DateTime<Utc>| async move {
+        let redeem = move |entry, now: DateTime<Utc>| async move {
             let stamp_before = now - Duration::seconds(STAMP_EVERY);
-            store.use_client(id, None, now, stamp_before).await
+            store.use_client(id, None, now, stamp_before, entry).await
         };
         let issued = core.sign_in_client(origin, self, delegated, subject_refused(), trail, redeem);
         Ok(answer(issued.await?, &scope, true))
@@ -792,7 +792,7 @@ impl Clients {
         request: AddRequest,
         stale: Option<AuthError>,
     ) -> Result<Value, AuthError> {
-        let mut trail = Trail::of(user.id).with("by", by);
+        let trail = Trail::of(user.id).with("by", by);
         let made = async {
             if let Some(stale) = stale {
                 return Err(stale);
@@ -800,7 +800,13 @@ impl Clients {
             let now = core.clock.now();
             let new = self.new_client(request, now)?;
             let most = self.settings.most;
-            let added = self.store.add_client(user.id, &new, most, now).await;
+            let kind = match new.credential {
+                Credential::Key(_) => "key",
+                Credential::Issued { .. } => "issuer",
+            };
+            let trail = trail.clone().with("client_id", new.id.to_string()).with("kind", kind);
+            let entry = core.entry(origin, "client_added", trail);
+            let added = self.store.add_client(user.id, &new, most, now, entry).await;
             match added.map_err(store_failed)? {
                 Added::Client(client) => Ok(client),
                 Added::NoUser => Err(AuthError::new(401, "user_not_found", "The user no longer exists")),
@@ -812,35 +818,27 @@ impl Clients {
             }
         };
         let made = made.await;
-        if let Ok(client) = &made {
-            trail.set("client_id", client.id.to_string());
-            let kind = if matches!(client.credential, Credential::Key(_)) {
-                "key"
-            } else {
-                "issuer"
-            };
-            trail.set("kind", kind);
+        core.refused(origin, "client_add_refused", trail, &made).await;
+        if made.is_ok() {
             core.notify(user, "added", NAME);
         }
-        core.outcome(origin, "client_added", "client_add_refused", trail, &made)
-            .await;
         made.map(|client| shown(&client))
     }
 
     /// Revokes a user's client, with the audit entry and the notice.
     async fn end(&self, core: &Core, origin: Origin, user: &User, by: &'static str, id: &str) -> Result<(), AuthError> {
         let trail = Trail::of(user.id).with("by", by).with("client_id", id);
+        let entry = core.entry(origin, "client_revoked", trail.clone());
         let revoked = async {
             let id: Uuid = id.parse().map_err(|_| no_client())?;
-            let revoked = self.store.revoke_client(user.id, id, core.clock.now()).await;
+            let revoked = self.store.revoke_client(user.id, id, core.clock.now(), entry).await;
             revoked.map_err(store_failed)?.ok_or_else(no_client)
         };
         let revoked = revoked.await.map(|_| ());
+        core.refused(origin, "client_revoke_refused", trail, &revoked).await;
         if revoked.is_ok() {
             core.notify(user, "removed", NAME);
         }
-        core.outcome(origin, "client_revoked", "client_revoke_refused", trail, &revoked)
-            .await;
         revoked
     }
 

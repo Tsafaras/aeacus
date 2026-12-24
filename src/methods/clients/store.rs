@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::core::secret::Secret;
@@ -110,7 +111,8 @@ pub struct Assertion {
     pub expires_at: DateTime<Utc>,
 }
 
-/// What clients keep: each client, and the assertions used. Each backend implements it.
+/// What clients keep: each client, and the assertions used. Each backend implements it. A step given an
+/// `entry` writes it in the audit log if it is done, and not otherwise.
 #[async_trait]
 pub trait ClientStore: Send + Sync {
     /// Adds a client to a user, in one step: the user is there, and has fewer than `most` clients not
@@ -121,24 +123,32 @@ pub trait ClientStore: Send + Sync {
         new: &NewClient,
         most: u32,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Added, StoreError>;
     /// A user's clients that are not revoked, oldest first.
     async fn clients(&self, user_id: Uuid) -> Result<Vec<Client>, StoreError>;
     /// A client, revoked, run out or good, with its user.
     async fn client(&self, id: Uuid) -> Result<Option<Found>, StoreError>;
     /// Revokes a user's client: the client, or None when the user has no such client not revoked.
-    async fn revoke_client(&self, user_id: Uuid, id: Uuid, now: DateTime<Utc>) -> Result<Option<Client>, StoreError>;
+    async fn revoke_client(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<Option<Client>, StoreError>;
     /// Uses a client for a token, in one step: the client is there, good at `now`, and its user there
     /// and not banned at `now`;
     /// the assertion, if one, was never used before, and is remembered; when the client was last used
-    /// is stamped `now` if the stamp is older than `stamp_before` (so a client used often is not a write
-    /// each time). The user, or None, using nothing up, when any of these does not hold.
+    /// is stamped `now` if the stamp is older than `stamp_before`. The user, or None, using nothing up, when
+    /// any of these does not hold.
     async fn use_client(
         &self,
         id: Uuid,
         assertion: Option<&Assertion>,
         now: DateTime<Utc>,
         stamp_before: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<User>, StoreError>;
     /// Deletes clients revoked, or run out, before `before`, `limit` at most, in one short step that
     /// waits for no row another request holds: how many it deleted.

@@ -36,6 +36,8 @@ No weak methods: no passwords, SMS codes, security questions, implicit flow or s
   log says which.
 - What is good once is used up by the store in one atomic step, in the same step that makes the
   session. Tries are counted by the store before anything is compared.
+- What is done and its audit entry are one step of the store, which is given the entry (`Core::entry`) and
+  writes it only if it did something. A refusal is no step: `Core::refused` writes it after.
 - Only hashes of codes, tokens and keys are stored. Secrets are `Secret`s and reach no log.
 - A proof made for one method is never accepted by another.
 
@@ -49,7 +51,9 @@ No weak methods: no passwords, SMS codes, security questions, implicit flow or s
   method's. A change to what a store does is made in both, and the suite and the API's tests say if
   they still agree. A statement, a transaction's start and commit and a connection taken from the
   pool are made by `store::trace` (`trace::query`), never by sqlx's own (`sqlx::query`), which clippy
-  refuses (`clippy.toml`): that is what makes each a span (the book's "Traces").
+  refuses (`clippy.toml`): that is what makes each a span (the book's "Traces"). On SQLite every write
+  has its turn (`src/store/sqlite/turns.rs`): one statement runs on `self.turn()`, a step of several on
+  `self.write()`, and `self.reads()` and `self.reader()` refuse anything but a `SELECT`.
 - The store suite (`testing` feature): what a store must do in one step, checked against the traits.
   A store trait's part is its module's `tests/store.rs`, exported as `store::testing`; every backend
   passes them all (`tests/store.rs`). A change to a store trait changes its part.

@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::User;
 use crate::core::secret::Secret;
@@ -58,16 +59,24 @@ pub struct Use {
     pub code: Code,
     /// The hash of the ticket's token the try came with, used up with it.
     pub ticket_hash: Option<Secret<String>>,
-    /// The first code typed of a secret: it turns the second step on, with these recovery codes, as
-    /// their hashes.
-    pub confirm: Option<Vec<Secret<String>>>,
+    /// The first code typed of a secret: it turns the second step on.
+    pub confirm: Option<Confirm>,
     /// The secret encrypted again under the newest key, kept in place of `sealed` in the same step,
     /// when it is under another.
     pub reseal: Option<Sealed>,
 }
 
+/// What turning the second step on keeps, in the step that uses its first code up.
+#[derive(Debug, Clone)]
+pub struct Confirm {
+    /// The recovery codes it comes with, as their hashes.
+    pub recovery_codes: Vec<Secret<String>>,
+    /// Its entry in the audit log, beside that of what the code is granted.
+    pub entry: AuditEntry,
+}
+
 /// What the second step keeps: a user's secret, its recovery codes, the tries. Each backend
-/// implements it.
+/// implements it. A step given an `entry` writes it in the audit log if it is done, and not otherwise.
 #[async_trait]
 pub trait TotpStore: Send + Sync {
     /// Whether the user has a second step: a secret, confirmed.
@@ -99,11 +108,18 @@ pub trait TotpStore: Send + Sync {
         used: Use,
         hashes: Vec<Secret<String>>,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<bool, StoreError>;
     /// Removes the user's second step, its secret and its recovery codes: with `used`, only if that try
     /// is used up in the same step (the user's own removal); without, an admin's. False when nothing was
     /// removed.
-    async fn remove(&self, user_id: Uuid, used: Option<Use>, now: DateTime<Utc>) -> Result<bool, StoreError>;
+    async fn remove(
+        &self,
+        user_id: Uuid,
+        used: Option<Use>,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<bool, StoreError>;
     /// Deletes secrets never confirmed made before `made_before`, `limit` at most, in one short step
     /// that waits for no row another request holds: how many it deleted.
     async fn delete_unconfirmed(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;

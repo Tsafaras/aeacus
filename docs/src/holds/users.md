@@ -32,8 +32,8 @@
   answered as above. Another address is never looked up for it, and the bearer check depends on the
   token alone.
 - **One way to a session.** A method checks its proof and hands it to `Core::sign_in`, which refuses a
-  banned user, signs the token (the hook having its say), has the proof used up as the session is made,
-  and writes the audit entry. A method has no other way to a session; its proof is its own type, taken
+  banned user, signs the token (the hook having its say), and has the proof used up as the session is
+  made and its audit entry written, in one step. A method has no other way to a session; its proof is its own type, taken
   only by its own routes, so a proof made for one method is never accepted by another.
 - **A second step is asked there, once, for every way in.** When the host names one
   (`AuthServiceBuilder::second_step`) and the user has it, a first step makes no session: the store's
@@ -80,8 +80,9 @@
   it was): it can't send an anonymous request sooner, nor hold one back. Its answer is made once the
   e-mail is sent, or refused (below). A code or link sent so is taken only with the session that asked
   for it (`email_codes.session_id`, `magic_link_flows.asked_by`): with no token or any other, it is as
-  if it were not there. A code's guessing is held by the user's own count of tries instead of the
-  interval (the odds, below). The hour's allowance holds it too.
+  if it were not there. A token the store failed to look up is no such token: the request is answered as
+  the server's failure, and the code or link is left as it was. A code's guessing is held by the user's
+  own count of tries instead of the interval (the odds, below). The hour's allowance holds it too.
 - **The last way in is never removed.** The store counts and removes under the user's lock: of two
   removals at once, the second counts what the first left.
 - **Linking is the core's, once** (`Core::sign_in_vouched`, for a method that vouches for an address, a

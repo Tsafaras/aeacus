@@ -21,11 +21,16 @@ documentation when there is one.
     the requests a browser sends at once (`cookies::SessionCookies`).
 - **A refresh that got no answer may be sent again**, with the same token: while the token it issued was
   never used, it renews. Use the token of the answer that arrives last.
+- **A 503 is no refusal**: the server can't answer now. Keep what is held, wait the seconds its
+  `Retry-After` gives, and send the request again. A refresh is sent with the same token, as one that
+  got no answer. A 500 is no refusal either, but is not mended by sending it again at once.
 - **A 401 `refresh_token_reused` is the end of the session**, and of every token of it: sign the user
   in again, and send nothing more with what is held.
 - **Sign out by revoking the refresh token** (`POST /session/revoke`, a form with `token`, as any OAuth
-  library sends it), then forget both tokens. The answer is 200 whatever the token was; a 500 means
-  it may still be good: try again later, as RFC 7009 section 2.2.1 says of a 503.
+  library sends it), then forget both tokens. The answer is 200 whatever the token was. A 503 means it
+  is still good, as far as the client knows (RFC 7009 section 2.2.1: "the client must assume the token
+  still exists and may retry after a reasonable delay"): send it again after the seconds its
+  `Retry-After` gives, before forgetting it.
 - **Before a change to the user's ways in, have the user prove itself again**: a 401
   `insufficient_user_authentication` asks for it. Ask for the code or the link with the access token
   too (`POST /email-code`, `POST /magic-link`), so it is sent at once; send the proof (a code, a link's

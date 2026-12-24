@@ -6,29 +6,39 @@ use chrono::{DateTime, Utc};
 use sqlx::Row;
 use uuid::Uuid;
 
+use super::audit::record;
 use super::identities::has_identity;
 use super::sessions::grant as make;
 use super::users::{confirm, lock_user, stamp_email, user};
 use super::{PgStore, failed};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{EMAIL, User};
 use crate::core::secret::Secret;
-use crate::methods::NotUsed;
 use crate::methods::magic_link::store::{
     AfterLink, CodeOutcome, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed,
 };
+use crate::methods::{CODE_REUSED, NotUsed};
 use crate::store::Grant;
 use crate::store::trace;
 
-/// Ends the session a code made, used again: RFC 6749 section 4.1.2, "SHOULD revoke (when possible) all
-/// tokens previously issued based on that authorization code". Its refresh tokens go with it, and its
-/// access tokens are refused by the bearer check, which finds no session.
-async fn end_session(connection: &mut sqlx::PgConnection, session_id: Option<Uuid>) -> Result<(), sqlx::Error> {
-    if let Some(session_id) = session_id {
-        trace::query("DELETE FROM sessions WHERE id = $1")
-            .bind(session_id)
-            .execute(&mut *connection)
-            .await?;
+/// Ends the session a user's code made, used again: RFC 6749 section 4.1.2, "SHOULD revoke (when
+/// possible) all tokens previously issued based on that authorization code". Its refresh tokens go with
+/// it, and its access tokens are refused by the bearer check, which finds no session.
+async fn end_session(
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    session_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let Some(session_id) = session_id else { return Ok(()) };
+    let ended = trace::query("DELETE FROM sessions WHERE id = $1")
+        .bind(session_id)
+        .execute(&mut *connection)
+        .await?;
+    if ended.rows_affected() > 0 {
+        let entry = AuditEntry::session_ended(user_id, session_id, CODE_REUSED, now);
+        record(&mut *connection, &entry).await?;
     }
     Ok(())
 }
@@ -43,6 +53,7 @@ impl MagicLinkStore for PgStore {
         flow: Option<NewFlow>,
         again: Option<Uuid>,
         now: DateTime<Utc>,
+        entry: Option<AuditEntry>,
     ) -> Result<(), StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (`lock_user`); a user deleted meanwhile fails the insert's foreign key.
@@ -81,6 +92,9 @@ impl MagicLinkStore for PgStore {
         // A link to prove the user again is outside the address's interval: it neither claims nor moves it.
         if again.is_none() {
             stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
+        }
+        if let Some(entry) = &entry {
+            record(&mut *tx, entry).await.map_err(failed)?;
         }
         trace::commit(tx).await.map_err(failed)
     }
@@ -142,24 +156,20 @@ impl MagicLinkStore for PgStore {
         .await
         .map_err(failed)?;
         let Some(flow_id) = flow_id else { return Ok(None) };
-        let code_issued = match &then {
-            AfterLink::Session(_) => false,
-            AfterLink::AuthCode(code_hash) => {
-                let issued =
-                    trace::query("UPDATE magic_link_flows SET code_issued_at = $2, auth_code_hash = $3 WHERE id = $1")
-                        .bind(flow_id)
-                        .bind(now)
-                        .bind(code_hash.expose())
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(failed)?;
-                // Dropping the transaction here leaves the token as it was.
-                if issued.rows_affected() == 0 {
-                    return Ok(Some(Redeemed::NoFlow));
-                }
-                true
+        if let AfterLink::AuthCode(code_hash, _) = &then {
+            let issued =
+                trace::query("UPDATE magic_link_flows SET code_issued_at = $2, auth_code_hash = $3 WHERE id = $1")
+                    .bind(flow_id)
+                    .bind(now)
+                    .bind(code_hash.expose())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+            // Dropping the transaction here leaves the token as it was.
+            if issued.rows_affected() == 0 {
+                return Ok(Some(Redeemed::NoFlow));
             }
-        };
+        }
         // The user's other link, of the other kind, goes too: a link used ends what was asked.
         trace::query("DELETE FROM magic_link_tokens WHERE user_id = $1")
             .bind(id)
@@ -180,8 +190,10 @@ impl MagicLinkStore for PgStore {
                     .map_err(failed)?
                     .map(|user| Redeemed::Session(Box::new(user)))
             }
-            AfterLink::AuthCode(_) if code_issued => Some(Redeemed::AuthCode),
-            AfterLink::AuthCode(_) => Some(Redeemed::NoFlow),
+            AfterLink::AuthCode(_, entry) => {
+                record(&mut *tx, &entry).await.map_err(failed)?;
+                Some(Redeemed::AuthCode)
+            }
         };
         trace::commit(tx).await.map_err(failed)?;
         Ok(redeemed)
@@ -221,7 +233,7 @@ impl MagicLinkStore for PgStore {
         let asked_by: Option<Uuid> = row.try_get("asked_by").map_err(failed)?;
         let challenge = Secret::new(row.try_get("code_challenge").map_err(failed)?);
         let outcome = if used_at.is_some() {
-            end_session(&mut tx, session_id).await.map_err(failed)?;
+            end_session(&mut tx, user_id, session_id, now).await.map_err(failed)?;
             CodeOutcome::UsedBefore
         } else if verifies(challenge) {
             CodeOutcome::Verified
@@ -277,9 +289,8 @@ impl MagicLinkStore for PgStore {
         // The single use: of two requests with one code, the second finds it used, and the session the
         // first made is ended, as for any second use.
         if used_at.is_some() {
-            end_session(&mut tx, row.try_get("session_id").map_err(failed)?)
-                .await
-                .map_err(failed)?;
+            let session_id = row.try_get("session_id").map_err(failed)?;
+            end_session(&mut tx, user_id, session_id, now).await.map_err(failed)?;
             trace::commit(tx).await.map_err(failed)?;
             return Ok(Err(NotUsed::Gone));
         }

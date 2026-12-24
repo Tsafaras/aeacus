@@ -12,7 +12,7 @@ impl Expiry for SqliteStore {
     /// Each batch is one short statement: a request waits for it no longer than for another request.
     async fn delete_expired(&self, expired: Expired, limit: u32) -> Result<u64, StoreError> {
         let limit = i64::from(limit);
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         let deleted =
             match expired {
                 Expired::RevokedRefreshTokens { revoked_before } => {
@@ -22,7 +22,7 @@ impl Expiry for SqliteStore {
                     )
                     .bind(micros(revoked_before))
                     .bind(limit)
-                    .execute(&self.pool)
+                    .execute(&turn)
                     .await
                 }
                 Expired::SessionsWithoutRefreshToken => {
@@ -31,7 +31,7 @@ impl Expiry for SqliteStore {
                      (SELECT 1 FROM auth_refresh_tokens r WHERE r.session_id = s.id) LIMIT $1)",
                     )
                     .bind(limit)
-                    .execute(&self.pool)
+                    .execute(&turn)
                     .await
                 }
                 Expired::Sessions(outlived) => {
@@ -42,7 +42,7 @@ impl Expiry for SqliteStore {
                     .bind(micros(outlived.made_before))
                     .bind(micros(outlived.used_before))
                     .bind(limit)
-                    .execute(&self.pool)
+                    .execute(&turn)
                     .await
                 }
                 Expired::AuditEntries { written_before } => {
@@ -52,7 +52,7 @@ impl Expiry for SqliteStore {
                     )
                     .bind(micros(written_before))
                     .bind(limit)
-                    .execute(&self.pool)
+                    .execute(&turn)
                     .await
                 }
                 // With its rows, by `ON DELETE CASCADE`: its way in, a code or a link it was never sent.
@@ -63,7 +63,7 @@ impl Expiry for SqliteStore {
                     )
                     .bind(micros(emailed_before))
                     .bind(limit)
-                    .execute(&self.pool)
+                    .execute(&turn)
                     .await
                 }
                 Expired::Tickets { made_before } => trace::query(
@@ -72,7 +72,7 @@ impl Expiry for SqliteStore {
                 )
                 .bind(micros(made_before))
                 .bind(limit)
-                .execute(&self.pool)
+                .execute(&turn)
                 .await,
             };
         Ok(deleted.map_err(failed)?.rows_affected())

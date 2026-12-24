@@ -54,7 +54,7 @@ use crate::store::Grant;
 mod http;
 pub mod store;
 
-use store::{Attempt, Code, Sealed, TotpStore, Use};
+use store::{Attempt, Code, Confirm, Sealed, TotpStore, Use};
 
 /// Its name: in a session's steps, the audit log and `GET /settings`.
 pub const NAME: &str = "totp";
@@ -417,10 +417,7 @@ impl Totp {
             (None, _) => Err(trail.refuse("no_ticket", refused())),
         };
         // A secret made is no change yet: the entry of one turned on is written when it is.
-        if started.is_err() {
-            let (done, refused) = ("second_step_added", "second_step_add_refused");
-            core.outcome(origin, done, refused, trail, &started).await;
-        }
+        core.refused(origin, "second_step_add_refused", trail, &started).await;
         started
     }
 
@@ -528,9 +525,8 @@ impl Totp {
             sealed,
             code,
             ticket_hash: ticket.map(sha256_hex),
-            confirm: recovery_codes
-                .as_ref()
-                .map(|codes| codes.iter().map(recovery_hash).collect()),
+            // Only [`Totp::verify`] turns one on.
+            confirm: None,
         };
         Ok(Checked { used, recovery_codes })
     }
@@ -563,14 +559,20 @@ impl Totp {
             trail.set("with", "recovery_code");
         }
         let (proof, recovery_codes) = match (checked, user) {
-            (Ok(checked), Some(user)) => {
+            (Ok(Checked { used, recovery_codes }), Some(user)) => {
+                // The first code turns the second step on as it is used up.
+                let turned_on = Trail::of(user.id).with("by", "user");
+                let confirm = recovery_codes.as_ref().map(|codes| Confirm {
+                    recovery_codes: codes.iter().map(recovery_hash).collect(),
+                    entry: core.entry(origin, "second_step_added", turned_on),
+                });
                 let proof = TotpProof {
                     store: self.store.clone(),
                     user: user.clone(),
                     ticket: held.as_ref().map(|(ticket, _)| ticket.clone()),
-                    used: checked.used,
+                    used: Use { confirm, ..used },
                 };
-                (Ok(proof), checked.recovery_codes)
+                (Ok(proof), recovery_codes)
             }
             (Ok(_), None) => (Err(refused()), None),
             (Err(refusal), _) => (Err(refusal), None),
@@ -578,8 +580,6 @@ impl Totp {
         let signed_in = core.sign_in(origin, self, proof, None, bearer, trail).await?;
         let mut answer = signed_in.to_json();
         if let (Some(codes), Some(user)) = (recovery_codes, user) {
-            let trail = Trail::of(user.id).with("by", "user");
-            core.record(origin, "second_step_added", trail).await;
             core.notify(user, "added", NAME);
             answer["recovery_codes"] = codes.iter().map(|code| code.expose().as_str()).collect();
         }
@@ -606,7 +606,8 @@ impl Totp {
             if checked.recovery_codes.is_some() {
                 return Err(trail.refuse("no_second_step", refused()));
             }
-            let removed = self.store.remove(user.id, Some(checked.used), now).await;
+            let entry = core.entry(origin, "second_step_removed", trail.clone());
+            let removed = self.store.remove(user.id, Some(checked.used), now, entry).await;
             match removed.map_err(store_failed)? {
                 true => Ok(()),
                 // Another request used the code up between the check and here.
@@ -614,8 +615,8 @@ impl Totp {
             }
         };
         let removed = removed.await;
-        let (done, refused) = ("second_step_removed", "second_step_remove_refused");
-        core.outcome(origin, done, refused, trail, &removed).await;
+        core.refused(origin, "second_step_remove_refused", trail, &removed)
+            .await;
         if removed.is_ok() {
             core.notify(&user, "removed", NAME);
         }
@@ -657,15 +658,19 @@ impl Totp {
             }
             let codes = new_recovery_codes()?;
             let hashes = codes.iter().map(recovery_hash).collect();
-            let replaced = self.store.replace_recovery_codes(checked.used, hashes, now).await;
+            let entry = core.entry(origin, "recovery_codes_renewed", trail.clone());
+            let replaced = self
+                .store
+                .replace_recovery_codes(checked.used, hashes, now, entry)
+                .await;
             match replaced.map_err(store_failed)? {
                 true => Ok(codes),
                 false => Err(trail.refuse("unknown_or_used", refused())),
             }
         };
         let renewed = renewed.await;
-        let (done, refused) = ("recovery_codes_renewed", "recovery_codes_renew_refused");
-        core.outcome(origin, done, refused, trail, &renewed).await;
+        core.refused(origin, "recovery_codes_renew_refused", trail, &renewed)
+            .await;
         let codes = renewed?;
         Ok(json!({ "recovery_codes": codes.iter().map(|code| code.expose().as_str()).collect::<Vec<_>>() }))
     }
@@ -679,7 +684,9 @@ impl Totp {
         let id: Uuid = id.parse().map_err(|_| no_user())?;
         let user = core.store.user_by_id(id).await.map_err(store_failed)?;
         let user = user.ok_or_else(no_user)?;
-        let removed = self.store.remove(user.id, None, core.clock.now()).await;
+        let trail = Trail::of(user.id).with("by", "admin");
+        let entry = core.entry(origin, "second_step_removed", trail.clone());
+        let removed = self.store.remove(user.id, None, core.clock.now(), entry).await;
         let removed = match removed.map_err(store_failed)? {
             true => Ok(()),
             false => Err(AuthError::not_found(
@@ -687,9 +694,8 @@ impl Totp {
                 "The user has no second step",
             )),
         };
-        let trail = Trail::of(user.id).with("by", "admin");
-        let (done, refused) = ("second_step_removed", "second_step_remove_refused");
-        core.outcome(origin, done, refused, trail, &removed).await;
+        core.refused(origin, "second_step_remove_refused", trail, &removed)
+            .await;
         if removed.is_ok() {
             core.notify(&user, "removed", NAME);
         }

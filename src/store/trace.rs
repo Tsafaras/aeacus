@@ -105,9 +105,39 @@ where
     }
 }
 
+/// What a statement runs on: an executor of sqlx's, or a store's own way to one, which may refuse the
+/// statement. SQLite's pool is neither: its store gives it out to read, or with a turn to write.
+pub(crate) trait On {
+    // An `Executor`, whose lifetime is not named here: a trait that has it can't be held in a future that
+    // is `Send`.
+    type Executor;
+
+    fn executor(self, statement: &str) -> Result<Self::Executor, Error>;
+}
+
+/// The executors a statement runs on as it is.
+macro_rules! executors {
+    ($($feature:literal: $executor:ty),+) => {$(
+        #[cfg(feature = $feature)]
+        impl On for $executor {
+            type Executor = Self;
+
+            fn executor(self, _: &str) -> Result<Self, Error> {
+                Ok(self)
+            }
+        }
+    )+};
+}
+
+executors!(
+    "postgres": &sqlx::PgPool,
+    "postgres": &mut sqlx::PgConnection,
+    "sqlite": &mut sqlx::SqliteConnection
+);
+
 /// The verb of a statement that has one: a `WITH` may hold several, and is left unnamed ("Database
 /// spans", `db.operation.name`: given if a single one describes the call).
-fn operation(text: &str) -> Option<&str> {
+pub(crate) fn operation(text: &str) -> Option<&str> {
     let verb = text.split_whitespace().next()?;
     ["SELECT", "INSERT", "UPDATE", "DELETE", "BEGIN", "COMMIT"]
         .iter()
@@ -244,11 +274,13 @@ macro_rules! runs {
     ($($run:ident -> $answer:ty),+) => {$(
         // Which of them a build uses depends on the methods it has.
         #[allow(dead_code)]
-        pub(crate) async fn $run<'e, 'c: 'e, E>(self, executor: E) -> Result<$answer, Error>
+        pub(crate) async fn $run<'e, 'c: 'e, E>(self, on: E) -> Result<$answer, Error>
         where
             'q: 'e,
-            E: 'e + Executor<'c, Database = DB>,
+            E: 'e + On,
+            E::Executor: 'e + Executor<'c, Database = DB>,
         {
+            let executor = on.executor(self.text.as_str())?;
             let span = span::<DB>(self.text.as_str(), operation(self.text.as_str()), self.summary);
             traced(span, self.query.$run(executor)).await
         }
@@ -262,21 +294,23 @@ macro_rules! runs_for_one {
     ($row:ty) => {
         // Which of them a build uses depends on the methods it has.
         #[allow(dead_code)]
-        pub(crate) async fn fetch_optional<'e, 'c: 'e, E>(self, executor: E) -> Result<Option<$row>, Error>
+        pub(crate) async fn fetch_optional<'e, 'c: 'e, E>(self, on: E) -> Result<Option<$row>, Error>
         where
             'q: 'e,
-            E: 'e + Executor<'c, Database = DB>,
+            E: 'e + On,
+            E::Executor: 'e + Executor<'c, Database = DB>,
         {
-            Ok(self.fetch_all(executor).await?.into_iter().next())
+            Ok(self.fetch_all(on).await?.into_iter().next())
         }
 
         #[allow(dead_code)]
-        pub(crate) async fn fetch_one<'e, 'c: 'e, E>(self, executor: E) -> Result<$row, Error>
+        pub(crate) async fn fetch_one<'e, 'c: 'e, E>(self, on: E) -> Result<$row, Error>
         where
             'q: 'e,
-            E: 'e + Executor<'c, Database = DB>,
+            E: 'e + On,
+            E::Executor: 'e + Executor<'c, Database = DB>,
         {
-            self.fetch_optional(executor).await?.ok_or(Error::RowNotFound)
+            self.fetch_optional(on).await?.ok_or(Error::RowNotFound)
         }
     };
 }

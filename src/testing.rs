@@ -38,7 +38,10 @@ pub async fn sign_in(service: &AuthService, email: &str) -> Result<Session, Auth
                 ban: Ban::None,
                 signed_up: false,
             };
-            let made = core.store.create_user(new, core.clock.now()).await.map_err(failed)?;
+            let trail = Trail::of(new.id).with("by", "testing");
+            let entry = core.entry(Origin::default(), "user_created", trail);
+            let made = core.store.create_user(new, core.clock.now(), entry).await;
+            let made = made.map_err(failed)?;
             // Made by another test at the same moment: that one.
             match made {
                 Some(user) => user,

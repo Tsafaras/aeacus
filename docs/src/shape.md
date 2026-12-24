@@ -64,7 +64,7 @@ The core has no feature. What a server is made of is optional:
 | Feature | Adds |
 |---|---|
 | `postgres` | `store::postgres`: `PgStore` on the `auth` schema's tables; `migrate`, which brings them up to date (below); `PgFunctionHook` |
-| `sqlite` | `store::sqlite`: `SqliteStore` on tables named `auth_`, in a file and with no server (SQLite is built in); `connect` (WAL mode, a busy timeout) and `migrate` ("The schema"). The claims hook is a `ClaimsHook` the host writes in Rust |
+| `sqlite` | `store::sqlite`: `SqliteStore` on tables named `auth_`, in a file and with no server (SQLite is built in); `connect` (WAL mode, a busy timeout), `migrate` ("The schema") and `SqliteStore::write`, a transaction for the host's own writes in the file ("Behaviour to know"). The claims hook is a `ClaimsHook` the host writes in Rust |
 | `smtp` | `SmtpMailer`: sends each e-mail as HTML |
 | `logout` | `logout::HttpLogoutReceiver`: tells a back end of the host's over HTTPS that a session ended (OpenID Connect Back-Channel Logout 1.0), by `reqwest` with rustls |
 | `axum` | `http::router`: the API as an axum `Router`, to serve or to nest; each method's routes (`SignInMethod::routes`); `cookies::SessionCookies`: a session kept in cookies, for a host that renders its pages on the server (below) |

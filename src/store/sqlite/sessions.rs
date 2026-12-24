@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::audit::record;
 use super::users::{is_there, user};
 use super::{SqliteStore, at, at_or_never, failed, micros};
-use crate::core::audit::{AuditEntry, Who};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{AmrEntry, Ticket};
 use crate::core::secret::Secret;
@@ -20,9 +20,23 @@ use crate::store::{
 };
 
 /// What a proof's use makes, in the transaction that uses it up, the write lock held: a session, a
-/// ticket for the second step, or steps of a session that exists. False when that session is no longer
-/// there, or not the user's: the caller then makes nothing, and its transaction is dropped.
+/// ticket for the second step, or steps of a session that exists; and its entry in the audit log. False
+/// when that session is no longer there, or not the user's: the caller then makes nothing, and its
+/// transaction is dropped.
 pub(super) async fn grant(
+    connection: &mut SqliteConnection,
+    grant: &Grant,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let made = make(connection, grant, now).await?;
+    if made {
+        record(&mut *connection, grant.entry()).await?;
+    }
+    Ok(made)
+}
+
+/// The same without its entry, for the linking step, which writes its own around it.
+pub(super) async fn make(
     connection: &mut SqliteConnection,
     grant: &Grant,
     now: DateTime<Utc>,
@@ -56,6 +70,7 @@ pub(super) async fn grant(
             user_id,
             session_id,
             steps,
+            entry: _,
         } => {
             let kept: Option<SqlJson<Vec<AmrEntry>>> =
                 trace::query_scalar("SELECT amr FROM auth_sessions WHERE id = $1 AND user_id = $2")
@@ -121,19 +136,8 @@ async fn create_session(
     .fetch_all(&mut *connection)
     .await?;
     for session_id in ended {
-        let details = [("session_id", session_id), ("for_session", new.id)];
-        let entry = AuditEntry {
-            at: now,
-            action: "session_ended",
-            who: Who::User(new.user_id),
-            reason: Some("too_many_sessions"),
-            details: details
-                .into_iter()
-                .map(|(name, id)| (name.to_owned(), id.to_string().into()))
-                .collect(),
-            address: None,
-        };
-        record(&mut *connection, entry).await?;
+        let entry = AuditEntry::session_ended(new.user_id, session_id, "too_many_sessions", now);
+        record(&mut *connection, &entry.with("for_session", new.id.to_string())).await?;
     }
     Ok(())
 }
@@ -176,7 +180,7 @@ impl Sessions for SqliteStore {
             "SELECT id, amr, created_at, refreshed_at, device_name, address FROM auth_sessions WHERE id = $1",
         )
         .bind(session_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reads())
         .await
         .map_err(failed)?;
         row.as_ref().map(kept).transpose().map_err(failed)
@@ -188,7 +192,7 @@ impl Sessions for SqliteStore {
              ORDER BY created_at DESC, id",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.reads())
         .await
         .map_err(failed)?;
         rows.iter().map(kept).collect::<Result<_, _>>().map_err(failed)
@@ -199,7 +203,7 @@ impl Sessions for SqliteStore {
             "SELECT user_id, session_id, step, account_role, created_at FROM auth_second_step_tickets WHERE token_hash = $1",
         )
         .bind(token_hash.expose())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reads())
         .await
         .map_err(failed)?;
         let Some(row) = row else { return Ok(None) };
@@ -214,20 +218,20 @@ impl Sessions for SqliteStore {
     }
 
     async fn refresh_token_owner(&self, token_hash: &Secret<String>) -> Result<Option<RefreshTokenOwner>, StoreError> {
-        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
+        let mut reader = self.reader().await.map_err(failed)?;
         let row = trace::query(
             "SELECT s.user_id, s.id AS session_id, s.account_role FROM auth_refresh_tokens r \
              JOIN auth_sessions s ON s.id = r.session_id WHERE r.token_hash = $1",
         )
         .bind(token_hash.expose())
-        .fetch_optional(&mut *connection)
+        .fetch_optional(&mut reader)
         .await
         .map_err(failed)?;
         let Some(row) = row else { return Ok(None) };
         let user_id: Uuid = row.try_get("user_id").map_err(failed)?;
         let session_id: Uuid = row.try_get("session_id").map_err(failed)?;
         let account_role: Option<String> = row.try_get("account_role").map_err(failed)?;
-        let owner = user(&mut connection, user_id).await.map_err(failed)?;
+        let owner = user(&mut reader, user_id).await.map_err(failed)?;
         Ok(owner.map(|user| RefreshTokenOwner {
             user,
             session_id,
@@ -260,8 +264,9 @@ impl Sessions for SqliteStore {
         reuse_interval: Duration,
         outlived: Outlived,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Rotation, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock: a session's renewals happen one at a time.
         let session_id: Option<Uuid> =
             trace::query_scalar("SELECT session_id FROM auth_refresh_tokens WHERE token_hash = $1")
@@ -312,11 +317,15 @@ impl Sessions for SqliteStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
-            trace::commit(tx).await.map_err(failed)?;
-            return Ok(match ended {
+            let rotation = match ended {
                 Some(which) if !reuse => Rotation::Ended(which),
                 _ => Rotation::AlreadyUsed,
-            });
+            };
+            if let Some(entry) = rotation.entry(entry) {
+                record(&mut *tx, &entry).await.map_err(failed)?;
+            }
+            tx.commit().await.map_err(failed)?;
+            return Ok(rotation);
         }
         match revoked_at {
             // Its first use.
@@ -366,18 +375,27 @@ impl Sessions for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        if let Some(entry) = Rotation::Issued.entry(entry) {
+            record(&mut *tx, &entry).await.map_err(failed)?;
+        }
+        tx.commit().await.map_err(failed)?;
         Ok(Rotation::Issued)
     }
 
-    async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError> {
+    async fn sign_out(
+        &self,
+        user_id: Uuid,
+        session_id: Uuid,
+        scope: SignOutScope,
+        entry: AuditEntry,
+    ) -> Result<u64, StoreError> {
         // A session's refresh tokens go with it (ON DELETE CASCADE).
         let statement = match scope {
             SignOutScope::Global => "DELETE FROM auth_sessions WHERE user_id = $1 AND $2 IS NOT NULL",
             SignOutScope::Local => "DELETE FROM auth_sessions WHERE user_id = $1 AND id = $2",
             SignOutScope::Others => "DELETE FROM auth_sessions WHERE user_id = $1 AND id <> $2",
         };
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(0);
         }
@@ -387,7 +405,10 @@ impl Sessions for SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        if let Some(entry) = scope.entry(entry, ended.rows_affected()) {
+            record(&mut *tx, &entry).await.map_err(failed)?;
+        }
+        tx.commit().await.map_err(failed)?;
         Ok(ended.rows_affected())
     }
 
@@ -395,7 +416,7 @@ impl Sessions for SqliteStore {
         trace::query_scalar("SELECT DISTINCT user_id FROM auth_sessions WHERE created_at <= $1 LIMIT $2")
             .bind(micros(made_by))
             .bind(i64::from(limit))
-            .fetch_all(&self.pool)
+            .fetch_all(self.reads())
             .await
             .map_err(failed)
     }
@@ -406,7 +427,7 @@ impl Sessions for SqliteStore {
         claimed_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<Ended>, StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         let rows = trace::query(
             "UPDATE auth_ended_sessions SET tries = tries + 1, claimed_at = $1 WHERE session_id IN \
              (SELECT session_id FROM auth_ended_sessions WHERE claimed_at IS NULL OR claimed_at < $2 \
@@ -415,14 +436,14 @@ impl Sessions for SqliteStore {
         .bind(micros(now))
         .bind(micros(claimed_before))
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&turn)
         .await
         .map_err(failed)?;
         rows.iter().map(ended).collect::<Result<_, _>>().map_err(failed)
     }
 
     async fn forget_ended(&self, session_ids: &[Uuid]) -> Result<(), StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         for session_id in session_ids {
             trace::query("DELETE FROM auth_ended_sessions WHERE session_id = $1")
                 .bind(session_id)
@@ -430,6 +451,6 @@ impl Sessions for SqliteStore {
                 .await
                 .map_err(failed)?;
         }
-        trace::commit(tx).await.map_err(failed)
+        tx.commit().await.map_err(failed)
     }
 }

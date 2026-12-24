@@ -307,21 +307,14 @@ fn unseen<'a, T: PartialEq + 'a>(new: &Option<T>, others: impl Iterator<Item = &
         .is_some_and(|new| others.peek().is_some() && others.all(|other| other != new))
 }
 
-/// The audit actions of a proof: what it got, or that it was refused, signing in or signed in already.
-fn actions(signed_in: &Result<SignedIn, AuthError>, again: bool) -> (&'static str, &'static str) {
-    let done = match signed_in {
-        Ok(SignedIn::SecondStep { .. }) => "second_step_asked",
-        Ok(SignedIn::Step { .. }) => "proved_again",
-        _ => "signed_in",
-    };
-    (
-        done,
-        if again {
-            "proof_again_refused"
-        } else {
-            "sign_in_refused"
-        },
-    )
+/// The audit action of a proof refused, signing in or signed in already. What one taken got is the
+/// grant's own entry ([`Core::plan`]).
+fn refusal_of(again: bool) -> &'static str {
+    if again {
+        "proof_again_refused"
+    } else {
+        "sign_in_refused"
+    }
 }
 
 const BANNED: &str = "The user is banned";
@@ -384,45 +377,64 @@ pub(super) fn store_failed(doing: &'static str) -> impl FnOnce(StoreError) -> Au
 }
 
 impl Core {
-    /// Writes an entry of the audit log. If it can't be written, that is logged and the request's answer
-    /// stands: what the entry is about has happened.
-    #[tracing::instrument(skip_all)]
-    pub async fn record(&self, origin: Origin, action: &'static str, trail: Trail) {
-        let entry = AuditEntry {
+    /// An entry of the audit log about something done, for the store's step that does it, which writes
+    /// both or neither.
+    pub fn entry(&self, origin: Origin, action: &'static str, trail: Trail) -> AuditEntry {
+        AuditEntry {
             at: self.clock.now(),
             action,
             who: trail.who,
             reason: trail.reason,
             details: trail.details,
             address: origin.address,
-        };
+        }
+    }
+
+    /// Writes an entry by itself, about what no step of the store's did: a refusal, an e-mail sent. If it
+    /// can't be written, that is logged and the request's answer stands: a refusal is none the less one.
+    /// An entry of something done is given to its step instead ([`Core::entry`]).
+    #[tracing::instrument(skip_all)]
+    pub async fn record(&self, origin: Origin, action: &'static str, trail: Trail) {
+        let entry = self.entry(origin, action, trail);
         if let Err(error) = self.store.record_audit(entry).await {
             tracing::error!(%error, action, "an audit entry could not be written");
         }
     }
 
-    /// The entry of a use case that ended: `done`, or `refused` with the reason. The reason is the
-    /// trail's, else the error code answered. A malformed request attempted nothing and leaves no entry.
+    /// The entry of a use case that was refused, if it was, with the reason: the trail's, else the error
+    /// code answered. A malformed request attempted nothing and leaves no entry.
+    pub async fn refused<T>(
+        &self,
+        origin: Origin,
+        action: &'static str,
+        mut trail: Trail,
+        result: &Result<T, AuthError>,
+    ) {
+        if trail.reason.is_none() {
+            trail.reason = match result {
+                Ok(_) => return,
+                Err(error) if matches!(error.code, Some("invalid_request" | "invalid_json")) => return,
+                Err(error) => error.code.or(Some("refused")),
+            };
+        }
+        self.record(origin, action, trail).await;
+    }
+
+    /// The entry of a use case that ended, where no step of the store's says it was done (an e-mail
+    /// sent): `done`, or `refused` with the reason ([`Core::refused`]).
     pub async fn outcome<T>(
         &self,
         origin: Origin,
         done: &'static str,
         refused: &'static str,
-        mut trail: Trail,
+        trail: Trail,
         result: &Result<T, AuthError>,
     ) {
-        let action = match result {
-            Ok(_) if trail.reason.is_none() => done,
-            Ok(_) => refused,
-            Err(error) if trail.reason.is_none() && matches!(error.code, Some("invalid_request" | "invalid_json")) => {
-                return;
-            }
-            Err(error) => {
-                trail.reason = trail.reason.or(error.code).or(Some("refused"));
-                refused
-            }
-        };
-        self.record(origin, action, trail).await;
+        if result.is_ok() && trail.reason.is_none() {
+            self.record(origin, done, trail).await;
+        } else {
+            self.refused(origin, refused, trail, result).await;
+        }
     }
 
     /// Runs what a request leaves to do once it is answered, on the host's runtime.
@@ -476,9 +488,9 @@ impl Core {
     }
 
     /// The one way to a session: a method gives the proof it checked (or its refusal), and the core
-    /// refuses a banned user, signs the session's token (so a hook's refusal uses nothing up), has the
-    /// proof used up as the session is made in one step of the method's store, and writes the audit
-    /// entry, whatever became of it. What the proof gets its user is the core's to say:
+    /// refuses a banned user, signs the session's token (so a hook's refusal uses nothing up), and has
+    /// the proof used up as the session is made and its audit entry written, in one step of the method's
+    /// store. A refusal it writes itself. What the proof gets its user is the core's to say:
     ///
     /// - a session (`signed_in`);
     /// - if the user has a second step ([`SecondStep::asked_of`]) and this is a first one, no session
@@ -509,8 +521,8 @@ impl Core {
             }
             Err(refused) => Err(refused),
         };
-        let (done, refused) = actions(&signed_in, bearer.is_some());
-        self.outcome(origin, done, refused, trail, &signed_in).await;
+        self.refused(origin, refusal_of(bearer.is_some()), trail, &signed_in)
+            .await;
         // A sign-in ends sessions too: those that gave way to it, the one a code used twice made.
         self.tell_ended();
         signed_in
@@ -558,9 +570,6 @@ impl Core {
         }
     }
 
-    /// What every proof goes through before a store's step uses it up: a banned user is refused, the
-    /// caller signed in already is checked, and what the step is to make is decided, a session's
-    /// token signed, so that a hook's refusal uses nothing up.
     /// What a session keeps of where it is used from: only what the host turned on.
     fn seen(&self, origin: Origin) -> Seen {
         let config = &self.config;
@@ -570,6 +579,9 @@ impl Core {
         }
     }
 
+    /// What every proof goes through before a store's step uses it up: a banned user is refused, the
+    /// caller signed in already is checked, and what the step is to make is decided, with the audit
+    /// entry that says so, a session's token signed, so that a hook's refusal uses nothing up.
     async fn plan(
         &self,
         step: Step<'_>,
@@ -651,14 +663,15 @@ impl Core {
             let asked = asked.map_err(store_failed("Database error finding the second step"))?;
             if asked != Asked::No {
                 let ticket = random_hex::<32>().ok_or_else(|| AuthError::internal("Error generating a ticket"))?;
+                trail.set("second_step", second.name());
                 let new = NewTicket {
                     token_hash: sha256_hex(&ticket),
                     user_id: user.id,
                     session_id,
                     step: made,
                     account_role,
+                    entry: self.entry(origin, "second_step_asked", trail.clone()),
                 };
-                trail.set("second_step", second.name());
                 let signed_in = SignedIn::SecondStep {
                     ticket,
                     expires_in: self.config.second_step_lifetime.num_seconds(),
@@ -682,6 +695,7 @@ impl Core {
                 user_id: user.id,
                 session_id,
                 steps,
+                entry: self.entry(origin, "proved_again", trail.clone()),
             };
             let signed_in = SignedIn::Step {
                 auth_time: at.timestamp(),
@@ -700,19 +714,20 @@ impl Core {
             trail.set("account_role", role.as_str());
         }
         let refresh_token = new_refresh_token()?;
+        let id = Uuid::new_v4();
+        let minted = self.mint(&user, id, &steps, method.name(), account_role.as_deref(), now);
+        let (access_token, expires_at) = minted.await?;
+        trail.set("session_id", id.to_string());
         let session = NewSession {
-            id: Uuid::new_v4(),
+            id,
             user_id: user.id,
             refresh_token_hash: sha256_hex(&refresh_token),
             steps,
             account_role,
             limit: self.config.max_sessions,
             seen: self.seen(origin),
+            entry: self.entry(origin, "signed_in", trail.clone()),
         };
-        let role = session.account_role.as_deref();
-        let minted = self.mint(&user, session.id, &session.steps, method.name(), role, now);
-        let (access_token, expires_at) = minted.await?;
-        trail.set("session_id", session.id.to_string());
         // The user as it was found, before the store's step stamps this sign-in.
         let last = user.last_sign_in_at.zip(self.config.notify_after_away);
         let away = last.is_some_and(|(last, away)| now - last > away);
@@ -746,8 +761,9 @@ impl Core {
     ///
     /// Then as [`Core::sign_in`]: the ban check, the second step, the hook, the tokens, the audit entry,
     /// and with `bearer` a step added to the caller's session; the match, the user made, the
-    /// confirmation, the removals and the session are one step of the store ([`crate::store::Identities::link_identity`]).
-    /// Each way in added or removed is an audit entry and an e-mail to the user.
+    /// confirmation, the removals, the session and the audit entries of them all are one step of the
+    /// store ([`crate::store::Identities::link_identity`]). Each way in added or removed is an audit
+    /// entry and an e-mail to the user.
     pub async fn sign_in_vouched(
         &self,
         origin: Origin,
@@ -790,37 +806,19 @@ impl Core {
             }
             Err(refused) => Err(refused),
         };
-        let (signed_in, changes) = match linked {
-            Ok((session, linked)) => (Ok(session), Some(linked)),
-            Err(refused) => (Err(refused), None),
-        };
-        let (done, refused) = actions(&signed_in, bearer.is_some());
-        // A user made: said before its sign-in, with the method and what else the trail names (a provider).
-        if let Some(linked) = changes.as_ref().filter(|linked| linked.signed_up) {
-            let mut entry = Trail::of(linked.user.id);
-            let named = trail
-                .details
-                .iter()
-                .filter(|(name, _)| *name == "method" || *name == "provider");
-            for (name, value) in named {
-                entry.set(name, value.clone());
+        self.refused(origin, refusal_of(bearer.is_some()), trail, &linked).await;
+        let signed_in = linked.map(|(signed_in, linked)| {
+            // A user just made was given its ways in, not a change to them: no notice.
+            if !linked.signed_up {
+                for identity in &linked.removed {
+                    self.notify(&linked.user, "removed", &identity.kind);
+                }
+                if let Some(identity) = &linked.added {
+                    self.notify(&linked.user, "added", &identity.kind);
+                }
             }
-            self.record(origin, "signed_up", entry).await;
-        }
-        self.outcome(origin, done, refused, trail, &signed_in).await;
-        // A user just made was given its ways in, not a change to them: no entry, and no notice.
-        if let Some(linked) = changes.filter(|linked| !linked.signed_up) {
-            for identity in &linked.removed {
-                let trail = Trail::of(linked.user.id).with("by", "address_confirmed");
-                self.identity_changed(origin, &linked.user, "removed", identity, trail)
-                    .await;
-            }
-            if let Some(identity) = &linked.added {
-                let trail = Trail::of(linked.user.id).with("by", "sign_in");
-                self.identity_changed(origin, &linked.user, "added", identity, trail)
-                    .await;
-            }
-        }
+            signed_in
+        });
         self.tell_ended();
         signed_in
     }
@@ -909,9 +907,6 @@ impl Core {
                 // What it matched changed between the look and the lock: the client may try again.
                 return Err(trail.refuse("unknown_or_used", no_user()));
             };
-            if confirms {
-                trail.set("sessions_ended", linked.sessions_ended);
-            }
             tracing::info!(user_id = %linked.user.id, method = kind, signed_up = linked.signed_up, "proved");
             self.opened(&linked.user, kind, away, opened);
             return Ok((signed_in.of(linked.user.clone()), linked));
@@ -977,43 +972,41 @@ impl Core {
         method: &dyn SignInMethod,
         subject: &str,
     ) -> Result<Identity, AuthError> {
-        let added = self
-            .store
-            .add_identity(caller.user.id, method.name(), subject, self.clock.now());
-        self.add_identity_with(origin, caller, method, subject, added).await
+        let (user_id, now) = (caller.user.id, self.clock.now());
+        let add = |entry| self.store.add_identity(user_id, method.name(), subject, now, entry);
+        self.add_identity_with(origin, caller, method, subject, add).await
     }
 
     /// The same, for a method that keeps a record of its own with the way in (a passkey's credential):
-    /// `add` is the method's store's step that adds both, run only once the fresh proof is checked.
+    /// `add` is the method's store's step that adds both and writes the audit entry it is given, about
+    /// the way in added ([`AuditEntry::about`]), run only once the fresh proof is checked.
     #[tracing::instrument(name = "add_identity", skip_all)]
-    pub async fn add_identity_with(
+    pub async fn add_identity_with<F>(
         &self,
         origin: Origin,
         caller: &Authenticated,
         method: &dyn SignInMethod,
         subject: &str,
-        add: impl Future<Output = Result<Option<Identity>, StoreError>> + Send,
-    ) -> Result<Identity, AuthError> {
-        let mut trail = Trail::of(caller.user.id).with("by", "user").with("kind", method.name());
+        add: impl FnOnce(AuditEntry) -> F + Send,
+    ) -> Result<Identity, AuthError>
+    where
+        F: Future<Output = Result<Option<Identity>, StoreError>> + Send,
+    {
+        let trail = Trail::of(caller.user.id).with("by", "user").with("kind", method.name());
+        let entry = self.entry(origin, "identity_added", trail.clone());
         let added = async {
             self.require_fresh_proof(caller)?;
             if subject.is_empty() {
                 return Err(AuthError::internal("The method named no way in"));
             }
-            let added = add.await.map_err(store_failed("Database error adding a way in"))?;
+            let added = add(entry).await;
+            let added = added.map_err(store_failed("Database error adding a way in"))?;
             added.ok_or_else(|| AuthError::new(409, "identity_taken", "This way in is a user's already"))
         };
         let added = added.await;
-        match &added {
-            Ok(identity) => {
-                trail.set("identity_id", identity.id.to_string());
-                self.record(origin, "identity_added", trail).await;
-                self.notify(&caller.user, "added", &identity.kind);
-            }
-            Err(_) => {
-                self.outcome(origin, "identity_added", "identity_add_refused", trail, &added)
-                    .await
-            }
+        self.refused(origin, "identity_add_refused", trail, &added).await;
+        if let Ok(identity) = &added {
+            self.notify(&caller.user, "added", &identity.kind);
         }
         added
     }
@@ -1028,48 +1021,19 @@ impl Core {
         by: &'static str,
     ) -> Result<(), AuthError> {
         let trail = Trail::of(user_id).with("by", by);
+        let entry = self.entry(origin, "identity_removed", trail.clone());
         let removed = async {
             let id: Uuid = id.parse().map_err(|_| no_identity())?;
-            let removal = self.store.remove_identity(user_id, id).await;
+            let removal = self.store.remove_identity(user_id, id, entry).await;
             match removal.map_err(store_failed("Database error removing a way in"))? {
                 Removal::Removed(identity, user) => Ok((identity, user)),
                 Removal::NotFound => Err(no_identity()),
                 Removal::Last => Err(AuthError::new(409, "last_identity", "A user keeps one way in at least")),
             }
         };
-        match removed.await {
-            Ok((identity, user)) => {
-                self.identity_changed(origin, &user, "removed", &identity, trail).await;
-                Ok(())
-            }
-            Err(refused) => {
-                let refused = Err(refused);
-                self.outcome(origin, "identity_removed", "identity_remove_refused", trail, &refused)
-                    .await;
-                refused
-            }
-        }
-    }
-
-    /// The audit entry of a way in added or removed, and the e-mail that tells the user.
-    async fn identity_changed(
-        &self,
-        origin: Origin,
-        user: &User,
-        change: &'static str,
-        identity: &Identity,
-        trail: Trail,
-    ) {
-        let trail = trail
-            .with("kind", identity.kind.as_str())
-            .with("identity_id", identity.id.to_string());
-        let action = if change == "added" {
-            "identity_added"
-        } else {
-            "identity_removed"
-        };
-        self.record(origin, action, trail).await;
-        self.notify(user, change, &identity.kind);
+        let removed = removed.await;
+        self.refused(origin, "identity_remove_refused", trail, &removed).await;
+        removed.map(|(identity, user)| self.notify(&user, "removed", &identity.kind))
     }
 
     /// E-mails the user's address that a way in, or its second step, was added or removed, once the
@@ -1280,9 +1244,9 @@ impl Core {
 
     /// The one way to a client's token: a client of a user's (`methods::clients`) gives what it proved
     /// (or its refusal), and the core refuses a banned user with the method's one refusal, signs the
-    /// token (so a hook's refusal uses nothing up), has the store's step `redeem` use the proof up and
-    /// find the client still good, and writes the audit entry, whatever became of it. No session is
-    /// made, and nothing renews the token: a client proves itself again for the next.
+    /// token (so a hook's refusal uses nothing up), and has the store's step `redeem` use the proof up,
+    /// find the client still good, and write the audit entry it is given. A refusal it writes itself. No
+    /// session is made, and nothing renews the token: a client proves itself again for the next.
     ///
     /// The token is the user's, as RFC 9068 section 2.2 asks of "grants where a resource owner is
     /// involved": the user arranged the client beforehand (RFC 6749 section 4.4: "previously arranged
@@ -1300,28 +1264,31 @@ impl Core {
         delegated: Result<Delegated, AuthError>,
         refusal: AuthError,
         mut trail: Trail,
-        redeem: impl FnOnce(DateTime<Utc>) -> F + Send,
+        redeem: impl FnOnce(AuditEntry, DateTime<Utc>) -> F + Send,
     ) -> Result<ClientToken, AuthError>
     where
         F: Future<Output = Result<Option<User>, StoreError>> + Send,
     {
         trail.set("method", method.name());
         let issued = match delegated {
-            Ok(delegated) => self.client_token(method, delegated, refusal, &mut trail, redeem).await,
+            Ok(delegated) => {
+                self.client_token(origin, method, delegated, refusal, &mut trail, redeem)
+                    .await
+            }
             Err(refused) => Err(refused),
         };
-        self.outcome(origin, "client_token_issued", "client_token_refused", trail, &issued)
-            .await;
+        self.refused(origin, "client_token_refused", trail, &issued).await;
         issued
     }
 
     async fn client_token<F>(
         &self,
+        origin: Origin,
         method: &dyn SignInMethod,
         delegated: Delegated,
         refusal: AuthError,
         trail: &mut Trail,
-        redeem: impl FnOnce(DateTime<Utc>) -> F,
+        redeem: impl FnOnce(AuditEntry, DateTime<Utc>) -> F,
     ) -> Result<ClientToken, AuthError>
     where
         F: Future<Output = Result<Option<User>, StoreError>>,
@@ -1362,10 +1329,11 @@ impl Core {
             .hooked(&user, claims, method.name(), None, now, CLIENT_KEPT)
             .await?;
         let access_token = self.keys.sign(&claims)?;
-        let redeemed = redeem(now)
-            .await
-            .map_err(store_failed("Database error using a client"))?;
-        if redeemed.is_none() {
+        let redeemed = redeem(self.entry(origin, "client_token_issued", trail.clone()), now).await;
+        if redeemed
+            .map_err(store_failed("Database error using a client"))?
+            .is_none()
+        {
             // The client revoked or run out or its user banned meanwhile, or its proof used by another
             // request first.
             return Err(trail.refuse("unknown_or_used", refusal));
@@ -1588,25 +1556,27 @@ impl AuthService {
     /// `POST /session/refresh`: a session renewed, its refresh token replaced.
     #[tracing::instrument(skip_all)]
     pub async fn refresh(&self, origin: Origin, request: RefreshRequest) -> Result<Session, AuthError> {
-        let mut trail = Trail::default();
-        let renewed = self.renew(origin, request, &mut trail).await;
-        let reused = matches!(&renewed, Err(error) if error.code == Some("refresh_token_reused"));
-        let refused = if reused {
-            "refresh_token_reuse_detected"
-        } else {
-            "token_refresh_refused"
-        };
-        self.core
-            .outcome(origin, "token_refreshed", refused, trail, &renewed)
-            .await;
-        // A renewal refused may have ended its session: for reuse, or for its age.
-        if renewed.is_err() {
+        let (mut trail, mut ended) = (Trail::default(), false);
+        let renewed = self.renew(origin, request, &mut trail, &mut ended).await;
+        if ended {
+            // For reuse, or for its age: the step that ended the session wrote the refusal's entry.
             self.core.tell_ended();
+        } else {
+            self.core
+                .refused(origin, "token_refresh_refused", trail, &renewed)
+                .await;
         }
         renewed
     }
 
-    async fn renew(&self, origin: Origin, request: RefreshRequest, trail: &mut Trail) -> Result<Session, AuthError> {
+    /// `ended` is set when the renewal ended the session in place of renewing it.
+    async fn renew(
+        &self,
+        origin: Origin,
+        request: RefreshRequest,
+        trail: &mut Trail,
+        ended: &mut bool,
+    ) -> Result<Session, AuthError> {
         let token = input::secret_text(request.refresh_token);
         if token.expose().is_empty() {
             return Err(AuthError::validation("A refresh token is required"));
@@ -1654,9 +1624,11 @@ impl AuthService {
                 core.config.refresh_reuse_interval,
                 core.config.outlived(now),
                 now,
+                core.entry(origin, "token_refreshed", trail.clone()),
             )
             .await
             .map_err(store_failed("Database error rotating refresh token"))?;
+        *ended = matches!(rotation, Rotation::AlreadyUsed | Rotation::Ended(_));
         match rotation {
             Rotation::Issued => Ok(core.session(access_token, expires_at, replacement, owner.user, now)),
             Rotation::AlreadyUsed => {
@@ -1668,7 +1640,7 @@ impl AuthService {
                 ))
             }
             // Told as a session that has ended is, to whoever holds its token: the audit log says why.
-            Rotation::Ended(which) => Err(trail.refuse(which, no_session())),
+            Rotation::Ended(_) => Err(no_session()),
             Rotation::NotFound => Err(not_found()),
         }
     }
@@ -1698,12 +1670,15 @@ impl AuthService {
         let Some((user_id, session_id)) = owner else {
             return Ok(());
         };
-        let ended = core.store.sign_out(user_id, session_id, SignOutScope::Local).await;
+        let trail = Trail::of(user_id)
+            .with("session_id", session_id.to_string())
+            .with("revoked", kind);
+        let entry = core.entry(origin, "signed_out", trail);
+        let ended = core
+            .store
+            .sign_out(user_id, session_id, SignOutScope::Local, entry)
+            .await;
         if ended.map_err(store_failed("Error signing out user"))? > 0 {
-            let trail = Trail::of(user_id)
-                .with("session_id", session_id.to_string())
-                .with("revoked", kind);
-            core.record(origin, "signed_out", trail).await;
             core.tell_ended();
         }
         Ok(())
@@ -1729,14 +1704,17 @@ impl AuthService {
         let trail = Trail::of(caller.user.id)
             .with("session_id", caller.session_id.to_string())
             .with("scope", named);
+        let entry = core.entry(origin, "signed_out", trail.clone());
         let signed_out = async {
             core.require_fresh_proof(caller)?;
-            let signed_out = core.store.sign_out(caller.user.id, caller.session_id, scope).await;
+            let signed_out = core
+                .store
+                .sign_out(caller.user.id, caller.session_id, scope, entry)
+                .await;
             signed_out.map_err(store_failed("Error signing out user"))
         }
         .await;
-        core.outcome(origin, "signed_out", "sign_out_refused", trail, &signed_out)
-            .await;
+        core.refused(origin, "sign_out_refused", trail, &signed_out).await;
         core.tell_ended();
         signed_out.map(|_| ())
     }
@@ -1795,21 +1773,21 @@ impl AuthService {
             core.require_fresh_proof(caller)?;
             let no_session = || AuthError::not_found("session_not_found", "No such session");
             let id: Uuid = id.parse().map_err(|_| no_session())?;
-            let ended = core.store.sign_out(caller.user.id, id, SignOutScope::Local).await;
+            let trail = trail.clone().with("session_id", id.to_string());
+            let entry = core.entry(origin, "signed_out", trail);
+            let ended = core
+                .store
+                .sign_out(caller.user.id, id, SignOutScope::Local, entry)
+                .await;
             match ended.map_err(store_failed("Error signing out user"))? {
                 0 => Err(no_session()),
-                _ => Ok(id),
+                _ => Ok(()),
             }
         }
         .await;
-        let trail = match &ended {
-            Ok(id) => trail.with("session_id", id.to_string()),
-            Err(_) => trail,
-        };
-        core.outcome(origin, "signed_out", "sign_out_refused", trail, &ended)
-            .await;
+        core.refused(origin, "sign_out_refused", trail, &ended).await;
         core.tell_ended();
-        ended.map(|_| ())
+        ended
     }
 
     // --- a user's own calls ------------------------------------------------------------------------
@@ -1831,17 +1809,16 @@ impl AuthService {
             user_metadata: Some(data),
             ..UserChange::default()
         };
-        let updated = self
-            .core
+        let core = &self.core;
+        let trail = Trail::of(caller.user.id).with("keys", keys);
+        let entry = core.entry(origin, "user_metadata_changed", trail);
+        let updated = core
             .store
-            .update_user(caller.user.id, change, self.core.clock.now())
+            .update_user(caller.user.id, change, core.clock.now(), entry)
             .await;
-        let user = updated
+        updated
             .map_err(store_failed("Error updating user"))?
-            .ok_or_else(|| AuthError::new(401, "user_not_found", "The token's user no longer exists"))?;
-        let trail = Trail::of(user.id).with("keys", keys);
-        self.core.record(origin, "user_metadata_changed", trail).await;
-        Ok(user)
+            .ok_or_else(|| AuthError::new(401, "user_not_found", "The token's user no longer exists"))
     }
 
     // --- a user's ways in ---------------------------------------------------------------------------
@@ -1860,8 +1837,8 @@ impl AuthService {
         if let Err(stale) = self.core.require_fresh_proof(caller) {
             let trail = Trail::of(caller.user.id).with("by", "user");
             let refused = Err(stale);
-            let core = &self.core;
-            core.outcome(origin, "identity_removed", "identity_remove_refused", trail, &refused)
+            self.core
+                .refused(origin, "identity_remove_refused", trail, &refused)
                 .await;
             return refused;
         }

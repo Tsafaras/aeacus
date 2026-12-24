@@ -25,6 +25,18 @@ pub mod testing;
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 mod trace;
 
+/// A failure that is no answer of the database's: it could not be asked (no connection, or none free in
+/// time), or the answer could not be read.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+fn unanswered(error: &sqlx::Error) -> StoreError {
+    match error {
+        sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_) => {
+            StoreError::Unavailable(error.to_string())
+        }
+        _ => StoreError::Other(error.to_string()),
+    }
+}
+
 /// The numbered steps that make and change one owner's tables (the core's, or a method's), for one
 /// backend: step 1 is the first. A step once released is never changed; a change is a step added.
 #[derive(Debug, Clone, Copy)]
@@ -55,6 +67,8 @@ pub struct NewSession {
     pub limit: Option<u32>,
     /// Where it is opened from, as far as the host keeps it.
     pub seen: Seen,
+    /// Its entry in the audit log, written in the step that makes it.
+    pub entry: AuditEntry,
 }
 
 /// What is kept of where a session was last used from, its sign-in or its latest renewal: each only
@@ -83,10 +97,12 @@ pub struct NewTicket {
     pub step: AmrEntry,
     /// The role the first step's client named.
     pub account_role: Option<String>,
+    /// Its entry in the audit log, written in the step that makes it.
+    pub entry: AuditEntry,
 }
 
-/// What a proof's use makes, in the step that uses it up. A method's store passes it on as it is
-/// given: the core decides which.
+/// What a proof's use makes, in the step that uses it up, with the audit entry that says so. A method's
+/// store passes it on as it is given: the core decides which.
 #[derive(Debug, Clone)]
 pub enum Grant {
     /// A session: the proof was all that was asked.
@@ -102,6 +118,8 @@ pub enum Grant {
         session_id: Uuid,
         /// The steps, newest first.
         steps: Vec<AmrEntry>,
+        /// Their entry in the audit log, written in the step that adds them.
+        entry: AuditEntry,
     },
 }
 
@@ -120,6 +138,15 @@ impl Grant {
         match self {
             Self::Session(session) => Some(session.id),
             _ => None,
+        }
+    }
+
+    /// Its entry in the audit log, written in the step that makes it.
+    pub fn entry(&self) -> &AuditEntry {
+        match self {
+            Self::Session(session) => &session.entry,
+            Self::Ticket(ticket) => &ticket.entry,
+            Self::Steps { entry, .. } => entry,
         }
     }
 }
@@ -146,6 +173,24 @@ pub enum Rotation {
     Ended(&'static str),
     /// No such token: it never was, or was deleted long after its use.
     NotFound,
+}
+
+impl Rotation {
+    /// What the audit log says of it, made from a renewal's entry and written in the same step: a session
+    /// ended is told as the refusal it is. None for a token there is not, which changed nothing.
+    pub fn entry(&self, renewed: AuditEntry) -> Option<AuditEntry> {
+        let (action, reason) = match self {
+            Self::Issued => return Some(renewed),
+            Self::AlreadyUsed => ("refresh_token_reuse_detected", "refresh_token_reused"),
+            Self::Ended(which) => ("token_refresh_refused", *which),
+            Self::NotFound => return None,
+        };
+        Some(AuditEntry {
+            action,
+            reason: Some(reason),
+            ..renewed
+        })
+    }
 }
 
 /// A session as the store keeps it: a row of `sessions`.
@@ -251,6 +296,17 @@ pub enum SignOutScope {
     Others,
 }
 
+impl SignOutScope {
+    /// What the audit log says of a sign-out that ended this many sessions, written in the same step:
+    /// how many, none among them, unless the one was named. None when the one named is not there.
+    pub fn entry(self, entry: AuditEntry, ended: u64) -> Option<AuditEntry> {
+        match self {
+            Self::Local => (ended > 0).then_some(entry),
+            Self::Global | Self::Others => Some(entry.with("sessions_ended", ended)),
+        }
+    }
+}
+
 /// What of the core's has run out and may be deleted: each a kind of row and the time it ran out
 /// before. The times are [`crate::core::expiry::rules`]'s to work out; a store only compares. What a
 /// method keeps, its own store trait deletes.
@@ -282,7 +338,7 @@ pub enum Expired {
     },
 }
 
-/// The users.
+/// The users. A step given an `entry` writes it in the audit log if it is done, and not otherwise.
 #[async_trait]
 pub trait Users: Send + Sync {
     /// The user of this id.
@@ -303,11 +359,22 @@ pub trait Users: Send + Sync {
     ) -> Result<(Vec<User>, u64), StoreError>;
     /// The user made, with its address as its first way in (an identity of kind
     /// [`crate::core::model::EMAIL`]), or None when the address is taken.
-    async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+    async fn create_user(
+        &self,
+        new: NewUser,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<Option<User>, StoreError>;
     /// The user changed, in one step under its lock: None when there is no such user.
-    async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+    async fn update_user(
+        &self,
+        id: Uuid,
+        change: UserChange,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<Option<User>, StoreError>;
     /// Whether there was one to delete.
-    async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError>;
+    async fn delete_user(&self, id: Uuid, entry: AuditEntry) -> Result<bool, StoreError>;
     /// Claims the address's interval for an e-mail in one statement: stamps `email_sent_at` with `now`
     /// unless one was sent within `interval`, so of two requests at once one has it. The stamp is kept
     /// only if `allowed` (the hour's allowance) then says so, asked under the row's lock: a request
@@ -350,7 +417,8 @@ pub trait Sessions: Send + Sync {
     /// since its first use: with none, never. With the swap, the session takes `account_role` when one is named, and
     /// `seen` in place of what was kept of where it was last used from, nothing for nothing. A
     /// session past a limit of its age (`outlived`) is ended in the same step and given no token; reuse
-    /// is told first.
+    /// is told first. `entry` is a renewal's: what is written of what was done is [`Rotation::entry`]'s to
+    /// say.
     // What the session takes with the swap, and the limits it is held to.
     #[allow(clippy::too_many_arguments)]
     async fn rotate_refresh_token(
@@ -362,9 +430,17 @@ pub trait Sessions: Send + Sync {
         reuse_interval: chrono::Duration,
         outlived: Outlived,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Rotation, StoreError>;
-    /// Ends sessions of the user, with their refresh tokens: how many.
-    async fn sign_out(&self, user_id: Uuid, session_id: Uuid, scope: SignOutScope) -> Result<u64, StoreError>;
+    /// Ends sessions of the user, with their refresh tokens: how many. What is written of it, made from
+    /// `entry`, is [`SignOutScope::entry`]'s to say.
+    async fn sign_out(
+        &self,
+        user_id: Uuid,
+        session_id: Uuid,
+        scope: SignOutScope,
+        entry: AuditEntry,
+    ) -> Result<u64, StoreError>;
     /// Claims sessions that ended, to tell the host's back ends of: `limit` at most, those never
     /// claimed first, and none claimed at or after `claimed_before`. Each is marked claimed at `now`
     /// and the claim counted, in one step, so that of two servers at once one tells of a session.
@@ -418,10 +494,46 @@ pub struct Linked {
     pub added: Option<Identity>,
     /// The ways in the user had before, when the method's proof confirmed its address.
     pub removed: Vec<Identity>,
-    /// How many sessions that ended.
-    pub sessions_ended: u64,
+    /// How many sessions that ended; None when it did not confirm the address, which ends none.
+    pub sessions_ended: Option<u64>,
     /// Whether the step made the user ([`Link::sign_up`]).
     pub signed_up: bool,
+}
+
+impl Linked {
+    /// What the audit log says of the step, made from the entry of what it granted and written in the
+    /// same step, in this order: the user made, what was granted, each way in removed, the one added. A
+    /// user just made was given its ways in, which is no change to them.
+    pub fn entries(&self, granted: &AuditEntry) -> Vec<AuditEntry> {
+        let granted = granted.clone();
+        if self.signed_up {
+            // With the method and the provider, which is what a sign-in's entry and this one share.
+            let mut made = AuditEntry {
+                action: "signed_up",
+                ..granted.clone()
+            };
+            made.details.retain(|name, _| name == "method" || name == "provider");
+            return vec![made, granted];
+        }
+        let changed = |action, by: &str, identity: &Identity| {
+            let entry = AuditEntry {
+                action,
+                details: Json::new(),
+                ..granted.clone()
+            };
+            entry.with("by", by).about(identity)
+        };
+        let removed = self.removed.iter();
+        let removed = removed.map(|identity| changed("identity_removed", "address_confirmed", identity));
+        let added = self.added.iter();
+        let added = added.map(|identity| changed("identity_added", "sign_in", identity));
+        let changes: Vec<AuditEntry> = removed.chain(added).collect();
+        let granted = match self.sessions_ended {
+            Some(ended) => granted.with("sessions_ended", ended),
+            None => granted,
+        };
+        std::iter::once(granted).chain(changes).collect()
+    }
 }
 
 /// A user's ways in. Each kind is one owner's: [`crate::core::model::EMAIL`] the core's, every other the
@@ -433,30 +545,34 @@ pub trait Identities: Send + Sync {
     /// A user's ways in, oldest first.
     async fn identities(&self, user_id: Uuid) -> Result<Vec<Identity>, StoreError>;
     /// Adds a way in to a user, under the user's lock: None when it is a user's already, or the user is
-    /// gone.
+    /// gone. `entry` is written about the way in added ([`AuditEntry::about`]).
     async fn add_identity(
         &self,
         user_id: Uuid,
         kind: &str,
         subject: &str,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError>;
-    /// Removes a way in of a user's, under the user's lock, never its last.
-    async fn remove_identity(&self, user_id: Uuid, id: Uuid) -> Result<Removal, StoreError>;
+    /// Removes a way in of a user's, under the user's lock, never its last. `entry` is written about the
+    /// way in removed ([`AuditEntry::about`]).
+    async fn remove_identity(&self, user_id: Uuid, id: Uuid, entry: AuditEntry) -> Result<Removal, StoreError>;
     /// The linking step of a method that vouches for an address, one atomic step under the user's lock,
     /// decided by what holds under it: the account is the user's way in already, and only the grant is
     /// made; or the user's address is `link.email`, and the account is added, after, if the address was
     /// never confirmed, confirming it and removing every session and every other way in the user had.
     /// With [`Link::sign_up`], the user is made first, in the same step, its address its first way in
     /// and the account its second: of two at once, one makes the user. None, making nothing, when none
-    /// of these holds any longer, or the account is another user's.
+    /// of these holds any longer, or the account is another user's. What is written of it is
+    /// [`Linked::entries`]'s to say.
     async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
 }
 
 /// The audit log.
 #[async_trait]
 pub trait AuditLog: Send + Sync {
-    /// Writes an entry of the audit log.
+    /// Writes an entry by itself: of a refusal, or of what no step of the store did (an e-mail sent). An
+    /// entry of what a step did is that step's to write.
     async fn record_audit(&self, entry: AuditEntry) -> Result<(), StoreError>;
 }
 

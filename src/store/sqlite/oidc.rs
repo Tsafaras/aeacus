@@ -8,12 +8,15 @@ use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 use uuid::Uuid;
 
+use super::audit::record;
 use super::identities::{insert, linked};
 use super::users::is_there;
 use super::{SqliteStore, at, at_or_never, failed, micros};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::Identity;
 use crate::core::secret::Secret;
+use crate::methods::CODE_REUSED;
 use crate::methods::oidc::store::{Account, Answered, Flow, LinkAnswered, NewFlow, NewLink, OidcStore};
 use crate::store::trace;
 use crate::store::{Grant, Link, Linked};
@@ -45,7 +48,7 @@ macro_rules! answered_columns {
 #[async_trait]
 impl OidcStore for SqliteStore {
     async fn save_flow(&self, new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         trace::query(
             "INSERT INTO auth_oidc_flows (id, state_hash, browser_hash, provider, code_challenge, redirect_to, again, \
              created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -58,7 +61,7 @@ impl OidcStore for SqliteStore {
         .bind(&new.redirect_to)
         .bind(new.again)
         .bind(micros(now))
-        .execute(&self.pool)
+        .execute(&turn)
         .await
         .map_err(failed)?;
         Ok(())
@@ -70,7 +73,7 @@ impl OidcStore for SqliteStore {
              WHERE state_hash = $1",
         )
         .bind(state_hash.expose())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reads())
         .await
         .map_err(failed)?;
         let Some(row) = row else { return Ok(None) };
@@ -93,8 +96,9 @@ impl OidcStore for SqliteStore {
         code_hash: &Secret<String>,
         account: &Account,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<bool, StoreError> {
-        let _turn = self.turn().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // The single use: of two answers with one state, the second finds no row.
         let issued = trace::query(
             "UPDATE auth_oidc_flows SET state_hash = NULL, code_hash = $2, code_issued_at = $3, subject = $4, email = $5, \
@@ -107,10 +111,15 @@ impl OidcStore for SqliteStore {
         .bind(&account.email)
         .bind(account.email_verified)
         .bind(account.authenticated_at.map(micros))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        Ok(issued.rows_affected() == 1)
+        if issued.rows_affected() == 0 {
+            return Ok(false);
+        }
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
     }
 
     async fn answered(&self, code_hash: &Secret<String>) -> Result<Option<Answered>, StoreError> {
@@ -120,7 +129,7 @@ impl OidcStore for SqliteStore {
             " FROM auth_oidc_flows WHERE code_hash = $1 AND kind = 'sign_in'"
         ))
         .bind(code_hash.expose())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reads())
         .await
         .map_err(failed)?;
         row.as_ref().map(answered_of).transpose().map_err(failed)
@@ -133,7 +142,7 @@ impl OidcStore for SqliteStore {
         grant: Grant,
         now: DateTime<Utc>,
     ) -> Result<Option<Linked>, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock: of two trades of one code at once, the
         // second finds it used, and its linking and session are rolled back. The code is remembered, with
         // the session it made; the account is not.
@@ -153,26 +162,32 @@ impl OidcStore for SqliteStore {
         if used.rows_affected() != 1 {
             return Ok(None);
         }
-        trace::commit(tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(Some(linked))
     }
 
-    async fn end_reused(&self, code_hash: &Secret<String>) -> Result<u64, StoreError> {
-        let _turn = self.turn().await?;
+    async fn end_reused(&self, code_hash: &Secret<String>, now: DateTime<Utc>) -> Result<u64, StoreError> {
+        let mut tx = self.write().await.map_err(failed)?;
         // Its refresh tokens go with it (ON DELETE CASCADE), and the bearer check refuses its access tokens.
         let ended = trace::query(
             "DELETE FROM auth_sessions WHERE id = (SELECT session_id FROM auth_oidc_flows \
-             WHERE code_hash = $1 AND kind = 'sign_in' AND code_used_at IS NOT NULL)",
+             WHERE code_hash = $1 AND kind = 'sign_in' AND code_used_at IS NOT NULL) RETURNING user_id, id",
         )
         .bind(code_hash.expose())
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
-        Ok(ended.rows_affected())
+        let Some(ended) = ended else { return Ok(0) };
+        let user_id = ended.try_get("user_id").map_err(failed)?;
+        let session_id = ended.try_get("id").map_err(failed)?;
+        let entry = AuditEntry::session_ended(user_id, session_id, CODE_REUSED, now);
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(1)
     }
 
     async fn save_link(&self, new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         trace::query(
             "INSERT INTO auth_oidc_flows (id, kind, start_hash, user_id, link_session_id, provider, code_challenge, \
              redirect_to, created_at) VALUES ($1, 'link', $2, $3, $4, $5, $6, $7, $8)",
@@ -185,7 +200,7 @@ impl OidcStore for SqliteStore {
         .bind(new.code_challenge.expose())
         .bind(&new.redirect_to)
         .bind(micros(now))
-        .execute(&self.pool)
+        .execute(&turn)
         .await
         .map_err(failed)?;
         Ok(())
@@ -199,7 +214,7 @@ impl OidcStore for SqliteStore {
         browser_hash: &Secret<String>,
         made_after: DateTime<Utc>,
     ) -> Result<Option<Uuid>, StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         // The single use: of two browsers sent with one start, the second finds no row.
         trace::query_scalar(
             "UPDATE auth_oidc_flows SET start_hash = NULL, state_hash = $3, browser_hash = $4 \
@@ -210,7 +225,7 @@ impl OidcStore for SqliteStore {
         .bind(state_hash.expose())
         .bind(browser_hash.expose())
         .bind(micros(made_after))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&turn)
         .await
         .map_err(failed)
     }
@@ -222,7 +237,7 @@ impl OidcStore for SqliteStore {
             ", user_id, link_session_id FROM auth_oidc_flows WHERE code_hash = $1 AND kind = 'link'"
         ))
         .bind(code_hash.expose())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reads())
         .await
         .map_err(failed)?;
         let Some(row) = row else { return Ok(None) };
@@ -243,8 +258,9 @@ impl OidcStore for SqliteStore {
         session_id: Uuid,
         subject: &str,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock, as a removal of a way in is:
         // of two finishes of one code at once, the second finds it used.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
@@ -270,7 +286,8 @@ impl OidcStore for SqliteStore {
         let Some(identity) = insert(&mut tx, user_id, crate::methods::oidc::NAME, subject, now).await? else {
             return Ok(None);
         };
-        trace::commit(tx).await.map_err(failed)?;
+        record(&mut *tx, &entry.about(&identity)).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(Some(identity))
     }
 
@@ -280,7 +297,7 @@ impl OidcStore for SqliteStore {
         issued_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         let deleted = trace::query(
             "DELETE FROM auth_oidc_flows WHERE id IN (SELECT id FROM auth_oidc_flows \
              WHERE (code_issued_at IS NULL AND created_at < $1) OR code_issued_at < $2 LIMIT $3)",
@@ -288,7 +305,7 @@ impl OidcStore for SqliteStore {
         .bind(micros(unanswered_before))
         .bind(micros(issued_before))
         .bind(i64::from(limit))
-        .execute(&self.pool)
+        .execute(&turn)
         .await;
         Ok(deleted.map_err(failed)?.rows_affected())
     }

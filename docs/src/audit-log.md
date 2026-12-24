@@ -13,7 +13,7 @@ a provider's sign-in its provider as `provider`.
 | `sign_in_request_refused` | one was asked for and not sent (the answer was the same, but a 429 for `again: true`) | `no_user` (sign-up off, or the address no longer a way in), `not_confirmed` (sign-up off), `too_soon` (the address's interval), `hourly_limit` (about the address when no user was made), `send_failed`, `nothing_to_confirm` |
 | `link_opened` | an e-mailed link was opened, and landed with its code | `method` |
 | `provider_answered` | a provider's answer was taken, and the browser landed with its code: a sign-in's names nobody yet, a link's its user | `method`, `provider`; a link's `by: user`, `kind` |
-| `signed_in` | a session was made | `session_id`, `method` (the second step's, when one was made); `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended; `first_admin: true` when the sign-in made the user the first admin |
+| `signed_in` | a session was made | `session_id`, `method` (the second step's, when one was made); `account_role` if one was named; `sessions_ended` when a method's proof confirmed the address and the user's other sessions ended |
 | `second_step_asked` | a first step was passed by a user with a second: a ticket was given, and no session | `method`, `second_step`; `session_id` when the user was signed in already |
 | `proved_again` | a proof was added to the session of a user signed in | `session_id`, `method`; `weak: true` for the weaker proof (`Provider::weak_proof_again`: GitLab's by its preset, another provider's if the host says so) |
 | `proof_again_refused` | a proof sent with a user's token got no step | as `sign_in_refused`; `other_user` (the proof is not the caller's); `not_started_again` (a provider's code of a flow not started to prove a user again, sent with a token: not used up); `not_authenticated_again` (the provider's `auth_time` is not after the session's sign-in: not used up) |
@@ -22,10 +22,10 @@ a provider's sign-in its provider as `provider`.
 | `token_refresh_refused` | a refresh token got no session | `banned`, `session_unused` or `session_too_old` (the session was past a limit of its age, and was ended), or the error code answered |
 | `refresh_token_reuse_detected` | a used refresh token was sent again, and the session was ended | `session_id` |
 | `user_metadata_changed` | a user saved metadata | `keys`: the names of the keys, not their values |
-| `session_ended` | a session was ended by the store to make room for a new one | `too_many_sessions`; `session_id`, and `for_session`, the one it gave way to |
-| `signed_out` | a session ended: revoked, or by `DELETE /session`, or by `DELETE /session/{id}`; or an admin ended a user's | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) for `DELETE /session`, `by_session` (the caller's) for `DELETE /session/{id}`; an admin's: `by: admin`, `admin_id` if a user, and `session_id` for one session, or `scope: all` and `sessions_ended` (how many) |
+| `session_ended` | a session was ended by the store, with no sign-out: to make room for a new one, or because the code that made it was used again | `session_id`; `too_many_sessions`, with `for_session`, the one it gave way to; `code_reused`, beside the `sign_in_refused` of whoever used it again |
+| `signed_out` | a session ended: revoked, or by `DELETE /session`, or by `DELETE /session/{id}`; or an admin ended a user's | `session_id`; `revoked` (`refresh_token`, `access_token`) for a revocation that ended one, `scope` (`others`, `all`) and `sessions_ended` (how many, none among them) for `DELETE /session`, `by_session` (the caller's) for `DELETE /session/{id}`; an admin's: `by: admin`, and `session_id` for one session, or `scope: all` and `sessions_ended`, for each user when everyone's are ended |
 | `sign_out_refused` | `DELETE /session`, `DELETE /session/{id}` or `DELETE /admin/users/{id}/sessions/{session}` ended nothing | `session_id` and `scope`, `by_session`, or `by: admin`; `insufficient_user_authentication` (no fresh proof), `session_not_found` |
-| `all_signed_out` | an admin ended every session of every user | `by: admin`, `users`, `sessions_ended` (how many of each) |
+| `all_signed_out` | an admin ended every session of every user: each user's `signed_out` came before it | `by: admin`, `users`, `sessions_ended` (how many of each) |
 | `logout_not_told` | a back end of the host's was not told that a session ended | `session_id`; `refused` (it answered so; `receiver` names it), `unreachable` (given up after five tries) |
 | `second_step_added` | a user turned its second step on: the first code of a secret was right | `by: user` |
 | `second_step_add_refused` | a secret was asked for and not made | `no_ticket`, or the error code: `insufficient_user_authentication`, `second_step_on`, `second_step_invalid` (a ticket's user has one on) |
@@ -38,7 +38,7 @@ a provider's sign-in its provider as `provider`.
 | `client_added`, `client_add_refused` | a client was made for a user; or was not | `by`: `user`, `admin`; `client_id`, `kind` (`key`, `issuer`); the error code (`insufficient_user_authentication`, `too_many_clients`) |
 | `client_revoked`, `client_revoke_refused` | a client was revoked; or was not | `by`, `client_id`; `client_not_found` |
 | `client_token_issued`, `client_token_refused` | a client got a token; or did not | `method: clients`, `grant`, `client_id`, `issuer` for a token exchange; `no_client`, `wrong_kind`, `revoked`, `expired`, `banned`, `unknown_or_used` (an assertion used, or the client revoked or its user banned meanwhile), `malformed`, `bad_signature`, `wrong_algorithm`, `wrong_type`, `wrong_issuer`, `wrong_audience`, `no_exp`, `expired_assertion`, `assertion_too_long`, `not_yet`, `no_jti`; a subject token's `unknown_issuer`, `wrong_subject`, `expired_token`, `unknown_key`, `discovery_failed`, `keys_failed`; `invalid_scope` |
-| `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`: what, by name; `ban`: a ban's kind, `timed` or `no_end` |
+| `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin` (`testing` for a user a host's test made); `changed`: what, by name; `ban`: a ban's kind, `timed` or `no_end` |
 
 An entry with `by: admin` was the admin key's, so the host's: which person of the host's it was for,
 if any, is the host's to record.
@@ -60,4 +60,14 @@ if any, is the host's to record.
   schedule: each run deletes what would pass that age before the next, so an entry goes at an age between
   the retention less the schedule's interval, and the retention. (Deleting only what is already past it
   would leave entries up to an interval older.)
-- If an entry can't be written, that is logged as an error and the request's answer stands.
+- **What is done has its entry, or is not done.** The entry of something done (a session made, renewed
+  or ended; a user, a way in, a second step or a client added, changed or removed; a landing's code, an
+  admin's link) is written by the step of the store that does it, so there are both or neither. A log that
+  can't be written, on a full disk or by a host's own rule on its table, fails the request: a 500, or a
+  503 when it may be asked again, and nothing is used up.
+- **What is no step of the store's is written after it, by itself**: a refusal, an e-mail sent
+  (`sign_in_requested`), a back end not told (`logout_not_told`), the sum of everyone's sessions ended
+  (`all_signed_out`). If that can't be written, it is logged as an error and the request's answer stands: a
+  refusal is no less one for want of its entry. So a server asked for more than its disk does may miss the
+  entry of an attempt it refused, never of one that got in. OWASP ASVS 5.0, 16.3.1, asks for both, "successful and
+  unsuccessful attempts": of a refusal's entry lost, the server's own log says which action it was.

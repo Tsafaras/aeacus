@@ -61,6 +61,36 @@ pub(crate) fn new_user(email: &str, confirmed: bool, signed_up: bool) -> NewUser
     }
 }
 
+/// An audit entry for a step to write: the suite counts them ([`wrote`]).
+pub(crate) fn entry() -> AuditEntry {
+    AuditEntry {
+        at: at(0),
+        action: "suite",
+        who: Who::Unknown,
+        reason: None,
+        details: Json::new(),
+        address: None,
+    }
+}
+
+/// Whether this many audit entries were written since this was last asked: a step that does something
+/// writes its own in it, and one that did nothing writes none. They are counted by deleting them all.
+pub(crate) async fn wrote<S: Store>(store: &S, entries: u64, what: &str) {
+    let all = Expired::AuditEntries {
+        written_before: at(1_000_000_000),
+    };
+    let written = store.delete_expired(all, u32::MAX).await.unwrap();
+    assert_eq!(written, entries, "the audit entries written of {what}");
+}
+
+/// Forgets the audit entries written until now, for what comes to be counted by itself ([`wrote`]).
+pub(crate) async fn forget_entries<S: Store>(store: &S) {
+    let all = Expired::AuditEntries {
+        written_before: at(1_000_000_000),
+    };
+    store.delete_expired(all, u32::MAX).await.unwrap();
+}
+
 /// An address no other check has.
 pub(crate) fn address() -> String {
     format!("suite-{}@example.test", Uuid::new_v4().simple())
@@ -78,7 +108,8 @@ pub(crate) async fn unconfirmed<S: Store>(store: &S) -> User {
 
 async fn made<S: Store>(store: &S, confirmed: bool, signed_up: bool, now: DateTime<Utc>) -> User {
     let new = new_user(&address(), confirmed, signed_up);
-    store.create_user(new, now).await.unwrap().expect("a user made")
+    let made = store.create_user(new, now, entry()).await.unwrap();
+    made.expect("a user made")
 }
 
 pub(crate) fn step(method: &str, seconds: i64) -> AmrEntry {
@@ -100,6 +131,7 @@ pub(crate) fn new_session(user_id: Uuid) -> NewSession {
         account_role: None,
         limit: None,
         seen: Seen::default(),
+        entry: entry(),
     }
 }
 
@@ -174,6 +206,8 @@ pub async fn suite<S: Store + 'static>(store: Arc<S>) {
     limit(&store).await;
     ended(&store).await;
     sign_out(&store).await;
+    entries_of_users(&*store).await;
+    entries_of_sessions(&*store).await;
     expiry(&store).await;
 }
 
@@ -182,7 +216,7 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     let email = address();
     let made = at_once(|_| {
         let (store, new) = (store.clone(), new_user(&email, true, false));
-        async move { store.create_user(new, at(0)).await.unwrap() }
+        async move { store.create_user(new, at(0), entry()).await.unwrap() }
     })
     .await;
     assert_eq!(made.iter().flatten().count(), 1, "one address made two users");
@@ -200,7 +234,7 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
         user_metadata: object(json!({"kept": 1, "removed": 2})),
         ..UserChange::default()
     };
-    store.update_user(user.id, change, at(1)).await.unwrap();
+    store.update_user(user.id, change, at(1), entry()).await.unwrap();
     let change = UserChange {
         user_metadata: object(json!({"removed": null, "added": 3})),
         ban: Some(Ban::Until(at(100))),
@@ -209,7 +243,11 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     // A ban ends the user's sessions in its step, and no session is made behind it: a proof checked
     // before the ban makes nothing.
     let before = signed_in(&**store, &user, at(1)).await;
-    let changed = store.update_user(user.id, change, at(2)).await.unwrap().unwrap();
+    let changed = store
+        .update_user(user.id, change, at(2), entry())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(object(json!({"kept": 1, "added": 3})), Some(changed.user_metadata));
     assert_eq!((changed.ban, changed.updated_at), (Ban::Until(at(100)), at(2)));
     assert!(!alive(&**store, before.id).await, "a session outlived its user's ban");
@@ -229,26 +267,30 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     };
     // A ban with no end ends the sessions too, and is kept as one.
     let before = signed_in(&**store, &user, at(101)).await;
-    let changed = store.update_user(user.id, change, at(3)).await.unwrap().unwrap();
+    let changed = store.update_user(user.id, change, at(3), entry()).await;
+    let changed = changed.unwrap().unwrap();
     assert_eq!(changed.ban, Ban::NoEnd, "a ban with no end was not kept");
     assert!(!alive(&**store, before.id).await, "a session outlived its user's ban");
     let change = UserChange {
         ban: Some(Ban::None),
         ..UserChange::default()
     };
-    let changed = store.update_user(user.id, change, at(3)).await.unwrap().unwrap();
+    let changed = store.update_user(user.id, change, at(3), entry()).await;
+    let changed = changed.unwrap().unwrap();
     assert_eq!(changed.ban, Ban::None, "a ban was not lifted");
 
     // What is a user's goes with it.
     let session = signed_in(&**store, &user, at(4)).await;
-    assert!(store.delete_user(user.id).await.unwrap());
-    assert!(!store.delete_user(user.id).await.unwrap(), "a user was deleted twice");
+    assert!(store.delete_user(user.id, entry()).await.unwrap());
+    let again = store.delete_user(user.id, entry()).await.unwrap();
+    assert!(!again, "a user was deleted twice");
     assert!(store.user_by_id(user.id).await.unwrap().is_none());
     assert!(!alive(&**store, session.id).await, "a session outlived its user");
     let owner = store.refresh_token_owner(&session.refresh_token_hash).await.unwrap();
     assert!(owner.is_none(), "a refresh token outlived its user");
     let change = UserChange::default();
-    assert!(store.update_user(user.id, change, at(5)).await.unwrap().is_none());
+    let changed = store.update_user(user.id, change, at(5), entry()).await;
+    assert!(changed.unwrap().is_none());
 }
 
 async fn listing<S: Store + 'static>(store: &Arc<S>) {
@@ -257,7 +299,7 @@ async fn listing<S: Store + 'static>(store: &Arc<S>) {
     let mut made = Vec::new();
     for (name, seconds) in [("a", 0), ("b", 0), ("c", 1), ("_d", 1)] {
         let new = new_user(&format!("list-{mark}-{name}@example.test"), true, false);
-        made.push(store.create_user(new, at(seconds)).await.unwrap().unwrap());
+        made.push(store.create_user(new, at(seconds), entry()).await.unwrap().unwrap());
     }
     // Newest first, then by id, highest first.
     made.sort_by_key(|user| std::cmp::Reverse((user.created_at, user.id)));
@@ -318,7 +360,10 @@ async fn ways_in<S: Store + 'static>(store: &Arc<S>) {
     let added = at_once(|task| {
         let (store, subject) = (store.clone(), subject.clone());
         let owner = if task % 2 == 0 { one.id } else { other.id };
-        async move { store.add_identity(owner, KIND, &subject, at(1)).await.unwrap() }
+        async move {
+            let added = store.add_identity(owner, KIND, &subject, at(1), entry());
+            added.await.unwrap()
+        }
     })
     .await;
     assert_eq!(added.iter().flatten().count(), 1, "one way in was added twice");
@@ -332,14 +377,14 @@ async fn ways_in<S: Store + 'static>(store: &Arc<S>) {
 
     // Never the last: of a user's two ways in removed at once, one stays.
     let stranger = if owner == one.id { other.id } else { one.id };
-    let removal = store.remove_identity(stranger, ways[0].id).await.unwrap();
+    let removal = store.remove_identity(stranger, ways[0].id, entry()).await.unwrap();
     assert!(
         matches!(removal, Removal::NotFound),
         "another user's way in was removed"
     );
     let removed = at_once(|task| {
         let (store, id) = (store.clone(), ways[task % 2].id);
-        async move { store.remove_identity(owner, id).await.unwrap() }
+        async move { store.remove_identity(owner, id, entry()).await.unwrap() }
     })
     .await;
     let gone = removed.iter().filter(|removal| matches!(removal, Removal::Removed(..)));
@@ -348,7 +393,8 @@ async fn ways_in<S: Store + 'static>(store: &Arc<S>) {
     assert_eq!(store.identities(owner).await.unwrap().len(), 1);
 
     let nobody = Uuid::new_v4();
-    let added = store.add_identity(nobody, KIND, &hash().into_inner(), at(2)).await;
+    let subject = hash().into_inner();
+    let added = store.add_identity(nobody, KIND, &subject, at(2), entry()).await;
     assert!(added.unwrap().is_none(), "a way in was added to no user");
 }
 
@@ -396,7 +442,8 @@ async fn linking<S: Store + 'static>(store: &Arc<S>) {
     // goes, its sessions and its other ways in.
     let user = unconfirmed(&**store).await;
     let theirs = hash().into_inner();
-    store.add_identity(user.id, KIND, &theirs, at(3)).await.unwrap();
+    let added = store.add_identity(user.id, KIND, &theirs, at(3), entry()).await;
+    added.unwrap();
     let before = new_session(user.id);
     let link = Link {
         kind: KIND.to_owned(),
@@ -412,7 +459,7 @@ async fn linking<S: Store + 'static>(store: &Arc<S>) {
     let linked = store.link_identity(link, Grant::Session(after.clone()), at(4)).await;
     let linked = linked.unwrap().expect("an account linked by the address");
     assert_eq!(linked.user.confirmed_at, Some(at(4)));
-    assert_eq!((linked.removed.len(), linked.sessions_ended), (1, 1));
+    assert_eq!((linked.removed.len(), linked.sessions_ended), (1, Some(1)));
     assert!(linked.added.is_some());
     assert!(
         !alive(&**store, before.id).await,
@@ -516,6 +563,7 @@ async fn grants<S: Store + 'static>(store: &Arc<S>) {
         session_id: Some(new.id),
         step: step("first", 2),
         account_role: Some("role".to_owned()),
+        entry: entry(),
     };
     assert!(
         grant(store, &user, Grant::Ticket(ticket.clone()), at(2))
@@ -537,6 +585,7 @@ async fn grants<S: Store + 'static>(store: &Arc<S>) {
         user_id: user.id,
         session_id,
         steps,
+        entry: entry(),
     };
     let (second, again) = (step("second", 3), step(KIND, 4));
     assert!(
@@ -569,7 +618,7 @@ const INTERVAL: i64 = 10;
 /// A refresh token sent for another: what became of it, and the other.
 async fn rotate<S: Store>(store: &S, token: &Secret<String>, seconds: i64) -> (Rotation, Secret<String>) {
     let (next, interval) = (hash(), Duration::seconds(INTERVAL));
-    let rotation = store.rotate_refresh_token(token, &next, None, &NOWHERE, interval, NO_LIMIT, at(seconds));
+    let rotation = store.rotate_refresh_token(token, &next, None, &NOWHERE, interval, NO_LIMIT, at(seconds), entry());
     (rotation.await.unwrap(), next)
 }
 
@@ -611,8 +660,8 @@ async fn seen<S: Store + 'static>(store: &Arc<S>) {
 
     // A renewal's replaces both, and only its own session's.
     let (interval, away) = (Duration::seconds(INTERVAL), from("Safari on iOS", "198.51.100.9"));
-    let next = hash();
-    let renewed = store.rotate_refresh_token(&new.refresh_token_hash, &next, None, &away, interval, NO_LIMIT, at(100));
+    let (token, next) = (&new.refresh_token_hash, hash());
+    let renewed = store.rotate_refresh_token(token, &next, None, &away, interval, NO_LIMIT, at(100), entry());
     assert!(matches!(renewed.await.unwrap(), Rotation::Issued));
     assert_eq!(seen_of(new.id).await, Some(away));
     assert_eq!(seen_of(plain.id).await, Some(Seen::default()));
@@ -640,7 +689,8 @@ async fn seen<S: Store + 'static>(store: &Arc<S>) {
     assert!(!alive(store, long.id).await);
 
     // It goes with the session.
-    store.sign_out(user.id, new.id, SignOutScope::Local).await.unwrap();
+    let ended = store.sign_out(user.id, new.id, SignOutScope::Local, entry()).await;
+    assert_eq!(ended.unwrap(), 1);
     assert_eq!(seen_of(new.id).await, None);
 }
 
@@ -659,7 +709,8 @@ async fn rotation<S: Store + 'static>(store: &Arc<S>) {
     issued(store, &sibling, 121).await;
     // With the swap, the session takes the role named.
     let (next, interval) = (hash(), Duration::seconds(INTERVAL));
-    let named = store.rotate_refresh_token(&sibling, &next, Some("role"), &NOWHERE, interval, NO_LIMIT, at(122));
+    let role = Some("role");
+    let named = store.rotate_refresh_token(&sibling, &next, role, &NOWHERE, interval, NO_LIMIT, at(122), entry());
     assert!(matches!(named.await.unwrap(), Rotation::Issued));
     let owner = store.refresh_token_owner(&next).await.unwrap().unwrap();
     assert_eq!(owner.account_role.as_deref(), Some("role"));
@@ -671,7 +722,7 @@ async fn rotation<S: Store + 'static>(store: &Arc<S>) {
     for _ in 0..2 {
         let next = hash();
         let (token, none) = (&strict.refresh_token_hash, Duration::zero());
-        let rotated = store.rotate_refresh_token(token, &next, None, &NOWHERE, none, NO_LIMIT, at(100));
+        let rotated = store.rotate_refresh_token(token, &next, None, &NOWHERE, none, NO_LIMIT, at(100), entry());
         assert!(matches!(rotated.await.unwrap(), Rotation::Issued));
         given.push(next);
     }
@@ -754,7 +805,8 @@ async fn outlived<S: Store + 'static>(store: &Arc<S>) {
     };
     let rotate = |token: Secret<String>, limits, seconds| async move {
         let next = hash();
-        let rotation = store.rotate_refresh_token(&token, &next, None, &NOWHERE, interval, limits, at(seconds));
+        let rotation =
+            store.rotate_refresh_token(&token, &next, None, &NOWHERE, interval, limits, at(seconds), entry());
         (rotation.await.unwrap(), next)
     };
 
@@ -888,7 +940,7 @@ async fn ended<S: Store + 'static>(store: &Arc<S>) {
         "a live session was told of as ended"
     );
     let scope = SignOutScope::Local;
-    assert_eq!(store.sign_out(user.id, ids[0], scope).await.unwrap(), 1);
+    assert_eq!(store.sign_out(user.id, ids[0], scope, entry()).await.unwrap(), 1);
     let second = issued(store, &sessions[1].refresh_token_hash, 100).await;
     issued(store, &second, 101).await;
     let (reuse, _) = rotate(store, &sessions[1].refresh_token_hash, 200).await;
@@ -899,11 +951,11 @@ async fn ended<S: Store + 'static>(store: &Arc<S>) {
     };
     let interval = Duration::seconds(INTERVAL);
     let (token, next) = (&sessions[2].refresh_token_hash, hash());
-    let aged = store.rotate_refresh_token(token, &next, None, &NOWHERE, interval, old, at(0));
+    let aged = store.rotate_refresh_token(token, &next, None, &NOWHERE, interval, old, at(0), entry());
     assert!(matches!(aged.await.unwrap(), Rotation::Ended(_)));
     // The rest, at a run: whatever was made that long ago is the check's own.
     assert_eq!(store.delete_expired(Expired::Sessions(old), 10).await.unwrap(), 4);
-    assert!(store.delete_user(gone.id).await.unwrap());
+    assert!(store.delete_user(gone.id, entry()).await.unwrap());
     let told = claimed(1000, 1000, ids.clone()).await;
     let owners: Vec<Uuid> = ids
         .iter()
@@ -932,13 +984,8 @@ async fn ended<S: Store + 'static>(store: &Arc<S>) {
     for _ in 0..3 {
         ids.push(signed_in(store, &user, at(0)).await.id);
     }
-    assert_eq!(
-        store
-            .sign_out(user.id, Uuid::nil(), SignOutScope::Global)
-            .await
-            .unwrap(),
-        3
-    );
+    let signed_out = store.sign_out(user.id, Uuid::nil(), SignOutScope::Global, entry());
+    assert_eq!(signed_out.await.unwrap(), 3);
     let claims = at_once(|_| claimed(3000, 3000, ids.clone())).await;
     let times = claims.iter().flatten().count();
     assert_eq!(times, 3, "three ended sessions were claimed {times} times at once");
@@ -953,7 +1000,7 @@ async fn sign_out<S: Store + 'static>(store: &Arc<S>) {
     for _ in 0..3 {
         sessions.push(signed_in(store, &user, at(0)).await);
     }
-    let ended = |session_id, scope| store.sign_out(user.id, session_id, scope);
+    let ended = |session_id, scope| store.sign_out(user.id, session_id, scope, entry());
     // All but the one named, then the one named, and never another user's.
     assert_eq!(ended(sessions[0].id, SignOutScope::Others).await.unwrap(), 2);
     assert!(alive(store, sessions[0].id).await);
@@ -989,6 +1036,139 @@ async fn sign_out<S: Store + 'static>(store: &Arc<S>) {
     assert!(!store.signed_in_users(at(1), u32::MAX).await.unwrap().contains(&user.id));
 }
 
+/// The audit entries of what is done to users and their ways in: each written by the step that does it.
+async fn entries_of_users<S: Store>(store: &S) {
+    forget_entries(store).await;
+    let new = new_user(&address(), true, false);
+    let made = store.create_user(new.clone(), at(0), entry()).await;
+    let user = made.unwrap().expect("a user made");
+    wrote(store, 1, "a user made").await;
+    let taken = NewUser {
+        id: Uuid::new_v4(),
+        ..new
+    };
+    assert!(store.create_user(taken, at(0), entry()).await.unwrap().is_none());
+    wrote(store, 0, "no user made").await;
+
+    let change = || UserChange {
+        confirm: true,
+        ..UserChange::default()
+    };
+    let changed = store.update_user(user.id, change(), at(1), entry()).await;
+    assert!(changed.unwrap().is_some());
+    wrote(store, 1, "a user changed").await;
+    let nobody = store.update_user(Uuid::new_v4(), change(), at(1), entry()).await;
+    assert!(nobody.unwrap().is_none());
+    wrote(store, 0, "no user changed").await;
+
+    let subject = hash().into_inner();
+    let add = || store.add_identity(user.id, KIND, &subject, at(1), entry());
+    let way = add().await.unwrap().expect("a way in added");
+    wrote(store, 1, "a way in added").await;
+    assert!(add().await.unwrap().is_none());
+    wrote(store, 0, "a way in that was a user's already").await;
+    let remove = |id| store.remove_identity(user.id, id, entry());
+    assert!(matches!(remove(way.id).await.unwrap(), Removal::Removed(..)));
+    wrote(store, 1, "a way in removed").await;
+    assert!(matches!(remove(way.id).await.unwrap(), Removal::NotFound));
+    let last = store.identities(user.id).await.unwrap()[0].id;
+    assert!(matches!(remove(last).await.unwrap(), Removal::Last));
+    wrote(store, 0, "no way in removed").await;
+
+    // Linking says what it granted, and each thing it did before it.
+    signed_in(store, &user, at(2)).await;
+    wrote(store, 2, "a sign-in that added its account").await;
+    signed_in(store, &user, at(3)).await;
+    wrote(store, 1, "a sign-in").await;
+    let link = |subject: String, email: &str, sign_up| Link {
+        kind: "provider".to_owned(),
+        subject,
+        email: Some(email.to_owned()),
+        sign_up,
+    };
+    let refused = link(hash().into_inner(), &address(), None);
+    let linked = store.link_identity(refused, Grant::Session(new_session(user.id)), at(4));
+    assert!(linked.await.unwrap().is_none());
+    wrote(store, 0, "an account linked to nobody").await;
+    let new = new_user(&address(), true, true);
+    let session = new_session(new.id);
+    let sign_up = link(hash().into_inner(), &new.email.clone(), Some(new));
+    let linked = store.link_identity(sign_up, Grant::Session(session), at(5));
+    assert!(linked.await.unwrap().is_some_and(|linked| linked.signed_up));
+    wrote(store, 2, "a sign-up and its sign-in").await;
+    let theirs = unconfirmed(store).await;
+    let subject = hash().into_inner();
+    let added = store.add_identity(theirs.id, KIND, &subject, at(6), entry());
+    assert!(added.await.unwrap().is_some());
+    forget_entries(store).await;
+    let confirming = link(hash().into_inner(), &theirs.email, None);
+    let linked = store.link_identity(confirming, Grant::Session(new_session(theirs.id)), at(7));
+    assert!(linked.await.unwrap().is_some_and(|linked| linked.removed.len() == 1));
+    wrote(store, 3, "a sign-in that added its account and removed another way in").await;
+
+    assert!(store.delete_user(user.id, entry()).await.unwrap());
+    wrote(store, 1, "a user deleted").await;
+    assert!(!store.delete_user(user.id, entry()).await.unwrap());
+    wrote(store, 0, "no user deleted").await;
+}
+
+/// The audit entries of what is done to sessions: each written by the step that does it.
+async fn entries_of_sessions<S: Store>(store: &S) {
+    let user = user(store).await;
+    signed_in(store, &user, at(0)).await;
+    signed_in(store, &user, at(1)).await;
+    forget_entries(store).await;
+    // A session that gives way is ended by no request of its own, and is said beside the sign-in.
+    let new = NewSession {
+        limit: Some(1),
+        ..new_session(user.id)
+    };
+    assert!(grant(store, &user, Grant::Session(new.clone()), at(2)).await.is_some());
+    wrote(store, 3, "a sign-in that two sessions gave way to").await;
+    let gone = Grant::Steps {
+        user_id: user.id,
+        session_id: Uuid::new_v4(),
+        steps: vec![step(KIND, 3)],
+        entry: entry(),
+    };
+    assert!(grant(store, &user, gone, at(3)).await.is_none());
+    wrote(store, 0, "no step added").await;
+
+    assert!(matches!(rotate(store, &hash(), 100).await.0, Rotation::NotFound));
+    wrote(store, 0, "no session renewed").await;
+    let second = issued(store, &new.refresh_token_hash, 100).await;
+    wrote(store, 1, "a session renewed").await;
+    issued(store, &second, 101).await;
+    forget_entries(store).await;
+    let (reuse, _) = rotate(store, &new.refresh_token_hash, 200).await;
+    assert!(matches!(reuse, Rotation::AlreadyUsed));
+    wrote(store, 1, "a session ended by reuse").await;
+    let old = signed_in(store, &user, at(0)).await;
+    forget_entries(store).await;
+    let limits = Outlived {
+        made_before: at(1),
+        used_before: at(1),
+    };
+    let (token, next, interval) = (&old.refresh_token_hash, hash(), Duration::seconds(INTERVAL));
+    let aged = store.rotate_refresh_token(token, &next, None, &NOWHERE, interval, limits, at(300), entry());
+    assert!(matches!(aged.await.unwrap(), Rotation::Ended(_)));
+    wrote(store, 1, "a session ended by its age").await;
+
+    let session = signed_in(store, &user, at(0)).await;
+    signed_in(store, &user, at(0)).await;
+    forget_entries(store).await;
+    let end = |scope| store.sign_out(user.id, session.id, scope, entry());
+    assert_eq!(end(SignOutScope::Local).await.unwrap(), 1);
+    wrote(store, 1, "a session ended").await;
+    assert_eq!(end(SignOutScope::Local).await.unwrap(), 0);
+    wrote(store, 0, "no session ended").await;
+    // All of a user's are ended whether or not there are any, and it is said how many.
+    for sessions in [1, 0] {
+        assert_eq!(end(SignOutScope::Global).await.unwrap(), sessions);
+        wrote(store, 1, "a user signed out").await;
+    }
+}
+
 async fn expiry<S: Store + 'static>(store: &Arc<S>) {
     let store = &**store;
     let user = user(store).await;
@@ -998,7 +1178,8 @@ async fn expiry<S: Store + 'static>(store: &Arc<S>) {
     };
     let renew = |token: Secret<String>, seconds| async move {
         let (next, interval) = (hash(), Duration::seconds(INTERVAL));
-        let rotation = store.rotate_refresh_token(&token, &next, None, &NOWHERE, interval, NO_LIMIT, long_ago(seconds));
+        let now = long_ago(seconds);
+        let rotation = store.rotate_refresh_token(&token, &next, None, &NOWHERE, interval, NO_LIMIT, now, entry());
         assert!(matches!(rotation.await.unwrap(), Rotation::Issued));
         next
     };
@@ -1064,11 +1245,7 @@ async fn expiry<S: Store + 'static>(store: &Arc<S>) {
     for _ in 0..2 {
         let entry = AuditEntry {
             at: long_ago(30),
-            action: "suite",
-            who: Who::User(user.id),
-            reason: None,
-            details: Json::new(),
-            address: None,
+            ..entry()
         };
         store.record_audit(entry).await.unwrap();
     }
@@ -1088,6 +1265,7 @@ async fn expiry<S: Store + 'static>(store: &Arc<S>) {
         session_id: None,
         step: step("first", 0),
         account_role: None,
+        entry: entry(),
     };
     assert!(
         grant(store, &user, Grant::Ticket(ticket.clone()), long_ago(40))

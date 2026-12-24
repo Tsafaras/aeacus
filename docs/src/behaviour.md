@@ -15,19 +15,30 @@
   - **How long a write waits on SQLite.** The writers of one `SqliteStore` take turns, in the order they
     came, and hold no connection meanwhile. So a write waits for those before it and no more, and as
     each is on the disk before it is answered (`synchronous=FULL`: a code used up stays used up if the
-    power goes), the disk's time to sync sets how many there are in a second. A renewal is two writes,
-    itself and its audit entry: at 5 ms a sync 100 renewals a second at most, at 20 ms 25. A write
+    power goes), the disk's time to sync sets how many there are in a second. A renewal is one write,
+    its audit entry in it: at 5 ms a sync 200 renewals a second at most, at 20 ms 50. A write
     whose turn has not come in the pool's `acquire_timeout` (`connect`'s is five seconds) fails, and the
-    request with it, as a `500`: the disk is asked for more than it does. One whose turn has come may
+    request with it, as a `503`: the disk is asked for more than it does. One whose turn has come may
     wait as long again for a connection, if reads hold them all, and then for a writer without a turn.
 
-    Writers that are not that store's have no turn: another process on the file, the host's own
-    statements, a second `SqliteStore`. They and the store wait for each other as SQLite has it, by
-    looking again up to every 100 ms, in no order. One that finds the lock taken each time for five
-    seconds fails with `database is locked` (code 5), though each write it waited for was short. So a
-    host makes one store for a file and clones it, keeps its own transactions in the file short, starts
-    one that will write with `BEGIN IMMEDIATE` (one that reads first and then writes can fail at once,
-    which no timeout helps), and uses PostgreSQL to run several servers.
+    A host's own write in the file takes a turn too, by `SqliteStore::write`: a transaction that has the
+    lock from its start, for the host's statements, and ends at its `commit`. The store's writes wait
+    until then, so it is kept short, and calls nothing of the service's meanwhile: that would wait for
+    itself.
+
+    Any other writer has no turn: another process on the file, a statement the host runs on the pool, a
+    second `SqliteStore`. They and the store wait for each other as SQLite has it, by looking again up to
+    every 100 ms, in no order. One that finds the lock taken each time for five seconds fails with
+    `database is locked` (code 5), though each write it waited for was short. So a host makes one store
+    for a file and clones it, writes in the file through it, and uses PostgreSQL to run several servers.
+    A transaction of its own begun on the pool, that reads first and then writes, can fail at once, which
+    no timeout helps.
+
+    A write on the pool that answers a row (`INSERT … RETURNING`) is not known to be done, either: sqlx
+    0.9.1's `fetch_one` and `fetch_optional` answer the row on SQLite before the write is committed, and
+    say nothing if that then fails (a full disk, a deferred constraint); its pull request 4563 is to mend
+    it. `fetch_all` says so, as does the `commit` of `SqliteStore::write`. The store's own are read to
+    their end.
   - **What a value is kept as.** On SQLite a time is the microseconds since the epoch, in UTC, as an
     integer: it sorts and compares as the time does whatever the host's time zone, and is as fine as
     PostgreSQL's `timestamptz`. An id is a UUID's 16 bytes (sqlx's `Uuid`), JSON is text, and the tables
@@ -51,8 +62,8 @@
     trades with its verifier at `POST /magic-link/session`. No link lands with tokens in its URL, the
     implicit grant's pattern RFC 9700 section 2.1.2 says not to use. A refusal lands with, in the query,
     `error`, a value of RFC 6749 section 4.1.2.1 (`access_denied`; `invalid_request` for a malformed
-    one; `server_error`), `error_description` (the refusal's words) and `error_code` (the crate's
-    `code`, such as `link_invalid`, `user_banned`, `link_without_flow`).
+    one; `server_error`; `temporarily_unavailable`), `error_description` (the refusal's words) and
+    `error_code` (the crate's `code`, such as `link_invalid`, `user_banned`, `link_without_flow`).
   - `POST /magic-link/verify` with `{"token"}` takes the token of an admin's link
     (`POST /admin/magic-links`), never the token of a PKCE link (which would give a session without the
     verifier) and never a code's hash. An admin's link has no PKCE flow: opened at `/magic-link/open`
@@ -74,9 +85,9 @@
   one of the crate's own codes, a function or a `ClaimsHook` in Rust: a client would act on what did not
   happen, and the audit log would leave the refusal out as a malformed request (`invalid_request`) or
   tell of a theft (`refresh_token_reused`). Such a code is answered as `hook_refused`, with a warning in
-  the log. Only `server_error` stays, of a hook in Rust, which says by it that it failed. A function's code
-  is a plain name too (lower-case letters, digits, `_`, 64 characters at most, 64 codes to a process), or
-  is answered the same way; the form of a code in Rust is not checked.
+  the log. Only `server_error` and `temporarily_unavailable` stay, of a hook in Rust, which says by them
+  that it failed. A function's code is a plain name too (lower-case letters, digits, `_`, 64 characters at
+  most, 64 codes to a process), or is answered the same way; the form of a code in Rust is not checked.
 - PKCE with `S256` only, spelled exactly so (RFC 7636 section 4.3; `plain`, and `s256`, are refused). A
   link's code is made when its link is opened, 256 random bits (RFC 6749 section 10.10), and the store
   keeps only its SHA-256; it is good for `MagicLinkSettings::code_lifetime` (300 seconds, 600 at most:

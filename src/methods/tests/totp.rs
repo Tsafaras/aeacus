@@ -1,6 +1,7 @@
 use chrono::TimeZone;
 
 use super::*;
+use crate::core::audit::AuditEntry;
 
 /// The shared secret of both RFCs' test vectors.
 const KEY: &[u8] = b"12345678901234567890";
@@ -40,10 +41,11 @@ impl TotpStore for NoStore {
         _: Use,
         _: Vec<Secret<String>>,
         _: DateTime<Utc>,
+        _: AuditEntry,
     ) -> Result<bool, StoreError> {
         Ok(false)
     }
-    async fn remove(&self, _: Uuid, _: Option<Use>, _: DateTime<Utc>) -> Result<bool, StoreError> {
+    async fn remove(&self, _: Uuid, _: Option<Use>, _: DateTime<Utc>, _: AuditEntry) -> Result<bool, StoreError> {
         Ok(false)
     }
     async fn delete_unconfirmed(&self, _: DateTime<Utc>, _: u32) -> Result<u64, StoreError> {

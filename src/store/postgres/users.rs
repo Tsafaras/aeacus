@@ -6,7 +6,9 @@ use serde_json::Value;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
+use super::audit::record;
 use super::{PgStore, failed};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{Ban, EMAIL, Json, User};
 use crate::store::trace;
@@ -181,17 +183,29 @@ impl Users for PgStore {
         Ok((users, total as u64))
     }
 
-    async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn create_user(
+        &self,
+        new: NewUser,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<Option<User>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         if !insert(&mut tx, &new, now).await? {
             return Ok(None);
         }
         let created = user(&mut tx, new.id).await.map_err(failed)?;
+        record(&mut *tx, &entry).await.map_err(failed)?;
         trace::commit(tx).await.map_err(failed)?;
         Ok(created)
     }
 
-    async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn update_user(
+        &self,
+        id: Uuid,
+        change: UserChange,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<Option<User>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         let found: Option<Uuid> = trace::query_scalar("SELECT id FROM users WHERE id = $1 FOR UPDATE")
             .bind(id)
@@ -253,16 +267,23 @@ impl Users for PgStore {
             }
         }
         let updated = user(&mut tx, id).await.map_err(failed)?;
+        record(&mut *tx, &entry).await.map_err(failed)?;
         trace::commit(tx).await.map_err(failed)?;
         Ok(updated)
     }
 
-    async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError> {
+    async fn delete_user(&self, id: Uuid, entry: AuditEntry) -> Result<bool, StoreError> {
+        let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         let deleted = trace::query("DELETE FROM users WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await;
-        Ok(deleted.map_err(failed)?.rows_affected() > 0)
+        if deleted.map_err(failed)?.rows_affected() == 0 {
+            return Ok(false);
+        }
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
+        Ok(true)
     }
 
     async fn claim_email(

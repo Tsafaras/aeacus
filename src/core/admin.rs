@@ -107,12 +107,13 @@ impl AuthService {
             ban,
             signed_up: false,
         };
-        let created = self.core().store.create_user(new, self.core().clock.now()).await;
+        let core = self.core();
+        let entry = core.entry(origin, "user_created", by_admin(new.id));
+        let created = core.store.create_user(new, core.clock.now(), entry).await;
         let user = created
             .map_err(store_failed("Database error creating new user"))?
             .ok_or_else(|| AuthError::new(409, "email_taken", "A user has this address already"))?;
         tracing::info!(user_id = %user.id, "user created");
-        self.core().record(origin, "user_created", by_admin(user.id)).await;
         Ok(user)
     }
 
@@ -164,21 +165,21 @@ impl AuthService {
         .filter(|(_, changed)| *changed)
         .map(|(name, _)| name.into())
         .collect();
-        let change_ban = change.ban;
-        let updated = self.core().store.update_user(id, change, self.core().clock.now()).await;
-        let user = updated
-            .map_err(store_failed("Error updating user"))?
-            .ok_or_else(Self::no_user)?;
         let mut trail = by_admin(id).with("changed", changed);
         // Which kind of ban it is.
-        match change_ban {
+        match change.ban {
             Some(Ban::NoEnd) => trail.set("ban", "no_end"),
             Some(Ban::Until(_)) => trail.set("ban", "timed"),
             _ => {}
         }
-        self.core().record(origin, "user_changed", trail).await;
+        let core = self.core();
+        let entry = core.entry(origin, "user_changed", trail);
+        let updated = core.store.update_user(id, change, core.clock.now(), entry).await;
+        let user = updated
+            .map_err(store_failed("Error updating user"))?
+            .ok_or_else(Self::no_user)?;
         // A ban ended the user's sessions.
-        self.core().tell_ended();
+        core.tell_ended();
         Ok(user)
     }
 
@@ -186,17 +187,13 @@ impl AuthService {
     #[tracing::instrument(skip_all, fields(user_id = id))]
     pub async fn admin_delete_user(&self, origin: Origin, id: &str) -> Result<(), AuthError> {
         let id = Self::user_id(id)?;
-        let deleted = self
-            .core()
-            .store
-            .delete_user(id)
-            .await
-            .map_err(store_failed("Database error deleting user"))?;
-        if !deleted {
+        let core = self.core();
+        let entry = core.entry(origin, "user_deleted", by_admin(id));
+        let deleted = core.store.delete_user(id, entry).await;
+        if !deleted.map_err(store_failed("Database error deleting user"))? {
             return Err(Self::no_user());
         }
-        self.core().record(origin, "user_deleted", by_admin(id)).await;
-        self.core().tell_ended();
+        core.tell_ended();
         Ok(())
     }
 
@@ -206,16 +203,20 @@ impl AuthService {
     #[tracing::instrument(skip_all, fields(user_id = id))]
     pub async fn admin_end_sessions(&self, origin: Origin, id: &str) -> Result<Value, AuthError> {
         let user = self.admin_get_user(id).await?;
-        let ended = self
-            .core()
-            .store
-            .sign_out(user.id, Uuid::nil(), SignOutScope::Global)
-            .await;
-        let ended = ended.map_err(store_failed("Error signing out user"))?;
-        let trail = by_admin(user.id).with("scope", "all").with("sessions_ended", ended);
-        self.core().record(origin, "signed_out", trail).await;
+        let ended = self.end_all_of(origin, user.id).await?;
         self.core().tell_ended();
         Ok(json!({ "sessions_ended": ended }))
+    }
+
+    /// Every session of a user ended, with the audit entry of it: how many.
+    async fn end_all_of(&self, origin: Origin, user: Uuid) -> Result<u64, AuthError> {
+        let core = self.core();
+        let entry = core.entry(origin, "signed_out", by_admin(user).with("scope", "all"));
+        let ended = core
+            .store
+            .sign_out(user, Uuid::nil(), SignOutScope::Global, entry)
+            .await;
+        ended.map_err(store_failed("Error signing out user"))
     }
 
     /// `GET /admin/users/{id}/sessions`: the user's sessions, as `GET /session` answers them, none
@@ -236,38 +237,36 @@ impl AuthService {
         let no_session = || AuthError::not_found("session_not_found", "No such session");
         let ended = async {
             let session: Uuid = session.parse().map_err(|_| no_session())?;
-            let ended = core.store.sign_out(user.id, session, SignOutScope::Local).await;
+            let trail = by_admin(user.id).with("session_id", session.to_string());
+            let entry = core.entry(origin, "signed_out", trail);
+            let ended = core.store.sign_out(user.id, session, SignOutScope::Local, entry).await;
             match ended.map_err(store_failed("Error signing out user"))? {
                 0 => Err(no_session()),
-                _ => Ok(session),
+                _ => Ok(()),
             }
         }
         .await;
-        let trail = match &ended {
-            Ok(session) => by_admin(user.id).with("session_id", session.to_string()),
-            Err(_) => by_admin(user.id),
-        };
-        core.outcome(origin, "signed_out", "sign_out_refused", trail, &ended)
+        core.refused(origin, "sign_out_refused", by_admin(user.id), &ended)
             .await;
         core.tell_ended();
-        ended.map(|_| ())
+        ended
     }
 
     /// `DELETE /admin/sessions`: every session of every user ended (OWASP ASVS 5.0, 7.4.5): those made
     /// by now, a user at a time, each under the user's lock as any sign-out is, so none is skipped
-    /// for being renewed just then, and no request waits long or fails for it.
+    /// for being renewed just then, and no request waits long or fails for it. Each user's end is an
+    /// audit entry, written with it, and the whole is one more: a call that fails half way leaves the
+    /// entries of what it did.
     #[tracing::instrument(skip_all)]
     pub async fn admin_end_all_sessions(&self, origin: Origin) -> Result<Value, AuthError> {
         let (store, now) = (&self.core().store, self.core().clock.now());
-        let failed = "Error signing out users";
         let (mut users, mut ended) = (0_u64, 0_u64);
         loop {
             // A user listed has all its sessions ended, so is not listed again: the list runs out.
             let batch = store.signed_in_users(now, expiry::BATCH).await;
-            let batch = batch.map_err(store_failed(failed))?;
+            let batch = batch.map_err(store_failed("Error signing out users"))?;
             for user in &batch {
-                let signed_out = store.sign_out(*user, Uuid::nil(), SignOutScope::Global).await;
-                ended += signed_out.map_err(store_failed(failed))?;
+                ended += self.end_all_of(origin, *user).await?;
             }
             users += batch.len() as u64;
             if batch.len() < expiry::BATCH as usize {

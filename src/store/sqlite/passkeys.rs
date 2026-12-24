@@ -8,10 +8,12 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::types::Json as SqlJson;
 use uuid::Uuid;
 
+use super::audit::record;
 use super::identities::insert;
 use super::sessions::grant as make;
 use super::users::{is_there, user};
 use super::{SqliteStore, at, failed, micros};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{Identity, User};
 use crate::methods::passkeys::NAME;
@@ -35,13 +37,13 @@ impl PasskeyStore for SqliteStore {
         state: &serde_json::Value,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         trace::query("INSERT INTO auth_passkey_challenges (id, user_id, state, created_at) VALUES ($1, $2, $3, $4)")
             .bind(id)
             .bind(user_id)
             .bind(SqlJson(state))
             .bind(micros(now))
-            .execute(&self.pool)
+            .execute(&turn)
             .await
             .map_err(failed)?;
         Ok(())
@@ -51,41 +53,41 @@ impl PasskeyStore for SqliteStore {
         let row =
             trace::query("SELECT state, created_at FROM auth_passkey_challenges WHERE id = $1 AND user_id IS NULL")
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.reads())
                 .await
                 .map_err(failed)?;
         row.as_ref().map(challenge_of).transpose().map_err(failed)
     }
 
     async fn take_challenge(&self, id: Uuid, user_id: Uuid) -> Result<Option<Challenge>, StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         // The single use: of two answers to one challenge, the second finds no row.
         let row = trace::query(
             "DELETE FROM auth_passkey_challenges WHERE id = $1 AND user_id = $2 RETURNING state, created_at",
         )
         .bind(id)
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&turn)
         .await
         .map_err(failed)?;
         row.as_ref().map(challenge_of).transpose().map_err(failed)
     }
 
     async fn passkey(&self, credential_id: &str) -> Result<Option<Found>, StoreError> {
-        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
+        let mut reader = self.reader().await.map_err(failed)?;
         let row = trace::query(
             "SELECT way.user_id, passkey.credential FROM auth_passkeys passkey \
              JOIN auth_identities way ON way.id = passkey.identity_id WHERE way.kind = $1 AND way.subject = $2",
         )
         .bind(NAME)
         .bind(credential_id)
-        .fetch_optional(&mut *connection)
+        .fetch_optional(&mut reader)
         .await
         .map_err(failed)?;
         let Some(row) = row else { return Ok(None) };
         let owner: Uuid = row.try_get("user_id").map_err(failed)?;
         let SqlJson(credential) = row.try_get("credential").map_err(failed)?;
-        let found = user(&mut connection, owner).await.map_err(failed)?;
+        let found = user(&mut reader, owner).await.map_err(failed)?;
         Ok(found.map(|user| Found { user, credential }))
     }
 
@@ -96,7 +98,7 @@ impl PasskeyStore for SqliteStore {
              ORDER BY passkey.created_at, way.id",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.reads())
         .await
         .map_err(failed)?;
         let listed = |row: &SqliteRow| {
@@ -118,8 +120,9 @@ impl PasskeyStore for SqliteStore {
         user_id: Uuid,
         new: &NewPasskey,
         now: DateTime<Utc>,
+        entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock, as a removal of a way in is.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(None);
@@ -140,12 +143,13 @@ impl PasskeyStore for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        record(&mut *tx, &entry.about(&identity)).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(Some(identity))
     }
 
-    async fn rename_passkey(&self, user_id: Uuid, id: Uuid, name: &str) -> Result<bool, StoreError> {
-        let _turn = self.turn().await?;
+    async fn rename_passkey(&self, user_id: Uuid, id: Uuid, name: &str, entry: AuditEntry) -> Result<bool, StoreError> {
+        let mut tx = self.write().await.map_err(failed)?;
         let renamed = trace::query(
             "UPDATE auth_passkeys SET name = $3 WHERE identity_id = $2 \
              AND identity_id IN (SELECT id FROM auth_identities WHERE user_id = $1)",
@@ -153,14 +157,19 @@ impl PasskeyStore for SqliteStore {
         .bind(user_id)
         .bind(id)
         .bind(name)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        Ok(renamed.rows_affected() == 1)
+        if renamed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
     }
 
     async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock. Whatever
         // is found gone below, the transaction is dropped, and nothing is used up.
         if !is_there(&mut tx, used.user_id).await.map_err(failed)? {
@@ -193,20 +202,20 @@ impl PasskeyStore for SqliteStore {
         if counted.rows_affected() == 0 || !make(&mut tx, &grant, now).await.map_err(failed)? {
             return Ok(None);
         }
-        let signed_in = user(&mut tx, used.user_id).await.map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        let signed_in = user(&mut *tx, used.user_id).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(signed_in)
     }
 
     async fn delete_expired_challenges(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         let deleted = trace::query(
             "DELETE FROM auth_passkey_challenges WHERE id IN (SELECT id FROM auth_passkey_challenges \
              WHERE created_at < $1 LIMIT $2)",
         )
         .bind(micros(made_before))
         .bind(i64::from(limit))
-        .execute(&self.pool)
+        .execute(&turn)
         .await;
         Ok(deleted.map_err(failed)?.rows_affected())
     }

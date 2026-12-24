@@ -380,11 +380,8 @@ impl Passkeys {
     ) -> Result<Value, AuthError> {
         let caller = core.authenticate(bearer).await?;
         let started = self.start(core, &caller).await;
-        if started.is_err() {
-            let trail = Trail::of(caller.user.id).with("by", "user").with("kind", NAME);
-            core.outcome(origin, "identity_added", "identity_add_refused", trail, &started)
-                .await;
-        }
+        let trail = Trail::of(caller.user.id).with("by", "user").with("kind", NAME);
+        core.refused(origin, "identity_add_refused", trail, &started).await;
         started
     }
 
@@ -433,13 +430,12 @@ impl Passkeys {
             Ok(new) => new,
             Err(refusal) => {
                 let refused = Err(refusal);
-                core.outcome(origin, "identity_added", "identity_add_refused", trail, &refused)
-                    .await;
+                core.refused(origin, "identity_add_refused", trail, &refused).await;
                 return refused;
             }
         };
         let now = core.clock.now();
-        let add = self.store.add_passkey(caller.user.id, &new, now);
+        let add = |entry| self.store.add_passkey(caller.user.id, &new, now, entry);
         let identity = core
             .add_identity_with(origin, &caller, self, &new.credential_id, add)
             .await?;
@@ -516,9 +512,10 @@ impl Passkeys {
         let name = name_of(request.name)?;
         let no_passkey = || AuthError::not_found("identity_not_found", "No such way in");
         let trail = Trail::of(caller.user.id).with("identity_id", id);
+        let entry = core.entry(origin, "passkey_renamed", trail.clone());
         let renamed = async {
             let id: Uuid = id.parse().map_err(|_| no_passkey())?;
-            let renamed = self.store.rename_passkey(caller.user.id, id, &name).await;
+            let renamed = self.store.rename_passkey(caller.user.id, id, &name, entry).await;
             if renamed.map_err(store_failed)? {
                 Ok(())
             } else {
@@ -526,8 +523,7 @@ impl Passkeys {
             }
         };
         let renamed = renamed.await;
-        core.outcome(origin, "passkey_renamed", "passkey_rename_refused", trail, &renamed)
-            .await;
+        core.refused(origin, "passkey_rename_refused", trail, &renamed).await;
         renamed
     }
 }

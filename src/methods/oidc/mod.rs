@@ -54,7 +54,7 @@ use subtle::ConstantTimeEq;
 use url::Url;
 use uuid::Uuid;
 
-use super::SignInMethod;
+use super::{CODE_REUSED, SignInMethod};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, seconds, within};
 use crate::core::error::{AuthError, StoreError};
@@ -624,10 +624,7 @@ impl Oidc {
             Ok((started, verifier))
         }
         .await;
-        if started.is_err() {
-            core.outcome(origin, "identity_added", "identity_add_refused", trail, &started)
-                .await;
-        }
+        core.refused(origin, "identity_add_refused", trail, &started).await;
         started
     }
 
@@ -662,8 +659,7 @@ impl Oidc {
         if let Some(reason) = missing {
             let mut trail = Trail::default().with("method", NAME).with("provider", provider);
             let refused = Err(trail.refuse(reason, invalid_grant()));
-            core.outcome(origin, "signed_in", "sign_in_refused", trail, &refused)
-                .await;
+            core.refused(origin, "sign_in_refused", trail, &refused).await;
             return refused;
         }
         let request = SessionRequest {
@@ -772,19 +768,18 @@ impl Oidc {
         answer: Answer,
         key: Option<Secret<String>>,
     ) -> Result<Secret<String>, Secret<String>> {
-        let mut trail = Trail::default().with("provider", provider);
+        let mut trail = Trail::default().with("method", NAME).with("provider", provider);
         let mut linking = false;
         let issued = self
-            .answered(core, provider, answer, key, &mut trail, &mut linking)
+            .answered(core, origin, provider, answer, key, &mut trail, &mut linking)
             .await;
-        trail.set("method", NAME);
         // A link's flow is a way in being added, by its user: refused as one.
         let refused = if linking {
             "identity_add_refused"
         } else {
             "sign_in_refused"
         };
-        core.outcome(origin, "provider_answered", refused, trail, &issued).await;
+        core.refused(origin, refused, trail, &issued).await;
         match issued {
             Ok((page, code)) => Ok(Secret::new(landing(&page, &[("code", code.expose())]))),
             Err(_) => Err(Secret::new(refused_landing(core))),
@@ -793,9 +788,12 @@ impl Oidc {
 
     /// The answer checked, and the account the provider vouches for kept with a new code as the state is
     /// used up: the page to land on, and the code. `linking` is set for a link's flow.
+    // The arguments are the callback's, and what is learned of the flow.
+    #[allow(clippy::too_many_arguments)]
     async fn answered(
         &self,
         core: &Core,
+        origin: Origin,
         provider: &str,
         answer: Answer,
         key: Option<Secret<String>>,
@@ -861,9 +859,10 @@ impl Oidc {
             .map_err(|why| trail.refuse(why, refused()))?;
         // RFC 6749 section 10.10: 256 random bits. Only its hash is kept.
         let code = random_hex::<32>().ok_or_else(|| AuthError::internal("Error generating a code"))?;
+        let entry = core.entry(origin, "provider_answered", trail.clone());
         let issued = self
             .store
-            .issue_code(&state_hash, &sha256_hex(&code), &account, now)
+            .issue_code(&state_hash, &sha256_hex(&code), &account, now, entry)
             .await;
         if !issued.map_err(|error| AuthError::from_store(error, "Database error issuing a code"))? {
             // Another request used the state up between the look and here.
@@ -966,10 +965,10 @@ impl Oidc {
         trail.set("provider", answered.provider.as_str());
         if answered.used {
             // RFC 6749 section 4.1.2: a code used twice may have been stolen; the session it made ends.
-            let ended = self.store.end_reused(code_hash).await;
+            let ended = self.store.end_reused(code_hash, core.clock.now()).await;
             let ended = ended.map_err(|error| AuthError::from_store(error, "Database error ending a session"))?;
             trail.set("sessions_ended", ended);
-            return Err(trail.refuse("code_reused", invalid_grant()));
+            return Err(trail.refuse(CODE_REUSED, invalid_grant()));
         }
         self.good_code(core, &answered, verifier, trail)?;
         // A flow to prove a user again whose provider is taken at the weaker proof: no `auth_time` was
@@ -1041,14 +1040,11 @@ impl Oidc {
     ) -> Result<Value, AuthError> {
         let caller = core.authenticate(bearer).await?;
         let started = self.link_started(core, &caller, provider, request).await;
-        if started.is_err() {
-            let trail = Trail::of(caller.user.id)
-                .with("by", "user")
-                .with("kind", NAME)
-                .with("provider", provider);
-            core.outcome(origin, "identity_added", "identity_add_refused", trail, &started)
-                .await;
-        }
+        let trail = Trail::of(caller.user.id)
+            .with("by", "user")
+            .with("kind", NAME)
+            .with("provider", provider);
+        core.refused(origin, "identity_add_refused", trail, &started).await;
         started
     }
 
@@ -1112,10 +1108,7 @@ impl Oidc {
             .with("kind", NAME)
             .with("provider", provider);
         let opened = self.opened(core, provider, start, &mut trail).await;
-        if opened.is_err() {
-            core.outcome(origin, "identity_added", "identity_add_refused", trail, &opened)
-                .await;
-        }
+        core.refused(origin, "identity_add_refused", trail, &opened).await;
         opened.map_err(|_| Secret::new(refused_landing(core)))
     }
 
@@ -1209,18 +1202,13 @@ impl Oidc {
             Ok(subject) => subject,
             Err(refusal) => {
                 let refused = Err(refusal);
-                core.outcome(origin, "identity_added", "identity_add_refused", trail, &refused)
-                    .await;
+                core.refused(origin, "identity_add_refused", trail, &refused).await;
                 return refused;
             }
         };
-        let add = self.store.add_linked(
-            &code_hash,
-            caller.user.id,
-            caller.session_id,
-            &subject,
-            core.clock.now(),
-        );
+        let (user_id, session_id, now) = (caller.user.id, caller.session_id, core.clock.now());
+        let store = &self.store;
+        let add = |entry| store.add_linked(&code_hash, user_id, session_id, &subject, now, entry);
         core.add_identity_with(origin, caller, self, &subject, add).await
     }
 
@@ -1247,7 +1235,7 @@ impl Oidc {
         }
         if found.answered.used {
             // It made no token: there is nothing to end.
-            return Err(trail.refuse("code_reused", invalid_grant()));
+            return Err(trail.refuse(CODE_REUSED, invalid_grant()));
         }
         self.good_code(core, &found.answered, verifier, trail)?;
         let subject = found.answered.account.subject;

@@ -11,7 +11,7 @@ use sqlx::postgres::{PgConnectOptions, PgDatabaseError, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 
 use crate::core::error::{DatabaseError, StoreError};
-use crate::store::{Migrations, trace};
+use crate::store::{Migrations, trace, unanswered};
 
 mod audit;
 #[cfg(feature = "clients")]
@@ -45,10 +45,17 @@ impl PgStore {
     }
 }
 
+/// The errors by which a server says that it can't be asked now (PostgreSQL's "Error Codes"):
+/// `too_many_connections`, `admin_shutdown`, `crash_shutdown` and `cannot_connect_now`.
+const UNAVAILABLE: [&str; 4] = ["53300", "57P01", "57P02", "57P03"];
+
 fn failed(error: sqlx::Error) -> StoreError {
     let Some(database) = error.as_database_error() else {
-        return StoreError::Other(error.to_string());
+        return unanswered(&error);
     };
+    if database.code().is_some_and(|code| UNAVAILABLE.contains(&code.as_ref())) {
+        return StoreError::Unavailable(error.to_string());
+    }
     let postgres = database.try_downcast_ref::<PgDatabaseError>();
     StoreError::Database(DatabaseError {
         code: database.code().unwrap_or_default().into_owned(),

@@ -32,7 +32,10 @@ impl DatabaseError {
 pub enum StoreError {
     /// The database refused or failed, and said how.
     Database(DatabaseError),
-    /// Any other failure, in words: a connection lost, a row that could not be read.
+    /// The store can't be asked now, and may be soon: no connection to it, or none free in time, or its
+    /// time to write not come. In words.
+    Unavailable(String),
+    /// Any other failure, in words: a row that could not be read.
     Other(String),
 }
 
@@ -40,7 +43,7 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Database(error) => write!(f, "database error {}: {}", error.code, error.message),
-            Self::Other(text) => f.write_str(text),
+            Self::Unavailable(text) | Self::Other(text) => f.write_str(text),
         }
     }
 }
@@ -50,10 +53,17 @@ impl std::error::Error for StoreError {}
 /// The code of a claims hook's refusal that has none of its own.
 pub(crate) const HOOK_REFUSED: &str = "hook_refused";
 
+/// The codes of a failure, which is nobody's refusal: a claims hook that failed says so by them.
+const FAILURES: [&str; 2] = ["server_error", "temporarily_unavailable"];
+
+/// The seconds to wait before a store that could not be asked is asked again: as long as the request that
+/// failed had waited for it (`connect`'s `acquire_timeout`). How long it will really be, nobody knows.
+const RETRY_AFTER: u64 = 5;
+
 /// The crate's own codes, which a claims hook's refusal can't have: a client tells by the code whether the
 /// server refused or the host did, the audit log leaves out a request that was malformed, and a refresh
 /// token used again is logged as a theft.
-pub(crate) const OWN_CODES: [&str; 41] = [
+pub(crate) const OWN_CODES: [&str; 42] = [
     "client_not_found",
     "client_revoked",
     "client_token",
@@ -88,6 +98,7 @@ pub(crate) const OWN_CODES: [&str; 41] = [
     "server_error",
     "session_ended",
     "session_not_found",
+    "temporarily_unavailable",
     "token_invalid",
     "token_missing",
     "too_many_clients",
@@ -108,7 +119,8 @@ pub struct AuthError {
     pub message: String,
     /// The database's own error, when it is the caller's to read.
     pub database: Option<Box<DatabaseError>>,
-    /// For a limit reached: the seconds to wait, which the HTTP API answers as `Retry-After`.
+    /// For a limit reached, or a server that can't answer now: the seconds to wait, which the HTTP API
+    /// answers as `Retry-After`.
     pub retry_after: Option<u64>,
 }
 
@@ -163,12 +175,27 @@ impl AuthError {
         Self::new(500, "server_error", message)
     }
 
+    /// 503 `temporarily_unavailable`: the server can't answer now, and may soon. RFC 9110 section 15.6.4:
+    /// "currently unable to handle the request due to a temporary overload or scheduled maintenance", which
+    /// "MAY send a Retry-After header field". The code is RFC 6749 section 4.1.2.1's, for the same.
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            retry_after: Some(RETRY_AFTER),
+            ..Self::new(503, "temporarily_unavailable", message)
+        }
+    }
+
+    /// Whether the server failed, and refused nothing: what was asked is not answered by it.
+    pub(crate) fn is_failure(&self) -> bool {
+        self.status >= 500
+    }
+
     /// A claims hook's refusal, as the client and the audit log are told it: `hook_refused` if it has no
-    /// code, or one of the crate's own, which is not the hook's to have. `server_error` stays: a hook says
-    /// by it that it failed.
+    /// code, or one of the crate's own, which is not the hook's to have. A failure's stay ([`FAILURES`]): a
+    /// hook says by them that it failed.
     pub(crate) fn refused_by_hook(mut self) -> Self {
         let code = self.code.get_or_insert(HOOK_REFUSED);
-        if *code != "server_error" && OWN_CODES.contains(code) {
+        if !FAILURES.contains(code) && OWN_CODES.contains(code) {
             tracing::warn!(
                 code = *code,
                 "the claims hook refused with a code of the crate's own: answered as {HOOK_REFUSED}"
@@ -179,16 +206,18 @@ impl AuthError {
     }
 
     /// A store's failure during `doing` ("Error updating user"): logged here, once, and answered as a
-    /// server failure that shows the database's error only when it is public.
+    /// server failure that shows the database's error only when it is public; for a store that can't be
+    /// asked now, as one to try again.
     pub fn from_store(error: StoreError, doing: &str) -> Self {
         tracing::error!(error = %error, "{doing}");
-        let mut failure = Self::internal(doing);
-        if let StoreError::Database(database) = error
-            && database.is_public()
-        {
-            failure.database = Some(Box::new(database));
+        match error {
+            StoreError::Unavailable(_) => Self::unavailable(doing),
+            StoreError::Database(database) if database.is_public() => Self {
+                database: Some(Box::new(database)),
+                ..Self::internal(doing)
+            },
+            StoreError::Database(_) | StoreError::Other(_) => Self::internal(doing),
         }
-        failure
     }
 }
 

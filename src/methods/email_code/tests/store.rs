@@ -13,7 +13,8 @@ use crate::core::model::{EMAIL, User};
 use crate::core::secret::Secret;
 use crate::methods::NotUsed;
 use crate::store::testing::{
-    TASKS, alive, at, at_once, hash, long_ago, new_session, signed_in, step, unconfirmed, user,
+    TASKS, alive, at, at_once, entry, forget_entries, hash, long_ago, new_session, signed_in, step, unconfirmed, user,
+    wrote,
 };
 use crate::store::{Grant, Store};
 
@@ -45,6 +46,7 @@ async fn redeemed<S: EmailCodeStore>(store: &S, user: &User, code: &Secret<Strin
 /// E-mailed codes' part of the suite.
 pub async fn suite<S: Store + EmailCodeStore + 'static>(store: Arc<S>) {
     used_once(&store).await;
+    entries(&*store).await;
     tries_at_once(&store).await;
     replaced(&*store).await;
     not_used(&*store).await;
@@ -87,6 +89,20 @@ async fn used_once<S: Store + EmailCodeStore + 'static>(store: &Arc<S>) {
         matches!(other, Tried::NoCode),
         "a code outlived the user's sign-in: {other:?}"
     );
+}
+
+/// A sign-in's audit entry is written in the step that uses its code up, and none by one that uses
+/// nothing.
+async fn entries<S: Store + EmailCodeStore>(store: &S) {
+    let (user, code) = (user(store).await, hash());
+    store.save_code(&user, false, &code, None, at(0)).await.unwrap();
+    forget_entries(store).await;
+    assert!(redeemed(store, &user, &hash()).await.is_err());
+    wrote(store, 0, "no code used").await;
+    assert!(redeemed(store, &user, &code).await.is_ok());
+    wrote(store, 1, "a code used").await;
+    assert!(redeemed(store, &user, &code).await.is_err());
+    wrote(store, 0, "a code used again").await;
 }
 
 async fn tries_at_once<S: Store + EmailCodeStore + 'static>(store: &Arc<S>) {
@@ -154,6 +170,7 @@ async fn not_used<S: Store + EmailCodeStore>(store: &S) {
         user_id: user.id,
         session_id: Uuid::new_v4(),
         steps: vec![step("email_code", 1)],
+        entry: entry(),
     };
     let used = store.redeem_code(false, &code, false, steps, at(1)).await.unwrap();
     assert!(matches!(used, Err(NotUsed::Gone)));
@@ -164,7 +181,7 @@ async fn not_used<S: Store + EmailCodeStore>(store: &S) {
     signed_in(store, &user, at(2)).await;
     let ways = store.identities(user.id).await.unwrap();
     let address = ways.iter().find(|way| way.kind == EMAIL).unwrap();
-    store.remove_identity(user.id, address.id).await.unwrap();
+    store.remove_identity(user.id, address.id, entry()).await.unwrap();
     let used = redeemed(store, &user, &code).await;
     assert!(matches!(used, Err(NotUsed::WayInRemoved)), "a code outlived its way in");
 }
@@ -216,6 +233,7 @@ async fn again<S: Store + EmailCodeStore>(store: &S) {
         user_id: user.id,
         session_id: session,
         steps: vec![step("email_code", 5001)],
+        entry: entry(),
     };
     assert!(
         store

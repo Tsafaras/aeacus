@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{Added, Assertion, Client, ClientStore, Credential, NewClient};
 use crate::core::model::{Ban, User};
-use crate::store::testing::{at, at_once, hash, long_ago, user};
+use crate::store::testing::{at, at_once, entry, forget_entries, hash, long_ago, user, wrote};
 use crate::store::{Store, UserChange};
 
 /// More clients than a test's user has.
@@ -44,7 +44,7 @@ fn new_client(keyed: bool, expires_at: Option<DateTime<Utc>>) -> NewClient {
 async fn client<S: ClientStore>(store: &S, user: &User, keyed: bool, now: DateTime<Utc>) -> Client {
     let new = new_client(keyed, None);
     store
-        .add_client(user.id, &new, MOST, now)
+        .add_client(user.id, &new, MOST, now, entry())
         .await
         .unwrap()
         .client()
@@ -61,7 +61,8 @@ fn assertion(expires_at: DateTime<Utc>) -> Assertion {
 
 /// Uses a client at `now`: whether it got a token.
 async fn used<S: ClientStore>(store: &S, id: Uuid, assertion: Option<&Assertion>, now: DateTime<Utc>) -> bool {
-    store.use_client(id, assertion, now, now).await.unwrap().is_some()
+    let user = store.use_client(id, assertion, now, now, entry()).await;
+    user.unwrap().is_some()
 }
 
 /// Clients' part of the suite.
@@ -72,6 +73,7 @@ pub async fn suite<S: Store + ClientStore + 'static>(store: Arc<S>) {
     revoked_once(&store).await;
     good_only(&*store).await;
     stamped_to_the_hour(&*store).await;
+    entries(&*store).await;
     expiry(&*store).await;
 }
 
@@ -80,7 +82,7 @@ async fn one_users<S: Store + ClientStore>(store: &S) {
     let (owner, stranger) = (user(store).await, user(store).await);
     let new = new_client(true, Some(at(100)));
     let added = store
-        .add_client(owner.id, &new, MOST, at(1))
+        .add_client(owner.id, &new, MOST, at(1), entry())
         .await
         .unwrap()
         .client()
@@ -106,9 +108,9 @@ async fn one_users<S: Store + ClientStore>(store: &S) {
     assert!(store.client(Uuid::new_v4()).await.unwrap().is_none());
     // Nobody adds one to a user who is not there; a client goes with its user.
     let new = new_client(true, None);
-    let nobody = store.add_client(Uuid::new_v4(), &new, MOST, at(1)).await;
+    let nobody = store.add_client(Uuid::new_v4(), &new, MOST, at(1), entry()).await;
     assert_eq!(nobody.unwrap(), Added::NoUser);
-    store.delete_user(owner.id).await.unwrap();
+    store.delete_user(owner.id, entry()).await.unwrap();
     assert!(
         store.client(new.id).await.unwrap().is_none(),
         "a client outlived its user"
@@ -124,16 +126,17 @@ async fn no_more_than_most<S: Store + ClientStore + 'static>(store: &Arc<S>) {
         let (store, id) = (store.clone(), owner.id);
         async move {
             let new = new_client(false, None);
-            store.add_client(id, &new, 2, at(1)).await.unwrap() != Added::Full
+            store.add_client(id, &new, 2, at(1), entry()).await.unwrap() != Added::Full
         }
     })
     .await;
     let times = added.iter().filter(|added| **added).count();
     assert_eq!(times, 1, "a user with room for one client got {times} at once");
     assert_eq!(store.clients(owner.id).await.unwrap().len(), 2);
-    store.revoke_client(owner.id, first.id, at(2)).await.unwrap();
+    let revoked = store.revoke_client(owner.id, first.id, at(2), entry()).await;
+    assert!(revoked.unwrap().is_some());
     let new = new_client(true, None);
-    let room = store.add_client(owner.id, &new, 2, at(3)).await;
+    let room = store.add_client(owner.id, &new, 2, at(3), entry()).await;
     assert!(room.unwrap().client().is_some());
 }
 
@@ -162,7 +165,7 @@ async fn assertion_used_once<S: Store + ClientStore + 'static>(store: &Arc<S>) {
     for now in [at(1), at(2)] {
         assert!(used(&**store, issued.id, None, now).await);
     }
-    let user = store.use_client(issued.id, None, at(3), at(3)).await.unwrap();
+    let user = store.use_client(issued.id, None, at(3), at(3), entry()).await.unwrap();
     assert_eq!(user.map(|user| user.id), Some(owner.id));
 }
 
@@ -171,7 +174,7 @@ async fn revoked_once<S: Store + ClientStore + 'static>(store: &Arc<S>) {
     let keyed = client(&**store, &owner, true, at(0)).await;
     assert!(
         store
-            .revoke_client(stranger.id, keyed.id, at(1))
+            .revoke_client(stranger.id, keyed.id, at(1), entry())
             .await
             .unwrap()
             .is_none(),
@@ -179,7 +182,10 @@ async fn revoked_once<S: Store + ClientStore + 'static>(store: &Arc<S>) {
     );
     let revoked = at_once(|_| {
         let store = store.clone();
-        async move { store.revoke_client(owner.id, keyed.id, at(1)).await.unwrap() }
+        async move {
+            let revoked = store.revoke_client(owner.id, keyed.id, at(1), entry());
+            revoked.await.unwrap()
+        }
     })
     .await;
     let times = revoked.iter().flatten().count();
@@ -202,7 +208,7 @@ async fn good_only<S: Store + ClientStore>(store: &S) {
     let owner = user(store).await;
     let new = new_client(true, Some(at(5)));
     store
-        .add_client(owner.id, &new, MOST, at(0))
+        .add_client(owner.id, &new, MOST, at(0), entry())
         .await
         .unwrap()
         .client()
@@ -225,7 +231,7 @@ async fn good_only<S: Store + ClientStore>(store: &S) {
     };
     let banned = user(store).await;
     let held = client(store, &banned, true, at(0)).await;
-    store.update_user(banned.id, ban, at(1)).await.unwrap();
+    store.update_user(banned.id, ban, at(1), entry()).await.unwrap();
     let kept = assertion(at(60));
     assert!(
         !used(store, held.id, Some(&kept), at(2)).await,
@@ -241,7 +247,7 @@ async fn stamped_to_the_hour<S: Store + ClientStore>(store: &S) {
     // The last use is stamped, and moved only once the stamp is older than asked.
     let owner = user(store).await;
     let issued = client(store, &owner, false, at(0)).await;
-    let stamp = |now: i64, before: i64| store.use_client(issued.id, None, at(now), at(before));
+    let stamp = |now: i64, before: i64| store.use_client(issued.id, None, at(now), at(before), entry());
     let stamped = || async { store.client(issued.id).await.unwrap().unwrap().client.used_at };
     stamp(10, 10).await.unwrap().expect("a use");
     assert_eq!(stamped().await, Some(at(10)));
@@ -251,18 +257,41 @@ async fn stamped_to_the_hour<S: Store + ClientStore>(store: &S) {
     assert_eq!(stamped().await, Some(at(30)));
 }
 
+/// A client added, used and revoked each writes its audit entry in the step that does it, and one that
+/// was not writes none.
+async fn entries<S: Store + ClientStore>(store: &S) {
+    let owner = user(store).await;
+    forget_entries(store).await;
+    let keyed = client(store, &owner, true, at(0)).await;
+    wrote(store, 1, "a client added").await;
+    let new = new_client(true, None);
+    let full = store.add_client(owner.id, &new, 1, at(0), entry());
+    assert_eq!(full.await.unwrap(), Added::Full);
+    wrote(store, 0, "no client added").await;
+    let once = assertion(at(60));
+    assert!(used(store, keyed.id, Some(&once), at(1)).await);
+    wrote(store, 1, "a client's token").await;
+    assert!(!used(store, keyed.id, Some(&once), at(1)).await);
+    wrote(store, 0, "an assertion used again").await;
+    let revoke = || store.revoke_client(owner.id, keyed.id, at(2), entry());
+    assert!(revoke().await.unwrap().is_some());
+    wrote(store, 1, "a client revoked").await;
+    assert!(revoke().await.unwrap().is_none());
+    wrote(store, 0, "no client revoked").await;
+}
+
 async fn expiry<S: Store + ClientStore>(store: &S) {
     let owner = user(store).await;
     // A client revoked, one run out, one good, and an assertion used, each long ago.
     let revoked = client(store, &owner, true, long_ago(-10)).await;
     store
-        .revoke_client(owner.id, revoked.id, long_ago(0))
+        .revoke_client(owner.id, revoked.id, long_ago(0), entry())
         .await
         .unwrap()
         .expect("revoked");
     let ran_out = new_client(false, Some(long_ago(0)));
     store
-        .add_client(owner.id, &ran_out, MOST, long_ago(-10))
+        .add_client(owner.id, &ran_out, MOST, long_ago(-10), entry())
         .await
         .unwrap()
         .client()

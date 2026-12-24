@@ -156,11 +156,10 @@ async fn a_link_is_e_mailed_opened_and_its_code_traded_once() {
     h.as_user(token, "PATCH", "/me", json!({}))
         .await
         .refused(401, "session_ended");
-    assert!(
-        h.told(&user.id)
-            .await
-            .contains(&"sign_in_refused:code_reused".to_owned())
-    );
+    let told = h.told(&user.id).await;
+    for said in ["sign_in_refused:code_reused", "session_ended:code_reused"] {
+        assert!(told.contains(&said.to_owned()), "{told:?}");
+    }
     // And the link: refused in the query, with RFC 6749 section 4.1.2.1's `error`, and the crate's code.
     let (page, query, fragment) = h.open(&link).await.landing();
     let expired = HashMap::from([
@@ -1717,6 +1716,14 @@ async fn signing_out_ends_this_session_the_others_or_all() {
         .await
         .refused(401, "session_ended");
     assert!(h.db.refresh_tokens(&user.id).await.is_empty());
+    // Each of the three is an entry that says how many ended with it.
+    let entries = h.audit(&user.id).await;
+    let ended = entries
+        .iter()
+        .filter(|entry| entry["action"] == "signed_out" && !entry["scope"].is_null())
+        .map(|entry| (entry["scope"].clone(), entry["sessions_ended"].clone()));
+    let one = |scope: &str| (json!(scope), json!(1));
+    assert_eq!(ended.collect::<Vec<_>>(), [one("others"), one("others"), one("all")]);
 }
 
 /// OWASP ASVS 5.0, 7.1.2: how many sessions a user may have at once is the host's to say. Past the
@@ -2576,6 +2583,42 @@ async fn a_refusal_is_a_problem_in_json() {
     assert_eq!(code.body["type"], "about:blank");
 }
 
+/// RFC 9110 section 15.6.4: a server that can't be asked now says so with a 503, and when to ask again.
+#[tokio::test]
+async fn a_database_that_cannot_be_asked_now_is_a_503_that_says_when_to_ask_again() {
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
+    let (_, challenge) = pkce();
+    h.advance(61);
+    h.ask_link(&user.email, &challenge).await.ok();
+    let link = h.link_to(&user.email);
+
+    h.db.close().await;
+    let token = session["access_token"].as_str().unwrap();
+    let revoked = format!("token={}", session["refresh_token"].as_str().unwrap());
+    // RFC 7009 section 2.2.1: by a 503 to a revocation the client knows that the token still exists.
+    for answer in [
+        h.revoke(&revoked).await,
+        h.refresh(&session["refresh_token"]).await,
+        h.as_user(token, "GET", "/session", Value::Null).await,
+        h.admin("GET", &format!("/admin/users/{}", user.id), Value::Null).await,
+    ] {
+        answer.refused(503, "temporarily_unavailable");
+        assert_eq!(answer.headers["retry-after"], "5");
+    }
+    // It tells no address with a user from one without; and what is answered before the store is asked
+    // is answered all the same.
+    let known = h.verify_code(&user.email, "123456").await;
+    known.refused(503, "temporarily_unavailable");
+    assert_eq!(known.text, h.verify_code("nobody@example.test", "123456").await.text);
+    h.ask_code(&user.email).await.ok();
+    // RFC 6749 section 4.1.2.1 has the value for a landing, which can't carry the status.
+    let (_, said, _) = h.open(&link).await.landing();
+    assert_eq!(said["error"], "temporarily_unavailable");
+    assert_eq!(said["error_code"], "temporarily_unavailable");
+}
+
 /// A host's tests sign an address in with one call, with the `testing` feature: a session as any
 /// sign-in makes one, its user made if the address has none, and a banned user refused all the same.
 #[cfg(feature = "testing")]
@@ -2591,7 +2634,10 @@ async fn a_host_s_test_signs_an_address_in_with_one_call() {
     let token = session.access_token.expose().clone();
     assert_eq!(claims_of(&token)["amr"], json!(["otp"]));
     h.as_user(&token, "PATCH", "/me", json!({})).await.ok();
-    assert_eq!(h.audited(&session.user.id.to_string()).await, ["signed_in"]);
+    assert_eq!(
+        h.audited(&session.user.id.to_string()).await,
+        ["signed_in", "user_created"]
+    );
     // Again: the same user, and its session renews as any does.
     let again = aeacus::testing::sign_in(&h.service, &email).await.unwrap();
     assert_eq!(again.user.id, session.user.id);

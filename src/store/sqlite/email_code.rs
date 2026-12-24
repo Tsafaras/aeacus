@@ -28,7 +28,7 @@ impl EmailCodeStore for SqliteStore {
         again: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // A user deleted meanwhile fails the insert's foreign key.
         // One code of a kind to a user, and one to prove it again beside it, so that a stranger's request
         // for a sign-in code takes no such code away: the one before is gone, and its tries with it. The
@@ -51,7 +51,7 @@ impl EmailCodeStore for SqliteStore {
         if again.is_none() {
             stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
         }
-        trace::commit(tx).await.map_err(failed)
+        tx.commit().await.map_err(failed)
     }
 
     async fn code_attempt(
@@ -67,7 +67,7 @@ impl EmailCodeStore for SqliteStore {
         // 4226 section 7.3: "across login sessions to prevent attacks based on multiple parallel
         // guessing"). Such a code is reached only by the session that asked for it: any other try is at
         // the code beside it.
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         let again: bool = trace::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM auth_email_codes \
              WHERE user_id = $1 AND confirmation = $2 AND again = 1 AND session_id = $3)",
@@ -127,7 +127,7 @@ impl EmailCodeStore for SqliteStore {
             saved_at: at(&row, "created_at").map_err(failed)?,
             again_attempts: again_attempts.map(|again| u32::try_from(again).unwrap_or(u32::MAX)),
         };
-        trace::commit(tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(Tried::Code(tried))
     }
 
@@ -140,7 +140,7 @@ impl EmailCodeStore for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Result<User, NotUsed>, StoreError> {
         let user_id = grant.user_id();
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock, this and the user's deletion are one after the other.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
@@ -180,8 +180,8 @@ impl EmailCodeStore for SqliteStore {
         if !make(&mut tx, &grant, now).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
         }
-        let signed_in = user(&mut tx, user_id).await.map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        let signed_in = user(&mut *tx, user_id).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(signed_in.ok_or(NotUsed::Gone))
     }
 
@@ -191,14 +191,14 @@ impl EmailCodeStore for SqliteStore {
         tried_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         let codes = trace::query(
             "DELETE FROM auth_email_codes WHERE (user_id, confirmation, again) IN (SELECT user_id, confirmation, again \
              FROM auth_email_codes WHERE created_at < $1 LIMIT $2)",
         )
         .bind(micros(saved_before))
         .bind(i64::from(limit))
-        .execute(&self.pool)
+        .execute(&turn)
         .await;
         let codes = codes.map_err(failed)?.rows_affected();
         let tries = trace::query(
@@ -207,7 +207,7 @@ impl EmailCodeStore for SqliteStore {
         )
         .bind(micros(tried_before))
         .bind(i64::from(limit))
-        .execute(&self.pool)
+        .execute(&turn)
         .await;
         Ok(codes + tries.map_err(failed)?.rows_affected())
     }

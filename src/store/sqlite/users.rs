@@ -4,13 +4,15 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::sqlite::SqliteRow;
 use sqlx::types::Json as SqlJson;
-use sqlx::{Row, SqliteConnection};
+use sqlx::{Executor, Row, Sqlite, SqliteConnection};
 use uuid::Uuid;
 
+use super::audit::record;
 use super::{SqliteStore, at, at_or_never, failed, micros};
+use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{Ban, EMAIL, Json, User};
-use crate::store::trace;
+use crate::store::trace::{self, On};
 use crate::store::{EmailClaim, NewUser, UserAfter, UserChange, Users};
 
 macro_rules! user_columns {
@@ -35,10 +37,13 @@ fn user_of(row: &SqliteRow) -> Result<User, sqlx::Error> {
     })
 }
 
-pub(super) async fn user(connection: &mut SqliteConnection, id: Uuid) -> Result<Option<User>, sqlx::Error> {
+pub(super) async fn user<'c, E>(on: E, id: Uuid) -> Result<Option<User>, sqlx::Error>
+where
+    E: On<Executor: Executor<'c, Database = Sqlite>>,
+{
     let row = trace::query(concat!("SELECT ", user_columns!(), " FROM auth_users WHERE id = $1"))
         .bind(id)
-        .fetch_optional(&mut *connection)
+        .fetch_optional(on)
         .await?;
     row.as_ref().map(user_of).transpose()
 }
@@ -132,8 +137,8 @@ fn patched(mut kept: Json, patch: Json) -> Json {
 #[async_trait]
 impl Users for SqliteStore {
     async fn user_by_id(&self, id: Uuid) -> Result<Option<User>, StoreError> {
-        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
-        user(&mut connection, id).await.map_err(failed)
+        let mut reader = self.reader().await.map_err(failed)?;
+        user(&mut reader, id).await.map_err(failed)
     }
 
     async fn user_by_email(&self, email: &str) -> Result<Option<User>, StoreError> {
@@ -144,7 +149,7 @@ impl Users for SqliteStore {
             " FROM auth_users WHERE email = $1"
         ))
         .bind(email)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reads())
         .await
         .map_err(failed)?;
         row.as_ref().map(user_of).transpose().map_err(failed)
@@ -168,31 +173,43 @@ impl Users for SqliteStore {
         .bind(after.map(|after| micros(after.created_at)))
         .bind(after.map(|after| after.id))
         .bind(limit.min(i64::MAX as u64) as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(self.reads())
         .await
         .map_err(failed)?;
         let users = rows.iter().map(user_of).collect::<Result<_, _>>().map_err(failed)?;
         let total: i64 = trace::query_scalar("SELECT count(*) FROM auth_users WHERE instr(email, $1) > 0")
             .bind(email)
-            .fetch_one(&self.pool)
+            .fetch_one(self.reads())
             .await
             .map_err(failed)?;
         Ok((users, total as u64))
     }
 
-    async fn create_user(&self, new: NewUser, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+    async fn create_user(
+        &self,
+        new: NewUser,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<Option<User>, StoreError> {
+        let mut tx = self.write().await.map_err(failed)?;
         if !insert(&mut tx, &new, now).await? {
             return Ok(None);
         }
-        let created = user(&mut tx, new.id).await.map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        let created = user(&mut *tx, new.id).await.map_err(failed)?;
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(created)
     }
 
-    async fn update_user(&self, id: Uuid, change: UserChange, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
-        let Some(found) = user(&mut tx, id).await.map_err(failed)? else {
+    async fn update_user(
+        &self,
+        id: Uuid,
+        change: UserChange,
+        now: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<Option<User>, StoreError> {
+        let mut tx = self.write().await.map_err(failed)?;
+        let Some(found) = user(&mut *tx, id).await.map_err(failed)? else {
             return Ok(None);
         };
         // Each part its own statement, naming only its column: a trigger on a column fires when that
@@ -243,18 +260,24 @@ impl Users for SqliteStore {
                     .map_err(failed)?;
             }
         }
-        let updated = user(&mut tx, id).await.map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        let updated = user(&mut *tx, id).await.map_err(failed)?;
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(updated)
     }
 
-    async fn delete_user(&self, id: Uuid) -> Result<bool, StoreError> {
-        let _turn = self.turn().await?;
+    async fn delete_user(&self, id: Uuid, entry: AuditEntry) -> Result<bool, StoreError> {
+        let mut tx = self.write().await.map_err(failed)?;
         let deleted = trace::query("DELETE FROM auth_users WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await;
-        Ok(deleted.map_err(failed)?.rows_affected() > 0)
+        if deleted.map_err(failed)?.rows_affected() == 0 {
+            return Ok(false);
+        }
+        record(&mut *tx, &entry).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
     }
 
     async fn claim_email(
@@ -264,7 +287,7 @@ impl Users for SqliteStore {
         interval: Duration,
         allowed: &(dyn Fn() -> bool + Sync),
     ) -> Result<EmailClaim, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Of two requests at once, the second waits for the first's step and then finds the stamp too
         // recent.
         let claimed: Option<Uuid> = trace::query_scalar(
@@ -284,7 +307,7 @@ impl Users for SqliteStore {
         if !allowed() {
             return Ok(EmailClaim::OverAllowance);
         }
-        trace::commit(tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(EmailClaim::Claimed)
     }
 }

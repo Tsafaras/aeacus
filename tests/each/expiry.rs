@@ -277,6 +277,15 @@ async fn an_admin_ends_every_session_of_every_user() {
         (&json!("admin"), &ended["sessions_ended"])
     );
     assert!(entry["users"].as_u64().unwrap() >= 2, "{entry}");
+    // And each user's own entry says how many of its sessions ended.
+    for (user, sessions) in [(&user, 2), (&other, 1)] {
+        let entries = h.audit(&user.id).await;
+        let entry = entries.iter().find(|entry| entry["action"] == "signed_out").unwrap();
+        assert_eq!(
+            (&entry["by"], &entry["scope"], &entry["sessions_ended"]),
+            (&json!("admin"), &json!("all"), &json!(sessions))
+        );
+    }
     // Nothing is left to end, and they sign in again.
     assert_eq!(
         h.admin("DELETE", "/admin/sessions", Value::Null).await.ok()["sessions_ended"],

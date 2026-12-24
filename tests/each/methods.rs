@@ -76,7 +76,7 @@ impl Fake {
         let token = Secret::new(format!("fake_{}", Uuid::new_v4().simple()));
         let saved = self
             .store
-            .save_link_token(&user, false, &token, None, None, core.clock.now())
+            .save_link_token(&user, false, &token, None, None, core.clock.now(), None)
             .await;
         saved.map_err(|error| AuthError::from_store(error, "Database error saving token"))?;
         Ok(FakeProof {
