@@ -1,6 +1,5 @@
-# The one workflow: the documentation site, published by GitHub Pages from `main`, and built on a pull
-# request to see that it still builds. What the site is made of: docs/src/working-on-it.md. The tests
-# run on a push, by the git hook.
+# The documentation site, published by GitHub Pages from `main`, and built on a pull request to see that
+# it still builds. What the site is made of: docs/src/working-on-it.md.
 name: docs
 
 on:
