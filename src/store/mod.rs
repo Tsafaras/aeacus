@@ -25,6 +25,18 @@ pub mod testing;
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 mod trace;
 
+/// A failure that is no answer of the database's: it could not be asked (no connection, or none free in
+/// time), or the answer could not be read.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+fn unanswered(error: &sqlx::Error) -> StoreError {
+    match error {
+        sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_) => {
+            StoreError::Unavailable(error.to_string())
+        }
+        _ => StoreError::Other(error.to_string()),
+    }
+}
+
 /// The numbered steps that make and change one owner's tables (the core's, or a method's), for one
 /// backend: step 1 is the first. A step once released is never changed; a change is a step added.
 #[derive(Debug, Clone, Copy)]

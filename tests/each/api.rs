@@ -2576,6 +2576,42 @@ async fn a_refusal_is_a_problem_in_json() {
     assert_eq!(code.body["type"], "about:blank");
 }
 
+/// RFC 9110 section 15.6.4: a server that can't be asked now says so with a 503, and when to ask again.
+#[tokio::test]
+async fn a_database_that_cannot_be_asked_now_is_a_503_that_says_when_to_ask_again() {
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    let session = h.sign_in(&user).await;
+    let (_, challenge) = pkce();
+    h.advance(61);
+    h.ask_link(&user.email, &challenge).await.ok();
+    let link = h.link_to(&user.email);
+
+    h.db.close().await;
+    let token = session["access_token"].as_str().unwrap();
+    let revoked = format!("token={}", session["refresh_token"].as_str().unwrap());
+    // RFC 7009 section 2.2.1: by a 503 to a revocation the client knows that the token still exists.
+    for answer in [
+        h.revoke(&revoked).await,
+        h.refresh(&session["refresh_token"]).await,
+        h.as_user(token, "GET", "/session", Value::Null).await,
+        h.admin("GET", &format!("/admin/users/{}", user.id), Value::Null).await,
+    ] {
+        answer.refused(503, "temporarily_unavailable");
+        assert_eq!(answer.headers["retry-after"], "5");
+    }
+    // It tells no address with a user from one without; and what is answered before the store is asked
+    // is answered all the same.
+    let known = h.verify_code(&user.email, "123456").await;
+    known.refused(503, "temporarily_unavailable");
+    assert_eq!(known.text, h.verify_code("nobody@example.test", "123456").await.text);
+    h.ask_code(&user.email).await.ok();
+    // RFC 6749 section 4.1.2.1 has the value for a landing, which can't carry the status.
+    let (_, said, _) = h.open(&link).await.landing();
+    assert_eq!(said["error"], "temporarily_unavailable");
+    assert_eq!(said["error_code"], "temporarily_unavailable");
+}
+
 /// A host's tests sign an address in with one call, with the `testing` feature: a session as any
 /// sign-in makes one, its user made if the address has none, and a banned user refused all the same.
 #[cfg(feature = "testing")]

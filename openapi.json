@@ -37,6 +37,26 @@
           }
         }
       },
+      "Unavailable": {
+        "description": "The server can't answer now, and may soon (`temporarily_unavailable`): its database can't be reached, or is asked for more than it does (RFC 9110 section 15.6.4). What was asked may have been done all the same, if the connection was lost as it was.",
+        "headers": {
+          "Retry-After": {
+            "description": "The seconds to wait before asking again (RFC 9110 section 10.2.3, delay-seconds).",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
       "TooManyEmails": {
         "description": "The hour's e-mails are spent (`too_many_emails`), told only to a user signed in asking to prove itself again: RFC 6585 section 4's 429. Anyone else is answered 200 and sent nothing.",
         "headers": {
@@ -116,7 +136,8 @@
                   "invalid_scope",
                   "invalid_target",
                   "unsupported_grant_type",
-                  "server_error"
+                  "server_error",
+                  "temporarily_unavailable"
                 ]
               },
               {
@@ -1411,6 +1432,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -1450,6 +1474,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -1484,6 +1511,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       },
@@ -1525,6 +1555,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -1566,6 +1599,9 @@
             },
             "500": {
               "$ref": "#/components/responses/Problem"
+            },
+            "503": {
+              "$ref": "#/components/responses/Unavailable"
             }
           }
         }
@@ -1613,6 +1649,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -1647,6 +1686,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -1691,6 +1733,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -1753,6 +1798,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       },
@@ -1798,6 +1846,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -1843,6 +1894,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       },
@@ -1888,6 +1942,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       },
@@ -1913,6 +1970,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -1958,6 +2018,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2008,6 +2071,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2053,6 +2119,9 @@
             },
             "500": {
               "$ref": "#/components/responses/Problem"
+            },
+            "503": {
+              "$ref": "#/components/responses/Unavailable"
             }
           }
         },
@@ -2094,6 +2163,9 @@
             },
             "500": {
               "$ref": "#/components/responses/Problem"
+            },
+            "503": {
+              "$ref": "#/components/responses/Unavailable"
             }
           }
         }
@@ -2141,6 +2213,9 @@
             },
             "500": {
               "$ref": "#/components/responses/Problem"
+            },
+            "503": {
+              "$ref": "#/components/responses/Unavailable"
             }
           }
         }
@@ -2181,6 +2256,9 @@
             },
             "500": {
               "$ref": "#/components/responses/Problem"
+            },
+            "503": {
+              "$ref": "#/components/responses/Unavailable"
             }
           }
         }
@@ -2220,6 +2298,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "security": [
@@ -2304,6 +2385,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "security": [
@@ -2352,6 +2436,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "security": [
@@ -2454,6 +2541,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2493,6 +2583,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "security": [
@@ -2544,6 +2637,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "security": [
@@ -2603,6 +2699,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2640,6 +2739,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2690,6 +2792,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2744,6 +2849,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2795,6 +2903,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2838,6 +2949,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2879,6 +2993,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2902,6 +3019,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2953,6 +3073,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -2990,6 +3113,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -3027,6 +3153,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       },
@@ -3078,6 +3207,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -3135,6 +3267,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -3221,6 +3356,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           },
           "502": {
             "$ref": "#/components/responses/Problem"
@@ -3499,6 +3637,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "security": [
@@ -3572,6 +3713,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       },
@@ -3677,6 +3821,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -3726,6 +3873,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -3763,6 +3913,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       },
@@ -3814,6 +3967,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -3858,6 +4014,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -3906,6 +4065,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       },
@@ -3957,6 +4119,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -4007,6 +4172,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }

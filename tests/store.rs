@@ -230,14 +230,17 @@ macro_rules! parts {
 }
 
 mod on_sqlite {
+    use std::str::FromStr;
     use std::sync::Arc;
     use std::time::Duration;
 
+    use aeacus::core::error::StoreError;
     use aeacus::methods::{email_code, magic_link};
     use aeacus::store::sqlite::{self, SqliteStore};
     use aeacus::store::{Migrations, Users, testing};
     use chrono::Utc;
     use sqlx::SqlitePool;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     use super::new_user;
     use crate::common::{TestStore, sqlite_file, sqlite_pool};
@@ -290,6 +293,34 @@ mod on_sqlite {
         assert_eq!(written, (0..6).map(email).collect::<Vec<_>>());
     }
 
+    /// A write that finds the lock taken, and a read that finds no connection, are told as what may be asked
+    /// again.
+    #[tokio::test]
+    async fn a_store_that_cannot_be_asked_now_says_so() {
+        let url = sqlite_file();
+        let other = sqlite_pool(&url, 1).await;
+        sqlite::migrate(&other, &[]).await.unwrap();
+        let soon = Duration::from_millis(50);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(soon)
+            .connect_with(SqliteConnectOptions::from_str(&url).unwrap().busy_timeout(soon))
+            .await
+            .unwrap();
+        let store = SqliteStore::new(pool.clone());
+
+        let held = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let late = store.create_user(new_user("late@example.test"), Utc::now()).await;
+        assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");
+        held.rollback().await.unwrap();
+        let held = pool.acquire().await.unwrap();
+        let late = store.user_by_email("late@example.test").await;
+        assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");
+        drop(held);
+        let made = store.create_user(new_user("late@example.test"), Utc::now()).await;
+        assert!(made.unwrap().is_some());
+    }
+
     /// The fault: a code deleted is put back, so the step that uses it up leaves it there.
     const CODE_KEPT: &str = "
         CREATE TRIGGER code_kept AFTER DELETE ON auth_email_codes BEGIN
@@ -315,13 +346,17 @@ mod on_sqlite {
 #[cfg(feature = "postgres")]
 mod on_postgres {
     use std::sync::Arc;
+    use std::time::Duration;
 
+    use aeacus::core::error::StoreError;
     use aeacus::methods::{email_code, magic_link};
     use aeacus::store::postgres::{self, PgStore};
-    use aeacus::store::{Migrations, testing};
+    use aeacus::store::{Migrations, Users, testing};
+    use chrono::Utc;
     use sqlx::PgPool;
     use sqlx::postgres::PgPoolOptions;
 
+    use super::new_user;
     use crate::common::empty_database;
 
     /// A store on an empty database with these methods' tables, its pool as wide as SQLite's.
@@ -337,6 +372,41 @@ mod on_postgres {
             .unwrap();
         postgres::migrate(&pool, methods).await.unwrap();
         Some((Arc::new(PgStore::new(pool.clone())), pool))
+    }
+
+    /// A statement whose server stops, and one that finds no connection, are told as what may be asked
+    /// again.
+    #[tokio::test]
+    async fn a_store_that_cannot_be_asked_now_says_so() {
+        let Some((store, pool)) = store(&[]).await else { return };
+        let user = store.create_user(new_user("user@example.test"), Utc::now()).await;
+        let id = user.unwrap().unwrap().id;
+
+        // The deletion waits for the user's row, and its connection is ended meanwhile.
+        let mut held = pool.begin().await.unwrap();
+        let lock = sqlx::query("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE").bind(id);
+        lock.execute(&mut *held).await.unwrap();
+        let deleting = tokio::spawn({
+            let store = store.clone();
+            async move { store.delete_user(id).await }
+        });
+        let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        let ended = async {
+            while sqlx::query(end).execute(&pool).await.unwrap().rows_affected() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), ended)
+            .await
+            .expect("the deletion never waited");
+        let stopped = deleting.await.unwrap();
+        assert!(matches!(stopped, Err(StoreError::Unavailable(_))), "{stopped:?}");
+        held.rollback().await.unwrap();
+
+        pool.close().await;
+        let late = store.user_by_email("user@example.test").await;
+        assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");
     }
 
     /// The fault: a code deleted is put back, so the step that uses it up leaves it there.

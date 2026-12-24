@@ -116,7 +116,7 @@ one is its `detail`:
 `email_taken`, `no_user`, `other_user`, `insufficient_user_authentication`, `identity_not_found`, `session_not_found`,
 `identity_taken`, `identity_linked`, `last_identity`, `hook_refused`, `too_many_emails`, `too_many_clients`, `client_token`,
 `client_revoked`, `client_not_found`, `invalid_client`, `invalid_scope`, `invalid_target`,
-`unsupported_grant_type`, `server_error`. The host's claims hook may refuse with codes of its own, beside these. A refusal that
+`unsupported_grant_type`, `server_error`, `temporarily_unavailable`. The host's claims hook may refuse with codes of its own, beside these. A refusal that
 must not tell its causes apart is the same to the byte, `detail` too, for every cause. A `detail` never quotes what the client sent: a body
 that is not the JSON asked for is told where and of what kind, not with the parser's words, which
 would quote it. A database's own refusal is told under `database` (`{"code", "message", "detail"?,
@@ -124,6 +124,15 @@ would quote it. A database's own refusal is told under `database` (`{"code", "me
 purpose (SQLSTATE `P0001`, `RAISE EXCEPTION`'s, or `PTxxx`): a constraint's own error names the row it
 met, a user's id among them, and is not told. On SQLite a trigger's `RAISE(ABORT, 'message')` is such a
 refusal, told under the same code, `P0001`: the answer is the same on both backends.
+
+**A server that failed answers one of two things.** A 503 `temporarily_unavailable`, with `Retry-After`,
+when its database can't be asked now and may be soon: no connection to it or none free in time, a server
+stopping, starting or with no room for one more, or on SQLite a write whose time did not come. RFC 9110
+section 15.6.4 has 503 for a server "currently unable to handle the request due to a temporary overload or
+scheduled maintenance"; the code is the one RFC 6749 section 4.1.2.1 gives the same. `Retry-After` is five
+seconds, as long as `connect`'s pools wait for a connection: how long it will be, the server can't know.
+Any other failure is a 500 `server_error`, which asking again will not mend. After either, what was asked
+may have been done: a connection can be lost as the answer comes.
 
 Every answer of a route that can carry a token or a code (`/session/refresh`, `/session/revoke`,
 `/email-code/verify`, `/magic-link/open`, `/magic-link/session`, `/magic-link/verify`,

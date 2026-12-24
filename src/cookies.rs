@@ -302,7 +302,7 @@ impl SessionCookies {
             };
             match service.refresh(from, request).await {
                 // Not checked: the next request asks again.
-                Err(failed) if failed.status >= 500 => Err(failed),
+                Err(failed) if failed.is_failure() => Err(failed),
                 renewed => Ok(renewed),
             }
         };
@@ -333,7 +333,7 @@ async fn layer(State((cookies, service, mode)): Layered, mut request: Request, n
                 request.extensions_mut().insert(caller);
                 next.run(request).await
             }
-            Err(failed) if failed.status >= 500 => refuse(failed),
+            Err(failed) if failed.is_failure() => refuse(failed),
             Err(refused) if mode == Mode::Guard => (cookies.refusal)(refused),
             // Nobody's: the route is not handed a bearer that names no one.
             Err(_) => {
@@ -368,7 +368,7 @@ async fn layer(State((cookies, service, mode)): Layered, mut request: Request, n
             (next.run(request).await, renewed.map(Some))
         }
         // Not checked: never passed, and never taken for a sign-out.
-        Err(failed) if failed.status >= 500 => return refuse(failed),
+        Err(failed) if failed.is_failure() => return refuse(failed),
         Err(refused) if mode == Mode::Guard => ((cookies.refusal)(refused), Some(None)),
         Err(_) => {
             if let (Mode::Api, Some(token)) = (mode, &access) {

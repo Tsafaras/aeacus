@@ -27,10 +27,26 @@ fn only_errors_raised_on_purpose_are_shown() {
 }
 
 #[test]
+fn a_store_that_cannot_be_asked_now_is_told_apart_from_one_that_failed() {
+    let answered = |error| {
+        let told = AuthError::from_store(error, "Error updating user");
+        (told.status, told.code, told.retry_after)
+    };
+    let away = answered(StoreError::Unavailable("no connection".to_owned()));
+    assert_eq!(away, (503, Some("temporarily_unavailable"), Some(5)));
+    for failed in [
+        StoreError::Database(database("23503")),
+        StoreError::Other("no such row".to_owned()),
+    ] {
+        assert_eq!(answered(failed), (500, Some("server_error"), None));
+    }
+}
+
+#[test]
 fn a_hook_s_refusal_is_never_under_one_of_the_crate_s_codes() {
     let answered = |code| AuthError::forbidden(code, "No").refused_by_hook();
     assert_eq!(answered("account_closed"), AuthError::forbidden("account_closed", "No"));
-    for code in OWN_CODES.into_iter().filter(|code| *code != "server_error") {
+    for code in OWN_CODES.into_iter().filter(|code| !FAILURES.contains(code)) {
         assert_eq!(answered(code), AuthError::forbidden("hook_refused", "No"), "{code}");
     }
     // One with no code is told as any other of a hook's.
@@ -38,8 +54,9 @@ fn a_hook_s_refusal_is_never_under_one_of_the_crate_s_codes() {
     uncoded.code = None;
     assert_eq!(uncoded.refused_by_hook(), AuthError::forbidden("hook_refused", "No"));
     // A hook that failed says so.
-    let failed = AuthError::internal("The claims hook failed");
-    assert_eq!(failed.clone().refused_by_hook(), failed);
+    for failed in [AuthError::internal("It failed"), AuthError::unavailable("It is away")] {
+        assert_eq!(failed.clone().refused_by_hook(), failed);
+    }
 }
 
 /// The book's list is what a client reads: a code added to it is the crate's own here too.

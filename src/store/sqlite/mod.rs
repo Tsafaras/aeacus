@@ -29,7 +29,7 @@ use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Mutex, MutexGuard};
 
 use crate::core::error::{DatabaseError, StoreError};
-use crate::store::{Migrations, trace};
+use crate::store::{Migrations, trace, unanswered};
 
 mod audit;
 #[cfg(feature = "clients")]
@@ -89,8 +89,14 @@ const RAISED: &str = "P0001";
 
 fn failed(error: sqlx::Error) -> StoreError {
     let Some(database) = error.as_database_error() else {
-        return StoreError::Other(error.to_string());
+        return unanswered(&error);
     };
+    // `SQLITE_BUSY` and its kinds: a writer that is not this store's kept the lock. Of a "result code" the
+    // low eight bits are the kind's own (SQLite's "Result and Error Codes").
+    let code = database.code().and_then(|code| code.parse::<u32>().ok());
+    if code.is_some_and(|code| code & 0xff == 5) {
+        return StoreError::Unavailable(error.to_string());
+    }
     // A trigger's `RAISE(ABORT, ...)` is what a host application raises on purpose, as PostgreSQL's
     // `RAISE EXCEPTION` is: told to the caller under the same code, so both backends answer the same.
     // SQLite gives a foreign key's `ON DELETE RESTRICT` the same code (it runs as a trigger), with a

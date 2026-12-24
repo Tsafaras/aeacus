@@ -401,7 +401,8 @@ impl MagicLink {
                 // RFC 6749 section 4.1.2.1: `error` is one of its values, in the query; the crate's own
                 // code goes beside it.
                 let error = match refusal.code {
-                    _ if refusal.status >= 500 => "server_error",
+                    Some("temporarily_unavailable") => "temporarily_unavailable",
+                    _ if refusal.is_failure() => "server_error",
                     Some("invalid_request") => "invalid_request",
                     _ => "access_denied",
                 };

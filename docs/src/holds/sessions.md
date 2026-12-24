@@ -266,7 +266,7 @@
     host's refusal; `open` passes the request as nobody's; `api` hands the route the access
     token it came with, so that the route says why, as of a bearer.
   - **A request that could not be checked is never passed, and never taken for a sign-out.**
-    When the store cannot be asked, every layer answers the server's failure (a 500 problem),
+    When the store cannot be asked, every layer answers the server's failure (a 503 problem, or a 500),
     keeps the cookies, and does not ask the host's refusal: a database that is down sends
     nobody to the sign-in page, and signs nobody out.
   - **An answer to a caller its cookies named is not stored**: `Cache-Control: no-store`, unless

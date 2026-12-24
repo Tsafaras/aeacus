@@ -1441,6 +1441,15 @@ impl Db {
         }
     }
 
+    /// Ends every connection of the harness's store, and gives no other: a database that can't be asked.
+    pub async fn close(&self) {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => pool.close().await,
+            Self::Sqlite(pool) => pool.close().await,
+        }
+    }
+
     /// Deletes the rows found.
     pub async fn delete(&self, table: &str, by: &str, key: &str) -> u64 {
         let (cast, id) = if is_id(by) {
