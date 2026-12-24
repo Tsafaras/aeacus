@@ -12,8 +12,8 @@ cargo cov                   # the tests, failing under 85 % of lines
 cargo xtask docs            # the documentation site; needs mdbook, and fails on a doc link that leads nowhere
 ```
 
-The hooks run the first two on a commit and the tests on a push. GitHub runs all but `cargo cov` on a pull request
-(`.github/`), and `main` takes a change only when the lint and the tests pass there.
+The hooks run the first two on a commit. GitHub runs them all on a pull request (`.github/`), and `main` takes a change
+only when the lint and the tests pass there.
 
 `unsafe` is forbidden. `unwrap`, `expect` and `panic!` are denied outside tests, and so is a statement not made by
 `store::trace` ([Traces](traces.md)).
@@ -40,9 +40,9 @@ file's tests, `cargo test postgres::` one backend's.
 
 `Cargo.toml` asks for the lowest version of each dependency the crate works with, and `Cargo.lock` holds the newest,
 which Dependabot proposes. The checks above run on the newest; `cargo xtask floors` runs them on the lowest: the oldest
-Rust and PostgreSQL supported, and every dependency at its lowest. It takes some four minutes. Run it before a release
-and after a change to a version in `Cargo.toml`. When an advisory fails it, raise that version to the first without. When
-the checks pass on a newer PostgreSQL or SQLite, write it in [What it runs on](versions.md).
+Rust and PostgreSQL supported, and every dependency at its lowest. GitHub runs it on a pull request too; here it takes
+some four minutes. When an advisory fails it, raise that version to the first without. When the checks pass on a newer
+PostgreSQL or SQLite, write it in [What it runs on](versions.md).
 
 ## The documentation
 

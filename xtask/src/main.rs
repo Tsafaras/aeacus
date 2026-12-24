@@ -166,7 +166,7 @@ fn doctor(verbose: bool) -> Result<(), String> {
             },
         })
         .collect();
-    let hooks = ["pre-commit", "commit-msg", "pre-push"]
+    let hooks = ["pre-commit", "commit-msg"]
         .into_iter()
         .map(|hook| {
             let installed = run("git", &["rev-parse", "--git-path", &format!("hooks/{hook}")])
@@ -393,7 +393,8 @@ fn check(copy: &str, rust: &str, manifest: &toml::Table) -> Result<(), String> {
                 .args(["run", "--install", rust, "cargo"])
                 .args(args)
                 .current_dir(copy)
-                .env("CARGO_TARGET_DIR", format!("{FLOORS}/build"))
+                // Not `build`, by which GitHub's cache takes the folder above for a build of its own.
+                .env("CARGO_TARGET_DIR", format!("{FLOORS}/target"))
                 .env("AUTH_TEST_DATABASE_URL", OLDEST),
         )
     };
