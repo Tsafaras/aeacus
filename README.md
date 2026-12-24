@@ -12,13 +12,13 @@ gives it strong ways to sign in, sessions and an HTTP API.
 
 ## Documentation
 
-**[The book](https://arcadia-utopia.gitlab.io/aeacus/)** is the specification of what the crate does.
+**[The book](https://tsafaras.github.io/aeacus/)** is the specification of what the crate does.
 Good places to start:
 
-- [Getting started](https://arcadia-utopia.gitlab.io/aeacus/getting-started.html): a server in one page
-- [The HTTP API](https://arcadia-utopia.gitlab.io/aeacus/api.html)
-- [What it holds to](https://arcadia-utopia.gitlab.io/aeacus/holds.html): the rules, and the standard each comes from
-- [The Rust reference](https://arcadia-utopia.gitlab.io/aeacus/api/aeacus/index.html)
+- [Getting started](https://tsafaras.github.io/aeacus/getting-started.html): a server in one page
+- [The HTTP API](https://tsafaras.github.io/aeacus/api.html)
+- [What it holds to](https://tsafaras.github.io/aeacus/holds.html): the rules, and the standard each comes from
+- [The Rust reference](https://tsafaras.github.io/aeacus/api/aeacus/index.html)
 
 ## Security
 
