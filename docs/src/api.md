@@ -1,6 +1,7 @@
 # The API
 
-`openapi.json` describes it (OpenAPI 3.1), and `tests/each/openapi.rs` holds the router to it, route for route.
+`openapi.json` describes it (OpenAPI 3.1), and `tests/each/openapi.rs` holds the router to it, route for route,
+and its list of the crate's own codes to the crate's.
 
 | Route | What it does |
 |---|---|
