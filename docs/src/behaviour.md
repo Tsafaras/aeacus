@@ -21,13 +21,18 @@
     request with it, as a `503`: the disk is asked for more than it does. One whose turn has come may
     wait as long again for a connection, if reads hold them all, and then for a writer without a turn.
 
-    Writers that are not that store's have no turn: another process on the file, the host's own
-    statements, a second `SqliteStore`. They and the store wait for each other as SQLite has it, by
-    looking again up to every 100 ms, in no order. One that finds the lock taken each time for five
-    seconds fails with `database is locked` (code 5), though each write it waited for was short. So a
-    host makes one store for a file and clones it, keeps its own transactions in the file short, starts
-    one that will write with `BEGIN IMMEDIATE` (one that reads first and then writes can fail at once,
-    which no timeout helps), and uses PostgreSQL to run several servers.
+    A host's own write in the file takes a turn too, by `SqliteStore::write`: a transaction that has the
+    lock from its start, for the host's statements, and ends at its `commit`. The store's writes wait
+    until then, so it is kept short, and calls nothing of the service's meanwhile: that would wait for
+    itself.
+
+    Any other writer has no turn: another process on the file, a statement the host runs on the pool, a
+    second `SqliteStore`. They and the store wait for each other as SQLite has it, by looking again up to
+    every 100 ms, in no order. One that finds the lock taken each time for five seconds fails with
+    `database is locked` (code 5), though each write it waited for was short. So a host makes one store
+    for a file and clones it, writes in the file through it, and uses PostgreSQL to run several servers.
+    A transaction of its own begun on the pool, that reads first and then writes, can fail at once, which
+    no timeout helps.
   - **What a value is kept as.** On SQLite a time is the microseconds since the epoch, in UTC, as an
     integer: it sorts and compares as the time does whatever the host's time zone, and is as fine as
     PostgreSQL's `timestamptz`. An id is a UUID's 16 bytes (sqlx's `Uuid`), JSON is text, and the tables

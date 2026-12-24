@@ -91,7 +91,7 @@ impl TotpStore for SqliteStore {
             "SELECT EXISTS (SELECT 1 FROM auth_totp_secrets WHERE user_id = $1 AND confirmed_at IS NOT NULL)",
         )
         .bind(user_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.reads())
         .await
         .map_err(failed)
     }
@@ -102,14 +102,14 @@ impl TotpStore for SqliteStore {
              WHERE user_id = $1 AND confirmed_at IS NOT NULL",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.reads())
         .await
         .map_err(failed)?;
         Ok(left.map(|left| u32::try_from(left).unwrap_or(u32::MAX)))
     }
 
     async fn save_secret(&self, user_id: Uuid, sealed: &Sealed, now: DateTime<Utc>) -> Result<bool, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // A user deleted meanwhile has no secret saved.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(false);
@@ -127,7 +127,7 @@ impl TotpStore for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(saved.rows_affected() == 1)
     }
 
@@ -138,7 +138,7 @@ impl TotpStore for SqliteStore {
         now: DateTime<Utc>,
         quiet_before: DateTime<Utc>,
     ) -> Result<Option<Attempt>, StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         // One statement: the try is counted as the secret is read, and two at once are counted as two.
         let row = trace::query(
             "UPDATE auth_totp_secrets SET attempted_at = $2, attempts = CASE \
@@ -150,7 +150,7 @@ impl TotpStore for SqliteStore {
         .bind(micros(now))
         .bind(micros(quiet_before))
         .bind(recovery_hash.map(|hash| hash.expose().as_str()))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&turn)
         .await
         .map_err(failed)?;
         let Some(row) = row else { return Ok(None) };
@@ -169,7 +169,7 @@ impl TotpStore for SqliteStore {
     }
 
     async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock.
         // Whatever is found gone below, the transaction is dropped, and nothing is used up.
         if !is_there(&mut tx, used.user_id).await.map_err(failed)?
@@ -197,8 +197,8 @@ impl TotpStore for SqliteStore {
         if !make(&mut tx, &grant, now).await.map_err(failed)? {
             return Ok(None);
         }
-        let signed_in = user(&mut tx, used.user_id).await.map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        let signed_in = user(&mut *tx, used.user_id).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(signed_in)
     }
 
@@ -208,7 +208,7 @@ impl TotpStore for SqliteStore {
         hashes: Vec<Secret<String>>,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // The old codes stop in the step that makes the new: whatever is found gone, nothing changes.
         if !is_there(&mut tx, used.user_id).await.map_err(failed)?
             || !use_code(&mut tx, &used, now).await.map_err(failed)?
@@ -223,12 +223,12 @@ impl TotpStore for SqliteStore {
         add_recovery_codes(&mut tx, used.user_id, &hashes)
             .await
             .map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(true)
     }
 
     async fn remove(&self, user_id: Uuid, used: Option<Use>, now: DateTime<Utc>) -> Result<bool, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(false);
         }
@@ -243,19 +243,19 @@ impl TotpStore for SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(removed.rows_affected() == 1)
     }
 
     async fn delete_unconfirmed(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         let deleted = trace::query(
             "DELETE FROM auth_totp_secrets WHERE user_id IN (SELECT user_id FROM auth_totp_secrets \
              WHERE confirmed_at IS NULL AND created_at < $1 LIMIT $2)",
         )
         .bind(micros(made_before))
         .bind(i64::from(limit))
-        .execute(&self.pool)
+        .execute(&turn)
         .await;
         Ok(deleted.map_err(failed)?.rows_affected())
     }
@@ -263,7 +263,7 @@ impl TotpStore for SqliteStore {
     async fn count_by_key(&self) -> Result<Vec<(String, u64)>, StoreError> {
         let counts: Vec<(String, i64)> =
             trace::query_as("SELECT key_id, count(*) FROM auth_totp_secrets GROUP BY key_id ORDER BY key_id")
-                .fetch_all(&self.pool)
+                .fetch_all(self.reads())
                 .await
                 .map_err(failed)?;
         let count = |count: i64| u64::try_from(count).unwrap_or(0);

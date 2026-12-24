@@ -293,8 +293,41 @@ mod on_sqlite {
         assert_eq!(written, (0..6).map(email).collect::<Vec<_>>());
     }
 
-    /// A write that finds the lock taken, and a read that finds no connection, are told as what may be asked
-    /// again.
+    /// A host's own write in the file takes its turn too: the store's wait for it, and leave a connection to
+    /// readers. Dropped before its commit, it changes nothing and gives its turn up.
+    #[tokio::test]
+    async fn a_host_s_write_takes_its_turn_among_the_store_s() {
+        let pool = sqlite_pool(&sqlite_file(), 2).await;
+        sqlite::migrate(&pool, &[]).await.unwrap();
+        let store = SqliteStore::new(pool.clone());
+        let make = |email| {
+            let store = store.clone();
+            tokio::spawn(async move { store.create_user(new_user(email), Utc::now()).await })
+        };
+        let things = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM things").fetch_one(&pool);
+
+        let mut mine = store.write().await.unwrap();
+        let table = sqlx::query("CREATE TABLE things (id INTEGER)");
+        table.execute(&mut *mine).await.unwrap();
+        let waiting = make("after@example.test");
+        tokio::task::yield_now().await;
+        assert!(store.user_by_email("after@example.test").await.unwrap().is_none());
+        assert!(!waiting.is_finished());
+        let insert = || sqlx::query("INSERT INTO things VALUES (1)");
+        insert().execute(&mut *mine).await.unwrap();
+        mine.commit().await.unwrap();
+        assert!(waiting.await.unwrap().unwrap().is_some());
+        assert_eq!(things().await.unwrap(), 1);
+
+        let mut dropped = store.write().await.unwrap();
+        insert().execute(&mut *dropped).await.unwrap();
+        drop(dropped);
+        assert!(make("next@example.test").await.unwrap().unwrap().is_some());
+        assert_eq!(things().await.unwrap(), 1);
+    }
+
+    /// A write that finds the lock taken or has no turn in time, and a read that finds no connection, are told
+    /// as what may be asked again.
     #[tokio::test]
     async fn a_store_that_cannot_be_asked_now_says_so() {
         let url = sqlite_file();
@@ -313,6 +346,10 @@ mod on_sqlite {
         let late = store.create_user(new_user("late@example.test"), Utc::now()).await;
         assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");
         held.rollback().await.unwrap();
+        let mine = store.write().await.unwrap();
+        let late = store.create_user(new_user("late@example.test"), Utc::now()).await;
+        assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");
+        drop(mine);
         let held = pool.acquire().await.unwrap();
         let late = store.user_by_email("late@example.test").await;
         assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");

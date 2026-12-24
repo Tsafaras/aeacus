@@ -44,7 +44,7 @@ impl MagicLinkStore for SqliteStore {
         again: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // A user deleted meanwhile fails the insert's foreign key.
         let flow_id = flow.as_ref().map(|flow| flow.id);
         if let Some(flow) = flow {
@@ -81,7 +81,7 @@ impl MagicLinkStore for SqliteStore {
         if again.is_none() {
             stamp_email(&mut tx, user.id, now).await.map_err(failed)?;
         }
-        trace::commit(tx).await.map_err(failed)
+        tx.commit().await.map_err(failed)
     }
 
     async fn link_token(
@@ -89,18 +89,18 @@ impl MagicLinkStore for SqliteStore {
         confirmation: bool,
         token_hash: &Secret<String>,
     ) -> Result<Option<LinkToken>, StoreError> {
-        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
+        let mut reader = self.reader().await.map_err(failed)?;
         let row = trace::query(
             "SELECT user_id, created_at FROM auth_magic_link_tokens WHERE token_hash = $1 AND confirmation = $2",
         )
         .bind(token_hash.expose())
         .bind(confirmation)
-        .fetch_optional(&mut *connection)
+        .fetch_optional(&mut reader)
         .await
         .map_err(failed)?;
         let Some(row) = row else { return Ok(None) };
         let saved_at = at(&row, "created_at").map_err(failed)?;
-        let found = user(&mut connection, row.try_get("user_id").map_err(failed)?).await;
+        let found = user(&mut reader, row.try_get("user_id").map_err(failed)?).await;
         Ok(found.map_err(failed)?.map(|user| LinkToken { user, saved_at }))
     }
 
@@ -112,7 +112,7 @@ impl MagicLinkStore for SqliteStore {
         then: AfterLink,
         now: DateTime<Utc>,
     ) -> Result<Option<Redeemed>, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Whose it is, and whether that user is still there.
         let owner: Option<Uuid> = trace::query_scalar(
             "SELECT user_id FROM auth_magic_link_tokens WHERE token_hash = $1 AND confirmation = $2",
@@ -176,7 +176,7 @@ impl MagicLinkStore for SqliteStore {
                 if !make(&mut tx, &grant, now).await.map_err(failed)? {
                     return Ok(None);
                 }
-                user(&mut tx, id)
+                user(&mut *tx, id)
                     .await
                     .map_err(failed)?
                     .map(|user| Redeemed::Session(Box::new(user)))
@@ -184,7 +184,7 @@ impl MagicLinkStore for SqliteStore {
             AfterLink::AuthCode(_) if code_issued => Some(Redeemed::AuthCode),
             AfterLink::AuthCode(_) => Some(Redeemed::NoFlow),
         };
-        trace::commit(tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(redeemed)
     }
 
@@ -194,7 +194,7 @@ impl MagicLinkStore for SqliteStore {
         verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
         now: DateTime<Utc>,
     ) -> Result<Option<CodeTry>, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Whose it is, and whether that user is still there; then the flow.
         let owner: Option<Uuid> =
             trace::query_scalar("SELECT user_id FROM auth_magic_link_flows WHERE auth_code_hash = $1")
@@ -237,10 +237,10 @@ impl MagicLinkStore for SqliteStore {
                 .map_err(failed)?;
             CodeOutcome::WrongVerifier
         };
-        let Some(user) = user(&mut tx, user_id).await.map_err(failed)? else {
+        let Some(user) = user(&mut *tx, user_id).await.map_err(failed)? else {
             return Ok(None);
         };
-        trace::commit(tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(Some(CodeTry {
             user,
             code_issued_at,
@@ -256,7 +256,7 @@ impl MagicLinkStore for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Result<User, NotUsed>, StoreError> {
         let user_id = grant.user_id();
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
         }
@@ -282,7 +282,7 @@ impl MagicLinkStore for SqliteStore {
             end_session(&mut tx, row.try_get("session_id").map_err(failed)?)
                 .await
                 .map_err(failed)?;
-            trace::commit(tx).await.map_err(failed)?;
+            tx.commit().await.map_err(failed)?;
             return Ok(Err(NotUsed::Gone));
         }
         // The row stays, marked with the session it made if it made one, until the code would have run out.
@@ -296,20 +296,20 @@ impl MagicLinkStore for SqliteStore {
         if !make(&mut tx, &grant, now).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
         }
-        let signed_in = user(&mut tx, user_id).await.map_err(failed)?;
-        trace::commit(tx).await.map_err(failed)?;
+        let signed_in = user(&mut *tx, user_id).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(signed_in.ok_or(NotUsed::Gone))
     }
 
     async fn delete_expired_links(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         let deleted = trace::query(
             "DELETE FROM auth_magic_link_tokens WHERE token_hash IN (SELECT token_hash FROM \
              auth_magic_link_tokens WHERE created_at < $1 LIMIT $2)",
         )
         .bind(micros(saved_before))
         .bind(i64::from(limit))
-        .execute(&self.pool)
+        .execute(&turn)
         .await;
         Ok(deleted.map_err(failed)?.rows_affected())
     }
@@ -320,7 +320,7 @@ impl MagicLinkStore for SqliteStore {
         code_issued_before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let _turn = self.turn().await?;
+        let turn = self.turn().await.map_err(failed)?;
         let deleted = trace::query(
             "DELETE FROM auth_magic_link_flows WHERE id IN (SELECT id FROM auth_magic_link_flows WHERE \
              (code_issued_at IS NULL AND created_at < $1) OR code_issued_at < $2 LIMIT $3)",
@@ -328,7 +328,7 @@ impl MagicLinkStore for SqliteStore {
         .bind(micros(unopened_before))
         .bind(micros(code_issued_before))
         .bind(i64::from(limit))
-        .execute(&self.pool)
+        .execute(&turn)
         .await;
         Ok(deleted.map_err(failed)?.rows_affected())
     }

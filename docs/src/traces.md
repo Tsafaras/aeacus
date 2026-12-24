@@ -77,7 +77,8 @@ conventions have cover "the duration of the corresponding API call as observed b
 
 On SQLite a store's writers take turns ("Behaviour to know"), and a wait for one is a span of its own
 too, `db.write.turn`, before the statement's or the `BEGIN`'s and with the fields of `db.pool.acquire`. A
-write whose turn is there at once has none.
+write whose turn is there at once has none. A host's own `SqliteStore::write` is traced so, its `BEGIN
+IMMEDIATE` and `COMMIT` too; the statements the host runs in it are its own to trace.
 
 So a pool that is too small shows as slow statements, `BEGIN`s and `db.pool.acquire`s, not as time
 no span accounts for. A host that wants the wait apart from them measures its pool, which it made

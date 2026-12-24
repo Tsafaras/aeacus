@@ -11,7 +11,7 @@
 //! SQLite for the lock. SQLite alone has no such order: a writer that finds the lock taken sleeps and
 //! looks again, up to 100 ms later, so of several that keep coming one can find it taken every time
 //! until [`connect`]'s busy timeout fails it. That wait is left for what the store can't see: another
-//! process on the file, or the host's own writes.
+//! process on the file, or a write of the host's not made in its turn ([`SqliteStore::write`]).
 //!
 //! A time is kept as the microseconds since the epoch, in UTC: an integer, which sorts and compares
 //! as the time does, whatever the host's time zone, and is as fine as PostgreSQL's. An id is a UUID's
@@ -20,13 +20,11 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
-use tokio::sync::{Mutex, MutexGuard};
+use sqlx::{Row, SqlitePool};
 
 use crate::core::error::{DatabaseError, StoreError};
 use crate::store::{Migrations, trace, unanswered};
@@ -45,44 +43,10 @@ mod passkeys;
 mod sessions;
 #[cfg(feature = "totp")]
 mod totp;
+mod turns;
 mod users;
 
-/// The store on the `auth_` tables. Its writers take turns, and so do its clones': a host makes one for
-/// a file.
-#[derive(Debug, Clone)]
-pub struct SqliteStore {
-    pool: SqlitePool,
-    /// Held by the one that writes. Tokio's gives it to those waiting in the order they asked.
-    turn: Arc<Mutex<()>>,
-}
-
-impl SqliteStore {
-    /// A store on this pool. The tables are made by [`migrate`].
-    pub fn new(pool: SqlitePool) -> Self {
-        Self {
-            pool,
-            turn: Arc::default(),
-        }
-    }
-
-    /// The turn to write, which every write has until it ends: a step that is one statement takes it
-    /// here, one of several with its transaction ([`Self::write`]). It is waited for before a
-    /// connection is taken, so that the writers waiting leave the pool's to the readers, and no longer
-    /// than the pool lets a connection be waited for.
-    async fn turn(&self) -> Result<MutexGuard<'_, ()>, StoreError> {
-        trace::turn(&self.turn, self.pool.options().get_acquire_timeout())
-            .await
-            .map_err(failed)
-    }
-
-    /// A transaction that holds the write lock from its start, and its turn: a step of several
-    /// statements. The turn is first, so that a transaction dropped ends before it is given up.
-    async fn write(&self) -> Result<(MutexGuard<'_, ()>, Transaction<'static, Sqlite>), StoreError> {
-        let turn = self.turn().await?;
-        let tx = trace::begin_with(&self.pool, "BEGIN IMMEDIATE").await.map_err(failed)?;
-        Ok((turn, tx))
-    }
-}
+pub use turns::{SqliteStore, WriteTransaction};
 
 /// PostgreSQL's `raise_exception`, which [`DatabaseError::is_public`] knows.
 const RAISED: &str = "P0001";

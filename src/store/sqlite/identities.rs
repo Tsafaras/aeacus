@@ -73,16 +73,16 @@ pub(super) async fn insert(
 #[async_trait]
 impl Identities for SqliteStore {
     async fn user_by_identity(&self, kind: &str, subject: &str) -> Result<Option<User>, StoreError> {
-        let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
+        let mut reader = self.reader().await.map_err(failed)?;
         let owner: Option<Uuid> =
             trace::query_scalar("SELECT user_id FROM auth_identities WHERE kind = $1 AND subject = $2")
                 .bind(kind)
                 .bind(subject)
-                .fetch_optional(&mut *connection)
+                .fetch_optional(&mut reader)
                 .await
                 .map_err(failed)?;
         match owner {
-            Some(id) => user(&mut connection, id).await.map_err(failed),
+            Some(id) => user(&mut reader, id).await.map_err(failed),
             None => Ok(None),
         }
     }
@@ -94,7 +94,7 @@ impl Identities for SqliteStore {
             " FROM auth_identities WHERE user_id = $1 ORDER BY created_at, kind <> 'email', id"
         ))
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.reads())
         .await
         .map_err(failed)?;
         rows.iter().map(identity_of).collect::<Result<_, _>>().map_err(failed)
@@ -107,19 +107,19 @@ impl Identities for SqliteStore {
         subject: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<Identity>, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock, as a removal is: an addition and a removal at once
         // count the same ways in.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
             return Ok(None);
         }
         let added = insert(&mut tx, user_id, kind, subject, now).await?;
-        trace::commit(tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(added)
     }
 
     async fn remove_identity(&self, user_id: Uuid, id: Uuid) -> Result<Removal, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock, two removals at once are one after the other: the second counts what
         // the first left, so the last way in is never removed.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
@@ -150,18 +150,18 @@ impl Identities for SqliteStore {
             .await
             .map_err(failed)?;
         let identity = identity_of(&row).map_err(failed)?;
-        let Some(owner) = user(&mut tx, user_id).await.map_err(failed)? else {
+        let Some(owner) = user(&mut *tx, user_id).await.map_err(failed)? else {
             return Ok(Removal::NotFound);
         };
-        trace::commit(tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         Ok(Removal::Removed(identity, Box::new(owner)))
     }
 
     async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError> {
-        let (_turn, mut tx) = self.write().await?;
+        let mut tx = self.write().await.map_err(failed)?;
         let linked = linked(&mut tx, &link, &grant, now).await?;
         if linked.is_some() {
-            trace::commit(tx).await.map_err(failed)?;
+            tx.commit().await.map_err(failed)?;
         }
         Ok(linked)
     }
