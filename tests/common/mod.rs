@@ -873,6 +873,8 @@ impl Methods {
 /// The name the harness knows the crate's allow list by, and the one domain it lets in.
 pub const ALLOW_LIST: &str = "aeacus.allow_list";
 pub const ALLOWED_DOMAIN: &str = "allowed.example.test";
+/// The name it knows a hook by that lets nobody in without a second step ([`hook::SecondStepOnly`]).
+pub const SECOND_STEP_ONLY: &str = "tests.second_step_only";
 
 pub const CODE_SUBJECT: &str = "Your code";
 pub const LINK_SUBJECT: &str = "Sign in";
@@ -1335,6 +1337,9 @@ impl Db {
         if function == ALLOW_LIST {
             let list = AllowList::new(&[ALLOWED_DOMAIN]).unwrap();
             return Arc::new(list.then(self.hook("public.token_hook")));
+        }
+        if function == SECOND_STEP_ONLY {
+            return Arc::new(hook::SecondStepOnly);
         }
         match self {
             #[cfg(feature = "postgres")]

@@ -60,6 +60,22 @@ impl HostHook {
     }
 }
 
+/// Lets nobody in without a second step, and says in the token what it was told of the sign-in.
+pub struct SecondStepOnly;
+
+#[async_trait]
+impl ClaimsHook for SecondStepOnly {
+    async fn customize(&self, input: HookInput) -> Result<Json, AuthError> {
+        let mut claims = input.claims;
+        if !claims.contains_key("acr") {
+            return Err(AuthError::forbidden("second_step_wanted", "A second step is wanted"));
+        }
+        let asked = json!([input.authentication_method, claims["amr"]]);
+        claims.insert("asked".to_owned(), asked);
+        Ok(claims)
+    }
+}
+
 #[async_trait]
 impl ClaimsHook for HostHook {
     async fn customize(&self, input: HookInput) -> Result<Json, AuthError> {

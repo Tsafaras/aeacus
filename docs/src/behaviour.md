@@ -69,7 +69,8 @@ in the log, when none is left.
 ## The claims hook
 
 - **It has its say over every token**: it may add claims, or refuse. It is asked only after a proof, so its reasons
-  reach only the user they are about.
+  reach only the user they are about. A token it lets through may still not be made: [a new user's second
+  step](holds/users.md#signing-up) comes after it, and so does the proof being used up.
 - **A refusal keeps the hook's status and message**, under the `code` it names, or `hook_refused`. One of the
   crate's own codes is answered as `hook_refused` too, with a warning in the log, since a client would act on what
   did not happen.
