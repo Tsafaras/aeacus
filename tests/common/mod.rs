@@ -438,7 +438,7 @@ pub fn sqlite_url(module: &'static str) -> Arc<str> {
 
 /// The run's PostgreSQL server, earlier runs' databases dropped from it once, before any is made: its
 /// URL, or None when the run has no PostgreSQL, `AUTH_TEST_DATABASE_URL` naming none or none that
-/// answers.
+/// answers. With `CI` set, one named that does not answer is a failure: nobody would see the tests skip.
 #[cfg(feature = "postgres")]
 fn server_url() -> Option<&'static str> {
     static URL: OnceLock<Option<String>> = OnceLock::new();
@@ -447,7 +447,7 @@ fn server_url() -> Option<&'static str> {
             .ok()
             .filter(|url| !url.is_empty())?;
         // On a thread and a runtime of its own: tests each have theirs, and this outlives them.
-        std::thread::spawn(move || {
+        let answered = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -472,7 +472,12 @@ fn server_url() -> Option<&'static str> {
         })
         .join()
         .ok()
-        .flatten()
+        .flatten();
+        assert!(
+            answered.is_some() || std::env::var_os("CI").is_none(),
+            "AUTH_TEST_DATABASE_URL names no PostgreSQL that answers"
+        );
+        answered
     })
     .as_deref()
 }

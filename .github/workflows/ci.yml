@@ -1,0 +1,96 @@
+# Every check of docs/src/working-on-it.md but the coverage and the lowest versions, which are run by
+# hand. The documentation has a workflow of its own.
+name: ci
+
+# A branch is checked once, through its pull request, and not again as a push. `main` is checked on
+# each push, which also fills the cache that a new branch starts from.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to a pull request stops the run of the one before. On `main` each commit's is finished.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Enough for a backtrace, and a smaller build to keep.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+defaults:
+  run:
+    # Unlike the default, it fails when any command of a pipe does.
+    shell: bash
+
+# An action is named by its commit: a tag can be moved. rustup reads the toolchain from
+# rust-toolchain.toml.
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # `cargo lint` covers the demo's desktop app too, which builds against the system's web view.
+      - name: Install the web view
+        run: sudo apt-get update --quiet && sudo apt-get install --quiet --yes --no-install-recommends libwebkit2gtk-4.1-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-deny@0.22.3,cargo-machete@0.10.1
+          fallback: none
+      - run: cargo fmt --all --check
+      - run: cargo machete
+      - run: cargo deny check
+      - run: cargo lint
+      - name: Build each feature alone
+        run: |
+          features=$(cargo metadata --locked --no-deps --format-version 1 | jq --raw-output '.packages[] | select(.name == "aeacus") | .features | keys[]')
+          for feature in $features; do
+            echo "::group::$feature"
+            cargo check --locked --no-default-features --features "$feature"
+            echo "::endgroup::"
+          done
+
+  test-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      # As compose.yaml's, on the port `.cargo/config.toml` names. With `CI` set, which GitHub does, the
+      # tests fail if it does not answer, where on a machine without one they are skipped.
+      postgres:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_USER: aeacus
+          POSTGRES_PASSWORD: aeacus
+        ports:
+          - 26739:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U aeacus"
+          --health-interval 2s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked --all-features
+
+  # On SQLite alone: GitHub runs services on Linux only.
+  test-macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      AUTH_TEST_DATABASE_URL: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked --all-features

@@ -12,8 +12,9 @@ cargo cov                   # the tests, failing under 85 % of lines
 cargo xtask docs            # the documentation site; needs mdbook, and fails on a doc link that leads nowhere
 ```
 
-The hooks run the first two on a commit and the tests on a push. **No workflow runs the tests**: the one there is
-builds the documentation.
+The hooks run the first two on a commit and the tests on a push. On GitHub, a pull request and every push to `main` run
+them all but `cargo cov` (`.github/workflows/`), and build each feature alone. The tests run there on Linux, on both
+databases, and on macOS, on SQLite.
 
 `unsafe` is forbidden. `unwrap`, `expect` and `panic!` are denied outside tests, and so is a statement not made by
 `store::trace` ([Traces](traces.md)).
@@ -28,7 +29,7 @@ file's tests, `cargo test postgres::` one backend's.
 - **SQLite always runs**, on temporary files.
 - **PostgreSQL runs only when a server answers** at `AUTH_TEST_DATABASE_URL`: by default this repository's own, which
   `docker compose up --detach --wait` starts and `docker compose down --volumes` removes. **With none, its tests pass
-  without running.** To use another server:
+  without running**, but where `CI` is set: there they fail. To use another server:
 
   ```sh
   export AUTH_TEST_DATABASE_URL="postgresql://$USER@127.0.0.1:$PORT/postgres"
