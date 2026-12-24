@@ -166,7 +166,7 @@ fn doctor(verbose: bool) -> Result<(), String> {
             },
         })
         .collect();
-    let hooks = ["pre-commit", "commit-msg", "pre-push"]
+    let hooks = ["pre-commit", "commit-msg"]
         .into_iter()
         .map(|hook| {
             let installed = run("git", &["rev-parse", "--git-path", &format!("hooks/{hook}")])

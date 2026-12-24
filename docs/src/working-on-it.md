@@ -12,7 +12,7 @@ cargo cov                   # the tests, failing under 85 % of lines
 cargo xtask docs            # the documentation site; needs mdbook, and fails on a doc link that leads nowhere
 ```
 
-The hooks run the first two on a commit and the tests on a push. GitHub runs all but `cargo cov` on a pull request
+The hooks run the first two on a commit. GitHub runs all but `cargo cov` on a pull request
 (`.github/`), and `main` takes a change only when the lint and the tests pass there.
 
 `unsafe` is forbidden. `unwrap`, `expect` and `panic!` are denied outside tests, and so is a statement not made by
