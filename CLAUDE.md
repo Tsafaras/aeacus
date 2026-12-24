@@ -85,6 +85,4 @@ No stubs for what isn't built. No new dependency for a few lines. An account is 
 
 - Do not push or open pull requests unless asked.
 - The commit hook allows a 50-character title and 72-character body lines.
-- `Closes #N` goes only on the commit that finishes an issue.
 - Issues are written as Problem, Where, Proposal, Must still hold, Done when.
-- Write to GitHub only as `Tsafaras`; check who a tool is signed in as first.
