@@ -33,6 +33,12 @@
     for a file and clones it, writes in the file through it, and uses PostgreSQL to run several servers.
     A transaction of its own begun on the pool, that reads first and then writes, can fail at once, which
     no timeout helps.
+
+    A write on the pool that answers a row (`INSERT … RETURNING`) is not known to be done, either: sqlx
+    0.9.1's `fetch_one` and `fetch_optional` answer the row on SQLite before the write is committed, and
+    say nothing if that then fails (a full disk, a deferred constraint); its pull request 4563 is to mend
+    it. `fetch_all` says so, as does the `commit` of `SqliteStore::write`. The store's own are read to
+    their end.
   - **What a value is kept as.** On SQLite a time is the microseconds since the epoch, in UTC, as an
     integer: it sorts and compares as the time does whatever the host's time zone, and is as fine as
     PostgreSQL's `timestamptz`. An id is a UUID's 16 bytes (sqlx's `Uuid`), JSON is text, and the tables
