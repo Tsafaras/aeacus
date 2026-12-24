@@ -35,5 +35,7 @@ process too, which shares no store. Give the suite a database of its own, becaus
 run out, whoever made it.
 
 `tests/store.rs` runs it on each backend's store, a part to a database, and on a store with a deliberate
-fault (a code deleted is put back, so it can be used twice), which the suite must fail. A method added to
+fault (a code deleted is put back, so it can be used twice), which the suite must fail. It also makes a
+database's commits fail, as a full disk or a host's deferred constraint does, and holds the writes that
+answer from the row they wrote to refusing: what is not committed is not done. A method added to
 the crate brings its part; a backend added passes them all.

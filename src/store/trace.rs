@@ -1,6 +1,6 @@
 //! A store's statements as spans, so that a host application which traces its requests sees each one, how
 //! long it took and whether it failed. A statement is made here instead of by `sqlx::query` and its
-//! kin, and is otherwise used as theirs are.
+//! kin, and is otherwise used as theirs are, but that one row is answered once the statement has ended.
 //!
 //! The fields are those of OpenTelemetry's semantic conventions for database client calls ("Database
 //! spans": `db.system.name`, `db.operation.name`, `db.query.text`, `error.type`,
@@ -255,6 +255,32 @@ macro_rules! runs {
     )+};
 }
 
+/// The ways to run a statement that answers one row, each in the statement's span. The answer is read to
+/// its end, which for a write in no transaction is its commit. sqlx's own stop at the row on SQLite, and
+/// drop the error of a commit that then fails: the write is undone, and answered as done.
+macro_rules! runs_for_one {
+    ($row:ty) => {
+        // Which of them a build uses depends on the methods it has.
+        #[allow(dead_code)]
+        pub(crate) async fn fetch_optional<'e, 'c: 'e, E>(self, executor: E) -> Result<Option<$row>, Error>
+        where
+            'q: 'e,
+            E: 'e + Executor<'c, Database = DB>,
+        {
+            Ok(self.fetch_all(executor).await?.into_iter().next())
+        }
+
+        #[allow(dead_code)]
+        pub(crate) async fn fetch_one<'e, 'c: 'e, E>(self, executor: E) -> Result<$row, Error>
+        where
+            'q: 'e,
+            E: 'e + Executor<'c, Database = DB>,
+        {
+            self.fetch_optional(executor).await?.ok_or(Error::RowNotFound)
+        }
+    };
+}
+
 /// Binding a value, as the statement wrapped does.
 macro_rules! bind {
     () => {
@@ -270,7 +296,8 @@ where
     DB::Arguments: 'q + IntoArguments<DB>,
 {
     bind!();
-    runs!(execute -> DB::QueryResult, fetch_one -> DB::Row, fetch_optional -> Option<DB::Row>, fetch_all -> Vec<DB::Row>);
+    runs!(execute -> DB::QueryResult, fetch_all -> Vec<DB::Row>);
+    runs_for_one!(DB::Row);
 }
 
 impl<'q, DB: System, O> Traced<QueryAs<'q, DB, O, DB::Arguments>>
@@ -288,5 +315,6 @@ where
     (O,): Send + Unpin + for<'r> FromRow<'r, DB::Row>,
 {
     bind!();
-    runs!(fetch_one -> O, fetch_optional -> Option<O>, fetch_all -> Vec<O>);
+    runs!(fetch_all -> Vec<O>);
+    runs_for_one!(O);
 }
