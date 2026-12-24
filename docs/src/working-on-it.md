@@ -12,8 +12,8 @@ cargo cov                   # the tests, failing under 85 % of lines
 cargo xtask docs            # the documentation site; needs mdbook, and fails on a doc link that leads nowhere
 ```
 
-The hooks run the first two on a commit. GitHub runs them all on a pull request (`.github/`), and `main` takes a change
-only when the lint and the tests pass there.
+The hooks run the first two on a commit. GitHub runs on a pull request those that its files can fail (`.github/`), and
+`main` takes a change only when they pass there.
 
 `unsafe` is forbidden. `unwrap`, `expect` and `panic!` are denied outside tests, and so is a statement not made by
 `store::trace` ([Traces](traces.md)).
