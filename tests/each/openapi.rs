@@ -1,4 +1,5 @@
-//! `openapi.json` describes the API: the router and the description agree on every method and path.
+//! `openapi.json` describes the API: the router and the description agree on every method and path, and
+//! the crate and the description on the crate's own codes.
 //! No database is needed: the service is made on a pool that never connects, and the routes are told
 //! apart by the router alone (a method a path doesn't have is a 405).
 
@@ -23,6 +24,30 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+
+/// A code the description leaves out is the claims hook's to a client's generated types. The crate's list
+/// is no public item, so it is read from its source.
+#[test]
+fn the_description_lists_the_crate_s_own_codes() {
+    let spec: Value = serde_json::from_str(include_str!("../../openapi.json")).unwrap();
+    let described = &spec["components"]["schemas"]["Problem"]["properties"]["code"]["anyOf"][0]["enum"];
+    let mut described: Vec<&str> = described
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|code| code.as_str().unwrap())
+        .collect();
+    let source = include_str!("../../src/core/error.rs");
+    let list = source.split("const OWN_CODES: ").nth(1).unwrap();
+    let list = list.split("];").next().unwrap();
+    let mut own: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+    // The crate's word for a hook's refusal with no code of its own: described, and not on the list, since
+    // a hook may say it.
+    own.push("hook_refused");
+    described.sort_unstable();
+    own.sort_unstable();
+    assert_eq!(described, own, "openapi.json (left) and OWN_CODES (right) disagree");
+}
 
 #[tokio::test]
 async fn the_description_and_the_router_have_the_same_routes() {

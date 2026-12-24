@@ -59,15 +59,16 @@ fn a_hook_s_refusal_is_never_under_one_of_the_crate_s_codes() {
     }
 }
 
-/// The book's list is what a client reads: a code added to it is the crate's own here too.
+/// The book's list is what a client reads: the crate's own codes, and the one a hook's refusal has
+/// for want of its own.
 #[test]
 fn the_crate_s_own_codes_are_the_book_s() {
     let book = include_str!("../../../docs/src/api.md");
     let list = book.split("`code` is what a client switches on:").nth(1).unwrap();
     let list = list.split(". ").next().unwrap();
-    let codes: Vec<&str> = list.split('`').skip(1).step_by(2).collect();
-    assert!(codes.len() > 30);
-    for code in codes.into_iter().filter(|code| *code != HOOK_REFUSED) {
-        assert!(OWN_CODES.contains(&code), "{code}");
-    }
+    let mut listed: Vec<&str> = list.split('`').skip(1).step_by(2).collect();
+    let mut own = [&OWN_CODES[..], &[HOOK_REFUSED]].concat();
+    listed.sort_unstable();
+    own.sort_unstable();
+    assert_eq!(listed, own, "the book (left) and OWN_CODES (right) disagree");
 }
