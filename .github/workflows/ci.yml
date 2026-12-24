@@ -1,5 +1,4 @@
-# Every check of docs/src/working-on-it.md but the coverage and the lowest versions, which are run by
-# hand. The documentation has a workflow of its own.
+# The checks of docs/src/working-on-it.md. The documentation has a workflow of its own.
 name: ci
 
 # A branch is checked once, through its pull request, and not again as a push. `main` is checked on
@@ -81,9 +80,18 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --locked --all-features
+        with:
+          # A cache is saved once under its name, and this job's older ones hold `cargo test`'s build.
+          key: cov
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-llvm-cov@0.9.4
+          fallback: none
+      # Every test, failing under the coverage asked for.
+      - run: cargo cov --locked
 
-  # On SQLite alone: GitHub runs services on Linux only.
+  # On SQLite alone: GitHub runs services on Linux only. The documentation's examples are run here, which
+  # `cargo cov` leaves out.
   test-macos:
     runs-on: macos-26
     timeout-minutes: 30
@@ -95,3 +103,20 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked --all-features
+
+  # A change can need more than the lowest versions without touching one. PostgreSQL's is compose.yaml's.
+  floors:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
+      # First, that it asks for the lowest: this job would pass on newer ones too.
+      - run: cargo test --locked --package xtask floors
+      - run: cargo xtask floors
