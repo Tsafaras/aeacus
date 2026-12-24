@@ -3,7 +3,7 @@
 # push, by the git hook.
 
 include:
-  - component: $CI_SERVER_FQDN/arcadia-utopia/ci-cd-components/mdbook@main
+  - component: $CI_SERVER_FQDN/arcadia-utopia/ci-cd-components/mdbook@1.0.0
     inputs:
       # The toolchain of rust-toolchain.toml.
       job-image: rust:1.99.1
