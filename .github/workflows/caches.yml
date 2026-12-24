@@ -1,0 +1,24 @@
+# Deletes a pull request's caches when it closes. No other run can read them, they count towards the 10 GB
+# all caches share, and GitHub itself would keep them for 7 days.
+name: caches
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  delete:
+    # The run of a fork's pull request may delete nothing: GitHub's 7 days are for those.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - run: gh cache delete --all --succeed-on-no-caches --ref "refs/pull/$NUMBER/merge"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
