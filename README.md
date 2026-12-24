@@ -10,6 +10,16 @@ gives it strong ways to sign in, sessions and an HTTP API.
 - **Standards first.** OAuth 2.0, OpenID Connect and WebAuthn, with every deviation written down.
 - **Quiet.** No answer tells who has an account.
 
+## Adding it
+
+```sh
+cargo add aeacus --features axum,oidc,sqlite,tokio
+```
+
+These features are for the server in [Getting started](https://tsafaras.github.io/aeacus/getting-started.html),
+which signs its users in with Google and keeps them in SQLite. None is on by default:
+[the list](https://tsafaras.github.io/aeacus/getting-started.html#features) says what each one adds.
+
 ## Documentation
 
 **[The book](https://tsafaras.github.io/aeacus/)** is the specification of what the crate does.
