@@ -1,9 +1,10 @@
 # Working on it
 
 The toolchain is pinned (`rust-toolchain.toml`) and the lockfile committed. `cargo xtask doctor` checks
-the tools below are installed and the git hooks too (`prek install`: fmt and lint on commit, the
+that the tools below are installed and the git hooks too (`prek install`: fmt and lint on commit, the
 message a conventional commit, deny on a commit that changes the dependencies, cargo-machete for a
-dependency left unused, test on push). A change passes all of these:
+dependency left unused, test on push), and that a server answers where the tests look for PostgreSQL.
+A change passes all of these:
 
 ```sh
 cargo fmt --all --check

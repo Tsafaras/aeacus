@@ -7,8 +7,10 @@
 //! - `cargo xtask release`: bumps the version from the commits since the last tag (git-cliff),
 //!   commits and tags. Pushing is left to you.
 
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::time::Duration;
 use std::{env, fs};
 
 use anstream::{eprintln, println};
@@ -176,23 +178,27 @@ fn doctor(verbose: bool) -> Result<(), String> {
             }
         })
         .collect();
-    // A warning, not an error: the API's tests pass without running when it names no server
-    // (docs/src/working-on-it.md). Under cargo it is set, to this machine's own, unless the
-    // environment says otherwise (.cargo/config.toml).
-    let database = vec![
-        match env::var_os("AUTH_TEST_DATABASE_URL").filter(|url| !url.is_empty()) {
-            Some(_) => Check {
-                status: Status::Ok,
-                text: "AUTH_TEST_DATABASE_URL is set".into(),
-                fix: None,
-            },
-            None => Check {
-                status: Status::Warning,
-                text: "AUTH_TEST_DATABASE_URL names no server: the API's tests will not run on PostgreSQL".into(),
-                fix: Some("Set it to a PostgreSQL superuser's URL, see docs/src/working-on-it.md".into()),
-            },
+    // A warning, not an error: the API's tests pass without running when no server answers
+    // (docs/src/working-on-it.md). Under cargo the variable is set, to the repository's own server
+    // (compose.yaml), unless the environment says otherwise (.cargo/config.toml).
+    let url = env::var("AUTH_TEST_DATABASE_URL").unwrap_or_default();
+    let database = vec![match address(&url) {
+        Some(at) if answers(&at) => Check {
+            status: Status::Ok,
+            text: format!("a server answers at {at}"),
+            fix: None,
         },
-    ];
+        at => Check {
+            status: Status::Warning,
+            text: format!(
+                "no server answers at {}: the API's tests will not run on PostgreSQL",
+                at.as_deref().unwrap_or("AUTH_TEST_DATABASE_URL, which names no host")
+            ),
+            fix: Some(
+                "Run `docker compose up --detach --wait`, or name another server: docs/src/working-on-it.md".into(),
+            ),
+        },
+    }];
     let categories: [(&str, Vec<Check>); 3] = [
         ("Tools", tools),
         ("Git hooks (prek)", hooks),
@@ -229,6 +235,28 @@ fn doctor(verbose: bool) -> Result<(), String> {
         }
         Status::Missing => Err(format!("doctor found issues in {issues} {plural}")),
     }
+}
+
+/// The host and port a database's URL names, 5432 if it names no port: without the user and the password,
+/// since it is shown.
+fn address(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let server = rest.split(['/', '?']).next()?;
+    let host = server.rsplit_once('@').map_or(server, |(_, host)| host);
+    // An IPv6 address has colons of its own, inside its brackets.
+    let has_port = host.rsplit_once(':').is_some_and(|(_, port)| !port.ends_with(']'));
+    match host {
+        "" => None,
+        _ if has_port => Some(host.to_owned()),
+        _ => Some(format!("{host}:5432")),
+    }
+}
+
+/// Whether something listens there. It is not asked who it is, nor signed in to.
+fn answers(at: &str) -> bool {
+    let within = Duration::from_secs(2);
+    at.to_socket_addrs()
+        .is_ok_and(|mut all| all.any(|at| TcpStream::connect_timeout(&at, within).is_ok()))
 }
 
 fn init() -> Result<(), String> {
