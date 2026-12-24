@@ -16,6 +16,9 @@ The hooks run the first two on a commit and the tests on a push. On GitHub, a pu
 them all but `cargo cov` (`.github/workflows/`), and build each feature alone. The tests run there on Linux, on both
 databases, and on macOS, on SQLite.
 
+`main` takes a commit only when `lint`, `test-linux` and `test-macos` have passed on it, so a change gets there by a pull
+request, on top of `main`'s latest.
+
 `unsafe` is forbidden. `unwrap`, `expect` and `panic!` are denied outside tests, and so is a statement not made by
 `store::trace` ([Traces](traces.md)).
 
