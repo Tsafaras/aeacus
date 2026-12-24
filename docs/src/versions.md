@@ -5,11 +5,14 @@ One release works on the whole of each range. The lowest versions pass the check
 
 | | Lowest | Newest tested |
 |---|---|---|
-| Rust | 1.94 | 1.100.1 |
+| Rust | 1.94 | [`rust-toolchain.toml`][toolchain]'s |
 | PostgreSQL | 15 | 19 |
 | SQLite, built in | 3.54.0 | 3.54.1 |
-| `axum` | 0.8.3 | 0.8.9 |
-| `sqlx` | 0.9.1 | 0.9.1 |
+| `axum` | 0.8.3 | [`Cargo.lock`][lock]'s |
+| `sqlx` | 0.9.1 | [`Cargo.lock`][lock]'s |
+
+[toolchain]: https://github.com/Tsafaras/aeacus/blob/main/rust-toolchain.toml
+[lock]: https://github.com/Tsafaras/aeacus/blob/main/Cargo.lock
 
 A host must be on the same line of `axum` (0.8) and `sqlx` (0.9), since a `Router` and a pool pass between it and
 the crate; so do the types of `chrono` (0.4), `uuid` (1) and `serde_json` (1). The other lowest versions are in
