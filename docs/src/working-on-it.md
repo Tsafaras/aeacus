@@ -59,6 +59,23 @@ docker compose up --detach --wait   # the tests' PostgreSQL; `docker compose dow
 export AUTH_TEST_DATABASE_URL="postgresql://$USER@127.0.0.1:$PORT/postgres"
 ```
 
+## The versions
+
+`Cargo.toml` asks for the lowest version of each dependency the crate works with, and `Cargo.lock` holds
+the newest, so the checks above run on the newest. The lowest have a command of their own, for before a
+release and for a change to a version in `Cargo.toml`:
+
+```sh
+cargo xtask floors
+```
+
+On a copy of the repository in `target/floors`, it sets every dependency to its lowest version at once,
+and what those bring in to its newest. Then it builds each feature alone and runs the tests and
+`cargo deny check`, on the Rust that `rust-version` names (rustup installs it the first time) and on the
+oldest PostgreSQL supported (`compose.yaml`'s `oldest`, started and removed by the command). It takes
+some four minutes. When an advisory fails it, the version in `Cargo.toml` rises to the first without. A
+newer Rust, PostgreSQL or SQLite is written in "What it runs on" once the checks pass on it.
+
 ## The documentation
 
 One site of three parts, built by `cargo xtask docs` into `target/site`, published by GitLab Pages from

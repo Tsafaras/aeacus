@@ -1,4 +1,4 @@
-use super::{address, merged};
+use super::{address, at_lowest, merged};
 
 #[test]
 fn doctor_asks_the_server_the_url_names_and_never_shows_its_password() {
@@ -32,4 +32,18 @@ fn init_keeps_old_values_and_moves_what_is_extra_to_the_end() {
     assert_eq!(merged(example, ""), example);
     let once = merged(example, old);
     assert_eq!(merged(example, &once), once);
+}
+
+#[test]
+fn floors_asks_for_exactly_the_lowest_version_a_requirement_allows() {
+    let lowest = |dependencies: &str| {
+        let mut manifest = format!("[dependencies]\n{dependencies}").parse().unwrap();
+        at_lowest(&mut manifest).map(|()| manifest)
+    };
+    let floors = lowest("a = \"0.9.1\"\nb = { version = \">=0.39.0, <1\", optional = true }").unwrap();
+    assert_eq!(floors["dependencies"]["a"].as_str(), Some("=0.9.1"));
+    assert_eq!(floors["dependencies"]["b"]["version"].as_str(), Some("=0.39.0"));
+    assert_eq!(floors["dependencies"]["b"]["optional"].as_bool(), Some(true));
+    // A short one is any version of its line, which is seldom true, and none to ask for.
+    assert!(lowest("serde = \"1\"").is_err());
 }

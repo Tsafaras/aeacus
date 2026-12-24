@@ -4,6 +4,7 @@
 //! - `cargo xtask init`: makes `demo/.env` from `demo/.env.example`, keeping the values it has.
 //! - `cargo xtask dev [--stop]`: the demo's services and its site, up or down.
 //! - `cargo xtask docs`: builds the documentation site into `target/site`.
+//! - `cargo xtask floors`: builds and tests the crate on the lowest versions it says it works with.
 //! - `cargo xtask release`: bumps the version from the commits since the last tag (git-cliff),
 //!   commits and tags. Pushing is left to you.
 
@@ -35,6 +36,9 @@ const STYLES: Styles = Styles::styled()
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 const DEMO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../demo");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.toml");
+const FLOORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/floors");
+/// The `oldest` server of compose.yaml.
+const OLDEST: &str = "postgresql://aeacus:aeacus@127.0.0.1:26741/postgres";
 
 #[derive(Parser)]
 #[command(bin_name = "cargo xtask", about = "The repository's own commands", styles = STYLES)]
@@ -61,6 +65,8 @@ enum Task {
     },
     /// Build the documentation site (the book, the crate's reference, openapi.json) into target/site
     Docs,
+    /// Build and test the crate on the lowest Rust, PostgreSQL and dependencies it says it works with
+    Floors,
     /// Bump the version with git-cliff, commit and tag
     Release,
 }
@@ -71,6 +77,7 @@ fn main() -> ExitCode {
         Task::Init => init(),
         Task::Dev { stop } => dev(stop),
         Task::Docs => docs(),
+        Task::Floors => floors(),
         Task::Release => release(),
     };
     match result {
@@ -300,28 +307,30 @@ fn merged(example: &str, old: &str) -> String {
 
 fn dev(stop: bool) -> Result<(), String> {
     if stop {
-        return show("docker", &["compose", "down", "--volumes"]);
+        return show(DEMO, "docker", &["compose", "down", "--volumes"]);
     }
     if !Path::new(&format!("{DEMO}/.env")).exists() {
         init()?;
     }
-    show("docker", &["compose", "up", "--detach", "--wait"])?;
+    show(DEMO, "docker", &["compose", "up", "--detach", "--wait"])?;
     println!("{OK}up{OK:#}: PostgreSQL, and Mailpit at http://localhost:58025; stop them with: cargo xtask dev --stop");
     // The site, rebuilt on change, until Ctrl-C. The services stay up for the next run.
-    show("cargo", &["leptos", "watch"])
+    show(DEMO, "cargo", &["leptos", "watch"])
 }
 
-/// Runs a command in `demo/`, its output shown as it comes.
-fn show(program: &str, args: &[&str]) -> Result<(), String> {
-    let status = Command::new(program)
-        .args(args)
-        .current_dir(DEMO)
-        .status()
-        .map_err(|e| format!("{program}: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{program} {}: {status}", args.join(" ")))
+/// Runs a command in a folder, its output shown as it comes.
+fn show(folder: &str, program: &str, args: &[&str]) -> Result<(), String> {
+    shown(Command::new(program).args(args).current_dir(folder))
+}
+
+fn shown(command: &mut Command) -> Result<(), String> {
+    let status = command.status();
+    let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy()).collect();
+    let said = format!("{} {}", command.get_program().display(), args.join(" "));
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{said}: {status}")),
+        Err(e) => Err(format!("{said}: {e}")),
     }
 }
 
@@ -337,6 +346,109 @@ fn docs() -> Result<(), String> {
     println!("{OK}built{OK:#} target/site");
     println!("open target/site/index.html, or serve it at http://localhost:8000 with:");
     println!("    python3 -m http.server --directory target/site");
+    Ok(())
+}
+
+/// The lowest end of what the crate says it works with (docs/src/versions.md), all of it at once: the Rust of
+/// `rust-version`, compose.yaml's oldest PostgreSQL, and each dependency at the lowest version `Cargo.toml`
+/// allows. On a copy, so the lock stays at the newest, and on stable Rust: cargo's own way to it is nightly's.
+fn floors() -> Result<(), String> {
+    let mut manifest: toml::Table = fs::read_to_string(MANIFEST)
+        .map_err(|e| e.to_string())?
+        .parse()
+        .map_err(|e| format!("Cargo.toml: {e}"))?;
+    let rust = manifest["package"]["rust-version"]
+        .as_str()
+        .ok_or("no rust-version in Cargo.toml")?;
+    // `1.94` is any 1.94, so its first.
+    let rust = format!("{rust}.0");
+    at_lowest(&mut manifest)?;
+    // Alone in its workspace: the other members ask for newer versions of what the crate depends on.
+    manifest.insert("workspace".into(), toml::Table::new().into());
+    let copy = format!("{FLOORS}/source");
+    copy_to(&copy)?;
+    fs::write(format!("{copy}/Cargo.toml"), manifest.to_string()).map_err(|e| e.to_string())?;
+    // A lock of its own: some crates only move together, which a lock at the newest does not let them.
+    fs::remove_file(format!("{copy}/Cargo.lock")).map_err(|e| e.to_string())?;
+    run_in(&copy, "cargo", &["generate-lockfile"])?;
+    println!("{OK}set{OK:#} each dependency to its lowest version, on Rust {rust}");
+
+    show(ROOT, "docker", &["compose", "up", "--detach", "--wait", "oldest"])?;
+    let result = check(&copy, &rust, &manifest);
+    show(
+        ROOT,
+        "docker",
+        &["compose", "rm", "--stop", "--force", "--volumes", "oldest"],
+    )?;
+    result?;
+    println!("{OK}passed{OK:#} on the lowest versions");
+    Ok(())
+}
+
+/// Each feature built alone, every test, and no advisory against what they were built with.
+fn check(copy: &str, rust: &str, manifest: &toml::Table) -> Result<(), String> {
+    let cargo = |args: &[&str]| {
+        shown(
+            Command::new("rustup")
+                .args(["run", "--install", rust, "cargo"])
+                .args(args)
+                .current_dir(copy)
+                .env("CARGO_TARGET_DIR", format!("{FLOORS}/build"))
+                .env("AUTH_TEST_DATABASE_URL", OLDEST),
+        )
+    };
+    let features = manifest["features"].as_table().ok_or("no features in Cargo.toml")?;
+    for feature in features.keys() {
+        cargo(&[
+            "check",
+            "--quiet",
+            "--locked",
+            "--no-default-features",
+            "--features",
+            feature,
+        ])?;
+        println!("{OK}built{OK:#} {feature}");
+    }
+    cargo(&["test", "--quiet", "--locked", "--all-features"])?;
+    show(copy, "cargo", &["deny", "check"])
+}
+
+/// Asks for each dependency at exactly the lowest version its requirement allows: `=0.9.1` for `0.9.1`,
+/// `=0.39.0` for `>=0.39.0, <1`.
+fn at_lowest(manifest: &mut toml::Table) -> Result<(), String> {
+    let dependencies = manifest["dependencies"]
+        .as_table_mut()
+        .ok_or("no dependencies in Cargo.toml")?;
+    for (name, wanted) in dependencies.iter_mut() {
+        let wanted = match wanted {
+            toml::Value::Table(table) => table.get_mut("version").ok_or(format!("{name}: no version"))?,
+            version => version,
+        };
+        let floor = wanted
+            .as_str()
+            .and_then(|w| w.split(',').next())
+            .map(|w| w.trim_start_matches(['>', '=', '^', ' ']))
+            .filter(|w| w.split('.').count() == 3)
+            .ok_or(format!("{name}: its version must be in full, as in 1.2.3"))?;
+        *wanted = format!("={floor}").into();
+    }
+    Ok(())
+}
+
+/// Copies the repository's files, those not committed yet too, over an earlier copy.
+fn copy_to(copy: &str) -> Result<(), String> {
+    if Path::new(copy).exists() {
+        fs::remove_dir_all(copy).map_err(|e| format!("{copy}: {e}"))?;
+    }
+    let files = run("git", &["ls-files", "--cached", "--others", "--exclude-standard"])?;
+    // One deleted and not committed yet is still listed.
+    for file in files.lines().filter(|file| Path::new(ROOT).join(file).is_file()) {
+        let to = Path::new(copy).join(file);
+        let folder = to.parent().unwrap_or(Path::new(copy));
+        fs::create_dir_all(folder)
+            .and_then(|()| fs::copy(Path::new(ROOT).join(file), &to))
+            .map_err(|e| format!("{file}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -368,9 +480,14 @@ fn release() -> Result<(), String> {
 
 /// Runs a command from the repository's root, giving back its trimmed stdout.
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
+    run_in(ROOT, program, args)
+}
+
+/// The same from another folder.
+fn run_in(folder: &str, program: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(program)
         .args(args)
-        .current_dir(ROOT)
+        .current_dir(folder)
         // `cargo run` sets it for xtask, and a commit's hooks would inherit it: cargo-machete then
         // takes itself for no cargo subcommand, and its argument `machete` for a path.
         .env_remove("CARGO_PKG_NAME")

@@ -22,6 +22,7 @@ dependencies = [
  "hyper-util",
  "jsonwebtoken",
  "lettre",
+ "libsqlite3-sys",
  "oauth2",
  "openidconnect",
  "p256",
@@ -7992,6 +7993,7 @@ dependencies = [
  "anstream",
  "anstyle",
  "clap",
+ "toml",
 ]
 
 [[package]]

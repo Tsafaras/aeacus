@@ -4,18 +4,30 @@
 # database may answer. The demo's services are its own (demo/compose.yaml).
 name: aeacus-tests
 
+x-postgres: &postgres
+  environment:
+    POSTGRES_USER: aeacus
+    POSTGRES_PASSWORD: aeacus
+  healthcheck:
+    # By TCP: while the image sets itself up, its server answers on its socket alone.
+    test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "aeacus"]
+    interval: 2s
+    retries: 15
+
 services:
+  # The newest version supported (docs/src/versions.md).
   postgres:
+    <<: *postgres
     image: postgres:19-alpine
     # Back after a restart of the machine: with no server, the tests' PostgreSQL copies skip silently.
     restart: unless-stopped
-    environment:
-      POSTGRES_USER: aeacus
-      POSTGRES_PASSWORD: aeacus
     ports:
       - "127.0.0.1:26739:5432"
-    healthcheck:
-      # By TCP: while the image sets itself up, its server answers on its socket alone.
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "aeacus"]
-      interval: 2s
-      retries: 15
+
+  # The oldest, which `cargo xtask floors` starts and removes.
+  oldest:
+    <<: *postgres
+    image: postgres:15-alpine
+    profiles: [floors]
+    ports:
+      - "127.0.0.1:26741:5432"
