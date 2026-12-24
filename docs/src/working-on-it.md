@@ -48,8 +48,8 @@ their hashes and signatures.
 
 `tests/migrations.rs` and the store suite (`tests/store.rs`) make more databases, one to a test, on
 each backend. The pre-push hook runs `cargo test --all-features`: with a server that answers, that is
-every test on both backends. No pipeline runs the tests: the one there is (`.gitlab-ci.yml`) only
-publishes the documentation.
+every test on both backends. No pipeline runs the tests, a merge request's neither: the one there is
+(`.gitlab-ci.yml`) only builds the documentation.
 
 ```sh
 docker compose up --detach --wait   # the tests' PostgreSQL; `docker compose down --volumes` removes it
@@ -59,8 +59,8 @@ export AUTH_TEST_DATABASE_URL="postgresql://$USER@127.0.0.1:$PORT/postgres"
 
 ## The documentation
 
-One site of three parts, built by `cargo xtask docs` into `target/site` and published by GitLab Pages
-from `main`:
+One site of three parts, built by `cargo xtask docs` into `target/site`, published by GitLab Pages from
+`main` and previewed on a merge request, when something it is made of changed:
 
 - **This book** (`docs/`, mdbook): the specification, written by hand. A change to what the code does
   changes its chapter in the same commit.
