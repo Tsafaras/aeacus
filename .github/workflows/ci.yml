@@ -37,6 +37,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # First: it takes a second, and needs nothing of what follows.
+      - run: cargo fmt --all --check
       # `cargo lint` covers the demo's desktop app too, which builds against the system's web view.
       - name: Install the web view
         run: sudo apt-get update --quiet && sudo apt-get install --quiet --yes --no-install-recommends libwebkit2gtk-4.1-dev
@@ -45,7 +47,6 @@ jobs:
         with:
           tool: cargo-deny@0.22.3,cargo-machete@0.10.1
           fallback: none
-      - run: cargo fmt --all --check
       - run: cargo machete
       - run: cargo deny check
       - run: cargo lint

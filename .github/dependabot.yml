@@ -27,6 +27,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Without effect so far: Dependabot finds no date for a release of Rust.
     cooldown:
       default-days: 7
     commit-message:
