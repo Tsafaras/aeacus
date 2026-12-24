@@ -12,12 +12,8 @@ cargo cov                   # the tests, failing under 85 % of lines
 cargo xtask docs            # the documentation site; needs mdbook, and fails on a doc link that leads nowhere
 ```
 
-The hooks run the first two on a commit and the tests on a push. On GitHub, a pull request and every push to `main` run
-them all but `cargo cov` (`.github/workflows/`), and build each feature alone. The tests run there on Linux, on both
-databases, and on macOS, on SQLite.
-
-`main` takes a commit only when `lint`, `test-linux` and `test-macos` have passed on it, so a change gets there by a pull
-request, on top of `main`'s latest.
+The hooks run the first two on a commit and the tests on a push. GitHub runs all but `cargo cov` on a pull request
+(`.github/`), and `main` takes a change only when the lint and the tests pass there.
 
 `unsafe` is forbidden. `unwrap`, `expect` and `panic!` are denied outside tests, and so is a statement not made by
 `store::trace` ([Traces](traces.md)).
@@ -42,15 +38,11 @@ file's tests, `cargo test postgres::` one backend's.
 
 ## The versions
 
-`Cargo.toml` asks for the lowest version of each dependency the crate works with, and `Cargo.lock` holds the newest. The
-checks above run on the newest; `cargo xtask floors` runs them on the lowest: the oldest Rust and PostgreSQL supported,
-and every dependency at its lowest. It takes some four minutes. Run it before a release and after a change to a version
-in `Cargo.toml`. When an advisory fails it, raise that version to the first without. When the checks pass on a newer Rust,
-PostgreSQL or SQLite, write it in [What it runs on](versions.md).
-
-Dependabot opens the pull requests that raise `Cargo.lock`, the pinned Rust and the workflows' actions: each week, for
-versions a week old, and at once for one that fixes a vulnerability (`.github/dependabot.yml`). It leaves `Cargo.toml`
-alone but for a version outside the range there.
+`Cargo.toml` asks for the lowest version of each dependency the crate works with, and `Cargo.lock` holds the newest,
+which Dependabot proposes. The checks above run on the newest; `cargo xtask floors` runs them on the lowest: the oldest
+Rust and PostgreSQL supported, and every dependency at its lowest. It takes some four minutes. Run it before a release
+and after a change to a version in `Cargo.toml`. When an advisory fails it, raise that version to the first without. When
+the checks pass on a newer PostgreSQL or SQLite, write it in [What it runs on](versions.md).
 
 ## The documentation
 
