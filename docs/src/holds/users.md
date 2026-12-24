@@ -15,9 +15,9 @@
   user never confirmed is deleted by `delete_expired`. A confirmation (`/resend`) signs nobody up.
 - **So does a provider's verified address** ([below](#linking-an-account)).
 - **Who may sign up is the claims hook's to restrict.** It is asked at every token, renewals too, so it also
-  restricts who signs in. It is asked before a provider's new user is made, so one it refuses is not; but when a
-  second step is required of everyone it is asked only after that step, and the user is there by then, with no
-  session.
+  restricts who signs in. It is asked before a proof makes or confirms a user, so one it refuses is neither. When
+  a second step is required of everyone, that is before the ticket: it is told of the token the second step
+  would end in, and asked again once that step is made.
 - **`core::allow::AllowList` is such a hook**: `AllowList::new(&["ann@other.example", "example.com"])` lets
   in those addresses and domains, compared whole in lower case. A subdomain is listed by itself. An
   unconfirmed address is refused; so are an empty list, `*`, and a leading or trailing dot, when it is

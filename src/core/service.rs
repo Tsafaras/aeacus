@@ -276,6 +276,7 @@ struct Step<'a> {
     /// Its `amr` value: the method's, or what the method says of this proof.
     amr: &'a str,
     user: &'a User,
+    /// Whether using it up confirms the user's address, or makes the user, confirmed.
     confirms: bool,
     factor: Factor,
     follows: Option<&'a Ticket>,
@@ -662,6 +663,20 @@ impl Core {
             let asked = second.asked_of(&user).await;
             let asked = asked.map_err(store_failed("Database error finding the second step"))?;
             if asked != Asked::No {
+                // A user is made or confirmed with the ticket, and kept: the hook is asked first, of the
+                // token the second step would end in. That one is asked for again, once it is made.
+                if confirms && session_id.is_none() {
+                    let next = AmrEntry {
+                        method: second.name().to_owned(),
+                        amr: second.amr().to_owned(),
+                        at: now.timestamp(),
+                        again: false,
+                        factor: Factor::Second,
+                    };
+                    let (steps, role) = ([next, made.clone()], account_role.as_deref());
+                    self.customized_claims(&user, Uuid::new_v4(), &steps, second.name(), role, now)
+                        .await?;
+                }
                 let ticket = random_hex::<32>().ok_or_else(|| AuthError::internal("Error generating a ticket"))?;
                 trail.set("second_step", second.name());
                 let new = NewTicket {
@@ -759,7 +774,8 @@ impl Core {
     ///   caller signed in: refused. The refusal is the same whether or not an unverified address has a
     ///   user, after the same store calls.
     ///
-    /// Then as [`Core::sign_in`]: the ban check, the second step, the hook, the tokens, the audit entry,
+    /// Then as [`Core::sign_in`]: the ban check, the second step, the hook (asked before a user is made or
+    /// confirmed, a second step still to come or not), the tokens, the audit entry,
     /// and with `bearer` a step added to the caller's session; the match, the user made, the
     /// confirmation, the removals, the session and the audit entries of them all are one step of the
     /// store ([`crate::store::Identities::link_identity`]). Each way in added or removed is an audit
@@ -870,7 +886,7 @@ impl Core {
                     }
                 }
             };
-            let confirms = email.is_some() && !user.is_confirmed();
+            let confirms = sign_up.is_some() || (email.is_some() && !user.is_confirmed());
             let amr = vouched.amr.as_deref().unwrap_or(method.amr());
             let step = Step {
                 method,

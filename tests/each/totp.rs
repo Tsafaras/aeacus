@@ -314,6 +314,36 @@ async fn where_it_is_required_a_user_turns_it_on_before_any_session() {
     assert!(h.told(&user.id).await.contains(&"second_step_added".to_owned()));
 }
 
+/// Nothing is made of a first step the hook refuses: the user made as the code was asked for stays
+/// unconfirmed, and is deleted as any never confirmed.
+#[tokio::test]
+async fn where_it_is_required_a_new_user_the_hook_refuses_is_not_confirmed() {
+    let h = harness!(|config| config.sign_up = true, Some(ALLOW_LIST), REQUIRED);
+    let outsider = format!("new-{}@example.test", Uuid::new_v4().simple());
+    h.ask_code(&outsider).await.ok();
+    let refused = h.verify_code(&outsider, &h.code_to(&outsider)).await;
+    refused.refused(403, "hook_refused");
+    let confirmed = h.db.the_cell("users", "confirmed_at", "email", &outsider).await;
+    assert!(confirmed.is_null(), "{confirmed}");
+}
+
+/// The hook is asked before the second step of the token that follows it, so one that lets nobody in
+/// without a second step still signs up whoever is to make one.
+#[tokio::test]
+async fn where_it_is_required_a_hook_that_wants_it_lets_a_new_user_turn_it_on() {
+    let h = harness!(|config| config.sign_up = true, Some(SECOND_STEP_ONLY), REQUIRED);
+    let email = format!("new-{}@example.test", Uuid::new_v4().simple());
+    h.ask_code(&email).await.ok();
+    let asked = h.verify_code(&email, &h.code_to(&email)).await.ok().clone();
+    assert_eq!(asked["enroll"], true);
+    let enrolled = h.call("POST", "/totp/enroll", json!({"ticket": asked["ticket"]})).await;
+    let secret = unbase32(enrolled.ok()["secret"].as_str().unwrap());
+    let session = trade(&h, &asked["ticket"], &code(&h, &secret, 0)).await.ok().clone();
+    let claims = claims_of(session["access_token"].as_str().unwrap());
+    // What the hook was told each time: the same, but for the token's own id, session and times.
+    assert_eq!(claims["asked"], json!(["totp", ["otp", "otp"]]));
+}
+
 // --- a code -------------------------------------------------------------------------------------------------
 
 /// RFC 6238 section 5.2: a code is accepted once, even inside its thirty seconds; and one of the step

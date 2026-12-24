@@ -80,7 +80,8 @@ pub struct HookInput {
     pub at: DateTime<Utc>,
 }
 
-/// The host application's say over a token's claims, each time one is issued.
+/// The host application's say over a token's claims, each time one is issued; and once more before a user
+/// who has yet to make its second step is made or confirmed, of the token that step would end in.
 #[async_trait]
 pub trait ClaimsHook: Send + Sync {
     /// The claims to sign, or a refusal, which is passed on to the client under the hook's own code. With

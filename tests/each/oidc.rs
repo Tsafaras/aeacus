@@ -223,6 +223,21 @@ async fn an_allow_list_signs_up_its_domain_alone_and_keeps_nobody_else() {
     assert_eq!(h.db.count("users", "email", &unverified).await, 0);
 }
 
+/// The same where a second step is required of everyone: a ticket is no way round the list.
+#[tokio::test]
+async fn an_allow_list_keeps_nobody_else_where_a_second_step_is_required() {
+    let h = harness!(|config| config.sign_up = true, Some(ALLOW_LIST), WITH_SECOND_STEP);
+    let outsider = format!("new-{}@example.test", Uuid::new_v4().simple());
+    let refused = sign_in(&h, &Uuid::new_v4().to_string(), &outsider, true).await;
+    refused.refused(403, "hook_refused");
+    assert_eq!(h.db.count("users", "email", &outsider).await, 0);
+    // One on the list is signed up, and asked for the second step before any session.
+    let listed = format!("new-{}@{ALLOWED_DOMAIN}", Uuid::new_v4().simple());
+    let asked = sign_in(&h, &Uuid::new_v4().to_string(), &listed, true).await;
+    assert_eq!(asked.ok()["enroll"], true);
+    assert_eq!(h.db.count("users", "email", &listed).await, 1);
+}
+
 #[tokio::test]
 async fn with_sign_up_off_a_verified_address_no_user_has_is_refused() {
     let h = harness!(|_| {}, None, PROVIDERS);
