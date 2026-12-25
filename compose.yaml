@@ -8,6 +8,8 @@ x-postgres: &postgres
   environment:
     POSTGRES_USER: aeacus
     POSTGRES_PASSWORD: aeacus
+  # Each core runs a test, each test has a pool of five: on sixteen cores that comes to the default, 100.
+  command: ["postgres", "-c", "max_connections=500"]
   healthcheck:
     # By TCP: while the image sets itself up, its server answers on its socket alone.
     test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "aeacus"]
