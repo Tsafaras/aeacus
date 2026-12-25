@@ -65,7 +65,9 @@ X.509 and TPM structures, and some forty crates, in front of a sign-in; and it c
 and how strictly an answer is read.
 
 **What holds it to the standard**: the answers the standard prints (section 16), made by somebody else's code, are let
-in or refused for what they are.
+in or refused for what they are. The tests give the same answers to `webauthn-rs`, with others of their own: right ones,
+ones with one thing wrong, and a right one with each of its bits changed. It lets in what is let in here, but for the
+differences `tests/each/passkeys.rs` lists, each with its reason. No host builds it.
 
 ## In a frame
 

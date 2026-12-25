@@ -165,6 +165,11 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "fmt",
     "std",
 ] }
+# Passkeys' ceremonies are held to its. No host builds it.
+webauthn-rs = { version = "0.6.3", default-features = false, features = [
+    "conditional-ui",
+    "danger-allow-state-serialisation",
+] }
 
 [[test]]
 name = "main"
