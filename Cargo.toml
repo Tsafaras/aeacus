@@ -52,7 +52,7 @@ passkeys = ["dep:webauthn-rs"]
 oidc = ["dep:openidconnect", "dep:oauth2", "dep:reqwest", "dep:tokio"]
 # Clients of a user's, for scripts, services and CI: a key of the client's own (RFC 7523) or a token of an
 # issuer the host trusts (RFC 8693), traded for an access token; the issuers' keys fetched over reqwest.
-clients = ["dep:reqwest", "dep:tokio"]
+clients = ["dep:aws-lc-rs", "dep:reqwest", "dep:tokio"]
 # Telling a back end of the host's over HTTPS that a session ended (OpenID Connect Back-Channel Logout).
 logout = ["dep:reqwest"]
 # For a host on tokio: a `Background` that spawns, and `delete_expired` run every so often.
@@ -65,6 +65,11 @@ testing = ["dep:tokio", "tokio/rt"]
 # floors` builds and tests them all at once. One that is higher than the code needs says why.
 [dependencies]
 async-trait = "0.1.89"
+# The signatures of an issuer's tokens. Not one crate more: reqwest's TLS is on it. Below: rcgen, which the
+# tests use, doesn't take it.
+aws-lc-rs = { version = "1.18.0", default-features = false, features = [
+    "aws-lc-sys",
+], optional = true }
 axum = { version = "0.8.3", default-features = false, features = [
     "http1",
     "tokio",
@@ -79,9 +84,6 @@ chrono = { version = "0.4.39", default-features = false, features = [
     "std",
 ] }
 hmac = { version = "0.13.0", optional = true }
-jsonwebtoken = { version = "12.0.0", default-features = false, features = [
-    "rust_crypto",
-] }
 # Below: RUSTSEC-2026-0669 and eleven before it.
 lettre = { version = "0.11.26", default-features = false, features = [
     "builder",
@@ -97,8 +99,10 @@ libsqlite3-sys = { version = ">=0.39.0, <1", default-features = false, optional 
 oauth2 = { version = "5.0.0", default-features = false, optional = true }
 # Below: it brings crates with advisories (RUSTSEC-2026-0387, RUSTSEC-2026-0620).
 openidconnect = { version = "4.1.0", default-features = false, optional = true }
+# ES256, for every token of the crate's own. The tables bring no crate, and sign in a third of the time.
 p256 = { version = "0.14.0", default-features = false, features = [
-    "pkcs8",
+    "ecdsa",
+    "precomputed-tables",
     "std",
 ] }
 rand = "0.10.1"
@@ -143,6 +147,12 @@ hyper-util = { version = "0.1.21", features = [
     "tokio",
     "service",
 ] }
+# Tokens made and read by someone else's code: a reader of our own that agrees only with its own writer
+# would pass its own tests.
+jsonwebtoken = { version = "12.0.0", default-features = false, features = [
+    "rust_crypto",
+] }
+p256 = { version = "0.14.0", default-features = false, features = ["pkcs8"] }
 rcgen = { version = "0.14.11", default-features = false, features = [
     "aws_lc_rs",
     "pem",

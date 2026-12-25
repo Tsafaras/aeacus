@@ -36,8 +36,12 @@ Kubernetes cluster's. A client is made with one of them and the `sub` its tokens
 - **The token is taken only** with a good signature by the issuer's published key, by that key's algorithm;
   its `iss` and `sub` exactly the client's; this server's issuer in its `aud`; its `exp` not passed, its
   `nbf` passed. The keys are fetched and kept as [a provider's](oidc.md#calls-to-a-provider).
-- **An issuer's key of the wrong length is left out**, and a token under it is under no key (`unknown_key`): an
-  RSA key under 2048 bits (RFC 7518 sections 3.3 and 3.5), an Ed25519 key not of 32 bytes (RFC 8032 section 5.1.5).
+- **A key's algorithm** is one of RS256, RS384, RS512, PS256, PS384, PS512, ES256 and ES384 (RFC 7518 section 3.1),
+  or EdDSA with Ed25519 (RFC 8037): its `alg`, or, without one, the one its type and curve allow, RS256 for RSA.
+- **An issuer's key that can't be used is left out** (RFC 7517 section 5), and a token under it is under no key
+  (`unknown_key`): an RSA key under 2048 bits (RFC 7518 sections 3.3 and 3.5), an Ed25519 key not of 32 bytes (RFC
+  8032 section 5.1.5), a point that is not on its curve, a key whose type or curve is not its `alg`'s, or one for
+  another use than signatures.
 - **It is not used up** (section 2.1): a job may trade it again while it is good.
 - **`resource` and `audience`**, if sent, must be the host's services (`invalid_target`). An actor token is
   not taken.

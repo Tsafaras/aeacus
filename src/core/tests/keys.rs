@@ -1,3 +1,6 @@
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use p256::pkcs8::EncodePrivateKey;
+
 use super::*;
 
 // A key made for these tests alone.
@@ -17,6 +20,11 @@ fn admin_keys() -> JwkKeys {
 pub(crate) fn test_keys() -> JwkKeys {
     let admin = admin_keys().jwks().to_string();
     JwkKeys::from_json(&Secret::new(TEST_JWKS.to_owned()), Some(&admin)).unwrap()
+}
+
+/// The key that signs, for a token made by someone else's code.
+fn signer(keys: &JwkKeys) -> EncodingKey {
+    EncodingKey::from_ec_der(keys.signing.to_pkcs8_der().unwrap().as_bytes())
 }
 
 const ISS: &str = "https://auth.example/auth/v1";
@@ -47,7 +55,7 @@ fn an_access_token_is_held_to_its_type_issuer_and_audience() {
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some("test-key".to_owned());
         header.typ = typ.map(str::to_owned);
-        Secret::new(jsonwebtoken::encode(&header, &claims, &keys.signing).unwrap())
+        Secret::new(jsonwebtoken::encode(&header, &claims, &signer(&keys)).unwrap())
     };
     let good = serde_json::json!(claims());
     for typ in ["at+jwt", "AT+JWT", "application/at+jwt"] {
@@ -66,13 +74,15 @@ fn an_access_token_is_held_to_its_type_issuer_and_audience() {
     assert!(with("iss", format!("{ISS}/").into()).unwrap_err().contains("iss"));
     assert!(with("aud", "https://other.example".into()).unwrap_err().contains("aud"));
     assert!(with("aud", serde_json::json!(["https://other.example", AUD])).is_ok());
+    // Long past, which the service says, by its clock.
+    assert!(with("exp", (-1).into()).is_ok());
     for missing in ["iss", "aud", "sub", "exp"] {
         let mut without = good.clone();
         without.as_object_mut().unwrap().remove(missing);
         let refused = keys.verify(&es256(Some("at+jwt"), without), ISS, AUD).unwrap_err();
         assert_eq!(refused, format!("missing {missing} claim"));
     }
-    // RFC 7519 section 4.1 says what each claim's value is: one that is something else is none.
+    // RFC 7519 section 4.1 says what each claim's value is: one that is something else makes no token.
     for (name, value) in [
         ("exp", serde_json::json!("1")),
         ("exp", serde_json::json!(null)),
@@ -80,9 +90,11 @@ fn an_access_token_is_held_to_its_type_issuer_and_audience() {
         ("aud", serde_json::json!(1)),
         ("aud", serde_json::json!([AUD, 1])),
         ("aud", serde_json::json!({ AUD: AUD })),
+        ("iss", serde_json::json!([ISS])),
+        ("nbf", serde_json::json!("1")),
     ] {
         let refused = with(name, value.clone()).unwrap_err();
-        assert_eq!(refused, format!("missing {name} claim"), "{value}");
+        assert_eq!(refused, "token is malformed", "{name}: {value}");
     }
 }
 
@@ -120,7 +132,7 @@ fn an_admin_key_is_typed_signed_by_the_host_and_for_this_server_alone() {
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some(kid.to_owned());
         header.typ = Some(typ.to_owned());
-        Secret::new(jsonwebtoken::encode(&header, &claims, &keys.signing).unwrap())
+        Secret::new(jsonwebtoken::encode(&header, &claims, &signer(keys)).unwrap())
     };
     let good = serde_json::json!({"aud": ISS, "exp": 1});
     assert!(
@@ -140,11 +152,11 @@ fn an_admin_key_is_typed_signed_by_the_host_and_for_this_server_alone() {
         without.as_object_mut().unwrap().remove(missing);
         let refused = keys.verify(&signed(&host, "admin-key", "admin+jwt", without), ISS, AUD);
         assert_eq!(refused.unwrap_err(), format!("missing {missing} claim"));
-        // Nor is one whose value is something else (RFC 7519 section 4.1).
+        // Nor may its value be something else (RFC 7519 section 4.1).
         let mut other = good.clone();
         other[missing] = serde_json::json!({});
         let refused = keys.verify(&signed(&host, "admin-key", "admin+jwt", other), ISS, AUD);
-        assert_eq!(refused.unwrap_err(), format!("missing {missing} claim"));
+        assert_eq!(refused.unwrap_err(), "token is malformed");
     }
     // The server's own key signs no admin key; the host's signs no access token, even if it claims
     // everything one has; and a server given no admin keys takes none.

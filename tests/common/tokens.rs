@@ -17,7 +17,8 @@ pub fn compact(input: &str, key: &EncodingKey, algorithm: Algorithm) -> String {
 }
 
 /// A token that is taken, and those that are not: each what the first is but for the thing it is named by,
-/// with why, `malformed` or `bad_signature`, and signed over just what it says where it is malformed.
+/// with why, `malformed`, `wrong_algorithm` or `bad_signature`, and signed over just what it says but for the
+/// last.
 ///
 /// The header has an `alg` of `ES256`, a `kid` and a `typ`; the claims have a `sub`, `iss`, `aud`, `exp`
 /// and `nbf`.
@@ -63,20 +64,25 @@ pub fn tokens(header: &Value, claims: &Value, key: &EncodingKey) -> (String, Vec
     ] {
         headers.push((more.to_owned(), and(&header, more)));
     }
-    // Section 4.1.1: a name of a registry, in its own case.
-    for alg in ["none", "None", "es256", "ES512"] {
-        headers.push((format!("`alg` {alg}"), with(&header, "alg", json!(alg)).to_string()));
-    }
     // Section 4: a parameter's name is there once.
     for (name, value) in header.as_object().unwrap() {
         let again = and(&header, &format!("{}:{value}", json!(name)));
         headers.push((format!("`{name}` twice"), again));
+    }
+    // Sections 4.1.1, 4.1.4 and 4.1.9: a text each. The others are not read, and ignored (section 4).
+    for name in ["alg", "kid", "typ"] {
         headers.push((format!("`{name}` a number"), with(&header, name, json!(1)).to_string()));
     }
     let of_headers = headers
         .into_iter()
         .map(|(case, header)| (case, token(header.as_bytes(), said.as_bytes())));
     malformed.extend(of_headers);
+    // RFC 8725 section 3.1: any `alg` but the key's, which is a name in its own case (RFC 7515 section 4.1.1).
+    let wrong_algorithm = ["none", "None", "es256", "ES512"].map(|alg| {
+        let header = with(&header, "alg", json!(alg)).to_string();
+        let token = token(header.as_bytes(), said.as_bytes());
+        (format!("`alg` {alg}"), "wrong_algorithm", token)
+    });
 
     // RFC 7519 section 7.2, step 10: the claims are one JSON object, in UTF-8.
     let mut latin = and(claims, r#""name":"?""#).into_bytes();
@@ -154,7 +160,7 @@ pub fn tokens(header: &Value, claims: &Value, key: &EncodingKey) -> (String, Vec
     let malformed = malformed.into_iter().map(|(case, token)| (case, "malformed", token));
     let bad_signature = bad_signature.into_iter().chain([unread]);
     let bad_signature = bad_signature.map(|(case, token)| (case.to_owned(), "bad_signature", token));
-    (good, malformed.chain(bad_signature).collect())
+    (good, malformed.chain(wrong_algorithm).chain(bad_signature).collect())
 }
 
 /// An object's text with spaces after it, of a length whose base64url has spare bits.
