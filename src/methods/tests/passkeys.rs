@@ -1,3 +1,5 @@
+use sha2::{Digest as _, Sha256};
+
 use super::*;
 
 #[test]
@@ -37,11 +39,102 @@ fn a_challenge_is_good_for_five_to_ten_minutes() {
     assert!(with(601).is_err());
 }
 
+fn site() -> Webauthn {
+    PasskeySettings::new("example.com", &["https://example.com"])
+        .webauthn()
+        .unwrap()
+}
+
+fn read(record: Value) -> Passkey {
+    serde_json::from_value(record).unwrap()
+}
+
+/// A signature of ECDSA's form (`r` and `s` of 1), which is no key's, and one of RSA's that no modulus is
+/// above.
+const OF_ECDSA: [u8; 8] = [0x30, 6, 2, 1, 1, 2, 1, 1];
+const OF_RSA: [u8; 256] = [0xff; 256];
+
+/// An answer to the challenge, right but for its signature.
+fn answer(options: &Value, eligible: bool, signature: &[u8]) -> PublicKeyCredential {
+    let challenge = &options["publicKey"]["challenge"];
+    let client = json!({"type": "webauthn.get", "challenge": challenge, "origin": "https://example.com"});
+    let flags = if eligible { 0b1101 } else { 0b0101 };
+    let data = [&Sha256::digest("example.com")[..], &[flags], &[0; 4]].concat();
+    let id = URL_SAFE_NO_PAD.encode([7; 16]);
+    serde_json::from_value(json!({"id": id, "rawId": id, "type": "public-key", "response": {
+        "clientDataJSON": URL_SAFE_NO_PAD.encode(client.to_string()), "authenticatorData": URL_SAFE_NO_PAD.encode(data),
+        "signature": URL_SAFE_NO_PAD.encode(signature), "userHandle": null}}))
+    .unwrap()
+}
+
 #[test]
-fn nobody_s_record_is_a_passkey_of_the_credential_asked_for() {
-    let id = URL_SAFE_NO_PAD.encode([7u8; 16]);
-    let passkey: Passkey = serde_json::from_value(nobody(&id)).unwrap();
-    assert_eq!(passkey.cred_id().as_slice(), [7u8; 16].as_slice());
+fn nobody_has_a_record_of_each_algorithm_a_passkey_may_have() {
+    let (options, _) = site().start_passkey_registration(Uuid::nil(), "a", "a", None).unwrap();
+    let options = serde_json::to_value(options).unwrap();
+    let offered = options["publicKey"]["pubKeyCredParams"].as_array().unwrap();
+    let mut offered: Vec<i64> = offered.iter().map(|offered| offered["alg"].as_i64().unwrap()).collect();
+    let records = nobody(&URL_SAFE_NO_PAD.encode([7; 16])).into_iter().map(read);
+    let mut nobody_s: Vec<i64> = records
+        .map(|record| {
+            assert_eq!(record.cred_id().as_slice(), [7; 16]);
+            *record.cred_algorithm() as i64
+        })
+        .collect();
+    offered.sort_unstable();
+    nobody_s.sort_unstable();
+    assert_eq!(nobody_s, offered);
+}
+
+/// What the time of a refusal is made of: one signature of each algorithm, and none refused before it is
+/// checked by what is stored: not by the backup flag, nor by an RSA signature's size.
+#[test]
+fn an_answer_is_checked_as_fully_whatever_is_stored() {
+    let site = site();
+    let id = URL_SAFE_NO_PAD.encode([7; 16]);
+    let algorithms = |records: &[Value]| {
+        let of = |record: &Value| record["cred"]["cred"]["type_"].as_str().unwrap().to_owned();
+        let mut algorithms: Vec<String> = records.iter().map(of).collect();
+        algorithms.sort_unstable();
+        algorithms
+    };
+    let someone_s = |mut record: Value| {
+        record["cred"]["counter"] = 5.into();
+        record
+    };
+    let stored = nobody(&id).into_iter().map(someone_s).map(Some).chain([None]);
+    for (stored, eligible) in stored.flat_map(|stored| [(stored.clone(), false), (stored, true)]) {
+        let (options, state) = site.start_discoverable_authentication().unwrap();
+        let options = serde_json::to_value(options).unwrap();
+        let records = records(&answer(&options, eligible, &OF_ECDSA), &id, stored.as_ref());
+        assert_eq!(algorithms(&records), ["ES256", "ES384", "RS256"]);
+        // The stored one first, and nobody's after.
+        for (at, record) in records.into_iter().enumerate() {
+            assert_eq!(record["cred"]["counter"] == 5, stored.is_some() && at == 0);
+            let passkey = read(record);
+            let rsa = matches!(passkey.get_public_key().key, COSEKeyType::RSA(_));
+            let answer = answer(&options, eligible, if rsa { &OF_RSA } else { &OF_ECDSA });
+            let answer = for_key(&answer, &passkey);
+            assert_eq!(answer.response.signature == [0; 256], rsa);
+            let checked = site.finish_discoverable_authentication_v2(&answer, state.clone(), &passkey);
+            assert!(
+                matches!(checked, Err(WebauthnError::AuthenticationFailure)),
+                "{checked:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_rsa_signature_below_the_modulus_is_checked_as_it_is() {
+    let rsa = read(nobody("BwcH").remove(2));
+    let COSEKeyType::RSA(key) = &rsa.get_public_key().key else {
+        panic!("{rsa:?}")
+    };
+    let below = [&key.n[..255], &[0]].concat();
+    for (signature, checked) in [(&below, &below), (&key.n, &vec![0; 256])] {
+        let answer = answer(&json!({"publicKey": {"challenge": "AAAA"}}), false, signature);
+        assert_eq!(&for_key(&answer, &rsa).response.signature, checked);
+    }
 }
 
 #[test]

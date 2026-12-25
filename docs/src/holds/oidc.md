@@ -37,8 +37,12 @@ Every one of these secrets is 256 random bits, and only hashes are stored.
 - **The answer is checked before anything is kept**: a `state` the store has, for this provider and this
   browser, not run out; then the code traded with the verifier; then the ID token's signature, `iss`, `aud`,
   `exp` and `nonce` (OpenID Connect Core section 3.1.3.7).
+- **An ID token has a signature, never a MAC.** That section lets a client register for `HS256`, `HS384` or
+  `HS512`, whose key is the client secret. None is taken, even from a provider that lists them: whoever can check a
+  MAC can also make one. Register the client for `RS256` or another signature.
 - **The address** is the ID token's, if it says both the address and whether it is verified. Otherwise both
-  are asked of UserInfo, whose `sub` must match (section 5.3.2).
+  are asked of UserInfo, whose `sub` must match (section 5.3.2). An access token with a character none may have
+  (RFC 6749 appendix A.12) is not sent there: the answer is refused.
 - **The provider's tokens are thrown away**, never stored.
 - **Mix-up is prevented** (RFC 9700 section 4.4.2): each provider has its own redirection URI, and the
   answer's `iss` must match when it is there, and must be there if the provider's document says so (RFC 9207).
@@ -125,7 +129,8 @@ A flow started without `intent` is a new sign-in, whoever's cookie the browser s
 ## Calls to a provider
 
 - **Over HTTPS, following no redirect**, with the timeout, and only to the URLs its discovery document names, or for
-  GitHub its settings.
+  GitHub its settings. The browser is sent over HTTPS too: a document whose `authorization_endpoint` is not
+  `https://` is refused (OpenID Connect Discovery 1.0 section 3).
   The client authenticates with `client_secret_basic`, unless the provider lists only `client_secret_post`; to
   GitHub, in the body.
 - **Its document and keys are kept in memory** for its answer's `max-age`, held between five minutes and a day;
@@ -133,3 +138,5 @@ A flow started without `intent` is a new sign-in, whoever's cookie the browser s
 - **Sign-ins at once share one fetch.** One that fails keeps what was there, and those that waited on it make
   none of their own, so a provider that is down holds nobody in line.
 - **An unknown `kid`** has the keys fetched again, once a minute at most for each issuer.
+- **An RSA key under 2048 bits is left out** (RFC 7518 sections 3.3 and 3.5): an ID token under it is refused as
+  one under a key the provider never published.

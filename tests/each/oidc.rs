@@ -1691,6 +1691,95 @@ async fn signed_in_at(h: &Harness, tenant: &str, user: &User) {
     assert_eq!(session.ok()["user"]["id"], user.id.as_str());
 }
 
+/// The same, with what the provider is made to say, which must be refused: why, in the audit log.
+async fn refused_at(h: &Harness, tenant: &str, user: &User, twist: Twist) -> String {
+    let started = start(h, tenant).await;
+    let code = at_provider(&started, tenant, "kept-account", &[(&user.email, true, true)], twist);
+    let landed = callback(h, tenant, &answer(&started, &code, tenant), &started.cookie).await;
+    assert_eq!(landed.headers["location"], refused_landing().as_str(), "{twist:?}");
+    let refused = |entry: &Value| entry["action"] == "sign_in_refused" && entry["provider"] == tenant;
+    h.reasons(refused).await.pop().unwrap()
+}
+
+/// OpenID Connect Core section 3.1.3.7, step 8, lets an ID token have a MAC under the client secret, and
+/// this provider lists the three. None is taken, nor looked at: one of a wrong length is refused the same.
+#[tokio::test]
+async fn an_id_token_with_a_mac_is_refused_though_the_provider_lists_it() {
+    use jsonwebtoken::Algorithm;
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("mac")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let user = h.user(json!({})).await;
+    for twist in [
+        Twist::Mac(Algorithm::HS256),
+        Twist::Mac(Algorithm::HS384),
+        Twist::Mac(Algorithm::HS512),
+        Twist::ShortMac,
+    ] {
+        let why = refused_at(&h, &tenant("mac"), &user, twist).await;
+        assert_eq!(why, "bad_signature", "{twist:?}");
+    }
+    // One it signs is taken.
+    signed_in_at(&h, &tenant("mac"), &user).await;
+}
+
+/// RFC 7518 section 3.3, on `RS256`: "A key of size 2048 bits or larger MUST be used". A provider's shorter
+/// one is left out of its keys.
+#[tokio::test]
+async fn an_id_token_under_an_rsa_key_of_1024_bits_is_refused_and_of_2048_taken() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("rsa")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let user = h.user(json!({})).await;
+    let why = refused_at(&h, &tenant("rsa"), &user, Twist::Rsa(RSA_1024)).await;
+    assert_eq!(why, "bad_signature");
+    let long = Twist::Rsa(RSA_2048);
+    let session = sign_in_at(&h, &tenant("rsa"), "kept-account", &user.email, true, long).await;
+    assert_eq!(session.ok()["user"]["id"], user.id.as_str());
+}
+
+/// RFC 6749 appendix A.12: an access token's characters are %x20-7E. One with another is not sent to
+/// UserInfo, where it would be a header's.
+#[tokio::test]
+async fn an_access_token_of_characters_none_may_have_is_refused() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("odd-token")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let user = h.user(json!({})).await;
+    for end in ["\tx", "\r\nx-more: 1", "\u{7f}", "\u{e9}"] {
+        let why = refused_at(&h, &tenant("odd-token"), &user, Twist::AccessTokenWith(end)).await;
+        assert_eq!(why, "userinfo_failed", "{end:?}");
+    }
+    // The first and the last of those it may have.
+    let good = Twist::AccessTokenWith(" ~");
+    let session = sign_in_at(&h, &tenant("odd-token"), "kept-account", &user.email, true, good).await;
+    assert_eq!(session.ok()["user"]["id"], user.id.as_str());
+}
+
+/// OpenID Connect Discovery 1.0 section 3: the authorization endpoint's URL "MUST use the https scheme". The
+/// browser is sent there with the `state`, so a document that names another is no more used than one that fails.
+#[tokio::test]
+async fn a_provider_whose_authorization_endpoint_is_not_https_is_not_used() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("plain")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let (_, challenge) = pkce();
+    let uri = format!(
+        "/oidc/{}/authorize?code_challenge={challenge}&code_challenge_method=S256",
+        tenant("plain")
+    );
+    let started = h.send("GET", &uri, &[], None).await;
+    started.refused(502, "provider_unavailable");
+}
+
 #[tokio::test]
 async fn sign_ins_at_once_share_one_fetch_of_a_provider_that_is_down() {
     let methods = Methods {
@@ -1795,14 +1884,7 @@ async fn made_up_kids_fetch_the_keys_again_at_most_once_a_minute() {
     let h = harness!(|_| {}, None, methods);
     let user = h.user(json!({})).await;
     signed_in_at(&h, &tenant("made-up"), &user).await;
-    let made_up = async || {
-        let started = start(&h, &tenant("made-up")).await;
-        let emails = [(user.email.as_str(), true, true)];
-        let code = at_provider(&started, &tenant("made-up"), "kept-account", &emails, Twist::MadeUpKid);
-        let query = answer(&started, &code, &tenant("made-up"));
-        let landed = callback(&h, &tenant("made-up"), &query, &started.cookie).await;
-        assert_eq!(landed.headers["location"], refused_landing().as_str());
-    };
+    let made_up = async || refused_at(&h, &tenant("made-up"), &user, Twist::MadeUpKid).await;
     for _ in 0..3 {
         made_up().await;
     }

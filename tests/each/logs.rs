@@ -297,7 +297,7 @@ async fn second_step(secrets: &mut Vec<String>) {
 }
 
 /// Signing in with a provider, through each of its routes: at an OpenID Connect provider, with the
-/// address in the ID token and at UserInfo, a refused answer, a code traded twice, and at GitHub. The
+/// address in the ID token and at UserInfo, two refused answers, a code traded twice, and at GitHub. The
 /// client secret, each `state`, browser key (the cookie and the provider's PKCE verifier), nonce, the
 /// provider's codes and tokens, its ID tokens, the codes issued and the app's verifiers are secrets of
 /// the run.
@@ -313,6 +313,7 @@ async fn provider(secrets: &mut Vec<String>) {
         ("good", Twist::None),
         ("good", Twist::ClaimsAtUserInfo),
         ("good", Twist::WrongNonce),
+        ("good", Twist::AccessTokenWith("\n")),
         ("github", Twist::None),
     ];
     for (n, (provider, twist)) in flows.into_iter().enumerate() {
@@ -333,7 +334,7 @@ async fn provider(secrets: &mut Vec<String>) {
                 .filter_map(|name| started.asked.get(*name).cloned()),
         );
         let Some(issued) = landed.get("code") else {
-            assert_eq!(twist, Twist::WrongNonce);
+            assert!(matches!(twist, Twist::WrongNonce | Twist::AccessTokenWith(_)));
             continue;
         };
         let session = trade(&h, issued, &started.verifier).await.ok().clone();

@@ -160,10 +160,10 @@ fn each_method_s_settings_are_read_over_their_defaults() {
     );
     let mut shown = site.clone();
     shown["rp_name"] = json!("Example");
-    assert_eq!(
-        read::<PasskeySettings>(shown).unwrap().rp_name.as_deref(),
-        Some("Example")
-    );
+    shown["framed_by"] = json!(["https://partner.example"]);
+    let shown = read::<PasskeySettings>(shown).unwrap();
+    assert_eq!(shown.rp_name.as_deref(), Some("Example"));
+    assert_eq!(shown.framed_by, ["https://partner.example"]);
     assert!(
         read::<PasskeySettings>(json!({ "rp_id": "example.com" }))
             .unwrap_err()

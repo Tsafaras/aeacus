@@ -21,15 +21,15 @@ use openidconnect::url::Url;
 use openidconnect::{
     AdditionalProviderMetadata, AsyncHttpClient, AuthType, AuthUrl, AuthenticationFlow, AuthorizationCode,
     ClaimsVerificationError, ClientId, ClientSecret, CsrfToken, HttpRequest, HttpResponse, IssuerUrl, JsonWebKeySet,
-    Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, ProviderMetadata, RedirectUrl, Scope,
-    SignatureVerificationError, TokenResponse, TokenUrl, UserInfoError,
+    JwsSigningAlgorithm, Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, ProviderMetadata,
+    RedirectUrl, Scope, SignatureVerificationError, TokenResponse, TokenUrl, UserInfoError,
 };
 use serde::{Deserialize, Serialize};
 
 use super::store::Account;
 use super::{Protocol, Provider};
 use crate::core::secret::Secret;
-use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for};
+use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for, right_length};
 
 /// The `claims` parameter that asks for `auth_time` in the ID token as an Essential Claim (OpenID
 /// Connect Core section 5.5).
@@ -191,13 +191,29 @@ impl Http {
         if metadata.issuer() != issuer {
             return Err(refused("discovery_failed", "the document names another issuer"));
         }
+        // OpenID Connect Discovery 1.0 section 3: "This URL MUST use the https scheme". The browser is sent
+        // there, so it never goes through `To`, which holds our own calls to HTTPS.
+        if metadata.authorization_endpoint().url().scheme() != "https" {
+            return Err(refused(
+                "discovery_failed",
+                "the authorization endpoint is not at an https:// URL",
+            ));
+        }
+        // A MAC is taken for no signature, though OpenID Connect Core section 3.1.3.7 (step 8) has one: its key
+        // is the client secret, which is shared. Every verifier has its algorithms from here, so none computes one.
+        let listed = metadata.id_token_signing_alg_values_supported().iter();
+        let signatures = listed.filter(|alg| !alg.uses_shared_secret()).cloned().collect();
+        let metadata = metadata.set_id_token_signing_alg_values_supported(signatures);
         Ok((metadata, now + kept_for(answer.headers())))
     }
 
-    /// The keys at the document's own `jwks_uri`, and until when they are kept.
+    /// The keys at the document's own `jwks_uri` but those of the wrong length, and until when they are kept.
     async fn fetch_keys(&self, metadata: &Metadata, now: DateTime<Utc>) -> Result<(Keys, DateTime<Utc>), Why> {
         let answer = self.get(metadata.jwks_uri().url(), "keys_failed").await?;
         let keys: Keys = serde_json::from_slice(answer.body()).map_err(|error| refused("keys_failed", error))?;
+        // openidconnect asks no length of an RSA key.
+        let fits = |key: &&CoreJsonWebKey| serde_json::to_value(key).is_ok_and(|jwk| right_length(&jwk));
+        let keys = Keys::new(keys.keys().iter().filter(fits).cloned().collect());
         Ok((keys, now + kept_for(answer.headers())))
     }
 
@@ -444,6 +460,13 @@ impl Http {
                     // from one place.
                     _ => match &userinfo_url {
                         Some(url) => {
+                            // RFC 6749 appendix A.12: an access token is of %x20-7E. One with another character
+                            // is no header's value, and openidconnect panics at it.
+                            let access = tokens.access_token().secret();
+                            if !access.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
+                                let error = "the access token has a character none may have";
+                                return Err(refused("userinfo_failed", error));
+                            }
                             // Section 5.3.2: its `sub` "MUST be verified to exactly match the sub Claim in the
                             // ID Token", or its values "MUST NOT be used".
                             let asked = client

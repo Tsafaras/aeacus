@@ -20,7 +20,10 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
+use rcgen::{KeyPair, PublicKeyData as _, SignatureAlgorithm, SigningKey as _};
+use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_RSA_SHA256};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use webauthn_authenticator_rs::AuthenticatorBackend;
 use webauthn_authenticator_rs::prelude::{
@@ -67,6 +70,19 @@ const REQUIRED: Methods = Methods {
     ..Methods::BOTH
 };
 
+/// With one page of another origin that may frame a sign-in.
+const FRAMED: Methods = Methods {
+    others: |store| {
+        let settings = PasskeySettings {
+            framed_by: vec![PARTNER.to_owned()],
+            ..settings()
+        };
+        vec![Arc::new(Passkeys::new(store.clone(), settings).unwrap())]
+    },
+    ..Methods::BOTH
+};
+const PARTNER: &str = "https://partner.example.test";
+
 /// The one refusal of an answer.
 const REFUSED: &str = "passkey_invalid";
 
@@ -85,6 +101,120 @@ fn site() -> Url {
 struct Key {
     id: Vec<u8>,
     user: Uuid,
+}
+
+// --- a device made by hand ---------------------------------------------------------------------------------
+
+/// A device made by hand, for what the soft authenticator can't do: a key of another algorithm than ES256,
+/// the backup flags, and what its browser says of the page it is on (section 5.8.1).
+struct ByHand {
+    key: KeyPair,
+    page: Value,
+    id: Vec<u8>,
+    user: Uuid,
+    count: u32,
+}
+
+/// The flags of the authenticator data (section 6.1): the user present and verified, as here always; a
+/// passkey that may be backed up, and one that is; and a registration's, with its credential.
+const USER: u8 = 0b0000_0101;
+const ELIGIBLE: u8 = 0b0000_1000;
+const BACKED_UP: u8 = 0b0001_0000;
+const CREATED: u8 = 0b0100_0000;
+
+impl ByHand {
+    fn new(algorithm: &'static SignatureAlgorithm, user: &User) -> Self {
+        Self {
+            key: KeyPair::generate_for(algorithm).unwrap(),
+            page: json!({"crossOrigin": false}),
+            id: Uuid::new_v4().as_bytes().to_vec(),
+            user: user.id.parse().unwrap(),
+            count: 0,
+        }
+    }
+
+    /// The public key as a COSE key (RFC 9053 section 7.1.1, RFC 8230 section 4).
+    fn public_key(&self) -> Vec<u8> {
+        let key = self.key.der_bytes();
+        // An uncompressed point: a byte that says so, x and y.
+        let point = |head: &[u8], half: u8| {
+            let (x, y) = key[1..].split_at(half.into());
+            [head, &[0x21, 0x58, half], x, &[0x22, 0x58, half], y].concat()
+        };
+        match key.len() {
+            65 => point(&[0xa5, 1, 2, 3, 0x26, 0x20, 1], 32),
+            97 => point(&[0xa5, 1, 2, 3, 0x38, 34, 0x20, 2], 48),
+            // An RSAPublicKey (RFC 8017 appendix A.1.1): the modulus after nine bytes, then 65537.
+            _ => {
+                let head = [0xa4, 1, 3, 3, 0x39, 1, 0, 0x20, 0x59, 1, 0];
+                [&head[..], &key[9..265], &[0x21, 0x43, 1, 0, 1]].concat()
+            }
+        }
+    }
+
+    /// The authenticator data (section 6.1), without a credential.
+    fn data(&self, flags: u8) -> Vec<u8> {
+        [&Sha256::digest("localhost")[..], &[flags], &self.count.to_be_bytes()].concat()
+    }
+
+    /// The answer to a challenge, with what the authenticator says.
+    fn says(&self, kind: &str, options: &Value, said: impl FnOnce(&[u8]) -> Value) -> Value {
+        let mut client = self.page.clone();
+        client["type"] = kind.into();
+        client["challenge"] = options["publicKey"]["challenge"].clone();
+        client["origin"] = SITE.into();
+        let client = client.to_string();
+        let mut response = said(client.as_bytes());
+        response["clientDataJSON"] = URL_SAFE_NO_PAD.encode(client).into();
+        let id = URL_SAFE_NO_PAD.encode(&self.id);
+        json!({"id": id, "rawId": id, "type": "public-key", "response": response})
+    }
+
+    /// A registration's answer, with no attestation (section 8.7).
+    fn made(&self, options: &Value, backup: u8) -> Value {
+        let length = |bytes: &[u8]| u16::try_from(bytes.len()).unwrap().to_be_bytes();
+        let id = [&[0; 16][..], &length(&self.id), &self.id].concat();
+        let data = [self.data(USER | CREATED | backup), id, self.public_key()].concat();
+        let head = b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x59";
+        let object = [&head[..], &length(&data), &data].concat();
+        self.says("webauthn.create", options, |_| json!({"attestationObject": URL_SAFE_NO_PAD.encode(object)}))
+    }
+
+    /// A sign-in's answer.
+    fn answer(&mut self, options: &Value, backup: u8) -> Value {
+        self.count += 1;
+        let data = self.data(USER | backup);
+        self.says("webauthn.get", options, |client| {
+            let signed = [&data[..], &Sha256::digest(client)].concat();
+            json!({"authenticatorData": URL_SAFE_NO_PAD.encode(&data), "userHandle": URL_SAFE_NO_PAD.encode(self.user),
+                "signature": URL_SAFE_NO_PAD.encode(self.key.sign(&signed).unwrap())})
+        })
+    }
+
+    /// Adds its passkey to its user, signed in with the token.
+    async fn add(&self, h: &Harness, token: &str, backup: u8) -> Answer {
+        let asked = h.as_user(token, "POST", "/passkeys/register", json!({})).await.ok().clone();
+        let made = self.made(&asked["options"], backup);
+        let body = json!({"challenge_id": asked["challenge_id"], "credential": made, "name": "By hand"});
+        h.as_user(token, "POST", "/passkeys", body).await
+    }
+
+    /// A sign-in with it, its answer changed before it is sent.
+    async fn sign_in(&mut self, h: &Harness, backup: u8, change: impl FnOnce(&mut Value)) -> Answer {
+        let (id, options) = ask(h).await;
+        let mut answer = self.answer(&options, backup);
+        change(&mut answer);
+        let body = json!({"challenge_id": id, "credential": answer});
+        h.call("POST", "/passkeys/verify", body).await
+    }
+}
+
+/// The signature of an answer changed in its last bit: as well formed as before, and wrong.
+fn forge(answer: &mut Value) {
+    let signature = answer["response"]["signature"].as_str().unwrap();
+    let mut signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+    *signature.last_mut().unwrap() ^= 1;
+    answer["response"]["signature"] = URL_SAFE_NO_PAD.encode(signature).into();
 }
 
 // --- what the tests share --------------------------------------------------------------------------------
@@ -169,14 +299,17 @@ async fn sign_in_with(h: &Harness, device: &mut SoftPasskey, key: &Key) -> Answe
     verify(h, &id, &made).await
 }
 
-async fn sign_count(h: &Harness, key: &Key) -> i64 {
+/// What is kept of the passkey of a credential's id.
+async fn kept(h: &Harness, column: &str, id: &[u8]) -> Value {
     let way =
-        h.db.the_cell("identities", "id", "subject", &URL_SAFE_NO_PAD.encode(&key.id))
+        h.db.the_cell("identities", "id", "subject", &URL_SAFE_NO_PAD.encode(id))
             .await;
-    let count =
-        h.db.the_cell("passkeys", "sign_count", "identity_id", way.as_str().unwrap())
-            .await;
-    count.as_i64().unwrap()
+    h.db.the_cell("passkeys", column, "identity_id", way.as_str().unwrap())
+        .await
+}
+
+async fn sign_count(h: &Harness, key: &Key) -> i64 {
+    kept(h, "sign_count", &key.id).await.as_i64().unwrap()
 }
 
 fn notices(h: &Harness, email: &str) -> Vec<String> {
@@ -261,6 +394,42 @@ async fn a_passkey_is_added_after_a_proof_made_again_and_signs_in_naming_nobody(
         (&last["action"], &last["method"]),
         (&json!("signed_in"), &json!("passkeys"))
     );
+}
+
+/// A passkey of each algorithm that is offered, synced or not. One whose answer says otherwise than its
+/// registration whether it may be backed up is refused (section 7.2 step 19), but not before its signature
+/// is checked: nothing kept is told to who can't sign.
+#[tokio::test]
+async fn a_passkey_of_each_algorithm_signs_in_and_its_eligibility_for_backup_never_changes() {
+    let h = harness!(|_| {}, None, PASSKEYS);
+    const SYNCED: u8 = ELIGIBLE | BACKED_UP;
+    for algorithm in [&PKCS_ECDSA_P256_SHA256, &PKCS_ECDSA_P384_SHA384, &PKCS_RSA_SHA256] {
+        for (backup, changed) in [(0, SYNCED), (SYNCED, 0)] {
+            let user = h.user(json!({})).await;
+            let token = fresh(&h, &user).await;
+            let mut device = ByHand::new(algorithm, &user);
+            device.add(&h, &token, backup).await.ok();
+            device.sign_in(&h, backup, |_| {}).await.ok();
+
+            device.sign_in(&h, backup, forge).await.refused(401, REFUSED);
+            device.sign_in(&h, changed, forge).await.refused(401, REFUSED);
+            device.sign_in(&h, changed, |_| {}).await.refused(401, REFUSED);
+            let entries = h.audit(&user.id).await;
+            let reasons: Vec<&str> = entries.iter().filter_map(|entry| entry["reason"].as_str()).collect();
+            assert_eq!(reasons, ["bad_signature", "bad_signature", "invalid_answer"], "{algorithm:?} {backup}");
+
+            // It still signs in, and what is kept is what its answers said: backed up no more, if it was.
+            let state = |kept: &Value| {
+                let flag = |name: &str| kept["cred"][name].as_bool().unwrap();
+                (flag("backup_eligible"), flag("backup_state"), kept["cred"]["counter"].as_u64().unwrap())
+            };
+            device.sign_in(&h, backup, |_| {}).await.ok();
+            let synced = backup == SYNCED;
+            assert_eq!(state(&kept(&h, "credential", &device.id).await), (synced, synced, 5));
+            device.sign_in(&h, backup & ELIGIBLE, |_| {}).await.ok();
+            assert_eq!(state(&kept(&h, "credential", &device.id).await), (synced, false, 6));
+        }
+    }
 }
 
 #[tokio::test]
@@ -494,6 +663,70 @@ async fn every_refusal_of_a_sign_in_is_the_same_to_the_byte() {
         !told.iter().any(|said| said.ends_with("unknown_credential")),
         "{told:?}"
     );
+}
+
+/// A sign-in is taken in a frame of another origin's only if the host named the origin of the outermost page
+/// (section 7.2 steps 13 and 14); a registration in none (section 7.1 steps 10 and 11).
+#[tokio::test]
+async fn a_sign_in_may_be_framed_by_a_page_named_and_a_registration_by_none() {
+    let framed = harness!(|_| {}, None, FRAMED);
+    let user = framed.user(json!({})).await;
+    let token = fresh(&framed, &user).await;
+    let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
+    let named = json!({"crossOrigin": true, "topOrigin": PARTNER});
+    let others = [
+        json!({"crossOrigin": true, "topOrigin": "https://other.example.test"}),
+        json!({"crossOrigin": true, "topOrigin": format!("{PARTNER}:8443")}),
+        json!({"topOrigin": "https://other.example.test"}),
+        // A browser that does not say whose the page is.
+        json!({"crossOrigin": true}),
+    ];
+
+    for page in others.iter().chain([&named, &json!({"topOrigin": PARTNER})]) {
+        device.page = page.clone();
+        device.add(&framed, &token, 0).await.refused(401, REFUSED);
+    }
+    device.page = json!({"crossOrigin": false});
+    device.add(&framed, &token, 0).await.ok();
+
+    device.page = named.clone();
+    device.sign_in(&framed, 0, |_| {}).await.ok();
+    let forged = device.sign_in(&framed, 0, forge).await;
+    forged.refused(401, REFUSED);
+    for page in &others {
+        device.page = page.clone();
+        assert_eq!(device.sign_in(&framed, 0, |_| {}).await.text, forged.text);
+    }
+    // By default no page may.
+    let h = harness!(|_| {}, None, PASSKEYS);
+    for page in others.iter().chain([&named]) {
+        device.page = page.clone();
+        assert_eq!(device.sign_in(&h, 0, |_| {}).await.text, forged.text);
+    }
+    // Nor does the signature wait for it: who can't sign learns nothing by a page.
+    device.sign_in(&h, 0, forge).await.refused(401, REFUSED);
+
+    let told = framed.told(&user.id).await;
+    let said = |entry: &str| told.iter().filter(|said| *said == entry).count();
+    assert_eq!(said("identity_add_refused:wrong_origin"), 6);
+    assert_eq!(said("sign_in_refused:wrong_origin"), 9);
+    assert_eq!(said("sign_in_refused:bad_signature"), 2);
+}
+
+/// Each origin that may frame a sign-in is held to the rules of the site's own, but is of any site.
+#[tokio::test]
+async fn an_origin_that_may_frame_a_sign_in_is_secure_and_has_no_path() {
+    let made = |page: &str| {
+        let settings = PasskeySettings {
+            framed_by: vec![PARTNER.to_owned(), page.to_owned()],
+            ..settings()
+        };
+        Passkeys::new(Arc::new(unreached_store()), settings).is_ok()
+    };
+    assert!(made("https://other.example.test:8443") && made("http://localhost:9000"));
+    for refused in ["http://other.example.test", "https://other.example.test/app", "other.example.test", "*"] {
+        assert!(!made(refused), "{refused}");
+    }
 }
 
 #[tokio::test]

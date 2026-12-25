@@ -1,11 +1,15 @@
 //! What a call to another server shares, a provider's or a client's issuer's: an HTTP client that
 //! speaks HTTPS only, follows no redirect (openidconnect's documentation: following one "opens the
-//! client up to SSRF") and gives up after a timeout; and how long what such a server answers is kept.
+//! client up to SSRF") and gives up after a timeout; how long what such a server answers is kept; and
+//! which of its keys are of no use.
 
 use std::sync::{Mutex, PoisonError};
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Duration;
 use reqwest::header::{CACHE_CONTROL, HeaderMap};
+use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
 /// The least, the most and, without a `max-age`, the time a discovery document or a key set is kept.
@@ -83,6 +87,28 @@ pub(crate) fn kept_for(headers: &HeaderMap) -> Duration {
         }
     }
     Duration::seconds(seconds.clamp(KEPT_LEAST, KEPT_MOST))
+}
+
+/// Whether a public key, a JWK, is as long as its algorithm has them. One that isn't is left out of its
+/// server's keys, as one of an unknown kind is.
+pub(crate) fn right_length(jwk: &Value) -> bool {
+    let octets = |name: &str| {
+        let text = jwk.get(name).and_then(Value::as_str)?;
+        URL_SAFE_NO_PAD.decode(text).ok()
+    };
+    match jwk.get("kty").and_then(Value::as_str) {
+        // RFC 7518 sections 3.3 and 3.5: "A key of size 2048 bits or larger MUST be used". The modulus's bits,
+        // since some servers put a zero octet before it (section 6.3.1.1).
+        Some("RSA") => octets("n").is_some_and(|n| {
+            let zeros = n.iter().take_while(|octet| **octet == 0).count();
+            let first = n.get(zeros).map_or(8, |octet| octet.leading_zeros() as usize);
+            (n.len() - zeros) * 8 >= 2048 + first
+        }),
+        // Ed25519's are 32 octets (RFC 8032 section 5.1.5), the one kind of RFC 8037's that is taken. Whatever
+        // the `crv`: jsonwebtoken goes by the `alg`, cuts a longer key and panics at a shorter one.
+        Some("OKP") => octets("x").is_some_and(|x| x.len() == 32),
+        _ => true,
+    }
 }
 
 /// The HTTP client for the servers named `whose` (`providers'`): HTTPS only, no redirect, the timeout,

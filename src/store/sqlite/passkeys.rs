@@ -84,11 +84,19 @@ impl PasskeyStore for SqliteStore {
         .fetch_optional(&mut reader)
         .await
         .map_err(failed)?;
-        let Some(row) = row else { return Ok(None) };
-        let owner: Uuid = row.try_get("user_id").map_err(failed)?;
+        // Whoever's the credential is, and if it is nobody's, its owner is asked for: a statement less would
+        // tell, by the time it takes, that nobody has it.
+        let owner = row
+            .as_ref()
+            .map(|row| row.try_get("user_id"))
+            .transpose()
+            .map_err(failed)?;
+        let found = user(&mut reader, owner.unwrap_or_default()).await.map_err(failed)?;
+        let (Some(row), Some(user)) = (row, found) else {
+            return Ok(None);
+        };
         let SqlJson(credential) = row.try_get("credential").map_err(failed)?;
-        let found = user(&mut reader, owner).await.map_err(failed)?;
-        Ok(found.map(|user| Found { user, credential }))
+        Ok(Some(Found { user, credential }))
     }
 
     async fn passkeys(&self, user_id: Uuid) -> Result<Vec<Listed>, StoreError> {
