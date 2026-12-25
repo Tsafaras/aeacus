@@ -841,6 +841,7 @@ async fn a_user_with_a_second_step_proves_itself_again_by_both() {
 #[tokio::test]
 async fn a_ticket_run_out_and_a_secret_never_confirmed_are_deleted() {
     let h = harness!(|_| {}, None, OFFERED);
+    let started = h.clock.now();
     let user = h.user(json!({})).await;
     turn_on(&h, &user).await;
     ticket(&h, &user).await;
@@ -849,6 +850,9 @@ async fn a_ticket_run_out_and_a_secret_never_confirmed_are_deleted() {
     let token = session["access_token"].as_str().unwrap();
     again(&h, &pending, token).await.ok();
     h.as_user(token, "POST", "/totp/enroll", json!({})).await.ok();
+    // The steps above moved this clock on by five minutes, a ticket's life. Other tests' tickets are in the
+    // same database, and would be deleted as run out: back to where it started.
+    h.advance((started - h.clock.now()).num_seconds());
     let run = || async { h.service.delete_expired(Duration::hours(1)).await.unwrap() };
 
     // Neither has run out.
