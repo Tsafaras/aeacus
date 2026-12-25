@@ -16,8 +16,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
+use crate::calls::client;
 use crate::core::model::Json;
-use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for, right_length};
+use crate::methods::fetch::{REFETCH_EVERY, Slot, kept_for, right_length};
 
 /// Why a token was refused, for the audit log.
 pub(super) type Why = &'static str;

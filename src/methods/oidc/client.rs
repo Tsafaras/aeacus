@@ -28,8 +28,9 @@ use serde::{Deserialize, Serialize};
 
 use super::store::Account;
 use super::{Protocol, Provider};
+use crate::calls::client;
 use crate::core::secret::Secret;
-use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for, right_length};
+use crate::methods::fetch::{REFETCH_EVERY, Slot, kept_for, right_length};
 
 /// The `claims` parameter that asks for `auth_time` in the ID token as an Essential Claim (OpenID
 /// Connect Core section 5.5).
