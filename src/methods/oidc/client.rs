@@ -457,6 +457,13 @@ impl Http {
                     // from one place.
                     _ => match &userinfo_url {
                         Some(url) => {
+                            // RFC 6749 appendix A.12: an access token is of %x20-7E. One with another character
+                            // is no header's value, and openidconnect panics at it.
+                            let access = tokens.access_token().secret();
+                            if !access.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
+                                let error = "the access token has a character none may have";
+                                return Err(refused("userinfo_failed", error));
+                            }
                             // Section 5.3.2: its `sub` "MUST be verified to exactly match the sub Claim in the
                             // ID Token", or its values "MUST NOT be used".
                             let asked = client

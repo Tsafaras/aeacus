@@ -41,7 +41,8 @@ Every one of these secrets is 256 random bits, and only hashes are stored.
   `HS512`, whose key is the client secret. None is taken, even from a provider that lists them: whoever can check a
   MAC can also make one. Register the client for `RS256` or another signature.
 - **The address** is the ID token's, if it says both the address and whether it is verified. Otherwise both
-  are asked of UserInfo, whose `sub` must match (section 5.3.2).
+  are asked of UserInfo, whose `sub` must match (section 5.3.2). An access token with a character none may have
+  (RFC 6749 appendix A.12) is not sent there: the answer is refused.
 - **The provider's tokens are thrown away**, never stored.
 - **Mix-up is prevented** (RFC 9700 section 4.4.2): each provider has its own redirection URI, and the
   answer's `iss` must match when it is there, and must be there if the provider's document says so (RFC 9207).

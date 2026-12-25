@@ -50,6 +50,8 @@ pub enum Twist {
     Mac(Algorithm),
     /// The same, its MAC cut short.
     ShortMac,
+    /// The address only at UserInfo, and the access token to ask with ending in this.
+    AccessTokenWith(&'static str),
 }
 
 /// The sign-in a test plays at a provider: who signs in there, and what was asked.
@@ -303,7 +305,7 @@ pub async fn token(State(server): Provided, Path(tenant): Path<String>, headers:
         Twist::MadeUpKid => kid = format!("made-up-{}", Uuid::new_v4()),
         Twist::Mac(mac) => (algorithm, key) = (mac, client_secret()),
         Twist::ShortMac => (algorithm, key) = (Algorithm::HS256, client_secret()),
-        Twist::ClaimsAtUserInfo | Twist::UserInfoOfAnother => {
+        Twist::ClaimsAtUserInfo | Twist::UserInfoOfAnother | Twist::AccessTokenWith(_) => {
             let claims = claims.as_object_mut().unwrap();
             claims.remove("email");
             claims.remove("email_verified");
@@ -316,8 +318,12 @@ pub async fn token(State(server): Provided, Path(tenant): Path<String>, headers:
         // 40 characters are left of its 43: base64url still, of 30 bytes.
         id_token.truncate(id_token.len() - 3);
     }
-    let access = Uuid::new_v4().to_string();
+    let mut access = Uuid::new_v4().to_string();
+    // Without what a twist adds: a log that had the token might write that another way.
     server.issued.lock().unwrap().extend([access.clone(), id_token.clone()]);
+    if let Twist::AccessTokenWith(end) = grant.twist {
+        access.push_str(end);
+    }
     server.tokens.lock().unwrap().insert(access.clone(), grant);
     json(json!({"access_token": access, "token_type": "Bearer", "expires_in": 3600, "id_token": id_token}))
 }

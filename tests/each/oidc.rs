@@ -1725,6 +1725,26 @@ async fn an_id_token_with_a_mac_is_refused_though_the_provider_lists_it() {
     signed_in_at(&h, &tenant("mac"), &user).await;
 }
 
+/// RFC 6749 appendix A.12: an access token's characters are %x20-7E. One with another is not sent to
+/// UserInfo, where it would be a header's.
+#[tokio::test]
+async fn an_access_token_of_characters_none_may_have_is_refused() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("odd-token")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let user = h.user(json!({})).await;
+    for end in ["\tx", "\r\nx-more: 1", "\u{7f}", "\u{e9}"] {
+        let why = refused_at(&h, &tenant("odd-token"), &user, Twist::AccessTokenWith(end)).await;
+        assert_eq!(why, "userinfo_failed", "{end:?}");
+    }
+    // The first and the last of those it may have.
+    let good = Twist::AccessTokenWith(" ~");
+    let session = sign_in_at(&h, &tenant("odd-token"), "kept-account", &user.email, true, good).await;
+    assert_eq!(session.ok()["user"]["id"], user.id.as_str());
+}
+
 /// OpenID Connect Discovery 1.0 section 3: the authorization endpoint's URL "MUST use the https scheme". The
 /// browser is sent there with the `state`, so a document that names another is no more used than one that fails.
 #[tokio::test]
