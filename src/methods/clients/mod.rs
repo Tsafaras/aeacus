@@ -24,6 +24,7 @@
 //! - a client revoked stops getting tokens at once, and its tokens stop at once for a host that asks
 //!   ([`Clients::authenticate`]); else when they run out.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -308,9 +309,11 @@ impl Form {
     /// Reads a form's body, and refuses one that names a parameter twice.
     pub fn parse(body: &[u8]) -> Result<Self, AuthError> {
         let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body).into_owned().collect();
-        for (at, (name, _)) in pairs.iter().enumerate() {
+        // Anyone sends it, and a body has room for some 400,000 names: each is looked up, not held to all before.
+        let mut seen = HashSet::new();
+        for (name, _) in &pairs {
             let repeats = name != "resource" && name != "audience";
-            if repeats && pairs[..at].iter().any(|(earlier, _)| earlier == name) {
+            if repeats && !seen.insert(name) {
                 return Err(AuthError::validation(format!("The parameter {name} is sent twice")));
             }
         }
