@@ -6,11 +6,7 @@ all-features = true
 
 [advisories]
 # Every advisory is an error; an exception is listed here with its reason.
-ignore = [
-    # chrono is unmaintained (not a vulnerability). The library's timestamps are chrono's: to move
-    # to `time` or `jiff` as a step of its own.
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability" },
-]
+ignore = []
 
 [licenses]
 # Permissive licences only. A crate under another is a decision: add it here on purpose.

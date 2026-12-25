@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -44,7 +44,7 @@ use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::text;
 use crate::core::jwt::{Token, audiences, es256};
-use crate::core::model::{Json, User, format_time};
+use crate::core::model::{Json, User};
 use crate::core::secret::{Secret, sha256_hex};
 use crate::core::service::{ClientToken, Core, Delegated};
 
@@ -269,16 +269,45 @@ pub fn public_key(jwk: &Value) -> Result<Value, AuthError> {
     Ok(json!({"kty": "EC", "crv": "P-256", "x": field("x"), "y": field("y")}))
 }
 
+/// A time as RFC 3339 section 5.6 writes one. `jiff` alone takes more: a date, a time or an offset without its
+/// separators or its last part, an offset of 24 hours, a comma before the fraction, a time zone in brackets.
+fn rfc3339(text: &str) -> Option<Timestamp> {
+    let shaped = |text: &str, shape: &str| {
+        text.len() == shape.len()
+            && text.bytes().zip(shape.bytes()).all(|(byte, shape)| match shape {
+                b'0' => byte.is_ascii_digit(),
+                b'+' => matches!(byte, b'+' | b'-'),
+                // The section's notes: "T" and "Z" may be lower case, and a space may stand for the "T".
+                b'T' => matches!(byte, b'T' | b't' | b' '),
+                b'Z' => matches!(byte, b'Z' | b'z'),
+                _ => byte == shape,
+            })
+    };
+    let (time, rest) = text.split_at_checked(19)?;
+    let (fraction, offset) = match rest.strip_prefix('.') {
+        Some(rest) => rest.split_at(rest.find(|c: char| !c.is_ascii_digit())?),
+        None => ("0", rest),
+    };
+    let in_a_day = offset.get(1..3).is_none_or(|hours| hours < "24");
+    let is_offset = in_a_day && (shaped(offset, "Z") || shaped(offset, "+00:00"));
+    if !shaped(time, "0000-00-00T00:00:00") || !is_offset {
+        return None;
+    }
+    // The section has any number of digits in a fraction, `jiff` nine.
+    let fraction = fraction.get(..9).unwrap_or(fraction);
+    format!("{time}.{fraction}{offset}").parse().ok()
+}
+
 /// What a client and its user are shown of it.
 fn shown(client: &Client) -> Value {
-    let time = |at: &Option<DateTime<Utc>>| at.as_ref().map(format_time);
+    let time = |at: Option<Timestamp>| at.map(|at| at.to_string());
     let mut shown = json!({
         "id": client.id,
         "name": client.name,
         "scope": client.scope.join(" "),
-        "created_at": format_time(&client.created_at),
-        "expires_at": time(&client.expires_at),
-        "used_at": time(&client.used_at),
+        "created_at": client.created_at.to_string(),
+        "expires_at": time(client.expires_at),
+        "used_at": time(client.used_at),
     });
     match &client.credential {
         Credential::Key(jwk) => shown["jwk"] = jwk.clone(),
@@ -415,7 +444,7 @@ impl Clients {
             .map(|delegated| delegated.scope.clone())
             .unwrap_or_default();
         let store = self.store.clone();
-        let redeem = move |entry, now: DateTime<Utc>| async move {
+        let redeem = move |entry, now: Timestamp| async move {
             let Some((id, assertion)) = used else { return Ok(None) };
             let stamp_before = now - Duration::from_secs(STAMP_EVERY);
             store.use_client(id, Some(&assertion), now, stamp_before, entry).await
@@ -456,7 +485,7 @@ impl Clients {
             return Err(trail.refuse("wrong_kind", refused()));
         }
         let claims = checked.map_err(|why| trail.refuse(why, refused()))?;
-        let now = core.clock.now().timestamp();
+        let now = core.clock.now().as_second();
         // Item 1: the client issued it; RFC 7521 section 4.2: a `client_id` sent names the same client.
         // Each is read as `sub` was, a UUID in any case.
         let same = |named: &str| named.parse() == Ok(id);
@@ -490,7 +519,7 @@ impl Clients {
             };
             return Err(trail.refuse(why, refused()));
         }
-        let expires_at = DateTime::from_timestamp(exp, 0).ok_or_else(|| trail.refuse("no_exp", refused()))?;
+        let expires_at = Timestamp::from_second(exp).map_err(|_| trail.refuse("no_exp", refused()))?;
         let used = Assertion {
             jti_hash: sha256_hex(&Secret::new(jti.to_owned())),
             expires_at,
@@ -569,7 +598,7 @@ impl Clients {
             .map(|delegated| delegated.scope.clone())
             .unwrap_or_default();
         let store = self.store.clone();
-        let redeem = move |entry, now: DateTime<Utc>| async move {
+        let redeem = move |entry, now: Timestamp| async move {
             let stamp_before = now - Duration::from_secs(STAMP_EVERY);
             store.use_client(id, None, now, stamp_before, entry).await
         };
@@ -618,7 +647,7 @@ impl Clients {
         if !audiences(&claims).iter().any(|aud| *aud == core.config.issuer) {
             return Err(trail.refuse("wrong_audience", refused()));
         }
-        let seconds = now.timestamp();
+        let seconds = now.as_second();
         if !time(&claims, "exp").is_some_and(|exp| seconds < exp) {
             return Err(trail.refuse("expired_token", refused()));
         }
@@ -704,7 +733,7 @@ impl Clients {
 
     /// The client a request makes, checked: its name, its scope of the settings', its key or its issuer
     /// and subject, and when it runs out.
-    fn new_client(&self, request: AddRequest, now: DateTime<Utc>) -> Result<NewClient, AuthError> {
+    fn new_client(&self, request: AddRequest, now: Timestamp) -> Result<NewClient, AuthError> {
         let name = text(request.name).trim().to_owned();
         if !(1..=LONGEST_NAME).contains(&name.chars().count()) || name.chars().any(char::is_control) {
             return Err(AuthError::validation(
@@ -745,9 +774,10 @@ impl Clients {
         let expires_at = match request.expires_at.filter(|at| !at.is_empty()) {
             None => None,
             Some(at) => {
-                let at = DateTime::parse_from_rfc3339(&at)
-                    .map_err(|_| AuthError::validation("expires_at is not an RFC 3339 time"))?;
-                let at = at.with_timezone(&Utc);
+                let last = Timestamp::MAX;
+                let at = rfc3339(&at).ok_or_else(|| {
+                    AuthError::validation(format!("expires_at is not an RFC 3339 time up to {last:.0}"))
+                })?;
                 if at <= now {
                     return Err(AuthError::validation("expires_at has passed"));
                 }
@@ -955,7 +985,7 @@ impl SignInMethod for Clients {
 
     /// A client revoked or run out goes `kept` after; an assertion as it runs out, after which it is
     /// refused for its `exp` anyway.
-    async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
+    async fn delete_expired(&self, now: Timestamp, kept: Duration) -> Result<u64, StoreError> {
         let clients = in_batches(|limit| self.store.delete_expired_clients(now - kept, limit)).await?;
         let assertions = in_batches(|limit| self.store.delete_expired_assertions(now, limit)).await?;
         Ok(clients + assertions)

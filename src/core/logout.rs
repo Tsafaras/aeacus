@@ -8,8 +8,9 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -31,7 +32,7 @@ const TOKEN_LIFETIME: i64 = 120;
 /// tries. Section 2.5: a request is sent again only when the failure may pass, and then the OP
 /// "SHOULD delay retransmission".
 pub const TRIES: u32 = 5;
-const WAIT: Duration = Duration::seconds(60);
+const WAIT: Duration = Duration::from_secs(60);
 
 /// What tells the receivers: the pieces of the core it needs, its own, so that it runs after an
 /// answer.
@@ -53,12 +54,12 @@ impl Teller {
 
     /// A logout token for a session that ended: section 2.4's claims, `sub` and `sid` both, no
     /// `nonce` ("PROHIBITED"), and an empty object for the event.
-    fn token(&self, ended: &Ended, now: DateTime<Utc>) -> Option<Secret<String>> {
+    fn token(&self, ended: &Ended, now: Timestamp) -> Option<Secret<String>> {
         let claims = json!({
             "iss": self.issuer,
             "aud": self.client_id,
-            "iat": now.timestamp(),
-            "exp": now.timestamp() + TOKEN_LIFETIME,
+            "iat": now.as_second(),
+            "exp": now.as_second() + TOKEN_LIFETIME,
             "jti": Uuid::new_v4(),
             "sub": ended.user_id,
             "sid": ended.session_id,
@@ -102,7 +103,7 @@ impl Teller {
     }
 
     /// Tells each receiver of one session: whether none is left to tell.
-    async fn tell_of(&self, ended: &Ended, now: DateTime<Utc>, away: &mut HashSet<usize>) -> bool {
+    async fn tell_of(&self, ended: &Ended, now: Timestamp, away: &mut HashSet<usize>) -> bool {
         let mut told = true;
         for (place, receiver) in self.receivers.iter().enumerate() {
             if away.contains(&place) {

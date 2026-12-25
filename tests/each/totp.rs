@@ -18,7 +18,7 @@ use aeacus::methods::totp::store::{Code, Confirm, Sealed, TotpStore, Use};
 use aeacus::store::{Grant, NewTicket};
 use aeacus::{SecondStep, Secret, SignInMethod};
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -44,7 +44,7 @@ const REFUSED: &str = "second_step_invalid";
 
 /// The code the user's app shows now, or so many time steps from now.
 fn code(h: &Harness, secret: &[u8], steps: i64) -> String {
-    code_at(secret, h.clock.now().timestamp() + steps * 30)
+    code_at(secret, h.clock.now().as_second() + steps * 30)
 }
 
 /// A code that is none of the three a server would take now.
@@ -184,7 +184,7 @@ async fn it_is_turned_on_after_a_proof_made_again_and_asked_at_the_next_sign_in(
     let typed = json!({"code": code(&h, &secret, 0)});
     let on = h.as_user(&token, "POST", "/totp/verify", typed).await;
     assert!(on.not_stored());
-    assert_eq!(on.ok()["auth_time"], h.clock.now().timestamp());
+    assert_eq!(on.ok()["auth_time"], h.clock.now().as_second());
     // Ten recovery codes, shown this once.
     let recovery_codes = on.ok()["recovery_codes"].as_array().unwrap().clone();
     assert_eq!(recovery_codes.len(), 10);
@@ -236,11 +236,11 @@ async fn it_is_turned_on_after_a_proof_made_again_and_asked_at_the_next_sign_in(
     let claims = claims_of(session["access_token"].as_str().unwrap());
     assert_eq!(claims["amr"], json!(["otp", "otp"]));
     assert_eq!(claims["acr"], format!("{ISSUER}/acr/second-step"));
-    assert_eq!(claims["auth_time"], h.clock.now().timestamp());
+    assert_eq!(claims["auth_time"], h.clock.now().as_second());
     let steps =
         h.db.the_cell("sessions", "amr", "id", claims["sid"].as_str().unwrap())
             .await;
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     assert_eq!(
         steps,
         json!([
@@ -812,7 +812,7 @@ async fn a_user_with_a_second_step_proves_itself_again_by_both() {
     // The second step alone, from the session, is a step of it and no such proof.
     let typed = json!({"code": code(&h, &on.secret, 0)});
     let stepped = h.as_user(&on.token, "POST", "/totp/verify", typed).await;
-    assert_eq!(stepped.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
+    assert_eq!(stepped.ok(), &json!({"auth_time": h.clock.now().as_second()}));
     remove().await.refused(401, "insufficient_user_authentication");
 
     // The first step again, with its token: a ticket for the second, and nothing added yet.
@@ -823,7 +823,7 @@ async fn a_user_with_a_second_step_proves_itself_again_by_both() {
     remove().await.refused(401, "insufficient_user_authentication");
     let sessions = count(&h, "sessions", &user).await;
     let proved = trade(&h, &asked["ticket"], &code(&h, &on.secret, 0)).await;
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     assert_eq!(proved.ok(), &json!({"auth_time": now}));
     assert_eq!(count(&h, "sessions", &user).await, sessions);
     assert_eq!(
@@ -853,7 +853,7 @@ async fn a_ticket_run_out_and_a_secret_never_confirmed_are_deleted() {
     h.as_user(token, "POST", "/totp/enroll", json!({})).await.ok();
     // The steps above moved this clock on by five minutes, a ticket's life. Other tests' tickets are in the
     // same database, and would be deleted as run out: back to where it started.
-    h.advance((started - h.clock.now()).num_seconds());
+    h.advance((started - h.clock.now()).as_secs());
     let run = || async { h.service.delete_expired(Duration::from_hours(1)).await.unwrap() };
 
     // Neither has run out.
@@ -931,7 +931,7 @@ impl Part for TotpPart {
             return;
         }
         // Turned on, through the store: a secret, confirmed by a first code, with a ticket waiting.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let sealed = Sealed {
             key_id: KEY.0.to_owned(),
             secret: vec![0; 60],

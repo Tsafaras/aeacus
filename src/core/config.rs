@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer};
 use url::Url;
 
@@ -188,12 +188,12 @@ impl AuthConfig {
     }
 
     /// The limits of a session's age at `now`, as the times a store compares with.
-    pub fn outlived(&self, now: DateTime<Utc>) -> Outlived {
+    pub fn outlived(&self, now: Timestamp) -> Outlived {
         Outlived {
             // With no lifetime, the epoch: no session was made before it.
             made_before: self
                 .session_lifetime
-                .map_or(DateTime::UNIX_EPOCH, |lifetime| now - lifetime),
+                .map_or(Timestamp::UNIX_EPOCH, |lifetime| now - lifetime),
             used_before: now - self.session_inactivity,
         }
     }

@@ -1,6 +1,7 @@
 //! The audit log: `audit_log_entries`.
 
 use async_trait::async_trait;
+use jiff_sqlx::ToSqlx;
 use sqlx::{Executor, Postgres};
 use uuid::Uuid;
 
@@ -19,7 +20,7 @@ where
     trace::query("INSERT INTO audit_log_entries (id, payload, created_at, ip_address) VALUES ($1, $2::jsonb, $3, $4)")
         .bind(Uuid::new_v4())
         .bind(entry.payload())
-        .bind(entry.at)
+        .bind(entry.at.to_sqlx())
         .bind(address)
         .execute(on)
         .await?;

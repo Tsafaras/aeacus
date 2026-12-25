@@ -380,7 +380,7 @@ async fn a_link_s_token_never_used_goes_a_day_after_the_link_ran_out() {
 
 async fn audit_entries_older_than(h: &Harness, age: Duration) -> i64 {
     use aeacus::core::ports::Clock;
-    let before = (h.clock.now() - age).timestamp_micros();
+    let before = (h.clock.now() - age).as_microsecond();
     let written = h.db.audit_times().await;
     written.into_iter().filter(|at| *at < before).count() as i64
 }
@@ -461,7 +461,7 @@ async fn more_than_a_batch_is_deleted_a_batch_at_a_time_and_nothing_twice() {
     h.service.delete_expired(HOUR).await.unwrap();
     let user = h.user(json!({})).await;
     let many = i64::from(BATCH) * 2 + 500;
-    let made = (chrono::Utc::now() - Duration::from_hours(30 * 24)).timestamp();
+    let made = (jiff::Timestamp::now() - Duration::from_hours(30 * 24)).as_second();
     let postgres = format!(
         "INSERT INTO magic_link_flows (id, user_id, code_challenge, created_at) \
          SELECT gen_random_uuid(), $1::uuid, 'challenge', to_timestamp({made}) FROM generate_series(1, {many})"

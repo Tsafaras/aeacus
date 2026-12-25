@@ -3,7 +3,7 @@
 //! between its challenge and its answer.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -18,7 +18,7 @@ pub struct Challenge {
     /// The ceremony's state (webauthn-rs's), as JSON.
     pub state: Value,
     /// When its challenge was made.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// A passkey with its owner: what a sign-in's answer is checked against.
@@ -40,7 +40,7 @@ pub struct Listed {
     /// The name its user gave it.
     pub name: String,
     /// When it was added.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// A passkey to add: its credential's id (base64url, the way in's subject), its record and counter.
@@ -81,7 +81,7 @@ pub trait PasskeyStore: Send + Sync {
         id: Uuid,
         user_id: Option<Uuid>,
         state: &Value,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), StoreError>;
     /// A sign-in's challenge, left as it is: [`PasskeyStore::redeem`] uses it up.
     async fn challenge(&self, id: Uuid) -> Result<Option<Challenge>, StoreError>;
@@ -99,7 +99,7 @@ pub trait PasskeyStore: Send + Sync {
         &self,
         user_id: Uuid,
         new: &NewPasskey,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError>;
     /// Names a user's passkey: whether it has one of that id.
@@ -107,10 +107,10 @@ pub trait PasskeyStore: Send + Sync {
     /// Uses the sign-in's challenge up, sets the passkey's record and counter, and makes what is granted,
     /// in one step: None when the challenge is gone, the passkey is gone, or its counter moved past the
     /// answer's meanwhile (a counter that is not zero only goes up: WebAuthn section 6.1.1).
-    async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+    async fn redeem(&self, used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError>;
     /// Deletes challenges made before `made_before`, `limit` at most, in one short step that waits for
     /// no row another request holds: how many it deleted.
-    async fn delete_expired_challenges(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+    async fn delete_expired_challenges(&self, made_before: Timestamp, limit: u32) -> Result<u64, StoreError>;
 }
 
 /// This method's part of the suite every store must pass ([`crate::store::testing`]).

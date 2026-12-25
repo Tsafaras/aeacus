@@ -2,14 +2,15 @@
 //! method's store reads.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use sqlx::Row;
 use uuid::Uuid;
 
 use super::identities::has_identity;
 use super::sessions::grant as make;
 use super::users::{confirm, lock_user, stamp_email, user};
-use super::{PgStore, failed};
+use super::{PgStore, at, failed};
 use crate::core::error::StoreError;
 use crate::core::model::{EMAIL, User};
 use crate::core::secret::Secret;
@@ -26,7 +27,7 @@ impl EmailCodeStore for PgStore {
         user: &User,
         code_hash: &Secret<String>,
         again: Option<Uuid>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (`lock_user`); a user deleted meanwhile fails the insert's foreign key.
@@ -42,7 +43,7 @@ impl EmailCodeStore for PgStore {
         .bind(user.id)
         .bind(code_hash.expose())
         .bind(again)
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -57,8 +58,8 @@ impl EmailCodeStore for PgStore {
         &self,
         request_hash: &Secret<String>,
         session: Option<Uuid>,
-        now: DateTime<Utc>,
-        quiet_before: DateTime<Utc>,
+        now: Timestamp,
+        quiet_before: Timestamp,
     ) -> Result<Tried, StoreError> {
         // One statement: the try is counted as the hash is read, and two at once are counted as two; for
         // a code that proves the user again, counted for the user as well, across codes (RFC 4226 section
@@ -80,8 +81,8 @@ impl EmailCodeStore for PgStore {
         )
         .summary("INSERT email_codes INSERT email_code_tries SELECT email_codes")
         .bind(request_hash.expose())
-        .bind(now)
-        .bind(quiet_before)
+        .bind(now.to_sqlx())
+        .bind(quiet_before.to_sqlx())
         .bind(session)
         .fetch_one(&self.pool)
         .await
@@ -99,7 +100,7 @@ impl EmailCodeStore for PgStore {
             user_id,
             code_hash: Secret::new(row.try_get("code_hash").map_err(failed)?),
             attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
-            saved_at: row.try_get("created_at").map_err(failed)?,
+            saved_at: at(&row, "created_at").map_err(failed)?,
             again_attempts: again.map(|again| u32::try_from(again).unwrap_or(u32::MAX)),
         }))
     }
@@ -110,7 +111,7 @@ impl EmailCodeStore for PgStore {
         code_hash: &Secret<String>,
         confirm_address: bool,
         grant: Grant,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Result<User, NotUsed>, StoreError> {
         let user_id = grant.user_id();
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -161,15 +162,15 @@ impl EmailCodeStore for PgStore {
 
     async fn delete_expired_codes(
         &self,
-        saved_before: DateTime<Utc>,
-        tried_before: DateTime<Utc>,
+        saved_before: Timestamp,
+        tried_before: Timestamp,
         limit: u32,
     ) -> Result<u64, StoreError> {
         let codes = trace::query(
             "DELETE FROM email_codes WHERE request_hash IN (SELECT request_hash FROM email_codes \
              WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
-        .bind(saved_before)
+        .bind(saved_before.to_sqlx())
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await;
@@ -178,7 +179,7 @@ impl EmailCodeStore for PgStore {
             "DELETE FROM email_code_tries WHERE user_id IN (SELECT user_id FROM email_code_tries \
              WHERE attempted_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
-        .bind(tried_before)
+        .bind(tried_before.to_sqlx())
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await;

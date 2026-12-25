@@ -3,7 +3,7 @@
 //! until one is used.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::core::error::StoreError;
@@ -23,7 +23,7 @@ pub struct CodeAttempt {
     /// How many tries at this code this makes.
     pub attempts: u32,
     /// When the code was saved.
-    pub saved_at: DateTime<Utc>,
+    pub saved_at: Timestamp,
     /// For a code asked for while signed in, the user's tries at those codes, whichever code they were
     /// at, since the last quiet spell, this one counted. None for any other code.
     pub again_attempts: Option<u32>,
@@ -54,7 +54,7 @@ pub trait EmailCodeStore: Send + Sync {
         user: &User,
         code_hash: &Secret<String>,
         again: Option<Uuid>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), StoreError>;
     /// Counts one try at the request's code, in the same step as it reads the code's hash, so that tries
     /// made at once are each counted. A code to prove the user again is reached only by the `session` that
@@ -67,8 +67,8 @@ pub trait EmailCodeStore: Send + Sync {
         &self,
         request_hash: &Secret<String>,
         session: Option<Uuid>,
-        now: DateTime<Utc>,
-        quiet_before: DateTime<Utc>,
+        now: Timestamp,
+        quiet_before: Timestamp,
     ) -> Result<Tried, StoreError>;
     /// Uses the request's code up, once, with all the user's others and its tries at codes that prove it
     /// again, and makes what is granted in the same step: `Gone` when that code is no longer the request's;
@@ -80,15 +80,15 @@ pub trait EmailCodeStore: Send + Sync {
         code_hash: &Secret<String>,
         confirm: bool,
         grant: Grant,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Result<User, NotUsed>, StoreError>;
     /// Deletes codes saved before `saved_before`, and users' tries last made before `tried_before`,
     /// `limit` at most of each, in short steps that wait for no row another request holds: how many it
     /// deleted.
     async fn delete_expired_codes(
         &self,
-        saved_before: DateTime<Utc>,
-        tried_before: DateTime<Utc>,
+        saved_before: Timestamp,
+        tried_before: Timestamp,
         limit: u32,
     ) -> Result<u64, StoreError>;
 }

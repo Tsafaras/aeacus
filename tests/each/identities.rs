@@ -25,7 +25,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{MethodRouter, post};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -193,7 +193,7 @@ async fn prepared(h: &Harness) -> (User, Value) {
     let id = user.id.parse().unwrap();
     let maker = named(&user, "maker");
     store
-        .add_identity(id, PROVIDER, &maker, Utc::now(), entry("identity_added"))
+        .add_identity(id, PROVIDER, &maker, Timestamp::now(), entry("identity_added"))
         .await
         .unwrap()
         .unwrap();
@@ -397,7 +397,7 @@ async fn a_change_to_the_ways_in_needs_a_proof_made_while_signed_in_and_the_last
     h.ask_code(&user.email).await.ok();
     let mine = h.typed(&user.email, &h.code_to(&user.email));
     let proved = h.as_user(&token, "POST", "/email-code/verify", mine).await;
-    let proved_at = h.clock.now().timestamp();
+    let proved_at = h.clock.now().as_second();
     assert_eq!(proved.ok(), &json!({"auth_time": proved_at}));
     assert!(proved.not_stored());
     let sessions = h.db.count("sessions", "user_id", &user.id).await;
@@ -438,12 +438,12 @@ async fn a_change_to_the_ways_in_needs_a_proof_made_while_signed_in_and_the_last
     // Proved again by the other way in: both are steps of the session, each method's newest, and the
     // address is removed. No e-mail method signs in by it any more.
     let proved = again(&h, &session["access_token"], &named(&user, "mine")).await;
-    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
+    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().as_second()}));
     let steps = h.db.the_cell("sessions", "amr", "user_id", &user.id).await;
     assert_eq!(
         steps,
         json!([
-            {"method": PROVIDER, "amr": "user", "at": h.clock.now().timestamp(), "again": true},
+            {"method": PROVIDER, "amr": "user", "at": h.clock.now().as_second(), "again": true},
             {"method": "email_code", "amr": "otp", "at": proved_at, "again": true},
         ])
     );
@@ -592,7 +592,7 @@ async fn a_code_is_not_used_up_once_its_address_is_no_way_in() {
         steps: vec![AmrEntry {
             method: "email_code".to_owned(),
             amr: "otp".to_owned(),
-            at: Utc::now().timestamp(),
+            at: Timestamp::now().as_second(),
             ..AmrEntry::default()
         }],
         account_role: None,
@@ -601,7 +601,7 @@ async fn a_code_is_not_used_up_once_its_address_is_no_way_in() {
         entry: entry("signed_in"),
     });
     let store = h.store();
-    let redeemed = store.redeem_code(&request, &hash, false, session, Utc::now());
+    let redeemed = store.redeem_code(&request, &hash, false, session, Timestamp::now());
     assert_eq!(redeemed.await.unwrap().err(), Some(NotUsed::WayInRemoved));
     let codes = h.db.count("email_codes", "user_id", &user.id).await;
     assert_eq!(codes, 1);

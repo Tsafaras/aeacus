@@ -2,7 +2,7 @@
 //! method's store reads.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -26,7 +26,7 @@ impl EmailCodeStore for SqliteStore {
         user: &User,
         code_hash: &Secret<String>,
         again: Option<Uuid>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // A user deleted meanwhile fails the insert's foreign key.
@@ -56,8 +56,8 @@ impl EmailCodeStore for SqliteStore {
         &self,
         request_hash: &Secret<String>,
         session: Option<Uuid>,
-        now: DateTime<Utc>,
-        quiet_before: DateTime<Utc>,
+        now: Timestamp,
+        quiet_before: Timestamp,
     ) -> Result<Tried, StoreError> {
         // Under the write lock: the try is counted as the hash is read, and two at once are counted as
         // two; for a code that proves the user again, counted for the user as well, across codes (RFC
@@ -118,7 +118,7 @@ impl EmailCodeStore for SqliteStore {
         code_hash: &Secret<String>,
         confirm_address: bool,
         grant: Grant,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Result<User, NotUsed>, StoreError> {
         let user_id = grant.user_id();
         let mut tx = self.write().await.map_err(failed)?;
@@ -169,8 +169,8 @@ impl EmailCodeStore for SqliteStore {
 
     async fn delete_expired_codes(
         &self,
-        saved_before: DateTime<Utc>,
-        tried_before: DateTime<Utc>,
+        saved_before: Timestamp,
+        tried_before: Timestamp,
         limit: u32,
     ) -> Result<u64, StoreError> {
         let turn = self.turn().await.map_err(failed)?;

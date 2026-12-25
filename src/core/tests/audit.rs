@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn an_entry_names_a_user_by_its_id_or_by_its_address_never_both() {
     let entry = |who: Who, reason| AuditEntry {
-        at: Utc::now(),
+        at: Timestamp::now(),
         action: "sign_in_refused",
         who,
         reason,

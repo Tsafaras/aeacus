@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::sqlite::SqliteRow;
 use sqlx::types::Json as SqlJson;
 use sqlx::{Executor, Row, Sqlite, SqliteConnection};
@@ -65,7 +65,7 @@ pub(super) async fn is_there(connection: &mut SqliteConnection, id: Uuid) -> Res
 pub(super) async fn insert(
     connection: &mut SqliteConnection,
     new: &NewUser,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<bool, StoreError> {
     let (banned, banned_until) = new.ban.kept();
     let inserted = trace::query(
@@ -94,11 +94,7 @@ pub(super) async fn insert(
 }
 
 /// A user confirmed: the address confirmed.
-pub(super) async fn confirm(
-    connection: &mut SqliteConnection,
-    id: Uuid,
-    now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+pub(super) async fn confirm(connection: &mut SqliteConnection, id: Uuid, now: Timestamp) -> Result<(), sqlx::Error> {
     trace::query("UPDATE auth_users SET confirmed_at = $2, updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(micros(now))
@@ -113,7 +109,7 @@ pub(super) async fn confirm(
 pub(super) async fn stamp_email(
     connection: &mut SqliteConnection,
     id: Uuid,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(), sqlx::Error> {
     trace::query("UPDATE auth_users SET email_sent_at = $2, updated_at = $2 WHERE id = $1")
         .bind(id)
@@ -187,12 +183,7 @@ impl Users for SqliteStore {
         Ok((users, total as u64))
     }
 
-    async fn create_user(
-        &self,
-        new: NewUser,
-        now: DateTime<Utc>,
-        entry: AuditEntry,
-    ) -> Result<Option<User>, StoreError> {
+    async fn create_user(&self, new: NewUser, now: Timestamp, entry: AuditEntry) -> Result<Option<User>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         if !insert(&mut tx, &new, now).await? {
             return Ok(None);
@@ -208,7 +199,7 @@ impl Users for SqliteStore {
         id: Uuid,
         change: UserChange,
         most: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Changed, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -294,7 +285,7 @@ impl Users for SqliteStore {
     async fn claim_email(
         &self,
         id: Uuid,
-        now: DateTime<Utc>,
+        now: Timestamp,
         interval: Duration,
         allowed: &(dyn Fn() -> bool + Sync),
     ) -> Result<EmailClaim, StoreError> {

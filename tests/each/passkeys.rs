@@ -21,7 +21,7 @@ use aeacus::{PasskeySettings, Passkeys, Secret, SignInMethod, TotpKeys};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::Utc;
+use jiff::Timestamp;
 use rcgen::{KeyPair, PublicKeyData as _, SignatureAlgorithm, SigningKey as _};
 use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_RSA_SHA256};
 use serde::Serialize;
@@ -1429,7 +1429,7 @@ impl Part for PasskeysPart {
     async fn prepare(&self, _: Situation, user: Option<&Account>, store: &TestStore) {
         // A sign-in's challenge, made as the route makes one, then given the probe's id.
         let method = Passkeys::new(Arc::new(store.clone()), settings()).unwrap();
-        let made = method.challenge(Utc::now()).await.unwrap();
+        let made = method.challenge(Timestamp::now()).await.unwrap();
         let made = made["challenge_id"].as_str().unwrap();
         let db = store.db();
         db.delete("passkey_challenges", "id", CHALLENGE).await;
@@ -1455,7 +1455,7 @@ impl Part for PasskeysPart {
             sign_count: 0,
             name: "Phone".to_owned(),
         };
-        let added = store.add_passkey(user.id, &new, Utc::now(), entry("identity_added"));
+        let added = store.add_passkey(user.id, &new, Timestamp::now(), entry("identity_added"));
         assert!(added.await.unwrap().is_some());
     }
 }

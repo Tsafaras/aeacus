@@ -36,7 +36,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use p256::pkcs8::EncodePrivateKey;
 use serde_json::{Value, json};
@@ -145,7 +145,7 @@ pub fn unreached_store() -> TestStore {
 /// An audit entry for a step a test asks of the store itself, about nobody.
 pub fn entry(action: &'static str) -> AuditEntry {
     AuditEntry {
-        at: Utc::now(),
+        at: Timestamp::now(),
         action,
         who: Who::Unknown,
         reason: None,
@@ -190,7 +190,7 @@ mod stored_types {
 #[cfg(feature = "totp")]
 mod totp_stored {
     use aeacus::methods::totp::store::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use uuid::Uuid;
 
     use super::stored_types::*;
@@ -199,12 +199,12 @@ mod totp_stored {
         TotpStore {
             fn is_on(user_id: Uuid) -> Result<bool, StoreError>;
             fn recovery_codes_left(user_id: Uuid) -> Result<Option<u32>, StoreError>;
-            fn save_secret(user_id: Uuid, sealed: &Sealed, now: DateTime<Utc>) -> Result<bool, StoreError>;
-            fn attempt(user_id: Uuid, recovery_hash: Option<&Secret<String>>, now: DateTime<Utc>, quiet_before: DateTime<Utc>) -> Result<Option<Attempt>, StoreError>;
-            fn redeem(used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
-            fn replace_recovery_codes(used: Use, hashes: Vec<Secret<String>>, now: DateTime<Utc>, entry: AuditEntry) -> Result<bool, StoreError>;
-            fn remove(user_id: Uuid, used: Option<Use>, now: DateTime<Utc>, entry: AuditEntry) -> Result<bool, StoreError>;
-            fn delete_unconfirmed(made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+            fn save_secret(user_id: Uuid, sealed: &Sealed, now: Timestamp) -> Result<bool, StoreError>;
+            fn attempt(user_id: Uuid, recovery_hash: Option<&Secret<String>>, now: Timestamp, quiet_before: Timestamp) -> Result<Option<Attempt>, StoreError>;
+            fn redeem(used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError>;
+            fn replace_recovery_codes(used: Use, hashes: Vec<Secret<String>>, now: Timestamp, entry: AuditEntry) -> Result<bool, StoreError>;
+            fn remove(user_id: Uuid, used: Option<Use>, now: Timestamp, entry: AuditEntry) -> Result<bool, StoreError>;
+            fn delete_unconfirmed(made_before: Timestamp, limit: u32) -> Result<u64, StoreError>;
             fn count_by_key() -> Result<Vec<(String, u64)>, StoreError>;
         }
     }
@@ -213,22 +213,22 @@ mod totp_stored {
 #[cfg(feature = "passkeys")]
 mod passkeys_stored {
     use aeacus::methods::passkeys::store::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use uuid::Uuid;
 
     use super::stored_types::*;
 
     crate::recorded! {
         PasskeyStore {
-            fn save_challenge(id: Uuid, user_id: Option<Uuid>, state: &Value, now: DateTime<Utc>) -> Result<(), StoreError>;
+            fn save_challenge(id: Uuid, user_id: Option<Uuid>, state: &Value, now: Timestamp) -> Result<(), StoreError>;
             fn challenge(id: Uuid) -> Result<Option<Challenge>, StoreError>;
             fn take_challenge(id: Uuid, user_id: Uuid) -> Result<Option<Challenge>, StoreError>;
             fn passkey(credential_id: &str) -> Result<Option<Found>, StoreError>;
             fn passkeys(user_id: Uuid) -> Result<Vec<Listed>, StoreError>;
-            fn add_passkey(user_id: Uuid, new: &NewPasskey, now: DateTime<Utc>, entry: AuditEntry) -> Result<Option<Identity>, StoreError>;
+            fn add_passkey(user_id: Uuid, new: &NewPasskey, now: Timestamp, entry: AuditEntry) -> Result<Option<Identity>, StoreError>;
             fn rename_passkey(user_id: Uuid, id: Uuid, name: &str, entry: AuditEntry) -> Result<bool, StoreError>;
-            fn redeem(used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
-            fn delete_expired_challenges(made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+            fn redeem(used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError>;
+            fn delete_expired_challenges(made_before: Timestamp, limit: u32) -> Result<u64, StoreError>;
         }
     }
 }
@@ -236,24 +236,24 @@ mod passkeys_stored {
 #[cfg(feature = "oidc")]
 mod oidc_stored {
     use aeacus::methods::oidc::store::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use uuid::Uuid;
 
     use super::stored_types::*;
 
     crate::recorded! {
         OidcStore {
-            fn save_flow(new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError>;
+            fn save_flow(new: &NewFlow, now: Timestamp) -> Result<(), StoreError>;
             fn flow(state_hash: &Secret<String>) -> Result<Option<Flow>, StoreError>;
-            fn issue_code(state_hash: &Secret<String>, code_hash: &Secret<String>, account: &Account, now: DateTime<Utc>, entry: AuditEntry) -> Result<bool, StoreError>;
+            fn issue_code(state_hash: &Secret<String>, code_hash: &Secret<String>, account: &Account, now: Timestamp, entry: AuditEntry) -> Result<bool, StoreError>;
             fn answered(code_hash: &Secret<String>) -> Result<Option<Answered>, StoreError>;
-            fn redeem(code_hash: &Secret<String>, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
-            fn end_reused(code_hash: &Secret<String>, now: DateTime<Utc>) -> Result<u64, StoreError>;
-            fn save_link(new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError>;
-            fn start_link(start_hash: &Secret<String>, provider: &str, state_hash: &Secret<String>, browser_hash: &Secret<String>, made_after: DateTime<Utc>) -> Result<Option<Uuid>, StoreError>;
+            fn redeem(code_hash: &Secret<String>, link: Link, grant: Grant, now: Timestamp) -> Result<Option<Linked>, StoreError>;
+            fn end_reused(code_hash: &Secret<String>, now: Timestamp) -> Result<u64, StoreError>;
+            fn save_link(new: &NewLink, now: Timestamp) -> Result<(), StoreError>;
+            fn start_link(start_hash: &Secret<String>, provider: &str, state_hash: &Secret<String>, browser_hash: &Secret<String>, made_after: Timestamp) -> Result<Option<Uuid>, StoreError>;
             fn answered_link(code_hash: &Secret<String>) -> Result<Option<LinkAnswered>, StoreError>;
-            fn add_linked(code_hash: &Secret<String>, user_id: Uuid, session_id: Uuid, subject: &str, now: DateTime<Utc>, entry: AuditEntry) -> Result<Option<Identity>, StoreError>;
-            fn delete_expired_flows(unanswered_before: DateTime<Utc>, issued_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+            fn add_linked(code_hash: &Secret<String>, user_id: Uuid, session_id: Uuid, subject: &str, now: Timestamp, entry: AuditEntry) -> Result<Option<Identity>, StoreError>;
+            fn delete_expired_flows(unanswered_before: Timestamp, issued_before: Timestamp, limit: u32) -> Result<u64, StoreError>;
         }
     }
 }
@@ -261,20 +261,20 @@ mod oidc_stored {
 #[cfg(feature = "clients")]
 mod clients_stored {
     use aeacus::methods::clients::store::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use uuid::Uuid;
 
     use super::stored_types::*;
 
     crate::recorded! {
         ClientStore {
-            fn add_client(user_id: Uuid, new: &NewClient, most: u32, now: DateTime<Utc>, entry: AuditEntry) -> Result<Added, StoreError>;
+            fn add_client(user_id: Uuid, new: &NewClient, most: u32, now: Timestamp, entry: AuditEntry) -> Result<Added, StoreError>;
             fn clients(user_id: Uuid) -> Result<Vec<Client>, StoreError>;
             fn client(id: Uuid) -> Result<Option<Found>, StoreError>;
-            fn revoke_client(user_id: Uuid, id: Uuid, now: DateTime<Utc>, entry: AuditEntry) -> Result<Option<Client>, StoreError>;
-            fn use_client(id: Uuid, assertion: Option<&Assertion>, now: DateTime<Utc>, stamp_before: DateTime<Utc>, entry: AuditEntry) -> Result<Option<User>, StoreError>;
-            fn delete_expired_clients(before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
-            fn delete_expired_assertions(before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+            fn revoke_client(user_id: Uuid, id: Uuid, now: Timestamp, entry: AuditEntry) -> Result<Option<Client>, StoreError>;
+            fn use_client(id: Uuid, assertion: Option<&Assertion>, now: Timestamp, stamp_before: Timestamp, entry: AuditEntry) -> Result<Option<User>, StoreError>;
+            fn delete_expired_clients(before: Timestamp, limit: u32) -> Result<u64, StoreError>;
+            fn delete_expired_assertions(before: Timestamp, limit: u32) -> Result<u64, StoreError>;
         }
     }
 }
@@ -652,10 +652,10 @@ pub fn captured_spans() -> &'static Spans {
     &captured().1
 }
 
-pub struct TestClock(pub Mutex<DateTime<Utc>>);
+pub struct TestClock(pub Mutex<Timestamp>);
 
 impl Clock for TestClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         *self.0.lock().unwrap()
     }
 }
@@ -1012,11 +1012,11 @@ impl Harness {
     }
 
     pub fn advance(&self, seconds: i64) {
-        *self.clock.0.lock().unwrap() += Duration::seconds(seconds);
+        *self.clock.0.lock().unwrap() += SignedDuration::from_secs(seconds);
     }
 
     pub fn admin_key(&self) -> String {
-        let day = self.clock.now() + Duration::days(1);
+        let day = self.clock.now() + SignedDuration::from_hours(24);
         admin_keys().admin_key(ISSUER, day).unwrap().into_inner()
     }
 

@@ -1,14 +1,15 @@
 //! A user's ways in, in `identities`, and the linking step of a method that vouches for an address.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::audit::record;
 use super::sessions::make;
 use super::users::{confirm, lock_user, user};
-use super::{PgStore, failed};
+use super::{PgStore, at, failed};
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{EMAIL, Identity, User};
@@ -27,7 +28,7 @@ fn identity_of(row: &sqlx::postgres::PgRow) -> Result<Identity, sqlx::Error> {
         user_id: row.try_get("user_id")?,
         kind: row.try_get("kind")?,
         subject: row.try_get("subject")?,
-        created_at: row.try_get("created_at")?,
+        created_at: at(row, "created_at")?,
     })
 }
 
@@ -52,7 +53,7 @@ pub(super) async fn insert(
     user_id: Uuid,
     kind: &str,
     subject: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Option<Identity>, StoreError> {
     // A conflict inserts nothing and leaves the transaction usable.
     let row = trace::query(concat!(
@@ -64,7 +65,7 @@ pub(super) async fn insert(
     .bind(user_id)
     .bind(kind)
     .bind(subject)
-    .bind(now)
+    .bind(now.to_sqlx())
     .fetch_optional(&mut *connection)
     .await
     .map_err(failed)?;
@@ -106,7 +107,7 @@ impl Identities for PgStore {
         user_id: Uuid,
         kind: &str,
         subject: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -163,7 +164,7 @@ impl Identities for PgStore {
         Ok(Removal::Removed(identity, Box::new(owner)))
     }
 
-    async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError> {
+    async fn link_identity(&self, link: Link, grant: Grant, now: Timestamp) -> Result<Option<Linked>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         let linked = linked(&mut tx, &link, &grant, now).await?;
         if linked.is_some() {
@@ -179,7 +180,7 @@ pub(super) async fn linked(
     tx: &mut PgConnection,
     link: &Link,
     grant: &Grant,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Option<Linked>, StoreError> {
     let user_id = grant.user_id();
     // A sign-up: the user is made here, or, its address taken by now, nothing is.
@@ -206,7 +207,7 @@ pub(super) async fn linked(
         None => {
             // Matched by the address: it must still be this user's.
             let Some(email) = &link.email else { return Ok(None) };
-            let confirmed: Option<Option<DateTime<Utc>>> =
+            let confirmed: Option<Option<jiff_sqlx::Timestamp>> =
                 trace::query_scalar("SELECT confirmed_at FROM users WHERE id = $1 AND email = $2")
                     .bind(user_id)
                     .bind(email)

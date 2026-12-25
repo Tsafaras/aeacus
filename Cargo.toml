@@ -32,6 +32,7 @@ members = ["demo", "demo/src-tauri", "xtask"]
 default = []
 # PostgreSQL: the store, the auth schema it works on, and the claims hook as a function.
 postgres = [
+    "dep:jiff-sqlx",
     "dep:sqlx",
     "sqlx/postgres",
     "sqlx/tls-rustls-aws-lc-rs-native-roots",
@@ -77,12 +78,13 @@ base64 = "0.23.1"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = [
     "alloc",
 ], optional = true }
-chrono = { version = "0.4.39", default-features = false, features = [
-    "clock",
-    "serde",
-    "std",
-] }
 hmac = { version = "0.13.0", optional = true }
+# The times, all in UTC: no time zone, nor a database of them. Below: a time in the last second there is was not
+# read back from its microseconds.
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
+jiff-sqlx = { version = "1.0.0", default-features = false, features = [
+    "postgres",
+], optional = true }
 # Below: RUSTSEC-2026-0669 and eleven before it.
 lettre = { version = "0.11.26", default-features = false, features = [
     "builder",
@@ -112,7 +114,6 @@ sha1 = { version = "0.11.0", optional = true }
 sha2 = "0.11.0"
 # 0.9.0 has no feature for the TLS we use (`postgres`, above).
 sqlx = { version = "0.9.1", default-features = false, features = [
-    "chrono",
     "json",
     "runtime-tokio",
     "uuid",

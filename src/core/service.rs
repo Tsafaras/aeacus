@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::Instrument;
@@ -17,7 +17,7 @@ use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::{self, Deleted};
 use crate::core::input;
 use crate::core::logout::Teller;
-use crate::core::model::{AmrEntry, Ban, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User, format_time};
+use crate::core::model::{AmrEntry, Ban, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User};
 use crate::core::ports::{
     Background, ClaimsHook, Clock, Email, HookInput, Keys, LogoutReceiver, Mailer, NoHook, SystemClock, VerifiedToken,
 };
@@ -247,7 +247,7 @@ pub struct Vouched {
     /// When the method says the user authenticated, where it knows (an ID token's `auth_time`, OpenID
     /// Connect Core section 2): the step's time in place of now. A proof again made before the
     /// caller's session is refused: it is the sign-in that opened it, or older.
-    pub authenticated_at: Option<DateTime<Utc>>,
+    pub authenticated_at: Option<Timestamp>,
 }
 
 /// What a client of a user's proved, for [`Core::sign_in_client`]: whose it is, which client, and the
@@ -282,7 +282,7 @@ struct Step<'a> {
     factor: Factor,
     follows: Option<&'a Ticket>,
     /// When the user authenticated, if the method says ([`Vouched::authenticated_at`]): else now.
-    at: Option<DateTime<Utc>>,
+    at: Option<Timestamp>,
     /// Where the proof came from, for what a session keeps of it.
     origin: Origin,
 }
@@ -292,7 +292,7 @@ struct Step<'a> {
 struct Planned {
     grant: Grant,
     signed_in: SignedIn,
-    now: DateTime<Utc>,
+    now: Timestamp,
     /// A session is made, and the user's last sign-in is older than [`AuthConfig::notify_after_away`].
     away: bool,
     /// The session made, and where from: for [`Core::opened`].
@@ -482,8 +482,8 @@ impl Core {
     pub async fn ticket(&self, token: &Secret<String>) -> Result<Option<Ticket>, AuthError> {
         let found = self.store.ticket(&sha256_hex(token)).await;
         let found = found.map_err(store_failed("Database error finding the ticket"))?;
-        let good_until = |ticket: &Ticket| ticket.created_at + self.config.second_step_lifetime;
-        Ok(found.filter(|ticket| self.clock.now() <= good_until(ticket)))
+        let since = self.clock.now() - self.config.second_step_lifetime;
+        Ok(found.filter(|ticket| ticket.created_at >= since))
     }
 
     /// The refusal of a banned user, with its reason on the trail; for a method that refuses before any
@@ -647,7 +647,7 @@ impl Core {
             .as_ref()
             .and_then(|caller| caller.steps.iter().map(|step| step.at).min());
         if let (Some(at), Some(opened)) = (at, opened)
-            && at.timestamp() <= opened
+            && at.as_second() <= opened
         {
             let refusal = AuthError::new(
                 401,
@@ -661,7 +661,7 @@ impl Core {
         let made = AmrEntry {
             method: method.name().to_owned(),
             amr: amr.to_owned(),
-            at: at.timestamp(),
+            at: at.as_second(),
             again: session_id.is_some(),
             factor,
         };
@@ -676,7 +676,7 @@ impl Core {
                     let next = AmrEntry {
                         method: second.name().to_owned(),
                         amr: second.amr().to_owned(),
-                        at: now.timestamp(),
+                        at: now.as_second(),
                         again: false,
                         factor: Factor::Second,
                     };
@@ -720,7 +720,7 @@ impl Core {
                 entry: self.entry(origin, "proved_again", trail.clone()),
             };
             let signed_in = SignedIn::Step {
-                auth_time: at.timestamp(),
+                auth_time: at.as_second(),
             };
             return Ok(Planned {
                 grant,
@@ -816,7 +816,7 @@ impl Core {
         account_role: Option<String>,
         bearer: Option<&Secret<String>>,
         mut trail: Trail,
-        link: impl Fn(Link, Grant, DateTime<Utc>) -> F + Send,
+        link: impl Fn(Link, Grant, Timestamp) -> F + Send,
     ) -> Result<SignedIn, AuthError>
     where
         F: Future<Output = Result<Option<Linked>, StoreError>> + Send,
@@ -856,7 +856,7 @@ impl Core {
         account_role: Option<String>,
         bearer: Option<&Secret<String>>,
         trail: &mut Trail,
-        store_step: impl Fn(Link, Grant, DateTime<Utc>) -> F + Send,
+        store_step: impl Fn(Link, Grant, Timestamp) -> F + Send,
     ) -> Result<(SignedIn, Linked), AuthError>
     where
         F: Future<Output = Result<Option<Linked>, StoreError>> + Send,
@@ -973,7 +973,7 @@ impl Core {
     /// such as email address, phone number, MFA configuration". Refused as RFC 9470 section 3 says
     /// (`insufficient_user_authentication`; the HTTP API adds its `max_age`).
     pub fn require_fresh_proof(&self, caller: &Authenticated) -> Result<(), AuthError> {
-        let since = (self.clock.now() - self.config.fresh_proof).timestamp();
+        let since = (self.clock.now() - self.config.fresh_proof).as_second();
         let again = |step: &AmrEntry| step.again && step.factor != Factor::Second && step.at >= since;
         if caller.steps.iter().any(again) {
             return Ok(());
@@ -1171,11 +1171,11 @@ impl Core {
         expires_at: i64,
         refresh_token: Secret<String>,
         user: User,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Session {
         Session {
             access_token,
-            expires_in: expires_at - now.timestamp(),
+            expires_in: expires_at - now.as_second(),
             expires_at,
             refresh_token,
             user,
@@ -1193,9 +1193,9 @@ impl Core {
         steps: &[AmrEntry],
         method: &str,
         account_role: Option<&str>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(Json, i64), AuthError> {
-        let expires_at = (now + self.config.access_token_lifetime).timestamp();
+        let expires_at = (now + self.config.access_token_lifetime).as_second();
         // Each step's RFC 8176 value, in the order the steps were made: a code e-mailed and a code of an
         // authenticator app are two `otp`.
         let amr: Vec<&str> = steps.iter().rev().map(|step| step.amr.as_str()).collect();
@@ -1206,7 +1206,7 @@ impl Core {
             "aud": self.config.audience,
             "sub": user.id,
             "client_id": self.config.client_id(),
-            "iat": now.timestamp(),
+            "iat": now.as_second(),
             "jti": Uuid::new_v4(),
             // Section 2.2.1, as OpenID Connect Core section 2 defines them: the same at every renewal.
             "auth_time": steps.iter().map(|step| step.at).max(),
@@ -1240,7 +1240,7 @@ impl Core {
         claims: Json,
         method: &str,
         account_role: Option<&str>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         kept: &[&str],
     ) -> Result<Json, AuthError> {
         let input = HookInput {
@@ -1287,7 +1287,7 @@ impl Core {
         delegated: Result<Delegated, AuthError>,
         refusal: AuthError,
         mut trail: Trail,
-        redeem: impl FnOnce(AuditEntry, DateTime<Utc>) -> F + Send,
+        redeem: impl FnOnce(AuditEntry, Timestamp) -> F + Send,
     ) -> Result<ClientToken, AuthError>
     where
         F: Future<Output = Result<Option<User>, StoreError>> + Send,
@@ -1311,7 +1311,7 @@ impl Core {
         delegated: Delegated,
         refusal: AuthError,
         trail: &mut Trail,
-        redeem: impl FnOnce(AuditEntry, DateTime<Utc>) -> F,
+        redeem: impl FnOnce(AuditEntry, Timestamp) -> F,
     ) -> Result<ClientToken, AuthError>
     where
         F: Future<Output = Result<Option<User>, StoreError>>,
@@ -1324,7 +1324,7 @@ impl Core {
         if user.is_banned(now) {
             return Err(trail.refuse("banned", refusal));
         }
-        let expires_at = (now + self.config.access_token_lifetime).timestamp();
+        let expires_at = (now + self.config.access_token_lifetime).as_second();
         let mut claims = json!({
             // RFC 9068 section 2.2, the user's token, the client's `client_id`.
             "iss": self.config.issuer,
@@ -1332,7 +1332,7 @@ impl Core {
             "aud": self.config.audience,
             "sub": user.id,
             "client_id": client_id,
-            "iat": now.timestamp(),
+            "iat": now.as_second(),
             "jti": Uuid::new_v4(),
             // RFC 8693 section 4.1: the client acts for the user.
             "act": {"sub": client_id},
@@ -1364,7 +1364,7 @@ impl Core {
         tracing::info!(user_id = %user.id, %client_id, "a client's token issued");
         Ok(ClientToken {
             access_token,
-            expires_in: expires_at - now.timestamp(),
+            expires_in: expires_at - now.as_second(),
         })
     }
 
@@ -1375,7 +1375,7 @@ impl Core {
         steps: &[AmrEntry],
         method: &str,
         account_role: Option<&str>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(Secret<String>, i64), AuthError> {
         let customized = self.customized_claims(user, session_id, steps, method, account_role, now);
         let (claims, expires_at) = customized.await?;
@@ -1400,7 +1400,7 @@ impl Core {
                 .ok_or_else(|| token_invalid("exp claim must be a number"))?,
         };
         // It ends in that second: "on or after which the JWT MUST NOT be accepted".
-        let now = self.clock.now().timestamp() as f64;
+        let now = self.clock.now().as_second() as f64;
         if now >= exp {
             return Err(token_invalid("token has invalid claims: token is expired"));
         }
@@ -1777,8 +1777,8 @@ impl AuthService {
             let amr: Vec<&str> = kept.steps.iter().rev().map(|step| step.amr.as_str()).collect();
             let mut shown = json!({
                 "id": kept.id,
-                "created_at": format_time(&kept.created_at),
-                "refreshed_at": kept.refreshed_at.as_ref().map(format_time),
+                "created_at": kept.created_at.to_string(),
+                "refreshed_at": kept.refreshed_at.map(|at| at.to_string()),
                 "auth_time": kept.steps.iter().map(|step| step.at).max(),
                 "amr": amr,
                 "current": kept.id == current,

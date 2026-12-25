@@ -47,7 +47,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -827,7 +827,7 @@ impl Oidc {
             // An answer at another provider's redirection URI: a mix-up (RFC 9700 section 4.4).
             return Err(trail.refuse("wrong_provider", refused()));
         }
-        if now > flow.created_at + self.settings.lifetime {
+        if flow.created_at < now - self.settings.lifetime {
             return Err(trail.refuse("expired", refused()));
         }
         let key = key.unwrap_or_else(|| Secret::new(String::new()));
@@ -1021,7 +1021,7 @@ impl Oidc {
         if !bool::from(challenge.as_bytes().ct_eq(answered.code_challenge.expose().as_bytes())) {
             return Err(trail.refuse("wrong_verifier", invalid_grant()));
         }
-        if core.clock.now() > answered.code_issued_at + self.settings.code_lifetime {
+        if answered.code_issued_at < core.clock.now() - self.settings.code_lifetime {
             return Err(trail.refuse("flow_expired", invalid_grant()));
         }
         Ok(())
@@ -1277,7 +1277,7 @@ impl SignInMethod for Oidc {
     }
 
     /// A flow goes `kept` after it ran out, answered, traded or not.
-    async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
+    async fn delete_expired(&self, now: Timestamp, kept: Duration) -> Result<u64, StoreError> {
         let unanswered_before = now - self.settings.lifetime - kept;
         let issued_before = now - self.settings.code_lifetime - kept;
         in_batches(|limit| self.store.delete_expired_flows(unanswered_before, issued_before, limit)).await

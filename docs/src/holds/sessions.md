@@ -49,7 +49,8 @@ A renewal past a limit is refused with `session_ended`, and deletes the session.
 - **Another user's session is no session** (`session_not_found`), as one that never was.
 - **A ban ends the user's sessions**, in the step that sets it (ASVS 7.4.2), and none is made behind it. It
   is timed (`ban_duration`, `1h30m`) or, without one, lasts until an admin lifts it (`"banned": false`, which lifts
-  either kind). `ban_duration` without `"banned": true` is refused.
+  either kind). `ban_duration` without `"banned": true` is refused, and so is one that ends after
+  9999-12-30T22:00:00Z.
 
 ## What is kept of a device
 

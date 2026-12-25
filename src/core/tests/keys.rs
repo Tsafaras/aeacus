@@ -115,7 +115,7 @@ fn publishes_public_halves_only() {
 #[test]
 fn an_admin_key_is_typed_signed_by_the_host_and_for_this_server_alone() {
     let (keys, host) = (test_keys(), admin_keys());
-    let expires_at = DateTime::from_timestamp(1, 0).unwrap();
+    let expires_at = Timestamp::from_second(1).unwrap();
     let key = host.admin_key(ISS, expires_at).unwrap();
     let header = jsonwebtoken::decode_header(key.expose()).unwrap();
     assert_eq!(

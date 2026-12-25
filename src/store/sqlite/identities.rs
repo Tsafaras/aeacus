@@ -1,7 +1,7 @@
 //! A user's ways in, in `auth_identities`, and the linking step of a method that vouches for an address.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
@@ -53,7 +53,7 @@ pub(super) async fn insert(
     user_id: Uuid,
     kind: &str,
     subject: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Option<Identity>, StoreError> {
     // A conflict inserts nothing and leaves the transaction usable.
     let row = trace::query(concat!(
@@ -107,7 +107,7 @@ impl Identities for SqliteStore {
         user_id: Uuid,
         kind: &str,
         subject: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -164,7 +164,7 @@ impl Identities for SqliteStore {
         Ok(Removal::Removed(identity, Box::new(owner)))
     }
 
-    async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError> {
+    async fn link_identity(&self, link: Link, grant: Grant, now: Timestamp) -> Result<Option<Linked>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         let linked = linked(&mut tx, &link, &grant, now).await?;
         if linked.is_some() {
@@ -180,7 +180,7 @@ pub(super) async fn linked(
     tx: &mut SqliteConnection,
     link: &Link,
     grant: &Grant,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Option<Linked>, StoreError> {
     let user_id = grant.user_id();
     // A sign-up: the user is made here, or, its address taken by now, nothing is.

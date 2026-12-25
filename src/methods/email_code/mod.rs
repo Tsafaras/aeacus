@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rand::TryRng;
 use rand::rngs::SysRng;
 use serde::Deserialize;
@@ -420,7 +420,7 @@ impl EmailCode {
         {
             return Err(trail.refuse("too_many_attempts_again", refused()));
         }
-        if now > attempt.saved_at + self.settings.lifetime {
+        if attempt.saved_at < now - self.settings.lifetime {
             return Err(trail.refuse("expired", refused()));
         }
         if !right {
@@ -468,7 +468,7 @@ impl Proof for CodeProof {
         self.failed
     }
 
-    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError> {
         let redeemed = self
             .store
             .redeem_code(&self.request_hash, &self.code_hash, self.confirms, grant, now)
@@ -508,7 +508,7 @@ impl SignInMethod for EmailCode {
     }
 
     /// A code goes `kept` after it ran out; a used one went as it was used.
-    async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
+    async fn delete_expired(&self, now: Timestamp, kept: Duration) -> Result<u64, StoreError> {
         let saved_before = now - self.settings.lifetime - kept;
         // A user's tries at codes to prove it again count from one after a quiet spell anyway.
         let tried_before = now - self.settings.again_quiet - kept;

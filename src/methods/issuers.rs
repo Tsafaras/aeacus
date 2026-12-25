@@ -7,8 +7,9 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
 use reqwest::header::{ACCEPT, HeaderMap};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -24,10 +25,10 @@ use crate::methods::jwk::Key;
 struct Entry<D> {
     document: Arc<D>,
     jwks_uri: String,
-    document_until: DateTime<Utc>,
+    document_until: Timestamp,
     keys: Arc<Vec<Key>>,
-    keys_until: DateTime<Utc>,
-    refetched_at: Option<DateTime<Utc>>,
+    keys_until: Timestamp,
+    refetched_at: Option<Timestamp>,
 }
 
 #[derive(Deserialize)]
@@ -75,7 +76,7 @@ impl<D: DeserializeOwned> Issuers<D> {
     }
 
     /// The issuer's discovery document, and until when it is kept.
-    async fn document(&self, issuer: &str, now: DateTime<Utc>) -> Result<(Document<D>, DateTime<Utc>), Why> {
+    async fn document(&self, issuer: &str, now: Timestamp) -> Result<(Document<D>, Timestamp), Why> {
         // Discovery section 4: the path appended to the issuer, a terminating "/" removed (section 4.1).
         let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
         let (body, headers) = self.get(&url, "discovery_failed").await?;
@@ -88,7 +89,7 @@ impl<D: DeserializeOwned> Issuers<D> {
     }
 
     /// The issuer's keys, and until when they are kept.
-    async fn key_set(&self, jwks_uri: &str, now: DateTime<Utc>) -> Result<(Arc<Vec<Key>>, DateTime<Utc>), Why> {
+    async fn key_set(&self, jwks_uri: &str, now: Timestamp) -> Result<(Arc<Vec<Key>>, Timestamp), Why> {
         let (body, headers) = self.get(jwks_uri, "keys_failed").await?;
         let set: KeySet = serde_json::from_slice(&body).map_err(|error| refused("keys_failed", error))?;
         let keys = set.keys.iter().filter_map(Key::read).collect();
@@ -104,7 +105,7 @@ impl<D: DeserializeOwned> Issuers<D> {
     /// What the issuer's document says, and its keys: kept while fresh, else fetched. A fetch that fails
     /// leaves what was kept as it was, to be tried again by the next request, and refuses those that waited
     /// on it as it was.
-    pub(crate) async fn kept(&self, issuer: &str, now: DateTime<Utc>) -> Result<(Arc<D>, Arc<Vec<Key>>), Why> {
+    pub(crate) async fn kept(&self, issuer: &str, now: Timestamp) -> Result<(Arc<D>, Arc<Vec<Key>>), Why> {
         let slot = self.slot(issuer);
         let (mut kept, may_fetch) = slot.lock().await;
         if let Some(entry) = kept.as_mut().filter(|entry| now < entry.document_until) {
@@ -134,7 +135,7 @@ impl<D: DeserializeOwned> Issuers<D> {
     /// 10.1.1: a key rotated in), at most once in [`REFETCH_EVERY`] for each issuer, so that tokens of
     /// made-up `kid`s can't have the issuer asked at every request: None when the last refetch was too
     /// recent.
-    async fn refetch(&self, issuer: &str, now: DateTime<Utc>) -> Result<Option<Arc<Vec<Key>>>, Why> {
+    async fn refetch(&self, issuer: &str, now: Timestamp) -> Result<Option<Arc<Vec<Key>>>, Why> {
         let slot = self.slot(issuer);
         let (mut kept, may_fetch) = slot.lock().await;
         let Some(entry) = kept.as_mut() else {
@@ -142,7 +143,7 @@ impl<D: DeserializeOwned> Issuers<D> {
         };
         if entry
             .refetched_at
-            .is_some_and(|at| now < at + Duration::seconds(REFETCH_EVERY))
+            .is_some_and(|at| now < at + Duration::from_secs(REFETCH_EVERY))
         {
             return Ok(None);
         }
@@ -155,7 +156,7 @@ impl<D: DeserializeOwned> Issuers<D> {
 
     /// A token's claims, if it is signed by a key of the issuer's, with that key's algorithm; else why not:
     /// `unknown_key`, or what [`Token::claims`] says. Its claims are the caller's to check.
-    pub(crate) async fn verify(&self, issuer: &str, token: &Token<'_>, now: DateTime<Utc>) -> Result<Json, Why> {
+    pub(crate) async fn verify(&self, issuer: &str, token: &Token<'_>, now: Timestamp) -> Result<Json, Why> {
         let (_, keys) = self.kept(issuer, now).await?;
         let key = match pick(&keys, token) {
             Some(key) => key,

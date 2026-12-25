@@ -68,7 +68,7 @@ async fn turn_on(h: &Harness, token: &str) -> Answer {
         return enrolled;
     }
     let secret = unbase32(enrolled.ok()["secret"].as_str().unwrap());
-    let code = code_at(&secret, h.clock.now().timestamp());
+    let code = code_at(&secret, h.clock.now().as_second());
     h.as_user(token, "POST", "/totp/verify", json!({"code": code})).await
 }
 
@@ -95,7 +95,7 @@ async fn a_user_just_signed_up_proves_itself_again_by_code_and_adds_a_way_in_at_
     assert_eq!(h.ask_code_again(&token, &user.email).await.ok(), &code_terms());
     assert_eq!(h.emails_to(&user.email), 2);
     let proved = verify_again(&h, &token, &user.email, &h.code_to(&user.email)).await;
-    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
+    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().as_second()}));
     let on = turn_on(&h, &token).await;
     assert_eq!(on.ok()["recovery_codes"].as_array().unwrap().len(), 10);
     // The address's interval was neither claimed nor moved.
@@ -127,7 +127,7 @@ async fn a_user_just_signed_up_proves_itself_again_by_link_and_adds_a_way_in_at_
     let (_, query, _) = h.open(&h.link_to(&email)).await.landing();
     let traded = json!({"code": query["code"], "code_verifier": verifier});
     let proved = h.as_user(&token, "POST", "/magic-link/session", traded).await;
-    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
+    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().as_second()}));
     turn_on(&h, &token).await.ok();
 }
 
@@ -230,7 +230,7 @@ async fn tries_at_codes_to_prove_oneself_again_are_the_user_s_across_codes_until
     h.ask_code_again(&token, &user.email).await.ok();
     let fifth = h.code_to(&user.email);
     let proved = verify_again(&h, &token, &user.email, &fifth).await;
-    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
+    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().as_second()}));
     let spent = h
         .audited(&user.id)
         .await
@@ -314,7 +314,7 @@ async fn strangers_tries_while_a_code_to_prove_oneself_again_waits_reach_nothing
     assert_eq!(again_tries(&h, &user).await, None);
     assert_eq!(other_session(&h, &user).await, 12);
     let proved = verify_again(&h, &mine, &user.email, &code).await;
-    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
+    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().as_second()}));
 }
 
 #[tokio::test]
@@ -349,7 +349,7 @@ async fn a_code_to_prove_oneself_again_is_taken_only_with_the_session_that_asked
         .refused(401, "code_invalid");
     assert_eq!(again_tries(&h, &user).await, Some(1));
     let proved = verify_again(&h, &mine, &user.email, &code).await;
-    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
+    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().as_second()}));
     turn_on(&h, &mine).await.ok();
 }
 
@@ -376,7 +376,7 @@ async fn a_link_to_prove_oneself_again_is_traded_only_with_the_session_that_aske
     }
     assert_eq!(other_session(&h, &user).await, 3);
     let proved = h.as_user(&mine, "POST", "/magic-link/session", traded).await;
-    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
+    assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().as_second()}));
 }
 
 /// A store that fails as it is asked whose session a bearer is has not said that it is nobody's: a right
@@ -419,7 +419,7 @@ async fn a_caller_that_could_not_be_looked_up_is_not_taken_for_a_stranger() {
     // Neither proof was used up by it.
     let steps = steps.as_str().map_or_else(|| steps.to_string(), str::to_owned);
     set(&steps).await;
-    let proved = json!({"auth_time": h.clock.now().timestamp()});
+    let proved = json!({"auth_time": h.clock.now().as_second()});
     assert_eq!(verify_again(&h, &mine, &user.email, &code).await.ok(), &proved);
     let by_link = h.as_user(&mine, "POST", "/magic-link/session", traded).await;
     assert_eq!(by_link.ok(), &proved);

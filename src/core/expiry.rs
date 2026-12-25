@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::Timestamp;
 
 use crate::core::config::AuthConfig;
 use crate::core::error::StoreError;
@@ -78,17 +78,14 @@ where
 ///
 /// What ran out is kept for `expired_retention` so that a client late with it is still told it has
 /// expired, not that it never was.
-pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> Vec<Expired> {
+pub fn rules(config: &AuthConfig, now: Timestamp, next_run_in: Duration) -> Vec<Expired> {
     // The invariant: just before any run, no audit entry is older than `audit_retention`. An entry
     // written at or after `now + next_run_in - audit_retention` is at most `audit_retention` old when
     // the next run starts, which deletes it then if it must; any entry written before that would be
     // older than allowed by then, with no run in between to delete it, so it goes now. Deleting those
     // older than `now - audit_retention` instead would leave entries up to `audit_retention +
     // next_run_in` old.
-    let next_run = TimeDelta::from_std(next_run_in)
-        .ok()
-        .and_then(|next_run_in| now.checked_add_signed(next_run_in))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    let next_run = now.checked_add(next_run_in).unwrap_or(Timestamp::MAX);
     let written_before = next_run - config.audit_retention;
     vec![
         Expired::RevokedRefreshTokens {
@@ -105,3 +102,7 @@ pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> 
         },
     ]
 }
+
+#[cfg(test)]
+#[path = "tests/expiry.rs"]
+mod tests;

@@ -15,7 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -166,7 +166,7 @@ pub struct GeneratedLink {
 
 impl GeneratedLink {
     /// The answer, its user as of `now`. Writes the token out.
-    pub fn to_json(&self, now: DateTime<Utc>) -> Value {
+    pub fn to_json(&self, now: Timestamp) -> Value {
         json!({
             "user": self.user.to_json(now),
             "token": self.token.expose(),
@@ -516,7 +516,7 @@ impl MagicLink {
             (CodeOutcome::WrongVerifier, _) => "wrong_verifier",
             // A code is good from when its link was opened, and never before.
             (CodeOutcome::Verified, None) => "link_not_opened",
-            (CodeOutcome::Verified, Some(issued_at)) if now > issued_at + self.settings.code_lifetime => "flow_expired",
+            (CodeOutcome::Verified, Some(issued_at)) if issued_at < now - self.settings.code_lifetime => "flow_expired",
             // Asked for to prove the user again: by that session alone. The code is not used up.
             (CodeOutcome::Verified, Some(_)) if tried.asked_by.is_some_and(|asked| session != Some(asked)) => {
                 "other_session"
@@ -589,7 +589,7 @@ impl MagicLink {
             .map_err(|error| AuthError::from_store(error, "Database error finding user from email link"))?
             .ok_or_else(|| trail.refuse("unknown_or_used", link_invalid()))?;
         trail.who = Who::User(found.user.id);
-        if now > found.saved_at + self.settings.lifetime {
+        if found.saved_at < now - self.settings.lifetime {
             return Err(trail.refuse("expired", link_invalid()));
         }
         let confirms = confirmation || !found.user.is_confirmed();
@@ -665,7 +665,7 @@ impl Proof for LinkProof {
         self.confirms
     }
 
-    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError> {
         let then = AfterLink::Session(grant);
         let redeemed = self
             .store
@@ -705,7 +705,7 @@ impl Proof for TradeProof {
         &self.user
     }
 
-    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError> {
         let redeemed = self.store.redeem_auth_code(&self.code_hash, grant, now).await?;
         Ok(redeemed.map_err(|why| self.not_used.set(why)).ok())
     }
@@ -744,7 +744,7 @@ impl SignInMethod for MagicLink {
     /// whose code was issued, traded or not, `kept` after the code ran out: a used code is remembered
     /// until then, so its second use is told apart (RFC 6749 section 4.1.2). A used token went as it
     /// was used.
-    async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
+    async fn delete_expired(&self, now: Timestamp, kept: Duration) -> Result<u64, StoreError> {
         let link_ran_out = now - self.settings.lifetime - kept;
         let code_ran_out = now - self.settings.code_lifetime - kept;
         let store = &self.store;

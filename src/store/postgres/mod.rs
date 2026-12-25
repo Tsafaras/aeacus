@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 
-use sqlx::postgres::{PgConnectOptions, PgDatabaseError, PgPoolOptions};
-use sqlx::{AssertSqlSafe, PgPool};
+use jiff::Timestamp;
+use sqlx::postgres::{PgConnectOptions, PgDatabaseError, PgPoolOptions, PgRow};
+use sqlx::{AssertSqlSafe, PgPool, Row};
 
 use crate::core::error::{DatabaseError, StoreError};
 use crate::store::{Migrations, trace, unanswered};
@@ -65,6 +66,15 @@ fn failed(error: sqlx::Error) -> StoreError {
     })
 }
 
+fn at(row: &PgRow, column: &str) -> Result<Timestamp, sqlx::Error> {
+    Ok(row.try_get::<jiff_sqlx::Timestamp, _>(column)?.to_jiff())
+}
+
+fn at_or_never(row: &PgRow, column: &str) -> Result<Option<Timestamp>, sqlx::Error> {
+    let at: Option<jiff_sqlx::Timestamp> = row.try_get(column)?;
+    Ok(at.map(jiff_sqlx::Timestamp::to_jiff))
+}
+
 /// The schema the tables are in, which every connection looks in first.
 pub const SCHEMA: &str = "auth";
 
@@ -81,7 +91,10 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<PgPool, sqlx::Er
 /// The core's tables: always applied.
 pub const CORE: Migrations = Migrations {
     owner: "core",
-    steps: &[include_str!("../../../migrations/postgres/core/0001_core.sql")],
+    steps: &[
+        include_str!("../../../migrations/postgres/core/0001_core.sql"),
+        include_str!("../../../migrations/postgres/core/0002_last_time.sql"),
+    ],
 };
 
 /// The tables of e-mailed codes ([`crate::methods::email_code`]).
@@ -120,7 +133,10 @@ pub const PASSKEYS: Migrations = Migrations {
 #[cfg(feature = "clients")]
 pub const CLIENTS: Migrations = Migrations {
     owner: crate::methods::clients::NAME,
-    steps: &[include_str!("../../../migrations/postgres/clients/0001_clients.sql")],
+    steps: &[
+        include_str!("../../../migrations/postgres/clients/0001_clients.sql"),
+        include_str!("../../../migrations/postgres/clients/0002_last_time.sql"),
+    ],
 };
 
 /// The table of signing in with a provider ([`crate::methods::oidc`]).

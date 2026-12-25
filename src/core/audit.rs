@@ -13,7 +13,7 @@
 
 use std::net::IpAddr;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -142,7 +142,7 @@ impl Trail {
 #[derive(Debug, Clone)]
 pub struct AuditEntry {
     /// The entry's time.
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// What happened: `signed_in`, `sign_in_requested`, and so on. The book's audit log chapter lists them.
     pub action: &'static str,
     /// Who it is about.
@@ -157,7 +157,7 @@ pub struct AuditEntry {
 
 impl AuditEntry {
     /// The entry of a session the store ends by itself, `reason` saying why, for the step that ends it.
-    pub fn session_ended(user_id: Uuid, session_id: Uuid, reason: &'static str, now: DateTime<Utc>) -> Self {
+    pub fn session_ended(user_id: Uuid, session_id: Uuid, reason: &'static str, now: Timestamp) -> Self {
         let trail = Trail::of(user_id).with("session_id", session_id.to_string());
         Self {
             at: now,

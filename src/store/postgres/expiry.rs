@@ -1,6 +1,7 @@
 //! What of the core's has run out, deleted a batch at a time. Each method's file deletes its own.
 
 use async_trait::async_trait;
+use jiff_sqlx::ToSqlx;
 
 use super::{PgStore, failed};
 use crate::core::error::StoreError;
@@ -20,7 +21,7 @@ impl Expiry for PgStore {
                         "DELETE FROM refresh_tokens WHERE id IN (SELECT id FROM refresh_tokens WHERE revoked_at < $1 \
                      ORDER BY revoked_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
                     )
-                    .bind(revoked_before)
+                    .bind(revoked_before.to_sqlx())
                     .bind(limit)
                     .execute(&self.pool)
                     .await
@@ -39,8 +40,8 @@ impl Expiry for PgStore {
                         "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE created_at < $1 \
                      OR COALESCE(refreshed_at, created_at) < $2 LIMIT $3 FOR UPDATE SKIP LOCKED)",
                     )
-                    .bind(outlived.made_before)
-                    .bind(outlived.used_before)
+                    .bind(outlived.made_before.to_sqlx())
+                    .bind(outlived.used_before.to_sqlx())
                     .bind(limit)
                     .execute(&self.pool)
                     .await
@@ -50,7 +51,7 @@ impl Expiry for PgStore {
                         "DELETE FROM audit_log_entries WHERE id IN (SELECT id FROM audit_log_entries WHERE \
                      created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
                     )
-                    .bind(written_before)
+                    .bind(written_before.to_sqlx())
                     .bind(limit)
                     .execute(&self.pool)
                     .await
@@ -61,7 +62,7 @@ impl Expiry for PgStore {
                         "DELETE FROM users WHERE id IN (SELECT id FROM users WHERE signed_up AND confirmed_at IS NULL \
                      AND COALESCE(email_sent_at, created_at) < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
                     )
-                    .bind(emailed_before)
+                    .bind(emailed_before.to_sqlx())
                     .bind(limit)
                     .execute(&self.pool)
                     .await
@@ -70,7 +71,7 @@ impl Expiry for PgStore {
                     "DELETE FROM second_step_tickets WHERE token_hash IN (SELECT token_hash FROM second_step_tickets \
                      WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
                 )
-                .bind(made_before)
+                .bind(made_before.to_sqlx())
                 .bind(limit)
                 .execute(&self.pool)
                 .await,

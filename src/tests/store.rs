@@ -15,7 +15,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -37,13 +37,13 @@ const MOST: u32 = 2048;
 const KIND: &str = "suite";
 
 /// The suite's time: whole seconds from a fixed moment, so a time read back is the time written.
-pub(crate) fn at(seconds: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(1_700_000_000 + seconds, 0).unwrap_or_default()
+pub(crate) fn at(seconds: i64) -> Timestamp {
+    Timestamp::from_second(1_700_000_000 + seconds).unwrap_or_default()
 }
 
 /// A time long before every other check's: what a check of expiry makes, so that its deletions find
 /// its own rows only.
-pub(crate) fn long_ago(seconds: i64) -> DateTime<Utc> {
+pub(crate) fn long_ago(seconds: i64) -> Timestamp {
     at(seconds - 1_000_000_000)
 }
 
@@ -110,7 +110,7 @@ pub(crate) async fn unconfirmed<S: Store>(store: &S) -> User {
     made(store, false, false, at(0)).await
 }
 
-async fn made<S: Store>(store: &S, confirmed: bool, signed_up: bool, now: DateTime<Utc>) -> User {
+async fn made<S: Store>(store: &S, confirmed: bool, signed_up: bool, now: Timestamp) -> User {
     let new = new_user(&address(), confirmed, signed_up);
     let made = store.create_user(new, now, entry()).await.unwrap();
     made.expect("a user made")
@@ -120,7 +120,7 @@ pub(crate) fn step(method: &str, seconds: i64) -> AmrEntry {
     AmrEntry {
         method: method.to_owned(),
         amr: "otp".to_owned(),
-        at: at(seconds).timestamp(),
+        at: at(seconds).as_second(),
         ..AmrEntry::default()
     }
 }
@@ -141,7 +141,7 @@ pub(crate) fn new_session(user_id: Uuid) -> NewSession {
 
 /// Makes what is granted to a confirmed user, by the core's own step that makes one: linking an account
 /// the suite gives the user, matched by its address the first time.
-pub(crate) async fn grant<S: Store>(store: &S, user: &User, grant: Grant, now: DateTime<Utc>) -> Option<Linked> {
+pub(crate) async fn grant<S: Store>(store: &S, user: &User, grant: Grant, now: Timestamp) -> Option<Linked> {
     let link = Link {
         kind: KIND.to_owned(),
         subject: user.id.to_string(),
@@ -152,7 +152,7 @@ pub(crate) async fn grant<S: Store>(store: &S, user: &User, grant: Grant, now: D
 }
 
 /// A session of a confirmed user's.
-pub(crate) async fn signed_in<S: Store>(store: &S, user: &User, now: DateTime<Utc>) -> NewSession {
+pub(crate) async fn signed_in<S: Store>(store: &S, user: &User, now: Timestamp) -> NewSession {
     let new = new_session(user.id);
     let made = grant(store, user, Grant::Session(new.clone()), now).await;
     assert!(made.is_some(), "a session was not made");
@@ -177,8 +177,8 @@ pub(crate) static NOWHERE: Seen = Seen {
 
 /// No limit to a session's age: none was made or used before the epoch.
 pub(crate) const NO_LIMIT: Outlived = Outlived {
-    made_before: DateTime::UNIX_EPOCH,
-    used_before: DateTime::UNIX_EPOCH,
+    made_before: Timestamp::UNIX_EPOCH,
+    used_before: Timestamp::UNIX_EPOCH,
 };
 
 /// The same thing done by [`TASKS`] tasks at once: what each got, in the tasks' order.
@@ -277,6 +277,15 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     let changed = changed.unwrap().user().unwrap();
     assert_eq!(changed.ban, Ban::NoEnd, "a ban with no end was not kept");
     assert!(!alive(&**store, before.id).await, "a session outlived its user's ban");
+    // The last time there is, to the microsecond, is kept as any other.
+    let last = Ban::Until(Timestamp::from_microsecond(Timestamp::MAX.as_microsecond()).unwrap());
+    let change = UserChange {
+        ban: Some(last),
+        ..UserChange::default()
+    };
+    store.update_user(user.id, change, MOST, at(3), entry()).await.unwrap();
+    let found = store.user_by_id(user.id).await.unwrap().unwrap();
+    assert_eq!(found.ban, last, "a ban until the last time there is was not kept");
     let change = UserChange {
         ban: Some(Ban::None),
         ..UserChange::default()
@@ -1016,7 +1025,7 @@ async fn ended<S: Store + 'static>(store: &Arc<S>) {
     assert!(matches!(reuse, Rotation::AlreadyUsed));
     let old = Outlived {
         made_before: long_ago(-99),
-        used_before: DateTime::UNIX_EPOCH,
+        used_before: Timestamp::UNIX_EPOCH,
     };
     let interval = REUSE;
     let (token, next) = (&sessions[2].refresh_token_hash, hash());

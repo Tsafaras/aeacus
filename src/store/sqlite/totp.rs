@@ -1,7 +1,7 @@
 //! What only the second step by an authenticator app keeps: `auth_totp_secrets`, `auth_totp_recovery_codes`.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
@@ -36,7 +36,7 @@ async fn add_recovery_codes(
 /// Uses a right try up, the write lock held: false when it is no longer good. A secret sealed again
 /// under the newest key replaces the one checked in the same statement, so it is never readable by
 /// neither key.
-async fn use_code(connection: &mut SqliteConnection, used: &Use, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+async fn use_code(connection: &mut SqliteConnection, used: &Use, now: Timestamp) -> Result<bool, sqlx::Error> {
     let (resealed, key_id) = match &used.reseal {
         Some(sealed) => (Some(&sealed.secret), Some(&sealed.key_id)),
         None => (None, None),
@@ -110,7 +110,7 @@ impl TotpStore for SqliteStore {
         Ok(left.map(|left| u32::try_from(left).unwrap_or(u32::MAX)))
     }
 
-    async fn save_secret(&self, user_id: Uuid, sealed: &Sealed, now: DateTime<Utc>) -> Result<bool, StoreError> {
+    async fn save_secret(&self, user_id: Uuid, sealed: &Sealed, now: Timestamp) -> Result<bool, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // A user deleted meanwhile has no secret saved.
         if !is_there(&mut tx, user_id).await.map_err(failed)? {
@@ -137,8 +137,8 @@ impl TotpStore for SqliteStore {
         &self,
         user_id: Uuid,
         recovery_hash: Option<&Secret<String>>,
-        now: DateTime<Utc>,
-        quiet_before: DateTime<Utc>,
+        now: Timestamp,
+        quiet_before: Timestamp,
     ) -> Result<Option<Attempt>, StoreError> {
         let turn = self.turn().await.map_err(failed)?;
         // One statement: the try is counted as the secret is read, and two at once are counted as two.
@@ -170,7 +170,7 @@ impl TotpStore for SqliteStore {
         }))
     }
 
-    async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock.
         // Whatever is found gone below, the transaction is dropped, and nothing is used up.
@@ -209,7 +209,7 @@ impl TotpStore for SqliteStore {
         &self,
         used: Use,
         hashes: Vec<Secret<String>>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<bool, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -236,7 +236,7 @@ impl TotpStore for SqliteStore {
         &self,
         user_id: Uuid,
         used: Option<Use>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<bool, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -262,7 +262,7 @@ impl TotpStore for SqliteStore {
         Ok(true)
     }
 
-    async fn delete_unconfirmed(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+    async fn delete_unconfirmed(&self, made_before: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let turn = self.turn().await.map_err(failed)?;
         let deleted = trace::query(
             "DELETE FROM auth_totp_secrets WHERE user_id IN (SELECT user_id FROM auth_totp_secrets \

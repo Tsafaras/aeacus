@@ -1192,6 +1192,23 @@ async fn a_banned_user_keeps_no_session_and_gets_no_new_one() {
     h.sign_in(&user).await;
 }
 
+/// What the versions on `chrono` wrote: PostgreSQL's own time, and SQLite's microseconds since the epoch.
+#[tokio::test]
+async fn a_time_kept_by_a_version_before_is_read_the_same() {
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    let changed =
+        h.db.execute(
+            "UPDATE users SET confirmed_at = '2026-12-25 10:11:12.123456+00' WHERE id = $1::uuid",
+            "UPDATE auth_users SET confirmed_at = 1798193472123456 WHERE id = unhex(replace($1, '-', ''))",
+            &[&user.id],
+        )
+        .await;
+    assert_eq!(changed, 1);
+    let shown = h.admin("GET", &format!("/admin/users/{}", user.id), Value::Null).await;
+    assert_eq!(shown.ok()["confirmed_at"], "2026-12-25T10:11:12.123456Z");
+}
+
 #[tokio::test]
 async fn a_ban_with_no_end_lasts_until_an_admin_lifts_it() {
     let h = harness!();
@@ -1429,7 +1446,7 @@ async fn a_token_good_but_for_its_form_is_no_bearer() {
     access["nbf"] = json!(0);
     let header = json!({"alg": "ES256", "kid": "test-key", "typ": "at+jwt"});
     let access = tokens(&header, &access, &signing(PRIVATE_PART));
-    let far = h.clock.now().timestamp() + 3600;
+    let far = h.clock.now().as_second() + 3600;
     let admin = json!({"iss": ISSUER, "sub": "the-host", "aud": ISSUER, "exp": far, "nbf": 0});
     let header = json!({"alg": "ES256", "kid": "admin-key", "typ": "admin+jwt"});
     let admin = tokens(&header, &admin, &signing(ADMIN_PRIVATE_PART));
@@ -2057,7 +2074,7 @@ async fn only_an_admin_key_is_an_admin() {
     let session = h.sign_in(&user).await;
     let h = &h;
     let list = |bearer: String| async move { h.as_user(&bearer, "GET", "/admin/users?per_page=1", Value::Null).await };
-    let far = h.clock.now().timestamp() + 3600;
+    let far = h.clock.now().as_second() + 3600;
 
     let none = h
         .send("GET", "/admin/users?per_page=1", &[("x-api-key", &h.admin_key())], None)
@@ -2084,7 +2101,7 @@ async fn only_an_admin_key_is_an_admin() {
     // past its time nor before it: each without the others is no key.
     let good = json!({"aud": ISSUER, "exp": far});
     list(admin_signed(&good)).await.ok();
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     list(admin_signed(&json!({"aud": ISSUER, "exp": now + 1, "nbf": now})))
         .await
         .ok();
@@ -2291,12 +2308,19 @@ async fn an_admin_makes_changes_and_deletes_users() {
         .await;
     long.refused(500, "server_error");
     assert_eq!(long.body["database"]["code"], "P0001");
-    // A ban past the calendar's end is refused, not a panic.
-    for huge in ["100000000000h", "9999999999999999999999h"] {
+    // A ban past the last time there is is refused, not a panic; one an hour shorter is not.
+    let hours = (jiff::Timestamp::MAX - h.clock.now()).as_hours();
+    let past = format!("{}h", hours + 1);
+    for huge in [past.as_str(), "100000000000h", "9999999999999999999999h"] {
         h.admin("PATCH", &path, json!({"banned": true, "ban_duration": huge}))
             .await
             .refused(400, "invalid_request");
     }
+    let long = h
+        .user(json!({"banned": true, "ban_duration": format!("{hours}h")}))
+        .await;
+    let long = h.admin("GET", &format!("/admin/users/{}", long.id), Value::Null).await;
+    assert_eq!(long.ok()["ban_seconds_left"], hours * 3600);
     let unconfirmed = h.user(json!({"confirmed": false})).await;
     let confirmed = h
         .admin(

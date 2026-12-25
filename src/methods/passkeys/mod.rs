@@ -25,7 +25,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -41,7 +41,7 @@ use crate::core::config::{AuthConfig, seconds, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, text};
-use crate::core::model::{Factor, SignedIn, User, format_time};
+use crate::core::model::{Factor, SignedIn, User};
 use crate::core::secret::Secret;
 use crate::core::service::{Authenticated, Core};
 use crate::store::Grant;
@@ -316,7 +316,7 @@ fn for_key(answer: &PublicKeyCredential, passkey: &Passkey) -> PublicKeyCredenti
 
 /// What a client is shown of a passkey.
 fn shown(passkey: &Listed) -> Value {
-    json!({"id": passkey.id, "name": passkey.name, "created_at": format_time(&passkey.created_at)})
+    json!({"id": passkey.id, "name": passkey.name, "created_at": passkey.created_at.to_string()})
 }
 
 impl Passkeys {
@@ -335,7 +335,7 @@ impl Passkeys {
     }
 
     /// Keeps a ceremony's state, for its user or for a sign-in: its challenge's id.
-    async fn keep(&self, user_id: Option<Uuid>, state: Value, now: DateTime<Utc>) -> Result<Uuid, AuthError> {
+    async fn keep(&self, user_id: Option<Uuid>, state: Value, now: Timestamp) -> Result<Uuid, AuthError> {
         let id = Uuid::new_v4();
         let kept = self.store.save_challenge(id, user_id, &state, now).await;
         kept.map_err(store_failed)?;
@@ -346,7 +346,7 @@ impl Passkeys {
     /// discoverable credential (`allowCredentials` empty). The answer is the same for everyone but its
     /// random values; the store is asked only to keep the challenge.
     #[tracing::instrument(skip_all)]
-    pub async fn challenge(&self, now: DateTime<Utc>) -> Result<Value, AuthError> {
+    pub async fn challenge(&self, now: Timestamp) -> Result<Value, AuthError> {
         let started = self.webauthn.start_discoverable_authentication();
         let (mut options, state) = started.map_err(|_| AuthError::internal("Error making a challenge"))?;
         // The library asks for conditional mediation (autofill); the client chooses how it asks.
@@ -400,7 +400,7 @@ impl Passkeys {
         let Some(challenge) = challenge else {
             return Err(trail.refuse("no_challenge", refused()));
         };
-        if core.clock.now() > challenge.created_at + self.settings.lifetime {
+        if challenge.created_at < core.clock.now() - self.settings.lifetime {
             return Err(trail.refuse("expired", refused()));
         }
         let state: DiscoverableAuthentication = serde_json::from_value(challenge.state).map_err(unreadable)?;
@@ -564,7 +564,7 @@ impl Passkeys {
         let Some(challenge) = taken.map_err(store_failed)? else {
             return Err(trail.refuse("no_challenge", refused()));
         };
-        if core.clock.now() > challenge.created_at + self.settings.lifetime {
+        if challenge.created_at < core.clock.now() - self.settings.lifetime {
             return Err(trail.refuse("expired", refused()));
         }
         let state: PasskeyRegistration = serde_json::from_value(challenge.state).map_err(unreadable)?;
@@ -653,7 +653,7 @@ impl Proof for PasskeyProof {
         Factor::Both
     }
 
-    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError> {
         self.store.redeem(self.used.clone(), grant, now).await
     }
 
@@ -683,7 +683,7 @@ impl SignInMethod for Passkeys {
     }
 
     /// A challenge goes `kept` after it ran out; a used one went as it was used.
-    async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
+    async fn delete_expired(&self, now: Timestamp, kept: Duration) -> Result<u64, StoreError> {
         let made_before = now - self.settings.lifetime - kept;
         in_batches(|limit| self.store.delete_expired_challenges(made_before, limit)).await
     }

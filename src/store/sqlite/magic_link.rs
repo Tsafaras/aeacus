@@ -2,7 +2,7 @@
 //! `auth_magic_link_flows`, which no other method's store reads.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -29,7 +29,7 @@ async fn end_session(
     connection: &mut sqlx::SqliteConnection,
     user_id: Uuid,
     session_id: Option<Uuid>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(), sqlx::Error> {
     let Some(session_id) = session_id else { return Ok(()) };
     let ended = trace::query("DELETE FROM auth_sessions WHERE id = $1")
@@ -52,7 +52,7 @@ impl MagicLinkStore for SqliteStore {
         token_hash: &Secret<String>,
         flow: Option<NewFlow>,
         again: Option<Uuid>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: Option<AuditEntry>,
     ) -> Result<(), StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -121,7 +121,7 @@ impl MagicLinkStore for SqliteStore {
         token_hash: &Secret<String>,
         confirm_address: bool,
         then: AfterLink,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<Redeemed>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // Whose it is, and whether that user is still there.
@@ -200,7 +200,7 @@ impl MagicLinkStore for SqliteStore {
         &self,
         auth_code_hash: &Secret<String>,
         verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<CodeTry>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // Whose it is, and whether that user is still there; then the flow.
@@ -261,7 +261,7 @@ impl MagicLinkStore for SqliteStore {
         &self,
         auth_code_hash: &Secret<String>,
         grant: Grant,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Result<User, NotUsed>, StoreError> {
         let user_id = grant.user_id();
         let mut tx = self.write().await.map_err(failed)?;
@@ -308,7 +308,7 @@ impl MagicLinkStore for SqliteStore {
         Ok(signed_in.ok_or(NotUsed::Gone))
     }
 
-    async fn delete_expired_links(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+    async fn delete_expired_links(&self, saved_before: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let turn = self.turn().await.map_err(failed)?;
         let deleted = trace::query(
             "DELETE FROM auth_magic_link_tokens WHERE token_hash IN (SELECT token_hash FROM \
@@ -323,8 +323,8 @@ impl MagicLinkStore for SqliteStore {
 
     async fn delete_expired_flows(
         &self,
-        unopened_before: DateTime<Utc>,
-        code_issued_before: DateTime<Utc>,
+        unopened_before: Timestamp,
+        code_issued_before: Timestamp,
         limit: u32,
     ) -> Result<u64, StoreError> {
         let turn = self.turn().await.map_err(failed)?;

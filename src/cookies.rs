@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -17,7 +18,7 @@ use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
 use tokio::sync::OnceCell;
 
 use crate::core::audit::Origin;
@@ -35,11 +36,11 @@ const LARGEST: usize = 4096;
 /// How long the pair a refresh token was renewed for is handed to the requests that come with that
 /// same token: long enough for the requests one page makes at once to arrive, and no longer. The
 /// crate's own figure: no standard names one.
-const AT_ONCE: i64 = 2;
+const AT_ONCE: u64 = 2;
 
 /// One renewal, and when it was started: what every request that came with its refresh token is given.
 struct Renewal {
-    started: DateTime<Utc>,
+    started: Timestamp,
     renewed: OnceCell<Result<Session, AuthError>>,
 }
 
@@ -288,7 +289,7 @@ impl SessionCookies {
     async fn renew(&self, service: &AuthService, from: Origin, token: Secret<String>) -> Result<Session, AuthError> {
         let now = service.core().clock.now();
         let renewal = self.renewals.lock().ok().map(|mut renewals| {
-            renewals.retain(|_, renewal| now - renewal.started < Duration::seconds(AT_ONCE));
+            renewals.retain(|_, renewal| renewal.started > now - Duration::from_secs(AT_ONCE));
             let new = || Renewal {
                 started: now,
                 renewed: OnceCell::new(),

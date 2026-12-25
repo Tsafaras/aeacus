@@ -1044,7 +1044,7 @@ fn token_of(cookie: &str) -> &str {
 
 /// The server's time, which a test moves.
 fn now(h: &Harness) -> i64 {
-    h.clock.0.lock().unwrap().timestamp()
+    h.clock.0.lock().unwrap().as_second()
 }
 
 const AGAIN: &str = "/oidc/good/start?intent=again&redirect_to=http://localhost:8080/auth/callback";
@@ -1290,9 +1290,9 @@ async fn an_app_s_proof_again_is_held_to_the_provider_s_auth_time_and_to_its_use
     let h = harness!(|_| {}, None, PROVIDERS);
     let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
     let (mine, theirs) = (token(&h.sign_in(&user).await), token(&h.sign_in(&other).await));
-    // A session still open at the provider, or a provider that does not say: the callback's one
-    // refusal.
-    for at in [Some(now(&h) - 3600), None] {
+    // A session still open at the provider, a provider that does not say, or one that says no time there
+    // is (milliseconds): the callback's one refusal.
+    for at in [Some(now(&h) - 3600), None, Some(now(&h) * 1000)] {
         let started = start_for(&h, "good", APP_AGAIN).await;
         let sub = Uuid::new_v4().to_string();
         let code = at_provider(&started, "good", &sub, &[(&user.email, true, true)], Twist::None);
@@ -1302,7 +1302,7 @@ async fn an_app_s_proof_again_is_held_to_the_provider_s_auth_time_and_to_its_use
     }
     let reasons = h.reasons(|entry| entry["action"] == "sign_in_refused").await;
     let stale = reasons.iter().filter(|reason| *reason == "not_authenticated_again");
-    assert!(stale.count() >= 2, "{reasons:?}");
+    assert!(stale.count() >= 3, "{reasons:?}");
 
     // The account that authenticated is another user's: refused, and not used up.
     let (code, verifier) = app_again(&h, &Uuid::new_v4().to_string(), &other.email).await;
@@ -1940,7 +1940,7 @@ async fn attempt(h: &Harness, tenant: &str, play: impl FnOnce(&Started)) -> Opti
 
 /// What a good ID token of a tenant's says for a sign-in started.
 fn said(h: &Harness, tenant: &str, started: &Started) -> Value {
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     json!({"iss": issuer(tenant), "sub": "an-account", "aud": CLIENT_ID, "iat": now, "exp": now + 600,
         "auth_time": now, "nonce": started.asked["nonce"], "email": "maria@example.test", "email_verified": true})
 }
@@ -1980,7 +1980,7 @@ async fn an_id_token_is_held_to_what_it_says() {
     };
     let h = harness!(|_| {}, None, methods);
     let at = tenant("said");
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     let headers = [
         // RFC 7515 section 4.1.9: a type that says it is a JWT, or none; never another kind of one's (RFC
         // 8725 section 3.11).

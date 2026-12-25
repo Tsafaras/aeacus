@@ -3,13 +3,14 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use serde_json::Value;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::audit::record;
-use super::{PgStore, failed};
+use super::{PgStore, at, at_or_never, failed};
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{Ban, EMAIL, Json, User, json_size};
@@ -34,14 +35,14 @@ fn user_of(row: &sqlx::postgres::PgRow) -> Result<User, sqlx::Error> {
     Ok(User {
         id: row.try_get("id")?,
         email: row.try_get("email")?,
-        confirmed_at: row.try_get("confirmed_at")?,
-        email_sent_at: row.try_get("email_sent_at")?,
-        last_sign_in_at: row.try_get("last_sign_in_at")?,
+        confirmed_at: at_or_never(row, "confirmed_at")?,
+        email_sent_at: at_or_never(row, "email_sent_at")?,
+        last_sign_in_at: at_or_never(row, "last_sign_in_at")?,
         app_metadata: object(row.try_get("app_metadata")?),
         user_metadata: object(row.try_get("user_metadata")?),
-        created_at: row.try_get("created_at")?,
-        updated_at: row.try_get("updated_at")?,
-        ban: Ban::of(row.try_get("banned")?, row.try_get("banned_until")?),
+        created_at: at(row, "created_at")?,
+        updated_at: at(row, "updated_at")?,
+        ban: Ban::of(row.try_get("banned")?, at(row, "banned_until")?),
     })
 }
 
@@ -68,11 +69,7 @@ pub(super) async fn lock_user(connection: &mut PgConnection, id: Uuid) -> Result
 /// Makes a user, with its address as its first way in, in the caller's transaction: false, making
 /// nothing, when the address is taken, by a user before or by a request at the same moment (the unique
 /// index decides, the second waiting for the first to end).
-pub(super) async fn insert(
-    connection: &mut PgConnection,
-    new: &NewUser,
-    now: DateTime<Utc>,
-) -> Result<bool, StoreError> {
+pub(super) async fn insert(connection: &mut PgConnection, new: &NewUser, now: Timestamp) -> Result<bool, StoreError> {
     let (banned, banned_until) = new.ban.kept();
     let inserted = trace::query(
         "INSERT INTO users (id, email, app_metadata, user_metadata, created_at, updated_at, banned, \
@@ -82,9 +79,9 @@ pub(super) async fn insert(
     .bind(&new.email)
     .bind(Value::Object(new.app_metadata.clone()))
     .bind(Value::Object(new.user_metadata.clone()))
-    .bind(now)
+    .bind(now.to_sqlx())
     .bind(banned)
-    .bind(banned_until)
+    .bind(banned_until.to_sqlx())
     .bind(new.signed_up)
     .execute(&mut *connection)
     .await
@@ -100,10 +97,10 @@ pub(super) async fn insert(
 }
 
 /// A user confirmed: the address confirmed.
-pub(super) async fn confirm(connection: &mut PgConnection, id: Uuid, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+pub(super) async fn confirm(connection: &mut PgConnection, id: Uuid, now: Timestamp) -> Result<(), sqlx::Error> {
     trace::query("UPDATE users SET confirmed_at = $2, updated_at = $2 WHERE id = $1")
         .bind(id)
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&mut *connection)
         .await?;
     Ok(())
@@ -112,14 +109,10 @@ pub(super) async fn confirm(connection: &mut PgConnection, id: Uuid, now: DateTi
 /// Stamps when an e-mail was last sent to the user's address, with what it sends saved. An e-mail asked
 /// for was claimed already (`claim_email`), at the same time; an admin's link, sent to nobody, holds the
 /// address to its interval too.
-pub(super) async fn stamp_email(
-    connection: &mut PgConnection,
-    id: Uuid,
-    now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+pub(super) async fn stamp_email(connection: &mut PgConnection, id: Uuid, now: Timestamp) -> Result<(), sqlx::Error> {
     trace::query("UPDATE users SET email_sent_at = $2, updated_at = $2 WHERE id = $1")
         .bind(id)
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&mut *connection)
         .await?;
     Ok(())
@@ -170,7 +163,7 @@ impl Users for PgStore {
              ORDER BY created_at DESC, id DESC LIMIT $4"
         ))
         .bind(email)
-        .bind(after.map(|after| after.created_at))
+        .bind(after.map(|after| after.created_at.to_sqlx()))
         .bind(after.map(|after| after.id))
         .bind(limit.min(i64::MAX as u64) as i64)
         .fetch_all(&self.pool)
@@ -185,12 +178,7 @@ impl Users for PgStore {
         Ok((users, total as u64))
     }
 
-    async fn create_user(
-        &self,
-        new: NewUser,
-        now: DateTime<Utc>,
-        entry: AuditEntry,
-    ) -> Result<Option<User>, StoreError> {
+    async fn create_user(&self, new: NewUser, now: Timestamp, entry: AuditEntry) -> Result<Option<User>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         if !insert(&mut tx, &new, now).await? {
             return Ok(None);
@@ -206,7 +194,7 @@ impl Users for PgStore {
         id: Uuid,
         change: UserChange,
         most: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Changed, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -232,7 +220,7 @@ impl Users for PgStore {
             .bind(id)
             .bind(set)
             .bind(remove)
-            .bind(now)
+            .bind(now.to_sqlx())
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
@@ -245,7 +233,7 @@ impl Users for PgStore {
             .bind(id)
             .bind(set)
             .bind(remove)
-            .bind(now)
+            .bind(now.to_sqlx())
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
@@ -255,8 +243,8 @@ impl Users for PgStore {
             trace::query("UPDATE users SET banned = $2, banned_until = $3, updated_at = $4 WHERE id = $1")
                 .bind(id)
                 .bind(banned)
-                .bind(banned_until)
-                .bind(now)
+                .bind(banned_until.to_sqlx())
+                .bind(now.to_sqlx())
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
@@ -300,7 +288,7 @@ impl Users for PgStore {
     async fn claim_email(
         &self,
         id: Uuid,
-        now: DateTime<Utc>,
+        now: Timestamp,
         interval: Duration,
         allowed: &(dyn Fn() -> bool + Sync),
     ) -> Result<EmailClaim, StoreError> {
@@ -312,8 +300,8 @@ impl Users for PgStore {
              WHERE id = $1 AND (email_sent_at IS NULL OR email_sent_at <= $3) RETURNING id",
         )
         .bind(id)
-        .bind(now)
-        .bind(now - interval)
+        .bind(now.to_sqlx())
+        .bind((now - interval).to_sqlx())
         .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;

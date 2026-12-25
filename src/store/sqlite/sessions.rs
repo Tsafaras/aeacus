@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::types::Json as SqlJson;
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
@@ -28,7 +28,7 @@ use crate::store::{
 pub(super) async fn grant(
     connection: &mut SqliteConnection,
     grant: &Grant,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<bool, sqlx::Error> {
     let made = make(connection, grant, now).await?;
     if made {
@@ -41,7 +41,7 @@ pub(super) async fn grant(
 pub(super) async fn make(
     connection: &mut SqliteConnection,
     grant: &Grant,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<bool, sqlx::Error> {
     match grant {
         Grant::Session(new) => {
@@ -99,7 +99,7 @@ pub(super) async fn make(
 async fn create_session(
     connection: &mut SqliteConnection,
     new: &NewSession,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(), sqlx::Error> {
     trace::query(
         "INSERT INTO auth_sessions (id, user_id, amr, account_role, created_at, device_name, address) \
@@ -265,7 +265,7 @@ impl Sessions for SqliteStore {
         seen: &Seen,
         reuse_interval: Duration,
         outlived: Outlived,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Rotation, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -311,7 +311,7 @@ impl Sessions for SqliteStore {
 
         // Reuse: a used token sent again that is neither racing nor an answer lost, or one revoked
         // without being used. Told before the session's age, so a reuse is always audited as one.
-        let reuse = revoked_at.is_some_and(|first_use| !(used && (now < first_use + reuse_interval || !child_used)));
+        let reuse = revoked_at.is_some_and(|first_use| !(used && (first_use > now - reuse_interval || !child_used)));
         let ended = outlived.which(created_at, refreshed_at);
         if reuse || ended.is_some() {
             trace::query("DELETE FROM auth_sessions WHERE id = $1")
@@ -340,7 +340,7 @@ impl Sessions for SqliteStore {
                     .map_err(failed)?;
             }
             // Racing: a sibling, nothing revoked. A used token's `revoked_at` is its first use.
-            Some(first_use) if now < first_use + reuse_interval => {}
+            Some(first_use) if first_use > now - reuse_interval => {}
             // The answer lost: the unused tokens issued from it before give way to the new one.
             Some(_) => {
                 trace::query(
@@ -414,7 +414,7 @@ impl Sessions for SqliteStore {
         Ok(ended.rows_affected())
     }
 
-    async fn signed_in_users(&self, made_by: DateTime<Utc>, limit: u32) -> Result<Vec<Uuid>, StoreError> {
+    async fn signed_in_users(&self, made_by: Timestamp, limit: u32) -> Result<Vec<Uuid>, StoreError> {
         trace::query_scalar("SELECT DISTINCT user_id FROM auth_sessions WHERE created_at <= $1 LIMIT $2")
             .bind(micros(made_by))
             .bind(i64::from(limit))
@@ -425,8 +425,8 @@ impl Sessions for SqliteStore {
 
     async fn claim_ended(
         &self,
-        now: DateTime<Utc>,
-        claimed_before: DateTime<Utc>,
+        now: Timestamp,
+        claimed_before: Timestamp,
         limit: u32,
     ) -> Result<Vec<Ended>, StoreError> {
         let turn = self.turn().await.map_err(failed)?;

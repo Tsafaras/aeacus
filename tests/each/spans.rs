@@ -191,7 +191,7 @@ async fn a_credential_is_looked_up_by_the_same_statements_whoever_has_it() {
     let added = store.add_passkey(
         user.id.parse().unwrap(),
         &new,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         entry("identity_added"),
     );
     assert!(added.await.unwrap().is_some());
@@ -230,7 +230,7 @@ async fn a_client_is_looked_up_by_the_same_statements_whoever_has_it() {
         user.id.parse().unwrap(),
         &new,
         1,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         entry("client_added"),
     );
     assert!(added.await.unwrap().client().is_some());

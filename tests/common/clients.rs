@@ -67,7 +67,7 @@ pub fn signed(jwks: &str, claims: &Value, typ: Option<&str>) -> String {
 /// What a client's assertion says, as RFC 7523 and RFC 10070 ask: the client issued it about itself,
 /// for this server, for a minute, once.
 pub fn claims(h: &Harness, id: &str) -> Value {
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     json!({"iss": id, "sub": id, "aud": ISSUER, "iat": now, "exp": now + 60, "jti": Uuid::new_v4()})
 }
 

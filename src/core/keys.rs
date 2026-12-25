@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 use rand::TryRng;
 use rand::rngs::SysRng;
@@ -239,8 +239,8 @@ impl JwkKeys {
     /// An admin key signed with these keys, for a host's own back end that holds them: good until
     /// `expires_at` at the server whose issuer is `issuer`, which was given their public half
     /// ([`JwkKeys::from_json`]).
-    pub fn admin_key(&self, issuer: &str, expires_at: DateTime<Utc>) -> Result<Secret<String>, AuthError> {
-        let claims = serde_json::json!({ "aud": issuer, "exp": expires_at.timestamp() });
+    pub fn admin_key(&self, issuer: &str, expires_at: Timestamp) -> Result<Secret<String>, AuthError> {
+        let claims = serde_json::json!({ "aud": issuer, "exp": expires_at.as_second() });
         let Value::Object(claims) = claims else {
             return Err(AuthError::internal("error generating jwt token"));
         };

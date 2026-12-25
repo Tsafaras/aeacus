@@ -2,7 +2,7 @@
 //! by, and the assertions of a client's key already used, until they run out.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -40,18 +40,18 @@ pub struct Client {
     /// What it proves itself by.
     pub credential: Credential,
     /// When it was added.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// When it runs out, if it does.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
     /// When it was revoked, if it was.
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<Timestamp>,
     /// When it last got a token, to the hour: the stamp is moved only once it is an hour old.
-    pub used_at: Option<DateTime<Utc>>,
+    pub used_at: Option<Timestamp>,
 }
 
 impl Client {
     /// Whether it may get a token at `now`: not revoked, not run out.
-    pub fn is_good(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_good(&self, now: Timestamp) -> bool {
         self.revoked_at.is_none() && self.expires_at.is_none_or(|until| now < until)
     }
 }
@@ -77,14 +77,14 @@ pub struct NewClient {
     /// What it proves itself by.
     pub credential: Credential,
     /// When it runs out, if it does.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 }
 
 /// What became of a client to add.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Added {
     /// It was added.
-    Client(Client),
+    Client(Box<Client>),
     /// The user is gone.
     NoUser,
     /// The user has as many clients not revoked as it may.
@@ -95,7 +95,7 @@ impl Added {
     /// The client, if it was added.
     pub fn client(self) -> Option<Client> {
         match self {
-            Self::Client(client) => Some(client),
+            Self::Client(client) => Some(*client),
             Self::NoUser | Self::Full => None,
         }
     }
@@ -108,7 +108,7 @@ pub struct Assertion {
     /// The hash of its `jti`.
     pub jti_hash: Secret<String>,
     /// Its `exp`: it is remembered until then.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 /// What clients keep: each client, and the assertions used. Each backend implements it. A step given an
@@ -122,7 +122,7 @@ pub trait ClientStore: Send + Sync {
         user_id: Uuid,
         new: &NewClient,
         most: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Added, StoreError>;
     /// A user's clients that are not revoked, oldest first.
@@ -134,7 +134,7 @@ pub trait ClientStore: Send + Sync {
         &self,
         user_id: Uuid,
         id: Uuid,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Client>, StoreError>;
     /// Uses a client for a token, in one step: the client is there, good at `now`, and its user there
@@ -146,15 +146,15 @@ pub trait ClientStore: Send + Sync {
         &self,
         id: Uuid,
         assertion: Option<&Assertion>,
-        now: DateTime<Utc>,
-        stamp_before: DateTime<Utc>,
+        now: Timestamp,
+        stamp_before: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<User>, StoreError>;
     /// Deletes clients revoked, or run out, before `before`, `limit` at most, in one short step that
     /// waits for no row another request holds: how many it deleted.
-    async fn delete_expired_clients(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+    async fn delete_expired_clients(&self, before: Timestamp, limit: u32) -> Result<u64, StoreError>;
     /// Deletes the assertions remembered that ran out before `before`, `limit` at most, the same way.
-    async fn delete_expired_assertions(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+    async fn delete_expired_assertions(&self, before: Timestamp, limit: u32) -> Result<u64, StoreError>;
 }
 
 /// This method's part of the suite every store must pass ([`crate::store::testing`]).
