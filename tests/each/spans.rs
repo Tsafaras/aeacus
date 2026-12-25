@@ -163,6 +163,15 @@ async fn a_request_is_a_span_and_its_statements_are_spans_under_it() {
     }
 }
 
+/// The statements run under the span `name` whose field `of` is this, in their order.
+fn statements_of(name: &str, of: &str) -> Vec<String> {
+    let all = captured_spans().0.lock().unwrap();
+    let is_run = |span: &Seen| span.name == name && span.fields["of"] == of;
+    let root = all.iter().position(is_run).unwrap();
+    let of_run = all.iter().filter(|span| span.root == root && span.name == "db.query");
+    of_run.map(|span| span.fields["db.query.text"].clone()).collect()
+}
+
 /// A passkey is looked up by the same statements whether its credential is someone's or nobody's: one more
 /// for a user's would tell, by the time it takes, that there is one (WebAuthn Level 3 section 14.6.2).
 #[cfg(feature = "passkeys")]
@@ -187,22 +196,53 @@ async fn a_credential_is_looked_up_by_the_same_statements_whoever_has_it() {
     );
     assert!(added.await.unwrap().is_some());
 
-    let all = captured_spans();
+    captured_spans();
     let nobody_s = Uuid::new_v4().to_string();
     let mut statements = Vec::new();
     for (id, someone_s) in [(&new.credential_id, true), (&nobody_s, false)] {
         let run = tracing::info_span!("a traced look-up", of = id.as_str());
         let found = store.passkey(id).instrument(run).await.unwrap();
         assert_eq!(found.is_some(), someone_s);
-        let all = all.0.lock().unwrap();
-        let is_run = |span: &Seen| span.name == "a traced look-up" && span.fields["of"] == *id;
-        let root = all.iter().position(is_run).unwrap();
-        let of_run = all.iter().filter(|span| span.root == root && span.name == "db.query");
-        statements.push(
-            of_run
-                .map(|span| span.fields["db.query.text"].clone())
-                .collect::<Vec<_>>(),
-        );
+        statements.push(statements_of("a traced look-up", id));
+    }
+    assert_eq!(statements[0].len(), 2, "{statements:#?}");
+    assert_eq!(statements[0], statements[1]);
+}
+
+/// A client is looked up by the same statements whether its id is someone's or nobody's, before it has
+/// proved itself: one more for a client there is would tell, by the time it takes, that there is one.
+#[cfg(feature = "clients")]
+#[tokio::test]
+async fn a_client_is_looked_up_by_the_same_statements_whoever_has_it() {
+    use aeacus::methods::clients::store::{ClientStore, Credential, NewClient};
+
+    let h = harness!(|_| {}, None, Methods::CODE);
+    let user = h.user(json!({})).await;
+    let store = h.store();
+    let new = NewClient {
+        id: Uuid::new_v4(),
+        name: "deploys".to_owned(),
+        scope: Vec::new(),
+        credential: Credential::Key(json!({})),
+        expires_at: None,
+    };
+    let added = store.add_client(
+        user.id.parse().unwrap(),
+        &new,
+        1,
+        chrono::Utc::now(),
+        entry("client_added"),
+    );
+    assert!(added.await.unwrap().client().is_some());
+
+    captured_spans();
+    let mut statements = Vec::new();
+    for (id, someone_s) in [(new.id, true), (Uuid::new_v4(), false)] {
+        let of = id.to_string();
+        let run = tracing::info_span!("a traced client", of = of.as_str());
+        let found = store.client(id).instrument(run).await.unwrap();
+        assert_eq!(found.is_some(), someone_s);
+        statements.push(statements_of("a traced client", &of));
     }
     assert_eq!(statements[0].len(), 2, "{statements:#?}");
     assert_eq!(statements[0], statements[1]);
@@ -220,7 +260,7 @@ async fn a_wrong_code_is_refused_by_the_same_statements_whether_its_request_has_
     }
     let code = h.code_to(&user.email);
     let wrong = if code == "000000" { "000001" } else { "000000" };
-    let all = captured_spans();
+    captured_spans();
     // The first try at each, and the next.
     for n in 0..2 {
         let mut statements = Vec::new();
@@ -229,12 +269,7 @@ async fn a_wrong_code_is_refused_by_the_same_statements_whether_its_request_has_
             let run = tracing::info_span!("a traced try", of = of.as_str());
             let refused = h.verify_code(email, wrong).instrument(run).await;
             refused.refused(401, "code_invalid");
-            let all = all.0.lock().unwrap();
-            let is_run = |span: &Seen| span.name == "a traced try" && span.fields["of"] == of;
-            let root = all.iter().position(is_run).unwrap();
-            let of_run = all.iter().filter(|span| span.root == root && span.name == "db.query");
-            let texts = of_run.map(|span| span.fields["db.query.text"].clone());
-            statements.push(texts.collect::<Vec<_>>());
+            statements.push(statements_of("a traced try", &of));
         }
         assert!(statements[0].len() >= 3, "{statements:#?}");
         assert_eq!(statements[0], statements[1]);
