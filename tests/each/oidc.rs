@@ -1691,6 +1691,40 @@ async fn signed_in_at(h: &Harness, tenant: &str, user: &User) {
     assert_eq!(session.ok()["user"]["id"], user.id.as_str());
 }
 
+/// The same, with what the provider is made to say, which must be refused: why, in the audit log.
+async fn refused_at(h: &Harness, tenant: &str, user: &User, twist: Twist) -> String {
+    let started = start(h, tenant).await;
+    let code = at_provider(&started, tenant, "kept-account", &[(&user.email, true, true)], twist);
+    let landed = callback(h, tenant, &answer(&started, &code, tenant), &started.cookie).await;
+    assert_eq!(landed.headers["location"], refused_landing().as_str(), "{twist:?}");
+    let refused = |entry: &Value| entry["action"] == "sign_in_refused" && entry["provider"] == tenant;
+    h.reasons(refused).await.pop().unwrap()
+}
+
+/// OpenID Connect Core section 3.1.3.7, step 8, lets an ID token have a MAC under the client secret, and
+/// this provider lists the three. None is taken, nor looked at: one of a wrong length is refused the same.
+#[tokio::test]
+async fn an_id_token_with_a_mac_is_refused_though_the_provider_lists_it() {
+    use jsonwebtoken::Algorithm;
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("mac")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let user = h.user(json!({})).await;
+    for twist in [
+        Twist::Mac(Algorithm::HS256),
+        Twist::Mac(Algorithm::HS384),
+        Twist::Mac(Algorithm::HS512),
+        Twist::ShortMac,
+    ] {
+        let why = refused_at(&h, &tenant("mac"), &user, twist).await;
+        assert_eq!(why, "bad_signature", "{twist:?}");
+    }
+    // One it signs is taken.
+    signed_in_at(&h, &tenant("mac"), &user).await;
+}
+
 #[tokio::test]
 async fn sign_ins_at_once_share_one_fetch_of_a_provider_that_is_down() {
     let methods = Methods {
@@ -1795,14 +1829,7 @@ async fn made_up_kids_fetch_the_keys_again_at_most_once_a_minute() {
     let h = harness!(|_| {}, None, methods);
     let user = h.user(json!({})).await;
     signed_in_at(&h, &tenant("made-up"), &user).await;
-    let made_up = async || {
-        let started = start(&h, &tenant("made-up")).await;
-        let emails = [(user.email.as_str(), true, true)];
-        let code = at_provider(&started, &tenant("made-up"), "kept-account", &emails, Twist::MadeUpKid);
-        let query = answer(&started, &code, &tenant("made-up"));
-        let landed = callback(&h, &tenant("made-up"), &query, &started.cookie).await;
-        assert_eq!(landed.headers["location"], refused_landing().as_str());
-    };
+    let made_up = async || refused_at(&h, &tenant("made-up"), &user, Twist::MadeUpKid).await;
     for _ in 0..3 {
         made_up().await;
     }

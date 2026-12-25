@@ -21,8 +21,8 @@ use openidconnect::url::Url;
 use openidconnect::{
     AdditionalProviderMetadata, AsyncHttpClient, AuthType, AuthUrl, AuthenticationFlow, AuthorizationCode,
     ClaimsVerificationError, ClientId, ClientSecret, CsrfToken, HttpRequest, HttpResponse, IssuerUrl, JsonWebKeySet,
-    Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, ProviderMetadata, RedirectUrl, Scope,
-    SignatureVerificationError, TokenResponse, TokenUrl, UserInfoError,
+    JwsSigningAlgorithm, Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, ProviderMetadata,
+    RedirectUrl, Scope, SignatureVerificationError, TokenResponse, TokenUrl, UserInfoError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -191,6 +191,11 @@ impl Http {
         if metadata.issuer() != issuer {
             return Err(refused("discovery_failed", "the document names another issuer"));
         }
+        // A MAC is taken for no signature, though OpenID Connect Core section 3.1.3.7 (step 8) has one: its key
+        // is the client secret, which is shared. Every verifier has its algorithms from here, so none computes one.
+        let listed = metadata.id_token_signing_alg_values_supported().iter();
+        let signatures = listed.filter(|alg| !alg.uses_shared_secret()).cloned().collect();
+        let metadata = metadata.set_id_token_signing_alg_values_supported(signatures);
         Ok((metadata, now + kept_for(answer.headers())))
     }
 

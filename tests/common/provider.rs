@@ -46,6 +46,10 @@ pub enum Twist {
     UserInfoOfAnother,
     /// The ID token names a `kid` the provider never published.
     MadeUpKid,
+    /// The ID token has a MAC under the client secret in place of a signature (section 3.1.3.7, step 8).
+    Mac(Algorithm),
+    /// The same, its MAC cut short.
+    ShortMac,
 }
 
 /// The sign-in a test plays at a provider: who signs in there, and what was asked.
@@ -197,7 +201,9 @@ pub async fn discovery(State(server): Provided, Path(tenant): Path<String>) -> R
         "userinfo_endpoint": format!("{issuer}/userinfo"),
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": ["ES256"],
+        // OpenID Connect Discovery 1.0 section 3 lets a provider list MACs: what the crate takes is not the
+        // provider's to say.
+        "id_token_signing_alg_values_supported": ["ES256", "HS256", "HS384", "HS512"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic"],
         // RFC 9207 section 3: this provider says it sends `iss` with its answers.
@@ -277,6 +283,8 @@ pub async fn token(State(server): Provided, Path(tenant): Path<String>, headers:
     }
     let mut key = signing_key(JWKS);
     let mut kid = "test-key".to_owned();
+    let mut algorithm = Algorithm::ES256;
+    let client_secret = || EncodingKey::from_secret(CLIENT_SECRET.as_bytes()).unwrap();
     if server.rotated.lock().unwrap().contains(&tenant) {
         (key, kid) = (signing_key(STRANGER_JWKS), ROTATED_KID.to_owned());
     }
@@ -288,15 +296,21 @@ pub async fn token(State(server): Provided, Path(tenant): Path<String>, headers:
         Twist::Expired => claims["exp"] = json!(now - 600),
         Twist::OtherAudience => claims["aud"] = json!("someone-else"),
         Twist::MadeUpKid => kid = format!("made-up-{}", Uuid::new_v4()),
+        Twist::Mac(mac) => (algorithm, key) = (mac, client_secret()),
+        Twist::ShortMac => (algorithm, key) = (Algorithm::HS256, client_secret()),
         Twist::ClaimsAtUserInfo | Twist::UserInfoOfAnother => {
             let claims = claims.as_object_mut().unwrap();
             claims.remove("email");
             claims.remove("email_verified");
         }
     }
-    let mut header = Header::new(Algorithm::ES256);
+    let mut header = Header::new(algorithm);
     header.kid = Some(kid);
-    let id_token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+    let mut id_token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+    if grant.twist == Twist::ShortMac {
+        // 40 characters are left of its 43: base64url still, of 30 bytes.
+        id_token.truncate(id_token.len() - 3);
+    }
     let access = Uuid::new_v4().to_string();
     server.issued.lock().unwrap().extend([access.clone(), id_token.clone()]);
     server.tokens.lock().unwrap().insert(access.clone(), grant);

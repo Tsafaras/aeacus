@@ -37,6 +37,9 @@ Every one of these secrets is 256 random bits, and only hashes are stored.
 - **The answer is checked before anything is kept**: a `state` the store has, for this provider and this
   browser, not run out; then the code traded with the verifier; then the ID token's signature, `iss`, `aud`,
   `exp` and `nonce` (OpenID Connect Core section 3.1.3.7).
+- **An ID token has a signature, never a MAC.** That section lets a client register for `HS256`, `HS384` or
+  `HS512`, whose key is the client secret. None is taken, even from a provider that lists them: whoever can check a
+  MAC can also make one. Register the client for `RS256` or another signature.
 - **The address** is the ID token's, if it says both the address and whether it is verified. Otherwise both
   are asked of UserInfo, whose `sub` must match (section 5.3.2).
 - **The provider's tokens are thrown away**, never stored.
