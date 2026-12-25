@@ -11,7 +11,8 @@
 //!   the session;
 //! - the user is verified by the device, not only present: a passkey is two factors by itself
 //!   ([`Factor::Both`]), and one that did not verify its user is refused;
-//! - an answer for another origin or another site's id is refused (sections 13.4.9 and 7.2 step 15);
+//! - an answer for another origin or another site's id is refused (sections 13.4.9 and 7.2 step 15), and one
+//!   made in a frame of another origin, unless it is a sign-in and the page is named (steps 13 and 14);
 //! - a counter that goes backwards is refused, the audit log saying `counter_backwards` (section 6.1.1);
 //! - a sign-in names no user: the device offers the site's discoverable credentials, and the answer's
 //!   user handle names the user, checked against the passkey's owner (section 7.2 step 6);
@@ -70,6 +71,15 @@ pub struct PasskeySettings {
     /// The origins the site is served at, exactly (section 13.4.9: "exactly equal some element of a list
     /// of allowed origins"): `https://`, or `http://localhost` for development.
     pub origins: Vec<String>,
+    /// The origins of the pages that may frame a sign-in, exactly, by the rules of `origins` but of any site
+    /// (section 7.2 steps 13 and 14). None: an answer made in a frame of another origin is refused. A
+    /// subdomain of the site's is another origin. A passkey is added in no such frame, whatever is named.
+    ///
+    /// The page that frames a sign-in decides what its user sees around it, so it can trick the user into
+    /// approving one (clickjacking, section 13.4.2): name only pages you trust as your own. What else a
+    /// frame needs to work is in the book's "Passkeys".
+    #[serde(default)]
+    pub framed_by: Vec<String>,
     /// What the device shows the site as when a passkey is made. None: its id.
     pub rp_name: Option<String>,
     /// How long a challenge is good for, and the ceremony's timeout: section 13.4.3 asks for "a duration
@@ -83,12 +93,26 @@ fn five_minutes() -> Duration {
     Duration::seconds(300)
 }
 
+/// An origin as a host names it: of a secure context, which WebAuthn is for alone (section 5.1), and with no
+/// path.
+fn origin_of(named: &str) -> Result<Url, String> {
+    let url = Url::parse(named).map_err(|_| format!("the passkey origin {named:?} is no URL"))?;
+    let secure = url.scheme() == "https" || (url.scheme() == "http" && url.host_str() == Some("localhost"));
+    if !secure || url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(format!(
+            "the passkey origin {named:?} must be https:// (or http://localhost), with no path"
+        ));
+    }
+    Ok(url)
+}
+
 impl PasskeySettings {
     /// The site's id, its origins, its id as its name, and five minutes (section 15.1's default).
     pub fn new(rp_id: &str, origins: &[&str]) -> Self {
         Self {
             rp_id: rp_id.to_owned(),
             origins: origins.iter().map(|origin| (*origin).to_owned()).collect(),
+            framed_by: Vec::new(),
             rp_name: None,
             lifetime: five_minutes(),
         }
@@ -99,14 +123,7 @@ impl PasskeySettings {
         within("passkey challenge's lifetime", self.lifetime, 300, 600)?;
         let mut origins = Vec::new();
         for origin in &self.origins {
-            let url = Url::parse(origin).map_err(|_| format!("the passkey origin {origin:?} is no URL"))?;
-            // WebAuthn is for secure contexts only (section 5.1); an origin has no path.
-            let secure = url.scheme() == "https" || (url.scheme() == "http" && url.host_str() == Some("localhost"));
-            if !secure || url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
-                return Err(format!(
-                    "the passkey origin {origin:?} must be https:// (or http://localhost), with no path"
-                ));
-            }
+            let url = origin_of(origin)?;
             // Section 5.1.3: the RP ID is the origin's effective domain or a suffix of it.
             if WebauthnBuilder::new(&self.rp_id, &url).is_err() {
                 return Err(format!(
@@ -194,7 +211,7 @@ fn unreadable(_: serde_json::Error) -> AuthError {
 /// Why the library refused an answer, for the audit log.
 fn why(error: &WebauthnError) -> &'static str {
     match error {
-        WebauthnError::InvalidRPOrigin => "wrong_origin",
+        WebauthnError::InvalidRPOrigin | WebauthnError::CredentialCrossOrigin => "wrong_origin",
         WebauthnError::InvalidRPIDHash => "wrong_rp_id",
         WebauthnError::MismatchedChallenge => "wrong_challenge",
         WebauthnError::InvalidClientDataType => "wrong_ceremony",
@@ -203,6 +220,19 @@ fn why(error: &WebauthnError) -> &'static str {
         WebauthnError::CredentialPossibleCompromise => "counter_backwards",
         WebauthnError::AuthenticationFailure => "bad_signature",
         _ => "invalid_answer",
+    }
+}
+
+/// Whether an answer was made on a page where it may be: in no frame of another origin, or in one whose
+/// outermost page is of an origin named (section 7.2 steps 13 and 14, section 7.1 steps 10 and 11). A
+/// browser that says it is in such a frame, and not whose, can't be held to the names: that is a no.
+fn page_allowed(client_data: &[u8], named: &[String]) -> bool {
+    let Ok(client) = serde_json::from_slice::<Value>(client_data) else {
+        return false;
+    };
+    match client.get("topOrigin") {
+        Some(page) => named.iter().any(|named| page == named.as_str()),
+        None => client.get("crossOrigin") != Some(&Value::Bool(true)),
     }
 }
 
@@ -294,8 +324,12 @@ fn shown(passkey: &Listed) -> Value {
 
 impl Passkeys {
     /// The method, with its store and its settings, which are refused if they aren't safe.
-    pub fn new(store: Arc<dyn PasskeyStore>, settings: PasskeySettings) -> Result<Self, String> {
+    pub fn new(store: Arc<dyn PasskeyStore>, mut settings: PasskeySettings) -> Result<Self, String> {
         let webauthn = settings.webauthn()?;
+        // As a browser writes an origin (RFC 6454 section 6.2), to be compared as it is.
+        for page in &mut settings.framed_by {
+            *page = origin_of(page)?.origin().ascii_serialization();
+        }
         Ok(Self {
             store,
             webauthn,
@@ -400,6 +434,10 @@ impl Passkeys {
                 return Err(trail.refuse(why, refused()));
             }
         };
+        // Steps 13 and 14, which the library leaves to us.
+        if !page_allowed(&credential.response.client_data_json, &self.settings.framed_by) {
+            return Err(trail.refuse("wrong_origin", refused()));
+        }
         // Step 19: whether a passkey may be backed up never changes. Not before the signature, as the library
         // and the section have it: who can't sign would learn what is kept, by an answer that comes sooner.
         let eligible = found.credential.pointer(ELIGIBLE).and_then(Value::as_bool);
@@ -535,6 +573,11 @@ impl Passkeys {
         let state: PasskeyRegistration = serde_json::from_value(challenge.state).map_err(unreadable)?;
         let finished = self.webauthn.finish_passkey_registration(&credential, &state);
         let passkey = finished.map_err(|error| trail.refuse(why(&error), refused()))?;
+        // Section 7.1 steps 10 and 11. The library refuses any frame it is told of by `crossOrigin`, with no
+        // way to name one.
+        if !page_allowed(&credential.response.client_data_json, &[]) {
+            return Err(trail.refuse("wrong_origin", refused()));
+        }
         if passkey.cred_id().len() > LONGEST_ID {
             return Err(trail.refuse("credential_id_too_long", refused()));
         }

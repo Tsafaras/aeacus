@@ -70,6 +70,19 @@ const REQUIRED: Methods = Methods {
     ..Methods::BOTH
 };
 
+/// With one page of another origin that may frame a sign-in.
+const FRAMED: Methods = Methods {
+    others: |store| {
+        let settings = PasskeySettings {
+            framed_by: vec![PARTNER.to_owned()],
+            ..settings()
+        };
+        vec![Arc::new(Passkeys::new(store.clone(), settings).unwrap())]
+    },
+    ..Methods::BOTH
+};
+const PARTNER: &str = "https://partner.example.test";
+
 /// The one refusal of an answer.
 const REFUSED: &str = "passkey_invalid";
 
@@ -93,9 +106,10 @@ struct Key {
 // --- a device made by hand ---------------------------------------------------------------------------------
 
 /// A device made by hand, for what the soft authenticator can't do: a key of another algorithm than ES256,
-/// and the backup flags.
+/// the backup flags, and what its browser says of the page it is on (section 5.8.1).
 struct ByHand {
     key: KeyPair,
+    page: Value,
     id: Vec<u8>,
     user: Uuid,
     count: u32,
@@ -112,6 +126,7 @@ impl ByHand {
     fn new(algorithm: &'static SignatureAlgorithm, user: &User) -> Self {
         Self {
             key: KeyPair::generate_for(algorithm).unwrap(),
+            page: json!({"crossOrigin": false}),
             id: Uuid::new_v4().as_bytes().to_vec(),
             user: user.id.parse().unwrap(),
             count: 0,
@@ -144,7 +159,11 @@ impl ByHand {
 
     /// The answer to a challenge, with what the authenticator says.
     fn says(&self, kind: &str, options: &Value, said: impl FnOnce(&[u8]) -> Value) -> Value {
-        let client = json!({"type": kind, "challenge": options["publicKey"]["challenge"], "origin": SITE}).to_string();
+        let mut client = self.page.clone();
+        client["type"] = kind.into();
+        client["challenge"] = options["publicKey"]["challenge"].clone();
+        client["origin"] = SITE.into();
+        let client = client.to_string();
         let mut response = said(client.as_bytes());
         response["clientDataJSON"] = URL_SAFE_NO_PAD.encode(client).into();
         let id = URL_SAFE_NO_PAD.encode(&self.id);
@@ -644,6 +663,70 @@ async fn every_refusal_of_a_sign_in_is_the_same_to_the_byte() {
         !told.iter().any(|said| said.ends_with("unknown_credential")),
         "{told:?}"
     );
+}
+
+/// A sign-in is taken in a frame of another origin's only if the host named the origin of the outermost page
+/// (section 7.2 steps 13 and 14); a registration in none (section 7.1 steps 10 and 11).
+#[tokio::test]
+async fn a_sign_in_may_be_framed_by_a_page_named_and_a_registration_by_none() {
+    let framed = harness!(|_| {}, None, FRAMED);
+    let user = framed.user(json!({})).await;
+    let token = fresh(&framed, &user).await;
+    let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
+    let named = json!({"crossOrigin": true, "topOrigin": PARTNER});
+    let others = [
+        json!({"crossOrigin": true, "topOrigin": "https://other.example.test"}),
+        json!({"crossOrigin": true, "topOrigin": format!("{PARTNER}:8443")}),
+        json!({"topOrigin": "https://other.example.test"}),
+        // A browser that does not say whose the page is.
+        json!({"crossOrigin": true}),
+    ];
+
+    for page in others.iter().chain([&named, &json!({"topOrigin": PARTNER})]) {
+        device.page = page.clone();
+        device.add(&framed, &token, 0).await.refused(401, REFUSED);
+    }
+    device.page = json!({"crossOrigin": false});
+    device.add(&framed, &token, 0).await.ok();
+
+    device.page = named.clone();
+    device.sign_in(&framed, 0, |_| {}).await.ok();
+    let forged = device.sign_in(&framed, 0, forge).await;
+    forged.refused(401, REFUSED);
+    for page in &others {
+        device.page = page.clone();
+        assert_eq!(device.sign_in(&framed, 0, |_| {}).await.text, forged.text);
+    }
+    // By default no page may.
+    let h = harness!(|_| {}, None, PASSKEYS);
+    for page in others.iter().chain([&named]) {
+        device.page = page.clone();
+        assert_eq!(device.sign_in(&h, 0, |_| {}).await.text, forged.text);
+    }
+    // Nor does the signature wait for it: who can't sign learns nothing by a page.
+    device.sign_in(&h, 0, forge).await.refused(401, REFUSED);
+
+    let told = framed.told(&user.id).await;
+    let said = |entry: &str| told.iter().filter(|said| *said == entry).count();
+    assert_eq!(said("identity_add_refused:wrong_origin"), 6);
+    assert_eq!(said("sign_in_refused:wrong_origin"), 9);
+    assert_eq!(said("sign_in_refused:bad_signature"), 2);
+}
+
+/// Each origin that may frame a sign-in is held to the rules of the site's own, but is of any site.
+#[tokio::test]
+async fn an_origin_that_may_frame_a_sign_in_is_secure_and_has_no_path() {
+    let made = |page: &str| {
+        let settings = PasskeySettings {
+            framed_by: vec![PARTNER.to_owned(), page.to_owned()],
+            ..settings()
+        };
+        Passkeys::new(Arc::new(unreached_store()), settings).is_ok()
+    };
+    assert!(made("https://other.example.test:8443") && made("http://localhost:9000"));
+    for refused in ["http://other.example.test", "https://other.example.test/app", "other.example.test", "*"] {
+        assert!(!made(refused), "{refused}");
+    }
 }
 
 #[tokio::test]

@@ -6,6 +6,7 @@ A passkey is a key pair made on the user's device and bound to the site (WebAuth
 - **The settings** (`PasskeySettings`): the site's id and its origins, compared exactly (section 13.4.9), the
   name a device shows, and how long a challenge is good for (five minutes; five to ten, section 15.1). An
   origin of another site, over plain HTTP but `localhost`'s, or with a path is refused.
+- **No page of another origin may frame it**, unless the host names it: [below](#in-a-frame).
 - **A passkey never makes a user.** A user signs in some other way and adds one, after a
   [fresh proof](users.md#proving-oneself-again). The registration asks for a discoverable credential and the
   user verified, excludes the passkeys the user has, and asks for no attestation. A credential already someone's
@@ -34,3 +35,25 @@ A passkey is a key pair made on the user's device and bound to the site (WebAuth
 
 **A deviation**: the user handle is the user's id, 16 random bytes, where section 14.6.1 recommends 64.
 `webauthn-rs` takes a UUID, and the id says nothing personal, which is what the section is after.
+
+## In a frame
+
+An answer made in a frame of another origin is refused (`wrong_origin`; section 7.2 steps 13 and 14). The
+site's own subdomains are other origins too. `PasskeySettings::framed_by` names the origins whose pages may
+frame a sign-in, by the rules of the site's own origins but of any site. It is empty by default.
+
+- **Name only pages you trust as your own.** The page that frames a sign-in decides what the user sees around
+  it, so it can trick the user into approving one (clickjacking, section 13.4.2).
+- **A browser names the outermost page alone** (`topOrigin`). If it says that it is in a frame, and not whose,
+  the answer is refused, whatever is named.
+- **A passkey is added on the site's own page**, in no such frame, whatever is named (section 7.1 steps 10 and
+  11). `webauthn-rs` has no setting to allow it.
+
+What else a frame needs is the host's to do:
+
+- The page that frames the sign-in allows it: `<iframe allow="publickey-credentials-get">` (section 5.10).
+- The framed page should send a `Content-Security-Policy` whose `frame-ancestors` names the same origins. The
+  browser then checks every page around the sign-in, not the outermost alone (CSP Level 3 section 6.4.2).
+- [Sessions in cookies](sessions.md#sessions-in-cookies) don't work in a frame of another site: the cookies are
+  `SameSite=Lax`, which a browser neither keeps nor sends there (draft-ietf-httpbis-rfc6265bis section
+  4.1.2.7). In a frame of the site's own subdomain they do.
