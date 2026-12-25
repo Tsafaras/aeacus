@@ -29,9 +29,9 @@ host names its method; any other is a 404 with no body. In the tables, a field w
 
 | Route | |
 |---|---|
-| `POST /email-code` | `{email}`: a code e-mailed; answers the code's terms |
-| `POST /email-code/resend` | `{email}`: the confirmation's code again |
-| `POST /email-code/verify` | `{email, code, confirmation?, account_role?}`: a [proof](#what-a-proof-answers) |
+| `POST /email-code` | `{email, request?}`: a code e-mailed; answers its terms and its `request` ([a code belongs to one](holds/email-code.md#one-code-to-a-request)) |
+| `POST /email-code/resend` | the same: the confirmation's code again |
+| `POST /email-code/verify` | `{request, code, account_role?}`: a [proof](#what-a-proof-answers) |
 | `POST /magic-link` | `{email, code_challenge, code_challenge_method: "S256", redirect_to?}`: a link e-mailed; answers its terms |
 | `POST /magic-link/resend` | the same: the confirmation's link again |
 | `GET /magic-link/open` | the link opened: a 303 to the page, with a code or why not |

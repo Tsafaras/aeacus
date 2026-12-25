@@ -18,6 +18,7 @@ use aeacus::core::audit::AuditEntry;
 use aeacus::core::error::StoreError;
 use aeacus::core::model::{Ban, Identity, Json, Ticket, User as Account};
 use aeacus::core::ports::Mailer;
+use aeacus::core::secret::sha256_hex;
 use aeacus::core::service::Required;
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code::store::{EmailCodeStore, Tried};
@@ -267,21 +268,20 @@ recorded! {
     }
     EmailCodeStore {
         fn save_code(
+            request_hash: &Secret<String>,
             user: &Account,
-            confirmation: bool,
             code_hash: &Secret<String>,
             again: Option<Uuid>,
             now: DateTime<Utc>
         ) -> Result<(), StoreError>;
         fn code_attempt(
-            user_id: Uuid,
-            confirmation: bool,
+            request_hash: &Secret<String>,
             session: Option<Uuid>,
             now: DateTime<Utc>,
             quiet_before: DateTime<Utc>
         ) -> Result<Tried, StoreError>;
         fn redeem_code(
-            confirmation: bool,
+            request_hash: &Secret<String>,
             code_hash: &Secret<String>,
             confirm: bool,
             grant: Grant,
@@ -599,6 +599,9 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
 
 pub struct EmailCodePart;
 
+/// The request the probes come with.
+const REQUEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 #[async_trait]
 impl Part for EmailCodePart {
     fn method(&self, store: &Arc<Recording>, mailer: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
@@ -607,28 +610,28 @@ impl Part for EmailCodePart {
     }
 
     fn probes(&self, email: &str) -> Vec<Probe> {
-        let asked = json!({"email": email});
-        vec![
-            Probe::new(Rule::Shape, "POST", "/email-code", Some(asked.clone())),
-            Probe::new(Rule::Shape, "POST", "/email-code/resend", Some(asked)),
-            Probe::new(
-                Rule::Proof,
-                "POST",
-                "/email-code/verify",
-                Some(json!({"email": email, "code": "000000"})),
-            ),
-        ]
+        let (first, again) = (json!({"email": email}), json!({"email": email, "request": REQUEST}));
+        let verify = json!({"request": REQUEST, "code": "000000"});
+        let mut probes = vec![Probe::new(Rule::Proof, "POST", "/email-code/verify", Some(verify))];
+        for route in ["/email-code", "/email-code/resend"] {
+            probes.push(Probe::new(Rule::Shape, "POST", route, Some(first.clone())).varying(&["/request"]));
+            probes.push(Probe::new(Rule::Shape, "POST", route, Some(again.clone())));
+        }
+        probes
     }
 
-    /// A user has a code waiting, which the probe's is not; out of tries, it has had them all.
+    /// A user has a code waiting, which the probe's is not; out of tries, it has had them all. Where no
+    /// e-mail is sent, the code waits at another's request, and the probe's has none.
     async fn prepare(&self, situation: Situation, user: Option<&Account>, store: &TestStore) {
         let Some(user) = user else { return };
-        let hash = Secret::new("0".repeat(56));
+        let unsent = matches!(situation, Situation::InInterval | Situation::AllowanceSpent);
+        let request = sha256_hex(&Secret::new(if unsent { "another's" } else { REQUEST }.to_owned()));
         let now = Utc::now();
-        store.save_code(user, false, &hash, None, now).await.unwrap();
+        let hash = Secret::new("0".repeat(64));
+        store.save_code(&request, user, &hash, None, now).await.unwrap();
         if situation == Situation::OutOfTries {
             for _ in 0..EmailCodeSettings::default().attempts {
-                store.code_attempt(user.id, false, None, now, now).await.unwrap();
+                store.code_attempt(&request, None, now, now).await.unwrap();
             }
         }
     }

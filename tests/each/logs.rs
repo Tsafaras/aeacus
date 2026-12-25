@@ -124,6 +124,8 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
     let by_code = coded.verify_code(&typist.email, &code).await.ok().clone();
     let kept = coded.db.count("email_codes", "user_id", &typist.id).await;
     assert_eq!(kept, 0);
+    // The request that tries its code.
+    secrets.push(coded.request_of(&typist.email));
     secrets.extend(["access_token", "refresh_token"].map(|name| by_code[name].as_str().unwrap().to_owned()));
     // The code, and the one mistyped: as a log line or a span would have them, after a quote, an equals
     // sign, a colon or a space (six digits alone are in any timestamp).

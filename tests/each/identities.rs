@@ -13,6 +13,7 @@ use crate::common::*;
 use aeacus::core::audit::Trail;
 use aeacus::core::model::AmrEntry;
 use aeacus::core::ports::{Clock, Mailer};
+use aeacus::core::secret::sha256_hex;
 use aeacus::core::service::{Core, Required, Vouched};
 use aeacus::http::{bearer, no_store, origin, parse, refuse_stale, respond};
 use aeacus::methods::NotUsed;
@@ -382,7 +383,7 @@ async fn a_change_to_the_ways_in_needs_a_proof_made_while_signed_in_and_the_last
     // Someone else's proof is not the caller's.
     let other = h.user(json!({})).await;
     h.ask_code(&other.email).await.ok();
-    let theirs = json!({"email": other.email, "code": h.code_to(&other.email)});
+    let theirs = h.typed(&other.email, &h.code_to(&other.email));
     let refused = h.as_user(&token, "POST", "/email-code/verify", theirs).await;
     refused.refused(403, "other_user");
     assert_eq!(
@@ -394,7 +395,7 @@ async fn a_change_to_the_ways_in_needs_a_proof_made_while_signed_in_and_the_last
     // The user proves itself again, signed in, by a way in it has: a code typed with its token. That
     // is a step of the session it has, not a new one, and the token it holds is good for the change.
     h.ask_code(&user.email).await.ok();
-    let mine = json!({"email": user.email, "code": h.code_to(&user.email)});
+    let mine = h.typed(&user.email, &h.code_to(&user.email));
     let proved = h.as_user(&token, "POST", "/email-code/verify", mine).await;
     let proved_at = h.clock.now().timestamp();
     assert_eq!(proved.ok(), &json!({"auth_time": proved_at}));
@@ -565,17 +566,11 @@ async fn what_was_e_mailed_before_the_address_was_removed_is_refused() {
     refused.refused(401, "link_invalid");
     assert_eq!(refused.text, h.verify_link(&json!("0".repeat(56))).await.text);
 
-    // The address is no way in, so a code is refused as an address without a user is; a link is found
-    // by its token, and refused by the store, which says why.
+    // A code is found by its request and a link by its token, and the store refuses them, which says why.
     let reason = "sign_in_refused:way_in_removed";
     let said = h.audited(&user.id).await;
-    assert_eq!(said.iter().filter(|said| *said == reason).count(), 2, "{said:?}");
+    assert_eq!(said.iter().filter(|said| *said == reason).count(), 3, "{said:?}");
     assert!(h.audited(&other.id).await.contains(&reason.to_owned()));
-    assert!(
-        h.audited(&user.email)
-            .await
-            .contains(&"sign_in_refused:no_user".to_owned())
-    );
 }
 
 /// The address removed between a code's check and its use: the store's step finds it gone, under the
@@ -588,7 +583,8 @@ async fn a_code_is_not_used_up_once_its_address_is_no_way_in() {
     remove_address(&h, &user, &address).await;
     let id: Uuid = user.id.parse().unwrap();
     let hash = h.db.the_cell("email_codes", "code_hash", "user_id", &user.id).await;
-    let hash = hash.as_str().unwrap().to_owned();
+    let hash = Secret::new(hash.as_str().unwrap().to_owned());
+    let request = sha256_hex(&Secret::new(h.request_of(&user.email)));
     let session = Grant::Session(NewSession {
         id: Uuid::new_v4(),
         user_id: id,
@@ -604,8 +600,8 @@ async fn a_code_is_not_used_up_once_its_address_is_no_way_in() {
         seen: Seen::default(),
         entry: entry("signed_in"),
     });
-    let (store, hash) = (h.store(), Secret::new(hash));
-    let redeemed = store.redeem_code(false, &hash, false, session, Utc::now());
+    let store = h.store();
+    let redeemed = store.redeem_code(&request, &hash, false, session, Utc::now());
     assert_eq!(redeemed.await.unwrap().err(), Some(NotUsed::WayInRemoved));
     let codes = h.db.count("email_codes", "user_id", &user.id).await;
     assert_eq!(codes, 1);

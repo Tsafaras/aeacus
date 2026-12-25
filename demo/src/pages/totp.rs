@@ -122,9 +122,8 @@ fn back_to(page: &str) -> &'static str {
 pub async fn send_code(back: Option<String>) -> Result<(), ServerFnError> {
     use crate::server;
     let email = signed_in_email().ok_or_else(|| ServerFnError::new("Not signed in."))?;
-    let body = serde_json::json!({ "email": email });
     server::api()?
-        .as_user("POST", "/email-code", &body)
+        .ask_code(&email, true)
         .await
         .map_err(ServerFnError::new)?;
     leptos_axum::redirect(&format!("{}?sent=1", back_to(back.as_deref().unwrap_or_default())));
@@ -137,8 +136,7 @@ pub async fn send_code(back: Option<String>) -> Result<(), ServerFnError> {
 pub async fn prove_again(code: String, back: Option<String>) -> Result<(), ServerFnError> {
     use crate::server;
     let api = server::api()?;
-    let email = signed_in_email().ok_or_else(|| ServerFnError::new("Not signed in."))?;
-    let body = serde_json::json!({ "email": email, "code": code.trim() });
+    let body = server::Api::typed_code(&code).map_err(ServerFnError::new)?;
     let answer = api
         .as_user("POST", "/email-code/verify", &body)
         .await

@@ -23,6 +23,7 @@ pub(super) fn routes(method: Arc<EmailCode>, core: Arc<Core>) -> Vec<(&'static s
     ]
 }
 
+/// The answer names the request, which tries its code: never cached (`no_store`).
 async fn request(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let from = origin(&core.config, &headers);
     let asked = match (parse(&body), bearer(&headers)) {
@@ -31,11 +32,12 @@ async fn request(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> 
         // Nothing is awaited: the answer is made before the address is looked at.
         (parsed, _) => parsed.and_then(|request| method.request(&core, from, request)),
     };
-    respond(asked)
+    no_store(respond(asked))
 }
 
 async fn resend(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
-    respond(parse(&body).and_then(|request| method.resend(&core, origin(&core.config, &headers), request)))
+    let asked = parse(&body).and_then(|request| method.resend(&core, origin(&core.config, &headers), request));
+    no_store(respond(asked))
 }
 
 async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {

@@ -302,6 +302,30 @@
           }
         }
       },
+      "CodeAsked": {
+        "description": "The code's terms, and the `request` it belongs to.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CodeTerms"
+          },
+          {
+            "type": "object",
+            "required": [
+              "request"
+            ],
+            "properties": {
+              "request": {
+                "$ref": "#/components/schemas/CodeRequestId"
+              }
+            }
+          }
+        ]
+      },
+      "CodeRequestId": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$",
+        "description": "A request for a code: 256 random bits, answered for every address alike. Its code is tried with it and with no other. A secret: keep it in the page that asked, never in a URL."
+      },
       "LinkTerms": {
         "type": "object",
         "required": [
@@ -380,25 +404,25 @@
         "properties": {
           "email": {
             "type": "string"
+          },
+          "request": {
+            "$ref": "#/components/schemas/CodeRequestId",
+            "description": "That of an earlier answer, to ask again: a code sent replaces that request's, and if none is sent, the one waiting still works. Without it, a new request."
           }
         }
       },
       "VerifyCodeRequest": {
         "type": "object",
         "required": [
-          "email",
+          "request",
           "code"
         ],
         "properties": {
-          "email": {
-            "type": "string"
+          "request": {
+            "$ref": "#/components/schemas/CodeRequestId"
           },
           "code": {
             "type": "string"
-          },
-          "confirmation": {
-            "type": "boolean",
-            "description": "The code is a confirmation's (`/email-code/resend`)."
           },
           "account_role": {
             "$ref": "#/components/schemas/AccountRole"
@@ -2278,7 +2302,7 @@
       },
     "/email-code": {
       "post": {
-        "summary": "E-mails a code to sign in with; with sign-up on, makes an unconfirmed user for an address no user has, which the code confirms. The same answer for every well-formed request, made before the address is looked at. With the token of a user signed in and its own address, a code to prove the user again (for `/email-code/verify` with the token): sent at once, without the address's interval, and answered once sent; a 429 when the hour's e-mails are spent. Any other token is no token.",
+        "summary": "E-mails a code to sign in with; with sign-up on, makes an unconfirmed user for an address no user has, which the code confirms. Answers the `request` the code belongs to. The same answer for every well-formed request, but for that random `request`, made before the address is looked at. With the token of a user signed in and its own address, a code to prove the user again (for `/email-code/verify` with the token): sent at once, without the address's interval, and answered once sent; a 429 when the hour's e-mails are spent. Any other token is no token.",
         "tags": [
           "email_code"
         ],
@@ -2298,7 +2322,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CodeTerms"
+                  "$ref": "#/components/schemas/CodeAsked"
                 }
               }
             }
@@ -2349,7 +2373,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CodeTerms"
+                  "$ref": "#/components/schemas/CodeAsked"
                 }
               }
             }
@@ -2362,7 +2386,7 @@
     },
     "/email-code/verify": {
       "post": {
-        "summary": "A code typed, for a session. Every refusal of a code is the same `code_invalid`. With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`): the user proving itself again; a proof of another user's is a 403 `other_user`. A code asked for to prove the user again (`/email-code` with the token) is taken only with a token of the session that asked: without it, it is as if it were not waiting, and refused as a wrong code. A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
+        "summary": "A code typed, with the `request` that asked for it, for a session; it confirms the user's address too. A code is tried only with its own `request`, and the right one ends the user's others. Every refusal of a code is the same `code_invalid`, whether the `request` has a code or not. With the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`): the user proving itself again; a proof of another user's is a 403 `other_user`. A code asked for to prove the user again (`/email-code` with the token) is taken only with a token of the session that asked too: without it, it is refused as a wrong code. A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
         "tags": [
           "email_code"
         ],

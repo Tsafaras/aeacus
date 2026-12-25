@@ -80,7 +80,7 @@ The reasons of `sign_in_refused`, by what was tried:
 | | `reason` |
 |---|---|
 | anything | `banned`, `unknown_or_used` (used up by another request first), or the claims hook's code |
-| an e-mailed code | `wrong_code`, `expired`, `no_code`, `no_user`, `too_many_attempts`, `too_many_attempts_again` (the user's tries), `other_session` (a code to prove a user again, tried without its session), `way_in_removed` |
+| an e-mailed code | `wrong_code`, `expired`, `no_code` (its request has none, so it is about nobody), `too_many_attempts`, `too_many_attempts_again` (the user's tries), `other_session` (a code to prove a user again, tried without its session), `way_in_removed` |
 | a link | `expired`, `no_flow`, `flow_expired`, `wrong_verifier`, `code_reused`, `link_not_opened`, `link_token_posted` (a PKCE link's token), `other_session`, `way_in_removed` |
 | a second step (`method: totp`) | `wrong_code`, `code_reused`, `too_many_attempts`, `no_ticket`, `no_second_step`; `with: recovery_code` when one was tried |
 | a passkey | `no_challenge`, `expired`, `unknown_credential`, `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer` |

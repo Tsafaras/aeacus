@@ -478,7 +478,11 @@ async fn a_mail_server_that_is_away_is_told_to_the_audit_log_alone() {
 /// happened is in the audit log.
 #[tokio::test]
 async fn asking_for_an_e_mail_is_answered_the_same_whatever_becomes_of_it() {
-    for (route, expected) in [("/magic-link", link_terms()), ("/email-code", code_terms())] {
+    let request = "0123456789abcdef".repeat(4);
+    for (route, expected) in [
+        ("/magic-link", link_terms()),
+        ("/email-code", code_answer(&request)),
+    ] {
         let h = harness!(|config| config.emails_per_hour = 4, None);
         let nobody = format!("nobody-{}@example.test", Uuid::new_v4().simple());
         let unconfirmed = h.user(json!({"confirmed": false})).await;
@@ -491,8 +495,8 @@ async fn asking_for_an_e_mail_is_answered_the_same_whatever_becomes_of_it() {
         );
         let challenge = pkce().1;
         let ask = async |path: &str, email: &str| {
-            let body = json!({"email": email, "create_user": false, "code_challenge": challenge,
-                "code_challenge_method": "S256"});
+            let body = json!({"email": email, "request": request, "create_user": false,
+                "code_challenge": challenge, "code_challenge_method": "S256"});
             let answer = h.call("POST", path, body).await;
             let mut headers: Vec<String> = answer.headers.iter().map(|header| format!("{header:?}")).collect();
             headers.sort();
@@ -519,10 +523,15 @@ async fn asking_for_an_e_mail_is_answered_the_same_whatever_becomes_of_it() {
         answers.push(ask(&resend, &fine.email).await);
         answers.push(ask(&resend, &nobody).await);
 
-        let headers = vec![
+        let mut headers = vec![
             format!("(\"content-length\", \"{}\")", expected.to_string().len()),
             "(\"content-type\", \"application/json\")".to_owned(),
         ];
+        // A code's answer names its request, so no cache keeps it.
+        if route == "/email-code" {
+            headers.insert(0, "(\"cache-control\", \"no-store\")".to_owned());
+            headers.push("(\"pragma\", \"no-cache\")".to_owned());
+        }
         for answer in &answers {
             assert_eq!(answer, &(200, headers.clone(), expected.to_string()), "{route}");
         }
@@ -563,12 +572,16 @@ async fn asking_for_an_e_mail_is_answered_before_anything_is_done_about_it() {
     h.later.held.store(true, Ordering::SeqCst);
     let origin = aeacus::core::audit::Origin::default();
     let (code, link, core) = (h.code.clone().unwrap(), h.link.clone().unwrap(), h.service.core());
-    let request = |email: &str| serde_json::from_value(json!({"email": email})).unwrap();
+    let sent = "0123456789abcdef".repeat(4);
+    let request = |email: &str| serde_json::from_value(json!({"email": email, "request": sent})).unwrap();
     let known: Result<Value, _> = code.request(core, origin, request(&user.email));
     let unknown: Result<Value, _> = code.request(core, origin, request("nobody@example.test"));
-    assert_eq!((known.unwrap(), unknown.unwrap()), (code_terms(), code_terms()));
+    assert_eq!(
+        (known.unwrap(), unknown.unwrap()),
+        (code_answer(&sent), code_answer(&sent))
+    );
     let resent: Result<Value, _> = code.resend(core, origin, request(&user.email));
-    assert_eq!(resent.unwrap(), code_terms());
+    assert_eq!(resent.unwrap(), code_answer(&sent));
     let asked = || {
         serde_json::from_value(
             json!({"email": user.email, "code_challenge": pkce().1, "code_challenge_method": "S256"}),
@@ -613,7 +626,7 @@ async fn requests_at_once_for_one_address_send_one_e_mail() {
     let (code, link, core) = (h.code.clone().unwrap(), h.link.clone().unwrap(), h.service.core());
     for _ in 0..8 {
         let by_code = serde_json::from_value(json!({"email": user.email})).unwrap();
-        assert_eq!(code.request(core, origin, by_code).unwrap(), code_terms());
+        code.request(core, origin, by_code).unwrap();
         let by_link = json!({"email": user.email, "code_challenge": pkce().1, "code_challenge_method": "S256"});
         let by_link = serde_json::from_value(by_link).unwrap();
         assert_eq!(link.request(core, origin, by_link, None).unwrap(), link_terms());

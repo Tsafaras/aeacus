@@ -7,11 +7,12 @@ fn a_code_is_six_digits_and_only_its_hash_is_kept() {
     let code = new_code().unwrap();
     assert_eq!(code.expose().len(), 6);
     assert!(code.expose().chars().all(|c| c.is_ascii_digit()));
-    // SHA-224("a@b.c" + "123456"), as `sha224sum` gives it.
-    let hashed = stored("a@b.c", &Secret::new("123456".to_owned()));
+    // SHA-256 of the request and "123456", as `sha256sum` gives it.
+    let request = Secret::new("0123456789abcdef".repeat(4));
+    let hashed = stored(&request, &Secret::new("123456".to_owned()));
     assert_eq!(
         hashed.expose(),
-        "19fc8045654795b943ae7db4b637d9ee44d1dc98644c90a3fb01fa3f"
+        "ca2363119e365fd12ea9a640aafd3711f4141eef01ae4603902cfdb4d16ac3f6"
     );
 }
 

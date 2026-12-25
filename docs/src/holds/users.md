@@ -93,7 +93,8 @@ event has a setting:
 - Each follows a proof that was checked, so a stranger who knows only an address causes none.
 - A device or an address is compared with the user's other live sessions alone. A user with none that kept
   one is told nothing.
-- A code whose tries ran out tells nothing, since anyone can cause it. The audit log has it.
+- A code whose tries ran out tells nothing: anyone can ask for one to an address, and guess at it. The audit log
+  has it. Such guesses are not counted at the user's own code, so they are not told with its sign-in either.
 - One sign-in can set off more than one.
 
 ## Metadata

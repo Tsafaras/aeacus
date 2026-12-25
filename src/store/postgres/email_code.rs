@@ -22,8 +22,8 @@ use crate::store::trace;
 impl EmailCodeStore for PgStore {
     async fn save_code(
         &self,
+        request_hash: &Secret<String>,
         user: &User,
-        confirmation: bool,
         code_hash: &Secret<String>,
         again: Option<Uuid>,
         now: DateTime<Utc>,
@@ -31,18 +31,16 @@ impl EmailCodeStore for PgStore {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (`lock_user`); a user deleted meanwhile fails the insert's foreign key.
         lock_user(&mut tx, user.id).await.map_err(failed)?;
-        // One code of a kind to a user, and one to prove it again beside it, so that a stranger's request
-        // for a sign-in code takes no such code away: the one before is gone, and its tries with it. The
-        // user's tries at codes that prove it again are kept: a new code is no way round them.
+        // One code to a request: the one before is gone, and its tries with it. The user's tries at codes
+        // that prove it again are kept: a new code is no way round them.
         trace::query(
-            "INSERT INTO email_codes (user_id, confirmation, code_hash, again, session_id, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (user_id, confirmation, again) \
-             DO UPDATE SET code_hash = $3, attempts = 0, session_id = $5, created_at = $6",
+            "INSERT INTO email_codes (request_hash, user_id, code_hash, session_id, created_at) \
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (request_hash) \
+             DO UPDATE SET user_id = $2, code_hash = $3, attempts = 0, session_id = $4, created_at = $5",
         )
+        .bind(request_hash.expose())
         .bind(user.id)
-        .bind(confirmation)
         .bind(code_hash.expose())
-        .bind(again.is_some())
         .bind(again)
         .bind(now)
         .execute(&mut *tx)
@@ -57,49 +55,48 @@ impl EmailCodeStore for PgStore {
 
     async fn code_attempt(
         &self,
-        user_id: Uuid,
-        confirmation: bool,
+        request_hash: &Secret<String>,
         session: Option<Uuid>,
         now: DateTime<Utc>,
         quiet_before: DateTime<Utc>,
     ) -> Result<Tried, StoreError> {
         // One statement: the try is counted as the hash is read, and two at once are counted as two; for
         // a code that proves the user again, counted for the user as well, across codes (RFC 4226 section
-        // 7.3: "across login sessions to prevent attacks based on multiple parallel guessing"). Such a
-        // code is reached only by the session that asked for it: any other try is at the code beside it.
+        // 7.3: "across login sessions to prevent attacks based on multiple parallel guessing"), if it is
+        // made by the session that asked. The row is made if the request has none, and written with the
+        // same count for another session: whatever the request, one row is written, and one commit made.
         let row = trace::query(
-            "WITH code AS (UPDATE email_codes SET attempts = LEAST(attempts + 1, 32767) \
-             WHERE user_id = $1 AND confirmation = $2 AND again = EXISTS (SELECT 1 FROM email_codes \
-             WHERE user_id = $1 AND confirmation = $2 AND again AND session_id = $5) \
-             RETURNING code_hash, attempts, created_at, again), \
+            "WITH code AS (INSERT INTO email_codes AS kept (request_hash, attempts, created_at) VALUES ($1, 1, $2) \
+             ON CONFLICT (request_hash) DO UPDATE SET attempts = CASE \
+             WHEN kept.session_id IS NULL OR kept.session_id = $4 THEN LEAST(kept.attempts + 1, 32767) \
+             ELSE kept.attempts END RETURNING user_id, code_hash, attempts, session_id, created_at), \
              tried AS (INSERT INTO email_code_tries AS tries (user_id, attempts, attempted_at) \
-             SELECT $1, 1, $3 FROM code WHERE code.again ON CONFLICT (user_id) DO UPDATE SET attempted_at = $3, \
-             attempts = CASE WHEN tries.attempted_at <= $4 THEN 1 ELSE LEAST(tries.attempts + 1, 32767) END \
+             SELECT user_id, 1, $2 FROM code WHERE session_id = $4 ON CONFLICT (user_id) DO UPDATE SET \
+             attempted_at = $2, \
+             attempts = CASE WHEN tries.attempted_at <= $3 THEN 1 ELSE LEAST(tries.attempts + 1, 32767) END \
              RETURNING attempts) \
-             SELECT code.code_hash, code.attempts, code.created_at, (SELECT attempts FROM tried) AS again_attempts, \
-             EXISTS (SELECT 1 FROM email_codes WHERE user_id = $1 AND confirmation = $2 AND again \
-             AND session_id IS DISTINCT FROM $5) AS other_session \
-             FROM (VALUES (1)) AS one LEFT JOIN code ON true",
+             SELECT user_id, code_hash, attempts, session_id, created_at, \
+             (SELECT attempts FROM tried) AS again_attempts FROM code",
         )
-        .summary("UPDATE email_codes INSERT email_code_tries SELECT email_codes")
-        .bind(user_id)
-        .bind(confirmation)
+        .summary("INSERT email_codes INSERT email_code_tries SELECT email_codes")
+        .bind(request_hash.expose())
         .bind(now)
         .bind(quiet_before)
         .bind(session)
         .fetch_one(&self.pool)
         .await
         .map_err(failed)?;
-        let Some(attempts) = row.try_get::<Option<i16>, _>("attempts").map_err(failed)? else {
-            let other_session: bool = row.try_get("other_session").map_err(failed)?;
-            return Ok(if other_session {
-                Tried::OtherSession
-            } else {
-                Tried::NoCode
-            });
+        let Some(user_id) = row.try_get("user_id").map_err(failed)? else {
+            return Ok(Tried::NoCode);
         };
+        let asked_by: Option<Uuid> = row.try_get("session_id").map_err(failed)?;
+        if asked_by.is_some() && asked_by != session {
+            return Ok(Tried::OtherSession(user_id));
+        }
+        let attempts: i16 = row.try_get("attempts").map_err(failed)?;
         let again: Option<i16> = row.try_get("again_attempts").map_err(failed)?;
         Ok(Tried::Code(CodeAttempt {
+            user_id,
             code_hash: Secret::new(row.try_get("code_hash").map_err(failed)?),
             attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
             saved_at: row.try_get("created_at").map_err(failed)?,
@@ -109,7 +106,7 @@ impl EmailCodeStore for PgStore {
 
     async fn redeem_code(
         &self,
-        confirmation: bool,
+        request_hash: &Secret<String>,
         code_hash: &Secret<String>,
         confirm_address: bool,
         grant: Grant,
@@ -125,20 +122,21 @@ impl EmailCodeStore for PgStore {
         if !has_identity(&mut tx, user_id, EMAIL).await.map_err(failed)? {
             return Ok(Err(NotUsed::WayInRemoved));
         }
-        // The single use: of two requests with one code, the second finds no row to delete.
+        // The single use: of two that come with one code, the second finds no row to delete. Nor is one found
+        // whose code was replaced since it was tried.
         let deleted =
-            trace::query("DELETE FROM email_codes WHERE user_id = $1 AND confirmation = $2 AND code_hash = $3")
-                .bind(user_id)
-                .bind(confirmation)
+            trace::query("DELETE FROM email_codes WHERE request_hash = $1 AND code_hash = $2 AND user_id = $3")
+                .bind(request_hash.expose())
                 .bind(code_hash.expose())
+                .bind(user_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
         if deleted.rows_affected() == 0 {
             return Ok(Err(NotUsed::Gone));
         }
-        // The user's other code, of the other kind, goes too: a code signed in with ends what was asked.
-        // And its tries at codes that prove it again: the right one was typed.
+        // The user's other codes go too, whichever requests': a code signed in with ends what was asked. And
+        // its tries at codes that prove it again: the right one was typed.
         for statement in [
             "DELETE FROM email_codes WHERE user_id = $1",
             "DELETE FROM email_code_tries WHERE user_id = $1",
@@ -168,8 +166,8 @@ impl EmailCodeStore for PgStore {
         limit: u32,
     ) -> Result<u64, StoreError> {
         let codes = trace::query(
-            "DELETE FROM email_codes WHERE (user_id, confirmation, again) IN (SELECT user_id, confirmation, again \
-             FROM email_codes WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
+            "DELETE FROM email_codes WHERE request_hash IN (SELECT request_hash FROM email_codes \
+             WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
         .bind(saved_before)
         .bind(i64::from(limit))

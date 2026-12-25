@@ -68,20 +68,20 @@ async fn nothing_is_done_without_its_entry<S>(
     let now = Utc::now();
     let user = store.create_user(new_user("user@example.test"), now, entry("user_created"));
     let user = user.await.unwrap().unwrap();
-    let sign_in = async |code: &Secret<String>| {
+    let sign_in = async |(request, code): (&Secret<String>, &Secret<String>)| {
         let session = new_session(user.id);
         let id = session.id;
-        let made = store.redeem_code(false, code, false, Grant::Session(session), now);
+        let made = store.redeem_code(request, code, false, Grant::Session(session), now);
         made.await.map(|made| made.map(|_| id))
     };
-    let (first, second) = (hash(), hash());
-    store.save_code(&user, false, &first, None, now).await.unwrap();
-    let session = sign_in(&first).await.unwrap().unwrap();
-    store.save_code(&user, false, &second, None, now).await.unwrap();
+    let (request, first, second) = (hash(), hash(), hash());
+    store.save_code(&request, &user, &first, None, now).await.unwrap();
+    let session = sign_in((&request, &first)).await.unwrap().unwrap();
+    store.save_code(&request, &user, &second, None, now).await.unwrap();
     let sign_out = || store.sign_out(user.id, session, SignOutScope::Local, entry("signed_out"));
 
     refused.await;
-    assert!(sign_in(&second).await.is_err(), "a sign-in with no entry");
+    assert!(sign_in((&request, &second)).await.is_err(), "a sign-in with no entry");
     assert!(sign_out().await.is_err(), "a sign-out with no entry");
     let deleted = store.delete_user(user.id, entry("user_deleted")).await;
     assert!(deleted.is_err(), "a deletion with no entry");
@@ -89,7 +89,10 @@ async fn nothing_is_done_without_its_entry<S>(
     assert_eq!(kept.len(), 1, "the session made before, and no other");
 
     taken_again.await;
-    assert!(sign_in(&second).await.unwrap().is_ok(), "the code was used up");
+    assert!(
+        sign_in((&request, &second)).await.unwrap().is_ok(),
+        "the code was used up"
+    );
     assert_eq!(sign_out().await.unwrap(), 1);
     assert!(store.delete_user(user.id, entry("user_deleted")).await.unwrap());
 }
@@ -429,9 +432,8 @@ mod on_sqlite {
     /// The fault: a code deleted is put back, so the step that uses it up leaves it there.
     const CODE_KEPT: &str = "
         CREATE TRIGGER code_kept AFTER DELETE ON auth_email_codes BEGIN
-            INSERT INTO auth_email_codes (user_id, confirmation, code_hash, attempts, again, session_id, created_at)
-            VALUES (OLD.user_id, OLD.confirmation, OLD.code_hash, OLD.attempts, OLD.again, OLD.session_id,
-                OLD.created_at);
+            INSERT INTO auth_email_codes (request_hash, user_id, code_hash, attempts, session_id, created_at)
+            VALUES (OLD.request_hash, OLD.user_id, OLD.code_hash, OLD.attempts, OLD.session_id, OLD.created_at);
         END";
 
     /// A host's note of each change, which refers to a row that is not there: found as the change commits.

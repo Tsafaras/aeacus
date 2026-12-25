@@ -725,6 +725,13 @@ pub fn code_terms() -> Value {
     json!({"lifetime": 600, "max_attempts": 5, "interval": 60})
 }
 
+/// What a page that asks for a code with its `request` is answered: the terms, and that request.
+pub fn code_answer(request: &str) -> Value {
+    let mut answer = code_terms();
+    answer["request"] = json!(request);
+    answer
+}
+
 pub struct Answer {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -786,6 +793,8 @@ pub struct Harness {
     pub keys: Arc<JwkKeys>,
     /// The receiver told of the sessions that end, if the test's methods say so ([`Methods::told`]).
     pub received: Arc<Received>,
+    /// What the app's page keeps for each address it asked for a code: the `request` answered.
+    pub requests: Mutex<HashMap<String, String>>,
 }
 
 pub struct User {
@@ -984,6 +993,7 @@ impl Harness {
             db,
             keys,
             received,
+            requests: Mutex::default(),
         })
     }
 
@@ -1088,9 +1098,8 @@ impl Harness {
     /// A session renewed for a role, which it is for from then on.
     /// The caller proves itself again, by a code e-mailed to it: a fresh proof, for what needs one.
     pub async fn prove_again(&self, token: &str, user: &User) {
-        let asked = json!({"email": user.email});
-        self.as_user(token, "POST", "/email-code", asked).await.ok();
-        let proof = json!({"email": user.email, "code": self.code_to(&user.email)});
+        self.ask_code_again(token, &user.email).await.ok();
+        let proof = self.typed(&user.email, &self.code_to(&user.email));
         self.as_user(token, "POST", "/email-code/verify", proof).await.ok();
     }
 
@@ -1120,9 +1129,41 @@ impl Harness {
         self.call("POST", "/magic-link", body).await
     }
 
-    /// Asks for a code as the app does.
+    /// Asks for a code as the app's page does: with the `request` it has for the address, if it has one, and
+    /// keeping the one answered. The answer is given without it: the code's terms.
     pub async fn ask_code(&self, email: &str) -> Answer {
-        self.call("POST", "/email-code", json!({"email": email})).await
+        let asked = self.call("POST", "/email-code", self.asking(email)).await;
+        self.kept(email, asked)
+    }
+
+    /// The same, with the caller's token.
+    pub async fn ask_code_again(&self, token: &str, email: &str) -> Answer {
+        let asked = self.as_user(token, "POST", "/email-code", self.asking(email)).await;
+        self.kept(email, asked)
+    }
+
+    fn asking(&self, email: &str) -> Value {
+        json!({"email": email, "request": self.requests.lock().unwrap().get(email)})
+    }
+
+    /// An answer to a request for a code, its `request` taken out and kept for the address.
+    pub fn kept(&self, email: &str, mut asked: Answer) -> Answer {
+        let request = asked.body.as_object_mut().and_then(|body| body.remove("request"));
+        if let Some(Value::String(request)) = request {
+            self.requests.lock().unwrap().insert(email.to_owned(), request);
+        }
+        asked
+    }
+
+    /// The `request` the app's page has for an address: of one it asked no code for, one nobody was given.
+    pub fn request_of(&self, email: &str) -> String {
+        let kept = self.requests.lock().unwrap().get(email).cloned();
+        kept.unwrap_or_else(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()))
+    }
+
+    /// A code typed into the page that asked for one for an address: what it sends.
+    pub fn typed(&self, email: &str, code: &str) -> Value {
+        json!({"request": self.request_of(email), "code": code})
     }
 
     /// The last e-mail to an address.
@@ -1150,8 +1191,7 @@ impl Harness {
 
     /// A code typed, as the app sends it.
     pub async fn verify_code(&self, email: &str, code: &str) -> Answer {
-        self.call("POST", "/email-code/verify", json!({"email": email, "code": code}))
-            .await
+        self.call("POST", "/email-code/verify", self.typed(email, code)).await
     }
 
     /// The path and query of the last link e-mailed to an address (the test template is the link alone,

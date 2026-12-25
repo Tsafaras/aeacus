@@ -25,6 +25,10 @@ What an app must do for the rules not to work against its own user. Switch on a 
 - **An answer with a `ticket` is not a session.** Ask for the authenticator app's code and trade both at
   `POST /totp/verify`. With `"enroll": true`, show the secret of `POST /totp/enroll` first. Show the recovery codes
   when they come: they come once.
+- **Keep the `request` that asking for a code answers**, and send it with the code typed. Keep it in the tab's own
+  storage (`sessionStorage`), which outlives the tab's reload when a phone goes to read the e-mail, and never in an
+  address. Send it when asking again too: the code waiting is replaced only if a new one is sent. A code is typed
+  where it was asked for: another device asks for its own.
 - **Count the tries**: `GET /settings` says how many a user has. After them the right code is refused too. For a
   sign-in's code, ask for a new one. At the second step, wait: five minutes after the last try, by default.
 - **With a passkey**, `PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey)` makes the options

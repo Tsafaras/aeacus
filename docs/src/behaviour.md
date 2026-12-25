@@ -30,9 +30,10 @@ byte. A host's own store is not supported. A host sees these differences:
 ## E-mails
 
 - **Asking for one answers the method's terms**, in seconds, as `GET /settings` does: `{"lifetime",
-  "max_attempts", "interval"}` for a code, `{"lifetime", "interval"}` for a link. None of it is about the address.
-- **A code and a link don't replace each other**, but one interval covers both. A new one replaces the last of its
-  own kind, and using one ends the user's others of that kind.
+  "max_attempts", "interval"}` for a code, `{"lifetime", "interval"}` for a link. For a code, `request` too, which
+  [its code is tried with](holds/email-code.md#one-code-to-a-request). None of it is about the address.
+- **A code and a link don't replace each other**, but one interval covers both. A new code replaces that of its own
+  `request` alone; a new link, the user's last. Using one ends the user's others of that kind.
 - **A link needs PKCE**, `S256` alone. Opened, it lands with `?code=`, which the app trades with its verifier. A
   refusal lands with `error` (RFC 6749 section 4.1.2.1), `error_description` and `error_code` (the crate's
   `code`). A link's code is good once, for `MagicLinkSettings::code_lifetime` (five minutes; ten at most): a wrong
