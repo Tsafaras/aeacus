@@ -207,6 +207,7 @@ fn unsafe_keys_are_refused_without_being_quoted() {
     assert!(with("kid", "".into()).contains("no kid"));
     assert!(with("kty", "oct".into()).contains("EC P-256"));
     assert!(with("x", "!".into()).contains("public part"));
+    assert!(with("y", public["keys"][0]["x"].clone()).contains("public part"));
     let private = with("d", "m8no4Js-kT5UuWJ-2JPhUXNjGBz6F1M2ubqIbJsh9VI".into());
     assert!(private.contains("public half only") && !private.contains("m8no4Js"));
     let twice = serde_json::json!({ "keys": [public["keys"][0], public["keys"][0]] }).to_string();
