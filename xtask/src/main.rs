@@ -330,7 +330,17 @@ fn docs() -> Result<(), String> {
     let site = format!("{ROOT}/target/site");
     // The book first: mdbook empties the folder it builds into.
     run("mdbook", &["build", "docs", "--dest-dir", &site])?;
-    run("cargo", &["doc", "--package", "aeacus", "--all-features", "--no-deps"])?;
+    // Into `target`, wherever a CARGO_TARGET_DIR has the builds go.
+    let doc = [
+        "doc",
+        "--package",
+        "aeacus",
+        "--all-features",
+        "--no-deps",
+        "--target-dir",
+        "target",
+    ];
+    run("cargo", &doc)?;
     run("cp", &["-R", "target/doc", &format!("{site}/api")])?;
     fs::copy(format!("{ROOT}/openapi.json"), format!("{site}/openapi.json")).map_err(|e| e.to_string())?;
     println!("{OK}built{OK:#} target/site");
