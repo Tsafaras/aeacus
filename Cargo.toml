@@ -128,7 +128,8 @@ tracing = "0.1.43"
 # Below: RUSTSEC-2026-0592.
 url = "2.5.9"
 uuid = { version = "1.19.0", features = ["serde", "v4"] }
-webauthn-rs = { version = "0.6.2", default-features = false, features = [
+# Below: ten crates more, and another order of the algorithms a passkey may have.
+webauthn-rs = { version = "0.6.3", default-features = false, features = [
     "conditional-ui",
     "danger-allow-state-serialisation",
 ], optional = true }
