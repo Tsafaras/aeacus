@@ -127,13 +127,18 @@ impl<'a> Token<'a> {
     /// Its claims, if the key signed them, by the key's algorithm; else why not, as the audit log has it.
     /// What they say is the caller's to check.
     pub(crate) fn claims(&self, key: &impl PublicKey) -> Result<Json, &'static str> {
-        if !key.is_for(&self.header.alg) {
+        if !self.fits(key) {
             return Err("wrong_algorithm");
         }
         if !key.verifies(self.signed.as_bytes(), &self.signature) {
             return Err("bad_signature");
         }
         self.unverified().ok_or("malformed")
+    }
+
+    /// Whether it says the algorithm of this key: it may be the key's, and nothing more.
+    pub(crate) fn fits(&self, key: &impl PublicKey) -> bool {
+        key.is_for(&self.header.alg)
     }
 
     /// Its claims, whoever signed them: none to act on before a key is known to have ([`Token::claims`]).

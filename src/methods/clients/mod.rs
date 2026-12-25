@@ -35,6 +35,8 @@ use url::Url;
 use uuid::Uuid;
 
 use super::SignInMethod;
+use super::issuers::Issuers;
+use crate::calls::client;
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, seconds, within};
 use crate::core::error::{AuthError, StoreError};
@@ -47,10 +49,8 @@ use crate::core::service::{ClientToken, Core, Delegated};
 
 #[cfg(feature = "axum")]
 mod http;
-mod issuers;
 pub mod store;
 
-use issuers::Issuers;
 use store::{Added, Assertion, Client, ClientStore, Credential, Found, NewClient};
 
 /// Its name: in the audit log, `GET /settings` and the notice of a client made or revoked.
@@ -173,7 +173,7 @@ fn is_word(word: &str) -> bool {
 pub struct Clients {
     store: Arc<dyn ClientStore>,
     settings: ClientSettings,
-    issuers: Option<Issuers>,
+    issuers: Option<Issuers<()>>,
 }
 
 /// `POST /clients`, `POST /admin/users/{id}/clients`: a client to make.
@@ -347,7 +347,7 @@ impl Clients {
                 .timeout
                 .to_std()
                 .map_err(|_| "the call to an issuer's timeout".to_owned())?;
-            Some(Issuers::new(timeout, settings.roots.as_deref())?)
+            Some(Issuers::new(client(timeout, settings.roots.as_deref(), "issuers'")?))
         };
         Ok(Self {
             store,
@@ -582,7 +582,7 @@ impl Clients {
     async fn issued(
         &self,
         core: &Core,
-        issuers: &Issuers,
+        issuers: &Issuers<()>,
         token: &str,
         id: Uuid,
         trail: &mut Trail,

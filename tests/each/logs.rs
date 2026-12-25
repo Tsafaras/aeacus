@@ -154,6 +154,8 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
     second_step(&mut secrets).await;
     #[cfg(feature = "oidc")]
     provider(&mut secrets).await;
+    #[cfg(feature = "oidc")]
+    misplaced(&mut secrets).await;
     #[cfg(feature = "clients")]
     clients(&mut secrets).await;
 
@@ -384,6 +386,41 @@ async fn provider(secrets: &mut Vec<String>) {
             .filter_map(|name| started.asked.get(*name).cloned()),
     );
     secrets.extend(server().issued.lock().unwrap().iter().cloned());
+}
+
+/// A token where the token endpoint's answer, and an ID token's claims, have something else: refused, and
+/// what reads them does not quote it.
+#[cfg(feature = "oidc")]
+async fn misplaced(secrets: &mut Vec<String>) {
+    use crate::common::provider::*;
+    fn tenant() -> String {
+        format!(
+            "misplaced-{}",
+            if BACKEND.is_postgres() { "postgres" } else { "sqlite" }
+        )
+    }
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant()),
+        ..PROVIDERS
+    };
+    let Some(h) = Harness::with_methods(BACKEND, |_| {}, None, methods).await else {
+        return;
+    };
+    let token = "a-token-that-is-misplaced";
+    let said = json!({"iss": issuer(&tenant()), "sub": "x", "aud": CLIENT_ID, "exp": 1, "iat": 1, "auth_time": token});
+    let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+    let id_token = jsonwebtoken::encode(&header, &said, &signing_key(JWKS)).unwrap();
+    for answered in [
+        json!(token),
+        json!({"access_token": "x", "token_type": "Bearer", "id_token": id_token}),
+    ] {
+        server().play(&tenant(), "token", good(&answered));
+        let started = start(&h, &tenant()).await;
+        let query = answer(&started, "a-code", &tenant());
+        let (_, landed, _) = callback(&h, &tenant(), &query, &started.cookie).await.landing();
+        assert_eq!(landed["error_code"], "provider_invalid");
+    }
+    secrets.push(token.to_owned());
 }
 
 /// Clients: one made with a key, a private key sent by mistake, an assertion traded and traded again, one

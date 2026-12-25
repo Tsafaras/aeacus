@@ -1,13 +1,11 @@
-//! What is kept of another server's answers, a provider's or a client's issuer's: how long, one fetch of them
-//! at a time, and which of its keys are of no use.
+//! What another server answers, a provider or a client's issuer: which answer is taken, how long it is kept,
+//! and one fetch of it at a time.
 
 use std::sync::{Mutex, PoisonError};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Duration;
 use reqwest::header::{CACHE_CONTROL, HeaderMap};
-use serde_json::Value;
+use reqwest::{RequestBuilder, StatusCode};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
 /// The least, the most and, without a `max-age`, the time a discovery document or a key set is kept.
@@ -16,6 +14,29 @@ const KEPT_MOST: i64 = 86_400;
 const KEPT_DEFAULT: i64 = 3_600;
 /// The least time, in seconds, between two fetches of an issuer's keys for a `kid` they lack.
 pub(crate) const REFETCH_EVERY: i64 = 60;
+
+/// Why a call or its answer was refused, for the audit log.
+pub(crate) type Why = &'static str;
+
+/// The reason, with more of it in the log: never with a token or a secret of the answer's.
+pub(crate) fn refused(why: Why, error: impl std::fmt::Display) -> Why {
+    tracing::info!(why, %error, "a provider's answer was refused");
+    why
+}
+
+/// What a request is answered, its body and headers, if its status is 200, which a good answer has (RFC 6749
+/// section 5.1, OpenID Connect Discovery 1.0 section 4.2); else why not.
+pub(crate) async fn answer(request: RequestBuilder, why: Why) -> Result<(Vec<u8>, HeaderMap), Why> {
+    let response = crate::calls::send(request).await.map_err(|error| refused(why, error))?;
+    if response.status() != StatusCode::OK {
+        return Err(refused(why, response.status()));
+    }
+    let headers = response.headers().clone();
+    let body = crate::calls::body(response)
+        .await
+        .map_err(|error| refused(why, error))?;
+    Ok((body, headers))
+}
 
 /// A cache's place for one server: one lock, so that requests at once share one fetch, a failed one
 /// too. Else each request waiting on a server that is down would wait out a fetch of its own, one
@@ -85,27 +106,6 @@ pub(crate) fn kept_for(headers: &HeaderMap) -> Duration {
         }
     }
     Duration::seconds(seconds.clamp(KEPT_LEAST, KEPT_MOST))
-}
-
-/// Whether a public key, a JWK, is as long as its algorithm has them. One that isn't is left out of its
-/// server's keys, as one of an unknown kind is.
-pub(crate) fn right_length(jwk: &Value) -> bool {
-    let octets = |name: &str| {
-        let text = jwk.get(name).and_then(Value::as_str)?;
-        URL_SAFE_NO_PAD.decode(text).ok()
-    };
-    match jwk.get("kty").and_then(Value::as_str) {
-        // RFC 7518 sections 3.3 and 3.5: "A key of size 2048 bits or larger MUST be used". The modulus's bits,
-        // since some servers put a zero octet before it (section 6.3.1.1).
-        Some("RSA") => octets("n").is_some_and(|n| {
-            let zeros = n.iter().take_while(|octet| **octet == 0).count();
-            let first = n.get(zeros).map_or(8, |octet| octet.leading_zeros() as usize);
-            (n.len() - zeros) * 8 >= 2048 + first
-        }),
-        // Ed25519's are 32 octets (RFC 8032 section 5.1.5), and no other kind of RFC 8037's is taken.
-        Some("OKP") => octets("x").is_some_and(|x| x.len() == 32),
-        _ => true,
-    }
 }
 
 #[cfg(test)]

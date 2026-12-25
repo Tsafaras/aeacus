@@ -13,15 +13,10 @@ const SECRETS: [&str; 5] = ["hunter2", "the-code", "fragment", "the-token", "the
 /// A request with each of [`SECRETS`] to this port of this machine, and its one span.
 async fn call(port: u16) -> (Result<Response, reqwest::Error>, Seen) {
     let (spans, _listening) = Spans::listen();
-    let client = Client::builder().timeout(Duration::from_millis(300)).build().unwrap();
+    let client = reqwest::Client::builder().timeout(Duration::from_millis(300));
     let url = format!("http://maria:hunter2@127.0.0.1:{port}/token?code=the-code#fragment");
-    let request = client
-        .post(url)
-        .bearer_auth("the-token")
-        .body("the-body")
-        .build()
-        .unwrap();
-    let answer = execute(&client, request).await;
+    let request = client.build().unwrap().post(url);
+    let answer = send(request.bearer_auth("the-token").body("the-body")).await;
     let seen = spans.named("http.request");
     assert_eq!(seen.len(), 1, "{seen:#?}");
     let span = seen[0].clone();
