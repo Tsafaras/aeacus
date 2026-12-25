@@ -47,7 +47,7 @@ axum = ["dep:axum", "dep:tokio"]
 # A second step: codes from an authenticator app (RFC 6238), its secrets encrypted under a host's key.
 totp = ["dep:chacha20poly1305", "dep:hmac", "dep:sha1"]
 # Signing in with a passkey (WebAuthn Level 3), its ceremonies those of the webauthn-rs crate.
-passkeys = ["dep:webauthn-rs"]
+passkeys = ["dep:aws-lc-rs", "dep:webauthn-rs"]
 # Signing in with a provider: OpenID Connect, and OAuth 2.0 alone for GitHub, over reqwest with rustls.
 oidc = ["dep:aws-lc-rs", "dep:reqwest", "dep:tokio"]
 # Clients of a user's, for scripts, services and CI: a key of the client's own (RFC 7523) or a token of an
@@ -65,10 +65,11 @@ testing = ["dep:tokio", "tokio/rt"]
 # floors` builds and tests them all at once. One that is higher than the code needs says why.
 [dependencies]
 async-trait = "0.1.89"
-# The signatures of a provider's and an issuer's tokens. Not one crate more: reqwest's TLS is on it. Below:
-# rcgen, which the tests use, doesn't take it.
+# The signatures of passkeys, and of a provider's and an issuer's tokens: by the library rustls uses for TLS, with
+# the features rustls asks of it. Below: rcgen, which the tests use, doesn't take it.
 aws-lc-rs = { version = "1.18.0", default-features = false, features = [
     "aws-lc-sys",
+    "prebuilt-nasm",
 ], optional = true }
 axum = { version = "0.8.3", default-features = false, features = [
     "http1",

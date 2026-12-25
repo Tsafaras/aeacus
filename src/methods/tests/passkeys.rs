@@ -151,3 +151,49 @@ fn a_name_is_one_to_sixty_four_characters_and_no_control() {
         assert!(name_of(refused).is_err());
     }
 }
+
+/// The standard's own answers (WebAuthn section 16), as `tests/each/passkeys.rs` has them.
+const VECTORS: &str = include_str!("../../../tests/common/webauthn-vectors.json");
+
+pub(super) fn unhex(hex: &str) -> Vec<u8> {
+    let digits: Vec<char> = hex.chars().filter(|digit| !digit.is_whitespace()).collect();
+    let byte = |pair: &[char]| u8::from_str_radix(&pair.iter().collect::<String>(), 16).unwrap();
+    digits.chunks(2).map(byte).collect()
+}
+
+/// Every vector: its section, and what its registration (`true`) or its sign-in has by a name.
+pub(super) fn vectors() -> Vec<(String, impl Fn(bool, &str) -> Vec<u8>)> {
+    let mut printed: Value = serde_json::from_str(VECTORS).unwrap();
+    let vectors = std::mem::take(printed["vectors"].as_array_mut().unwrap());
+    let vector = |vector: Value| {
+        let section = vector["section"].as_str().unwrap().to_owned();
+        let named = move |made: bool, name: &str| {
+            let ceremony = if made { "registration" } else { "authentication" };
+            unhex(vector[ceremony][name].as_str().unwrap())
+        };
+        (section, named)
+    };
+    vectors.into_iter().map(vector).collect()
+}
+
+/// Whether what reads some bytes refuses them cut short anywhere, and with each byte after, and never panics,
+/// whichever byte of them is changed and to what.
+pub(super) fn holds(good: &[u8], reads: impl Fn(&[u8]) -> bool) {
+    assert!(reads(good));
+    for end in 0..good.len() {
+        assert!(!reads(&good[..end]), "cut short at {end}");
+    }
+    let mut changed = good.to_vec();
+    for after in 0..=u8::MAX {
+        changed.push(after);
+        assert!(!reads(&changed), "{after} after its end");
+        changed.pop();
+    }
+    for at in 0..good.len() {
+        for byte in 0..=u8::MAX {
+            changed[at] = byte;
+            reads(&changed);
+        }
+        changed[at] = good[at];
+    }
+}

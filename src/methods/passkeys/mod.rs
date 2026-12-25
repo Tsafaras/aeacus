@@ -46,8 +46,15 @@ use crate::core::secret::Secret;
 use crate::core::service::{Authenticated, Core};
 use crate::store::Grant;
 
+// What a device says, read by our own code: for the tests alone until the ceremonies are ours too.
+#[cfg(test)]
+mod cbor;
+#[cfg(test)]
+mod data;
 #[cfg(feature = "axum")]
 mod http;
+#[cfg(test)]
+mod key;
 pub mod store;
 
 use store::{Listed, NewPasskey, PasskeyStore, Use};
