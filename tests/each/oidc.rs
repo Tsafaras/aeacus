@@ -1725,6 +1725,23 @@ async fn an_id_token_with_a_mac_is_refused_though_the_provider_lists_it() {
     signed_in_at(&h, &tenant("mac"), &user).await;
 }
 
+/// RFC 7518 section 3.3, on `RS256`: "A key of size 2048 bits or larger MUST be used". A provider's shorter
+/// one is left out of its keys.
+#[tokio::test]
+async fn an_id_token_under_an_rsa_key_of_1024_bits_is_refused_and_of_2048_taken() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("rsa")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let user = h.user(json!({})).await;
+    let why = refused_at(&h, &tenant("rsa"), &user, Twist::Rsa(RSA_1024)).await;
+    assert_eq!(why, "bad_signature");
+    let long = Twist::Rsa(RSA_2048);
+    let session = sign_in_at(&h, &tenant("rsa"), "kept-account", &user.email, true, long).await;
+    assert_eq!(session.ok()["user"]["id"], user.id.as_str());
+}
+
 /// RFC 6749 appendix A.12: an access token's characters are %x20-7E. One with another is not sent to
 /// UserInfo, where it would be a header's.
 #[tokio::test]

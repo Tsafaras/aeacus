@@ -17,7 +17,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::core::model::Json;
-use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for};
+use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for, right_length};
 
 /// Why a token was refused, for the audit log.
 pub(super) type Why = &'static str;
@@ -63,10 +63,10 @@ const SIGNING: [&str; 9] = [
 ];
 
 /// A key of a JWK Set, if it is one to verify signatures with: its `alg`, or, without one, the one its
-/// type and curve allow. A key for another use, or of another kind, is left out.
+/// type and curve allow. A key for another use, of another kind or of the wrong length is left out.
 fn key_of(value: Value) -> Option<Key> {
     let field = |name: &str| value.get(name).and_then(Value::as_str);
-    if field("use").is_some_and(|use_| use_ != "sig") {
+    if field("use").is_some_and(|use_| use_ != "sig") || !right_length(&value) {
         return None;
     }
     let algorithm = match (field("alg"), field("kty"), field("crv")) {

@@ -18,6 +18,7 @@ use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::Utc;
+use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use p256::pkcs8::EncodePrivateKey;
 use serde_json::{Value, json};
@@ -52,6 +53,8 @@ pub enum Twist {
     ShortMac,
     /// The address only at UserInfo, and the access token to ask with ending in this.
     AccessTokenWith(&'static str),
+    /// The ID token is signed `RS256` by this key.
+    Rsa(Rsa),
 }
 
 /// The sign-in a test plays at a provider: who signs in there, and what was asked.
@@ -210,7 +213,7 @@ pub async fn discovery(State(server): Provided, Path(tenant): Path<String>) -> R
         "subject_types_supported": ["public"],
         // OpenID Connect Discovery 1.0 section 3 lets a provider list MACs: what the crate takes is not the
         // provider's to say.
-        "id_token_signing_alg_values_supported": ["ES256", "HS256", "HS384", "HS512"],
+        "id_token_signing_alg_values_supported": ["RS256", "ES256", "HS256", "HS384", "HS512"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic"],
         // RFC 9207 section 3: this provider says it sends `iss` with its answers.
@@ -231,8 +234,71 @@ pub async fn jwks(State(server): Provided, Path(tenant): Path<String>) -> Respon
     if server.rotated.lock().unwrap().contains(&tenant) {
         keys.push(public(STRANGER_JWKS, ROTATED_KID));
     }
+    for key in [RSA_1024, RSA_2048] {
+        let published = Jwk::from_encoding_key(&key.signer(), Algorithm::RS256).unwrap();
+        let mut published = serde_json::to_value(published).unwrap();
+        published["kid"] = json!(key.kid);
+        keys.push(published);
+    }
+    for (kid, crv, octets) in ODD_KEYS {
+        let x = URL_SAFE_NO_PAD.encode(vec![7; octets]);
+        keys.push(json!({"kty": "OKP", "crv": crv, "alg": "EdDSA", "use": "sig", "kid": kid, "x": x}));
+    }
     cached(json!({"keys": keys}))
 }
+
+/// Keys every tenant publishes that no signature can be checked by, Ed25519's being of 32 octets (RFC 8032
+/// section 5.1.5): the `kid`, the curve and the octets of each.
+pub const ODD_KEYS: [(&str, &str, usize); 3] = [
+    ("ed25519-short", "Ed25519", 31),
+    ("ed25519-long", "Ed25519", 33),
+    ("p256-as-eddsa", "P-256", 31),
+];
+
+/// An RSA key every tenant publishes: its `kid`, and the private key (RFC 8017's `RSAPrivateKey`, base64).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rsa {
+    pub kid: &'static str,
+    private: &'static str,
+}
+
+impl Rsa {
+    pub fn signer(self) -> EncodingKey {
+        EncodingKey::from_rsa_der(&STANDARD.decode(self.private).unwrap())
+    }
+}
+
+// Keys made for these tests alone.
+pub const RSA_1024: Rsa = Rsa {
+    kid: "rsa-1024",
+    private: "MIICWwIBAAKBgQC4owZMQ3lY2Wv+7t57ZDxkUdpFtPi3WtkuGzPzYk3vte7MBULJr7ZcQSigZvQiUzQI0lASgMuLocLkUSvaZt+a8Z2P2\
+        s5cm89A5mj1XwFrOJnWlEzROSOJmUmcbuSgyNO2Ax84TqN5msBTR0ock/AqCUk/xbq7pq/KTnu4zwfrNQIDAQABAoGAP5bN9XgLk+EVw7\
+        Aq6Z5E+lwCa51/R06/m5R82ObTZqpm+tcZAHNGwBEk19F9ZVD4i807DJRVBdsJTy7xhn+FpLXvEY51ZMpR5tXhRbuF5rwhdfQjyEbZVYh\
+        rdZVMFsVuheco2e2I8aIiY51/5uPAjMhfo5ewNQbBVSmQr0Ti9uUCQQDwRbxm84rrDsKJf5Zd6kTgzxXdsLOC39buRNh5euFyL6d0lz27\
+        Q2QG4eXZnq2ERRD3qrJhm6YQ6AMGVl2GEZR7AkEAxLj/oozfx8p+136dBkoJ0UYYj8FTC9JL4N7We519IR1bChUMqWoNTvRmVF8EuP/OH\
+        zDgLCx1so/xWbR+jVcoDwJAUq8c46zh3Hwq1Bh1DYKmC1sYYj8Bt4MCOuK0QDHaTWo6zTOSydOqI3gvmhEyEzeVXDWAx3hB0MWW7OJhst\
+        Zv6wJAQdF/vjwR9z+Z9rGnCd6lsD4ao6ZUCcV/m6oS6uMDZZvzxMjMJraT41HEFwB/jQIRTcBFkKIDcw3T+2Z3XQTHIwJARC/GsNj0i+K\
+        CxZtfiYUbRQhkqbp9cGFrAlDMgzWKV2Fo9RmR3DbE7TWbViNdVIBqadDhmUwky7/7p3EXIJP64A==",
+};
+pub const RSA_2048: Rsa = Rsa {
+    kid: "rsa-2048",
+    private: "MIIEowIBAAKCAQEAlb4FwTF1DeJtvjO3TVkivpg4xe9E40PN00KK20cFOnLtK0Xzg4J2bjG2fXyTaRgxRMZt2EzD2nb/qk0tHmhWN7rnZ\
+        NEqzpZlWdBwmJGGclM1cD8b8pPMzDDLVUoo8Zil8TjmGIWo7C9ak6/a8hGNnluxnHi9IbOo96hZKNFfGZv8cg1c265hjl1pIXKEHIt9X9\
+        SWWnDfmxPELv4LgZOwDuEb+9Ua4cwnqVrlQM9vkjl442XDgYvwxxernQlwMRGKvxh2LIRGwF77BFRunKq/Tv4GZ3iGghsAjYOF3rIwvzS\
+        XZCd+Bl1YigY8Xb4ZjXtqncO1HkVqGad523dU+fO1NQIDAQABAoIBAA/by9a50uyJRDeeWQWlUMdwLiUSUdCi2+/JjpSqCRz3UnRgiGlv\
+        XfUOKUZRdPguonsm67e6a4ydyTZjTYm4oZbt4bc86sRty6aPK3mRAfTmKJTubhqK+ifO7B3oiH0LvllVfhLvRuRaoIRfHbhA0SeKDP2mE\
+        Nu6oAS4jNbEk8aNo9UN0CjA/F5vkRyFNdJj1UPmJM53w+sJc9E7c23G101x8mV4j7qc/lOjsQ6e8BJ3Kma2nqQ8NWjXeKeCuQIIZkN+qK\
+        QUfi2J6ovhSoH7KoiacugqHxs13afnMfSx7P+10N6yxplhvYd03ubEyCjf1oCZieTp5PKSyT9sRcmIWdkCgYEAzCPU0Lvzu9zSkrGXuUY\
+        BmmXdxoCxTzMDdUmGOnDQ2TG+gVklU6bbiW6K06z19mDgFyo4w1wzXGOTbqWD5AWqXFtIvL/znCO1n9akPmESyZG1Jflc99hTTeKsVlWM\
+        vjzioLDEZipZTEbZXnz2PwtXVtvS8wMLshEKFRVEvhxQFR0CgYEAu8h1ApwwAaNYMdcudZ1fXQGtF6isB3lgSVasI60n+KXbGg2RVSlDs\
+        15NqMxPLizQGxYhhqEA/oBFkFVw7czfraRs1/IY6gz1oNvxEiKLDzA5UhUy2ThtspVqq4iGDC3+GxX9dWivyAU7oBogwUPV2gAIU7ve44\
+        xdHLImjrjAHPkCgYBfI0fYa+/gmr5sbWXni8/NdDIShAGehojTDYwICnHa90rwn2o8/SONfj4m/pG23FkzkpLXwU2SfjnEtFCuYVGPL1/\
+        Lz62qFB5eOrta8wS9ejGxW/DO9TuFreFhbwdj1Z5NA3TUpGHvoYlGdviQUynGKja62K2HtFc9kibybuGHpQKBgFs+F7zg72KcX+o3yFdV\
+        1FR40AZC6vPmwiZgetwK8vUagc+y7/8VQdQR6mIug/rHw4alxjyIVtdStHphSbICbl0NG+YBuKFhEqjKteQ97JvArtl3e3GYvZScjWwzt\
+        g6M+n9mu/UknOTvxf0RNQEzWOHISkOFcdPXDBc5aQrIMnDhAoGBALv+ta53eK2k0LYCKfwF+pHPYwjJoHQTBgiTDtombmTD+KaraDDxO/\
+        AELAXMW99jmH+ajQOKWX5bgMb0lck1+JZXvDM6IlTFndnDWvpkQO8aNq2lo2uGwHMQtGSccTKNkYDLS7OKahMzTguhiNBVU8nHx1Pzdob\
+        tSLc9w5g49A7Z",
+};
 
 /// The `kid` of a tenant's key once rotated.
 pub const ROTATED_KID: &str = "rotated-key";
@@ -304,6 +370,10 @@ pub async fn token(State(server): Provided, Path(tenant): Path<String>, headers:
         Twist::OtherAudience => claims["aud"] = json!("someone-else"),
         Twist::MadeUpKid => kid = format!("made-up-{}", Uuid::new_v4()),
         Twist::Mac(mac) => (algorithm, key) = (mac, client_secret()),
+        Twist::Rsa(rsa) => {
+            (algorithm, key) = (Algorithm::RS256, rsa.signer());
+            rsa.kid.clone_into(&mut kid);
+        }
         Twist::ShortMac => (algorithm, key) = (Algorithm::HS256, client_secret()),
         Twist::ClaimsAtUserInfo | Twist::UserInfoOfAnother | Twist::AccessTokenWith(_) => {
             let claims = claims.as_object_mut().unwrap();

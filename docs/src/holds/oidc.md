@@ -138,3 +138,5 @@ A flow started without `intent` is a new sign-in, whoever's cookie the browser s
 - **Sign-ins at once share one fetch.** One that fails keeps what was there, and those that waited on it make
   none of their own, so a provider that is down holds nobody in line.
 - **An unknown `kid`** has the keys fetched again, once a minute at most for each issuer.
+- **An RSA key under 2048 bits is left out** (RFC 7518 sections 3.3 and 3.5): an ID token under it is refused as
+  one under a key the provider never published.

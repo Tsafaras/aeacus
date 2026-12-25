@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use super::store::Account;
 use super::{Protocol, Provider};
 use crate::core::secret::Secret;
-use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for};
+use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for, right_length};
 
 /// The `claims` parameter that asks for `auth_time` in the ID token as an Essential Claim (OpenID
 /// Connect Core section 5.5).
@@ -207,10 +207,13 @@ impl Http {
         Ok((metadata, now + kept_for(answer.headers())))
     }
 
-    /// The keys at the document's own `jwks_uri`, and until when they are kept.
+    /// The keys at the document's own `jwks_uri` but those of the wrong length, and until when they are kept.
     async fn fetch_keys(&self, metadata: &Metadata, now: DateTime<Utc>) -> Result<(Keys, DateTime<Utc>), Why> {
         let answer = self.get(metadata.jwks_uri().url(), "keys_failed").await?;
         let keys: Keys = serde_json::from_slice(answer.body()).map_err(|error| refused("keys_failed", error))?;
+        // openidconnect asks no length of an RSA key.
+        let fits = |key: &&CoreJsonWebKey| serde_json::to_value(key).is_ok_and(|jwk| right_length(&jwk));
+        let keys = Keys::new(keys.keys().iter().filter(fits).cloned().collect());
         Ok((keys, now + kept_for(answer.headers())))
     }
 

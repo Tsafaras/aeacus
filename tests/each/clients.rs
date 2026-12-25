@@ -779,6 +779,38 @@ async fn every_refusal_of_a_ci_job_s_token_is_the_same() {
     exchange(&h, &id, &good, &[]).await.ok();
 }
 
+/// A key of the issuer's that is not of its algorithm's length is left out as its keys are read: a token
+/// that names one names none. An Ed25519 key is of 32 octets (RFC 8032 section 5.1.5), an RSA one of 2048
+/// bits or more (RFC 7518 section 3.3).
+#[cfg(feature = "oidc")]
+#[tokio::test]
+async fn an_issuer_s_key_of_the_wrong_length_is_no_key() {
+    use crate::common::provider::{ODD_KEYS, RSA_1024, RSA_2048, Rsa};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use jsonwebtoken::{Algorithm, Header};
+    let h = harness!(|_| {}, None, CLIENTS);
+    let user = h.user(json!({})).await;
+    let subject = "project_path:group/app:ref_type:branch:ref:odd-keys";
+    let id = of_job(&h, &user, subject).await;
+    for (kid, _, _) in ODD_KEYS {
+        let header = json!({"alg": "EdDSA", "kid": kid}).to_string();
+        let said = URL_SAFE_NO_PAD.encode(job(&h, subject).to_string());
+        let signature = URL_SAFE_NO_PAD.encode([0; 64]);
+        let odd = format!("{}.{said}.{signature}", URL_SAFE_NO_PAD.encode(header));
+        refused_token(&exchange(&h, &id, &odd, &[]).await, "invalid_request");
+    }
+    let by = |key: Rsa| {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(key.kid.to_owned());
+        jsonwebtoken::encode(&header, &job(&h, subject), &key.signer()).unwrap()
+    };
+    refused_token(&exchange(&h, &id, &by(RSA_1024), &[]).await, "invalid_request");
+    let reasons = h.reasons(|entry| entry["action"] == "client_token_refused" && entry["client_id"] == json!(id));
+    assert_eq!(reasons.await, ["unknown_key"; ODD_KEYS.len() + 1]);
+    exchange(&h, &id, &by(RSA_2048), &[]).await.ok();
+}
+
 // --- what none of it tells ------------------------------------------------------------------------------
 
 /// The client every probe names: the address's user has it, in each situation that has a user.
