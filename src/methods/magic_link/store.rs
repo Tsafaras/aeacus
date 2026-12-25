@@ -1,6 +1,6 @@
-//! What only links keep, in tables of their own: a user's link token, as its hash, and the PKCE flows a
-//! link's code is traded in. A link is either a sign-in's or a confirmation's (`confirmation`); a user
-//! has one of each at most, and beside its sign-in link one asked for by a session to prove it again.
+//! What only links keep, in tables of their own: a user's link tokens, as their hashes, and the PKCE flows a
+//! link's code is traded in. A link is either a sign-in's or a confirmation's (`confirmation`). A user's
+//! links wait side by side until one is used.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -78,14 +78,14 @@ pub enum Redeemed {
     WayInRemoved,
 }
 
-/// What e-mailed links keep: a user's link token, and its PKCE flow. Each backend implements it.
+/// What e-mailed links keep: a user's link tokens, and their PKCE flows. Each backend implements it.
 #[async_trait]
 pub trait MagicLinkStore: Send + Sync {
-    /// Replaces the user's link of this kind with the new token's hash and its flow if any, and stamps
-    /// the user's last e-mail, but for a link asked for to prove the user again (`again`, the session
-    /// that asked), which is outside the address's interval, kept beside the user's sign-in link, and
-    /// its flow bound to that session. `entry` is an admin's link's, written in the audit log in the same
-    /// step; an e-mailed one's says that it was sent, which is after it.
+    /// Keeps a new link, by its token's hash, with its flow if any, and leaves the user's links before it as
+    /// they are. It stamps the user's last e-mail, but for a link asked for to prove the user again
+    /// (`again`, the session that asked), which is outside the address's interval, and its flow bound to
+    /// that session. `entry` is an admin's link's, written in the audit log in the same step; an e-mailed
+    /// one's says that it was sent, which is after it.
     // The arguments are what is kept of the link, and its entry.
     #[allow(clippy::too_many_arguments)]
     async fn save_link_token(
@@ -104,7 +104,7 @@ pub trait MagicLinkStore: Send + Sync {
         confirmation: bool,
         token_hash: &Secret<String>,
     ) -> Result<Option<LinkToken>, StoreError>;
-    /// Uses the token up, once, with the user's other link: None when it is no longer there. `confirm`
+    /// Uses the token up, once, with the user's other links: None when it is no longer there. `confirm`
     /// confirms the address too. Nothing is used up if the user no longer has its address as a way in
     /// (`WayInRemoved`), decided under the user's lock.
     async fn redeem_link_token(

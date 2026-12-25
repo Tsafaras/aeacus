@@ -13,7 +13,7 @@ still signs users in. So **every store must pass the suite**, written against th
   deleting nothing still needed.
 - **`methods::<name>::store::testing::suite(store)`**, each method's: a proof used once by one of the requests that come
   at once, and not used up by a step that makes nothing; tries at once each counted; a code reached by its own request
-  alone; a new link replacing the one before; no proof taken for another kind's.
+  alone; a new link replacing none; no proof taken for another kind's.
 
 To run it, use a runtime with several threads, a pool wide enough for `store::testing::TASKS` tasks to meet in the
 database, and a database of its own, since it deletes what has run out. On SQLite, give each call a store of its own:

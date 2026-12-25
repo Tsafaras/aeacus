@@ -72,17 +72,14 @@ impl MagicLinkStore for SqliteStore {
             .await
             .map_err(failed)?;
         }
-        // One link of a kind to a user, and one to prove it again beside it, so that a stranger's request
-        // for a sign-in link takes no such link away: the one before is gone.
+        // The user's links before it stay: a stranger's request for one takes none away.
         trace::query(
-            "INSERT INTO auth_magic_link_tokens (user_id, confirmation, again, token_hash, flow_id, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (user_id, confirmation, again) \
-             DO UPDATE SET token_hash = $4, flow_id = $5, created_at = $6",
+            "INSERT INTO auth_magic_link_tokens (token_hash, user_id, confirmation, flow_id, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
         )
+        .bind(token_hash.expose())
         .bind(user.id)
         .bind(confirmation)
-        .bind(again.is_some())
-        .bind(token_hash.expose())
         .bind(flow_id)
         .bind(micros(now))
         .execute(&mut *tx)
@@ -170,7 +167,7 @@ impl MagicLinkStore for SqliteStore {
                 return Ok(Some(Redeemed::NoFlow));
             }
         }
-        // The user's other link, of the other kind, goes too: a link used ends what was asked.
+        // The user's other links go too, of either kind: a link used ends what was asked.
         trace::query("DELETE FROM auth_magic_link_tokens WHERE user_id = $1")
             .bind(id)
             .execute(&mut *tx)

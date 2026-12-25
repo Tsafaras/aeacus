@@ -130,9 +130,10 @@ pub const EMAIL_CODE: Migrations = Migrations {
 /// The tables of magic links ([`crate::methods::magic_link`]).
 pub const MAGIC_LINK: Migrations = Migrations {
     owner: crate::methods::magic_link::NAME,
-    steps: &[include_str!(
-        "../../../migrations/sqlite/magic_link/0001_magic_links.sql"
-    )],
+    steps: &[
+        include_str!("../../../migrations/sqlite/magic_link/0001_magic_links.sql"),
+        include_str!("../../../migrations/sqlite/magic_link/0002_side_by_side.sql"),
+    ],
 };
 
 /// The tables of the second step by an authenticator app ([`crate::methods::totp`]).

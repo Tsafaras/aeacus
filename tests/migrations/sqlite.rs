@@ -38,7 +38,7 @@ fn steps(owners: &[(&str, i64)]) -> Vec<(String, i64)> {
 #[tokio::test]
 async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_does_nothing() {
     let pool = empty().await;
-    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 4);
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 5);
     assert_eq!(
         tables(&pool).await,
         [
@@ -56,7 +56,13 @@ async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_
             "auth_users"
         ]
     );
-    let all = steps(&[("core", 1), ("email_code", 1), ("email_code", 2), ("magic_link", 1)]);
+    let all = steps(&[
+        ("core", 1),
+        ("email_code", 1),
+        ("email_code", 2),
+        ("magic_link", 1),
+        ("magic_link", 2),
+    ]);
     assert_eq!(recorded(&pool).await, all);
     // Again: nothing to do, nothing done.
     assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 0);
@@ -76,7 +82,7 @@ async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_ow
     // Codes later, then links beside them.
     assert_eq!(migrate(&pool, &[EMAIL_CODE]).await.unwrap(), 2);
     assert!(tables(&pool).await.contains(&"auth_email_codes".to_owned()));
-    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 1);
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 2);
     // A method of the host's own brings its steps, and a step added later is applied alone.
     const MADE: &str = "CREATE TABLE auth_fake_tokens (user_id BLOB NOT NULL REFERENCES auth_users ON DELETE CASCADE)";
     const ADDED: &str = "ALTER TABLE auth_fake_tokens ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0";
@@ -102,8 +108,42 @@ async fn a_method_s_tables_are_made_when_the_host_first_names_it_and_a_host_s_ow
         ("fake", 1),
         ("fake", 2),
         ("magic_link", 1),
+        ("magic_link", 2),
     ]);
     assert_eq!(recorded(&pool).await, all);
+}
+
+/// A database of a build before a user's codes and links waited side by side: the link that waits is kept, with
+/// its flow, and the code, which names no request, is not.
+#[tokio::test]
+async fn a_link_that_waits_outlives_the_step_that_lets_others_wait_beside_it() {
+    let pool = empty().await;
+    let first = |set: Migrations| Migrations {
+        steps: &set.steps[..1],
+        ..set
+    };
+    assert_eq!(migrate(&pool, &BOTH.map(first)).await.unwrap(), 3);
+    sqlx::raw_sql(
+        "INSERT INTO auth_users (id, email, created_at, updated_at) VALUES (randomblob(16), 'a@b.c', 0, 0); \
+         INSERT INTO auth_magic_link_flows (id, user_id, code_challenge, created_at) \
+         SELECT randomblob(16), id, 'challenge', 0 FROM auth_users; \
+         INSERT INTO auth_magic_link_tokens (user_id, confirmation, token_hash, flow_id, created_at) \
+         SELECT user_id, false, 'hash', id, 0 FROM auth_magic_link_flows; \
+         INSERT INTO auth_email_codes (user_id, confirmation, code_hash, created_at) \
+         SELECT id, false, 'hash', 0 FROM auth_users",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 2);
+    let kept = "SELECT count(*) FROM auth_magic_link_tokens JOIN auth_magic_link_flows ON flow_id = id \
+                WHERE token_hash = 'hash' AND NOT confirmation";
+    let kept: i64 = sqlx::query_scalar(kept).fetch_one(&pool).await.unwrap();
+    let codes: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_email_codes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((kept, codes), (1, 0));
 }
 
 /// Tables a newer build migrated are not this build's to touch: refused, and nothing applied, not even
@@ -129,7 +169,7 @@ async fn a_step_that_fails_applies_none_of_the_run() {
     };
     assert!(migrate(&pool, &[EMAIL_CODE, broken]).await.is_err());
     assert!(tables(&pool).await.is_empty());
-    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 4);
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 5);
 }
 
 /// Two servers starting at once: each step is applied once, by one of them.
@@ -138,7 +178,13 @@ async fn two_migrations_at_once_apply_each_step_once() {
     let pool = empty().await;
     let (one, other) = tokio::join!(migrate(&pool, &BOTH), migrate(&pool, &BOTH));
     let (one, other) = (one.unwrap(), other.unwrap());
-    assert_eq!((one + other, one.min(other)), (4, 0));
-    let all = steps(&[("core", 1), ("email_code", 1), ("email_code", 2), ("magic_link", 1)]);
+    assert_eq!((one + other, one.min(other)), (5, 0));
+    let all = steps(&[
+        ("core", 1),
+        ("email_code", 1),
+        ("email_code", 2),
+        ("magic_link", 1),
+        ("magic_link", 2),
+    ]);
     assert_eq!(recorded(&pool).await, all);
 }

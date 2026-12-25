@@ -645,9 +645,9 @@ async fn typed_at(h: &Harness, request: &str, code: &str) -> Answer {
     h.call("POST", "/email-code/verify", body).await
 }
 
-/// Neither by guessing nor by asking for another does a stranger end a code that waits.
+/// Neither by guessing nor by asking for another does a stranger end a code that waits, nor a link.
 #[tokio::test]
-async fn a_stranger_who_knows_the_address_does_not_end_its_code() {
+async fn a_stranger_who_knows_the_address_does_not_end_its_code_or_its_link() {
     let h = by_code!();
     // Asked for too soon, so nothing is sent for it; and five wrong guesses, at once.
     let user = h.user(json!({})).await;
@@ -661,6 +661,21 @@ async fn a_stranger_who_knows_the_address_does_not_end_its_code() {
     }
     assert_eq!(h.emails_to(&user.email), 1);
     h.verify_code(&user.email, &code).await.ok();
+
+    // Nor its link, by asking for a link or for a code.
+    h.advance(61);
+    let (verifier, challenge) = pkce();
+    h.ask_link(&user.email, &challenge).await.ok();
+    let link = h.link_to(&user.email);
+    for _ in 0..2 {
+        h.advance(60);
+        h.ask_link(&user.email, &pkce().1).await.ok();
+        h.advance(60);
+        asks(&h, &user.email).await;
+    }
+    assert_eq!(h.emails_to(&user.email), 6);
+    let (_, landed, _) = h.open(&link).await.landing();
+    h.exchange(&landed["code"], &verifier).await.ok();
 
     // Asked for each minute, so a code is sent each time, and guessed at.
     h.advance(61);
