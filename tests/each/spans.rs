@@ -93,7 +93,7 @@ async fn a_request_is_a_span_and_its_statements_are_spans_under_it() {
             // A statement of several verbs is named by its summary: what it does, and to which tables.
             (None, Some(summary)) => {
                 assert!(text.starts_with("WITH"), "{text}");
-                assert!(summary.starts_with("UPDATE email_codes "), "{summary}");
+                assert!(summary.starts_with("INSERT email_codes "), "{summary}");
                 assert_eq!(field("otel.name"), Some(summary));
             }
             named => panic!("{named:?} names {text}"),
@@ -206,6 +206,39 @@ async fn a_credential_is_looked_up_by_the_same_statements_whoever_has_it() {
     }
     assert_eq!(statements[0].len(), 2, "{statements:#?}");
     assert_eq!(statements[0], statements[1]);
+}
+
+/// A wrong code is refused by the same statements whether its request has a code or none, committed alike: one
+/// commit more would tell, by the time it takes, that a code was sent, and so that the address has a user.
+#[tokio::test]
+async fn a_wrong_code_is_refused_by_the_same_statements_whether_its_request_has_a_code() {
+    let h = harness!(|_| {}, None, Methods::CODE);
+    let user = h.user(json!({})).await;
+    let nobody = format!("nobody-{}@example.test", Uuid::new_v4().simple());
+    for email in [&user.email, &nobody] {
+        h.ask_code(email).await.ok();
+    }
+    let code = h.code_to(&user.email);
+    let wrong = if code == "000000" { "000001" } else { "000000" };
+    let all = captured_spans();
+    // The first try at each, and the next.
+    for n in 0..2 {
+        let mut statements = Vec::new();
+        for email in [&user.email, &nobody] {
+            let of = format!("{email} {n}");
+            let run = tracing::info_span!("a traced try", of = of.as_str());
+            let refused = h.verify_code(email, wrong).instrument(run).await;
+            refused.refused(401, "code_invalid");
+            let all = all.0.lock().unwrap();
+            let is_run = |span: &Seen| span.name == "a traced try" && span.fields["of"] == of;
+            let root = all.iter().position(is_run).unwrap();
+            let of_run = all.iter().filter(|span| span.root == root && span.name == "db.query");
+            let texts = of_run.map(|span| span.fields["db.query.text"].clone());
+            statements.push(texts.collect::<Vec<_>>());
+        }
+        assert!(statements[0].len() >= 3, "{statements:#?}");
+        assert_eq!(statements[0], statements[1]);
+    }
 }
 
 /// Two of a SQLite store's writers at once: the second's wait for its turn is a span, and the first, which

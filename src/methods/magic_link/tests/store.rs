@@ -1,5 +1,5 @@
 //! Magic links' part of the suite every store must pass ([`crate::store::testing`]): a link's token
-//! used once, its code traded once and good for one guess, a new link in place of the one before.
+//! used once, its code traded once and good for one guess, a new link beside the ones before.
 
 // A suite of tests: it fails as a test does.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -51,7 +51,7 @@ pub async fn suite<S: Store + MagicLinkStore + 'static>(store: Arc<S>) {
     code_traded_once(&store).await;
     entries(&*store).await;
     one_guess(&*store).await;
-    replaced(&*store).await;
+    side_by_side(&*store).await;
     not_used(&*store).await;
     expiry(&*store).await;
 }
@@ -59,8 +59,8 @@ pub async fn suite<S: Store + MagicLinkStore + 'static>(store: Arc<S>) {
 async fn token_used_once<S: Store + MagicLinkStore + 'static>(store: &Arc<S>) {
     // Of the requests that come with one link at once, one gets the session.
     let user = user(&**store).await;
-    let (sign_in, confirmation) = (hash(), hash());
-    for (kind, token) in [(false, &sign_in), (true, &confirmation)] {
+    let (sign_in, same_kind, confirmation) = (hash(), hash(), hash());
+    for (kind, token) in [(false, &sign_in), (false, &same_kind), (true, &confirmation)] {
         let saved = store.save_link_token(&user, kind, token, None, None, at(0), None);
         saved.await.unwrap();
     }
@@ -85,9 +85,11 @@ async fn token_used_once<S: Store + MagicLinkStore + 'static>(store: &Arc<S>) {
     }
     let again = store.redeem_link_token(false, &sign_in, false, session(&user), at(2));
     assert!(again.await.unwrap().is_none(), "a link was used twice");
-    // The user's other link went with it.
-    let other = store.link_token(true, &confirmation).await.unwrap();
-    assert!(other.is_none(), "a link outlived the user's sign-in");
+    // The user's other links went with it, of its kind and of the other.
+    for (kind, token) in [(false, &same_kind), (true, &confirmation)] {
+        let other = store.link_token(kind, token).await.unwrap();
+        assert!(other.is_none(), "a link outlived the user's sign-in");
+    }
 }
 
 async fn code_traded_once<S: Store + MagicLinkStore + 'static>(store: &Arc<S>) {
@@ -125,8 +127,8 @@ async fn entries<S: Store + MagicLinkStore>(store: &S) {
     let (user, token) = (user(store).await, hash());
     forget_entries(store).await;
     // One e-mailed is said once it is sent, by whoever sends it.
-    for (given, entries) in [(None, 0), (Some(entry()), 1)] {
-        let saved = store.save_link_token(&user, false, &token, None, None, at(0), given);
+    for (token, given, entries) in [(&hash(), None, 0), (&token, Some(entry()), 1)] {
+        let saved = store.save_link_token(&user, false, token, None, None, at(0), given);
         saved.await.unwrap();
         wrote(store, entries, "a link saved").await;
     }
@@ -173,7 +175,7 @@ async fn one_guess<S: Store + MagicLinkStore>(store: &S) {
     assert!(store.try_auth_code(&hash(), &|_| true, at(14)).await.unwrap().is_none());
 }
 
-async fn replaced<S: Store + MagicLinkStore>(store: &S) {
+async fn side_by_side<S: Store + MagicLinkStore>(store: &S) {
     let user = user(store).await;
     let (first, second, again) = (hash(), hash(), hash());
     let owner = &user;
@@ -194,22 +196,28 @@ async fn replaced<S: Store + MagicLinkStore>(store: &S) {
     assert_eq!((link.user.id, link.saved_at), (user.id, at(0)));
     // A sign-in's link is no confirmation's.
     assert!(store.link_token(true, &first).await.unwrap().is_none());
-    // A new link replaces the one before.
+    // A new link leaves the one before as it was, whoever asked for it: at the same time, and later.
+    save(hash(), None, 0).await;
     save(second.clone(), None, 60).await;
-    assert!(found(first).await.is_none(), "a link replaced is still there");
-    // A link to prove the user again waits beside its sign-in link, and leaves its last e-mail as it
-    // was; its code names the session that asked.
+    let link = found(first.clone()).await.expect("a new link ended the one before");
+    assert_eq!((link.user.id, link.saved_at), (user.id, at(0)));
+    // A link to prove the user again leaves the user's last e-mail as it was; its code names the session
+    // that asked.
     let asked_by = signed_in(store, &user, at(60)).await.id;
     save(again.clone(), Some(asked_by), 70).await;
     let stamped = store.user_by_id(user.id).await.unwrap().unwrap().email_sent_at;
     assert_eq!(stamped, Some(at(60)));
-    assert_eq!(found(second).await.map(|link| link.saved_at), Some(at(60)));
+    assert_eq!(found(second.clone()).await.map(|link| link.saved_at), Some(at(60)));
     let code = hash();
     let then = AfterLink::AuthCode(code.clone(), entry());
     let issued = store.redeem_link_token(false, &again, false, then, at(71));
     assert!(matches!(issued.await.unwrap(), Some(Redeemed::AuthCode)));
     let tried = store.try_auth_code(&code, &|_| true, at(72)).await.unwrap();
     assert_eq!(tried.and_then(|tried| tried.asked_by), Some(asked_by));
+    // One opened ended the rest.
+    for token in [first, second] {
+        assert!(found(token).await.is_none(), "a link outlived one used");
+    }
 
     // A confirmation's link confirms the address in the step that uses it.
     let user = unconfirmed(store).await;

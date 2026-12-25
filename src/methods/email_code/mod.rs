@@ -2,15 +2,22 @@
 //! link. Its routes: `POST /email-code` (a code to sign in with), `POST /email-code/resend` (the
 //! confirmation's code again) and `POST /email-code/verify` (the code typed, for a session).
 //!
+//! A code belongs to the request that asked for it. Whoever asks is given a random `request`, tries the
+//! code with it, and sends it when asking again. So nobody who only knows an address can spend the tries of
+//! its code, nor end it by asking for another. OWASP ASVS 5.0 requirement 6.6.2: out-of-band codes "are
+//! bound to the original authentication request for which they were generated and are not usable for a
+//! previous or subsequent one".
+//!
 //! What keeps six digits safe:
 //! - the code comes from the operating system's generator, each of the million codes as likely as any;
-//! - only its hash is stored, in a table of its own (and a new code replaces the one before);
+//! - it is tried only with its `request`, 256 random bits that the e-mail does not hold;
+//! - only the hashes of both are stored, in a table of its own;
 //! - it is good once, and for a set time;
 //! - it allows a set number of tries, counted by the store before the code is even compared, so that
 //!   tries made at once are each counted; after them it is dead, and the right code is refused too;
 //! - the comparison takes the same time whatever the code;
-//! - every refusal reads the same, so that a guess learns nothing: not whether the address has a user,
-//!   nor whether a code is waiting, nor how close it was.
+//! - every refusal reads the same, and is made by the same statements of the store, so that a guess learns
+//!   nothing: not whether the address has a user, nor whether a code is waiting, nor how close it was.
 
 use std::sync::{Arc, OnceLock};
 
@@ -20,7 +27,6 @@ use rand::TryRng;
 use rand::rngs::SysRng;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha224};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -29,10 +35,10 @@ use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, seconds, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
-use crate::core::input::{self, text};
-use crate::core::model::{EMAIL, SignedIn, User};
+use crate::core::input::{self, secret_text, text};
+use crate::core::model::{SignedIn, User};
 use crate::core::ports::{Email, Mailer};
-use crate::core::secret::Secret;
+use crate::core::secret::{Secret, random_hex, sha256_hex};
 use crate::core::service::Core;
 use crate::core::template::EmailTemplate;
 use crate::store::Grant;
@@ -115,18 +121,19 @@ pub struct EmailCode {
 pub struct CodeRequest {
     /// The address to send the code to.
     pub email: Option<String>,
+    /// The `request` of an earlier answer, to ask again: the new code takes the place of that request's.
+    /// Without one, a new request.
+    pub request: Option<Secret<String>>,
 }
 
 /// `POST /email-code/verify`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct VerifyCodeRequest {
-    /// The address the code was sent to.
-    pub email: Option<String>,
+    /// The `request` the code was asked for by, from that answer.
+    pub request: Option<Secret<String>>,
     /// The code typed.
     pub code: Option<Secret<String>>,
-    /// The code is a confirmation's (`POST /email-code/resend`): it confirms the address too.
-    pub confirmation: Option<bool>,
     /// The role the session is for.
     pub account_role: Option<String>,
 }
@@ -150,10 +157,32 @@ pub fn new_code() -> Result<Secret<String>, AuthError> {
     code_from(|| SysRng.try_next_u32()).map_err(|_| AuthError::internal("Error generating a code"))
 }
 
-/// What is stored of a code: SHA-224 of the address and the code, in hex.
-fn stored(email: &str, code: &Secret<String>) -> Secret<String> {
-    let digest = Sha224::digest(format!("{email}{}", code.expose()));
-    Secret::new(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+/// The address a code is asked for, and the request: the one sent, or a new one. What was sent is refused
+/// by its shape alone, before the store is asked.
+fn asked(request: CodeRequest) -> Result<(String, Secret<String>), AuthError> {
+    let email = input::email(&text(request.email))?;
+    let sent = secret_text(request.request);
+    if !sent.expose().is_empty() {
+        return Ok((email, well_formed(sent)?));
+    }
+    let new = random_hex::<32>().ok_or_else(|| AuthError::internal("Error generating a request"))?;
+    Ok((email, new))
+}
+
+/// A `request` of the form this method gives out, and no other: one made up by hand could be guessed.
+fn well_formed(request: Secret<String>) -> Result<Secret<String>, AuthError> {
+    let hex = |byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    if request.expose().len() == 64 && request.expose().bytes().all(hex) {
+        Ok(request)
+    } else {
+        Err(AuthError::validation("request is not one that asked for a code"))
+    }
+}
+
+/// What is stored of a code: SHA-256 of its request and the code, in hex. The request is not stored, so
+/// whoever reads the table cannot find the code by hashing all million.
+fn stored(request: &Secret<String>, code: &Secret<String>) -> Secret<String> {
+    sha256_hex(&Secret::new(format!("{}{}", request.expose(), code.expose())))
 }
 
 fn refused() -> AuthError {
@@ -179,8 +208,9 @@ impl EmailCode {
         })
     }
 
-    /// `POST /email-code`: e-mails a code to a user's confirmed address, or one signing up, once the request is answered. A
-    /// malformed request is refused; any other gets the one answer.
+    /// `POST /email-code`: e-mails a code to a user's confirmed address, or one signing up, once the
+    /// request is answered. A malformed request is refused; any other gets the one answer, with the
+    /// `request` to try the code with.
     #[tracing::instrument(skip_all)]
     pub fn request(
         self: &Arc<Self>,
@@ -188,8 +218,8 @@ impl EmailCode {
         origin: Origin,
         request: CodeRequest,
     ) -> Result<Value, AuthError> {
-        let email = input::email(&text(request.email))?;
-        Ok(self.ask(core, origin, email, false))
+        let (email, request) = asked(request)?;
+        Ok(self.ask(core, origin, email, request, false))
     }
 
     /// `POST /email-code` with a bearer: when it is the token of a user signed in and the address its
@@ -204,18 +234,18 @@ impl EmailCode {
         request: CodeRequest,
         bearer: &Secret<String>,
     ) -> Result<Value, AuthError> {
-        let email = input::email(&text(request.email))?;
+        let (email, request) = asked(request)?;
         let Some(caller) = caller(core, bearer, &email).await? else {
-            return Ok(self.ask(core, origin, email, false));
+            return Ok(self.ask(core, origin, email, request, false));
         };
         let mut trail = Trail::of(caller.0.id).with("method", NAME).with("again", true);
         let sent = match again(core, caller, &mut trail) {
-            Ok(to) => self.send(core, to, false, &mut trail).await,
+            Ok(to) => self.send(core, to, &request, &mut trail).await,
             Err(refused) => Err(refused),
         };
         let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
         core.outcome(origin, done, refused, trail, &sent).await;
-        sent.map(|()| self.settings(&core.config))
+        sent.map(|()| self.answer(&core.config, &request))
     }
 
     /// `POST /email-code/resend`: the confirmation's code again, to a user whose address is not confirmed
@@ -227,14 +257,22 @@ impl EmailCode {
         origin: Origin,
         request: CodeRequest,
     ) -> Result<Value, AuthError> {
-        let email = input::email(&text(request.email))?;
-        Ok(self.ask(core, origin, email, true))
+        let (email, request) = asked(request)?;
+        Ok(self.ask(core, origin, email, request, true))
     }
 
     /// Answers a well-formed request for an e-mail, and leaves the rest to the background: finding the
     /// user, the limits, the e-mail and the audit entry, which records what truly happened. The answer is
     /// made before the address is looked at, so it is the same, and as quick, for every address.
-    fn ask(self: &Arc<Self>, core: &Arc<Core>, origin: Origin, email: String, confirmation: bool) -> Value {
+    fn ask(
+        self: &Arc<Self>,
+        core: &Arc<Core>,
+        origin: Origin,
+        email: String,
+        request: Secret<String>,
+        confirmation: bool,
+    ) -> Value {
+        let answer = self.answer(&core.config, &request);
         let mut trail = Trail::default().with("method", NAME);
         if confirmation {
             trail.set("sent", "confirmation");
@@ -242,22 +280,42 @@ impl EmailCode {
         let (method, work_core) = (self.clone(), core.clone());
         core.after_answer(async move {
             let asked = match recipient(&work_core, origin, &email, confirmation, &mut trail).await {
-                Ok(Some(to)) => method.send(&work_core, to, confirmation, &mut trail).await,
+                Ok(Some(to)) => method.send(&work_core, to, &request, &mut trail).await,
                 Ok(None) => Ok(()),
                 Err(failed) => Err(failed),
             };
             let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
             work_core.outcome(origin, done, refused, trail, &asked).await;
         });
-        self.settings(&core.config)
+        answer
+    }
+
+    /// The answer to whoever asks for a code, the same for every address: the code's terms, and the
+    /// `request` to try it with.
+    fn answer(&self, config: &AuthConfig, request: &Secret<String>) -> Value {
+        let mut answer = self.settings(config);
+        answer["request"] = json!(request.expose());
+        answer
     }
 
     /// E-mails a code to its recipient: the trail is told why it was not sent; an error is the store's.
-    async fn send(&self, core: &Core, to: Recipient, confirmation: bool, trail: &mut Trail) -> Result<(), AuthError> {
+    async fn send(
+        &self,
+        core: &Core,
+        to: Recipient,
+        request: &Secret<String>,
+        trail: &mut Trail,
+    ) -> Result<(), AuthError> {
         let code = new_code()?;
-        // The code before, if any, is replaced: one code to a user.
+        // The request's code before, if any, is replaced: one code to a request.
         self.store
-            .save_code(&to.user, confirmation, &stored(&to.user.email, &code), to.again, to.now)
+            .save_code(
+                &sha256_hex(request),
+                &to.user,
+                &stored(request, &code),
+                to.again,
+                to.now,
+            )
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending email code"))?;
         let minutes = self.settings.lifetime.num_minutes().to_string();
@@ -280,10 +338,10 @@ impl EmailCode {
         Ok(())
     }
 
-    /// `POST /email-code/verify`: a session for the code of an e-mail, with the address it went to. Once.
-    /// With `bearer`, the token of a user signed in, the code proves the user again ([`Core::sign_in`]).
-    /// A code asked for to prove the user again is tried only with the bearer of the session that asked
-    /// for it: any other try is at the user's sign-in code, as if that code were not waiting.
+    /// `POST /email-code/verify`: a session for the code of an e-mail, with the `request` that asked for
+    /// it. Once. With `bearer`, the token of a user signed in, the code proves the user again
+    /// ([`Core::sign_in`]). A code asked for to prove the user again is tried only with the bearer of the
+    /// session that asked for it.
     #[tracing::instrument(skip_all)]
     pub async fn verify(
         &self,
@@ -295,14 +353,13 @@ impl EmailCode {
         let mut trail = Trail::default();
         let (proof, account_role) = match input::role(request.account_role) {
             Ok(role) => {
-                let confirmation = request.confirmation.unwrap_or(false);
                 let code = request.code.filter(|code| !code.expose().is_empty());
                 let proof = match code {
                     // Nothing typed is not a try.
                     None => Err(AuthError::validation("A code is required")),
-                    Some(code) => match input::email(&text(request.email)) {
-                        Ok(email) => match session_of(core, bearer).await {
-                            Ok(session) => self.check(core, &email, &code, confirmation, session, &mut trail).await,
+                    Some(code) => match well_formed(secret_text(request.request)) {
+                        Ok(request) => match session_of(core, bearer).await {
+                            Ok(session) => self.check(core, &request, &code, session, &mut trail).await,
                             Err(failed) => Err(failed),
                         },
                         Err(refused) => Err(refused),
@@ -319,43 +376,36 @@ impl EmailCode {
     async fn check(
         &self,
         core: &Core,
-        email: &str,
+        request: &Secret<String>,
         code: &Secret<String>,
-        confirmation: bool,
         session: Option<Uuid>,
         trail: &mut Trail,
     ) -> Result<CodeProof, AuthError> {
         let now = core.clock.now();
         let failed = |error| AuthError::from_store(error, "Database error verifying code");
-        let found = core.store.user_by_identity(EMAIL, email).await.map_err(failed)?;
-        trail.who = match &found {
-            Some(user) => Who::User(user.id),
-            None => Who::Address(email.to_owned()),
-        };
         // The try is counted first, whatever the code: no more than the allowed number are ever compared.
-        // An address without a user runs the same statement, for an id no user has. Only the session that
-        // asked for a code to prove the user again reaches it, so no one else spends the user's tries.
-        let user_id = found.as_ref().map_or(Uuid::nil(), |user| user.id);
+        // Only the session that asked for a code to prove the user again reaches it, so no one else spends
+        // the user's tries.
+        let request_hash = sha256_hex(request);
         let quiet_before = now - self.settings.again_quiet;
-        let tried = self
-            .store
-            .code_attempt(user_id, confirmation, session, now, quiet_before);
-        let (attempt, other_session) = match tried.await.map_err(failed)? {
-            Tried::Code(attempt) => (Some(attempt), false),
-            Tried::OtherSession => (None, true),
-            Tried::NoCode => (None, false),
+        let tried = self.store.code_attempt(&request_hash, session, now, quiet_before);
+        let (user_id, attempt, cause) = match tried.await.map_err(failed)? {
+            Tried::Code(attempt) => (Some(attempt.user_id), Some(attempt), "no_code"),
+            // A code to prove the user again waits for another session's bearer, which this try lacks.
+            Tried::OtherSession(user_id) => (Some(user_id), None, "other_session"),
+            Tried::NoCode => (None, None, "no_code"),
         };
-        // The code is hashed and compared whatever the cause of a refusal (with no code waiting, against
-        // its own hash), so no address without a user or a code is refused with less work.
-        let given = stored(found.as_ref().map_or(email, |user| user.email.as_str()), code);
+        trail.who = user_id.map_or(Who::Unknown, Who::User);
+        // A request with no code runs the same statement, for an id no user has; and the code is hashed
+        // and compared whatever the cause of a refusal (with no code waiting, against its own hash). So no
+        // refusal is made with less work, and its time does not tell whether a code was e-mailed.
+        let user = core.store.user_by_id(user_id.unwrap_or(Uuid::nil())).await;
+        let user = user.map_err(failed)?;
+        let given = stored(request, code);
         let expected = attempt.as_ref().map_or(&given, |attempt| &attempt.code_hash);
         let right = bool::from(given.expose().as_bytes().ct_eq(expected.expose().as_bytes()));
-        let Some(user) = found else {
-            return Err(trail.refuse("no_user", refused()));
-        };
-        let Some(attempt) = attempt else {
-            // A code to prove the user again waits for another session's bearer, which this try lacks.
-            let cause = if other_session { "other_session" } else { "no_code" };
+        // A user deleted since the try took its codes with it.
+        let (Some(attempt), Some(user)) = (attempt, user) else {
             return Err(trail.refuse(cause, refused()));
         };
         if attempt.attempts > self.settings.attempts {
@@ -376,11 +426,11 @@ impl EmailCode {
             return Err(trail.refuse("wrong_code", refused()));
         }
         // Only to whoever holds the right code is a ban told: the core checks it next.
-        let confirms = confirmation || !user.is_confirmed();
+        let confirms = !user.is_confirmed();
         Ok(CodeProof {
             store: self.store.clone(),
             user,
-            confirmation,
+            request_hash,
             code_hash: attempt.code_hash,
             failed: attempt.attempts.saturating_sub(1),
             confirms,
@@ -393,8 +443,8 @@ impl EmailCode {
 struct CodeProof {
     store: Arc<dyn EmailCodeStore>,
     user: User,
-    confirmation: bool,
-    /// The code's hash as the store keeps it.
+    /// The hashes of the code and of its request, as the store keeps them.
+    request_hash: Secret<String>,
     code_hash: Secret<String>,
     /// The tries at this code before the right one.
     failed: u32,
@@ -420,7 +470,7 @@ impl Proof for CodeProof {
     async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
         let redeemed = self
             .store
-            .redeem_code(self.confirmation, &self.code_hash, self.confirms, grant, now)
+            .redeem_code(&self.request_hash, &self.code_hash, self.confirms, grant, now)
             .await?;
         Ok(redeemed.map_err(|why| self.not_used.set(why)).ok())
     }
@@ -447,7 +497,7 @@ impl SignInMethod for EmailCode {
     }
 
     /// How long a code is good for, the tries it allows, and the wait before another to the same address:
-    /// the answer to whoever asks for one, the same for every address.
+    /// the terms whoever asks for one is answered, the same for every address.
     fn settings(&self, config: &AuthConfig) -> Value {
         json!({
             "lifetime": self.settings.lifetime.num_seconds(),

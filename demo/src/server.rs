@@ -49,6 +49,8 @@ pub const API: &str = "/auth/v1";
 const CLIENT_ADDRESS: &str = "x-demo-client-address";
 /// The ticket of a first step, while the second waits.
 pub const TICKET_COOKIE: &str = "demo_ticket";
+/// The request a code was asked for by: the code is tried with it, and it is sent when asking again.
+const CODE_REQUEST_COOKIE: &str = "demo_code_request";
 
 const CODE_EMAIL: &str = "<p>Your code for {{ site_url }}: <strong>{{ code }}</strong>. \
     It is good for {{ lifetime_minutes }} minutes.</p>";
@@ -150,6 +152,27 @@ impl Api {
 
     pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
         self.post(path, "application/json", body.to_string()).await
+    }
+
+    /// Asks for a code to be e-mailed, as the user signed in or as anyone, and keeps the `request` it
+    /// belongs to in a cookie, never in an address. The browser's earlier one is sent, so that a code sent
+    /// again replaces the last, and one not sent (too soon) leaves it.
+    pub async fn ask_code(&self, email: &str, signed_in: bool) -> Result<(), String> {
+        let body = serde_json::json!({ "email": email, "request": request_cookie(CODE_REQUEST_COOKIE) });
+        let answer = if signed_in {
+            self.as_user("POST", "/email-code", &body).await?
+        } else {
+            self.post_json("/email-code", &body).await?
+        };
+        let request = answer["request"].as_str().unwrap_or_default();
+        set_cookie(&self.cookie(CODE_REQUEST_COOKIE, request, 600));
+        Ok(())
+    }
+
+    /// What a code typed is sent with: the request the browser asked for it by.
+    pub fn typed_code(code: &str) -> Result<Value, String> {
+        let request = request_cookie(CODE_REQUEST_COOKIE).ok_or("Ask for a code in this browser first.")?;
+        Ok(serde_json::json!({ "request": request, "code": code.trim() }))
     }
 
     /// A cookie of the demo's own (a ticket, a verifier, what a page shows once), never the

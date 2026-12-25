@@ -21,9 +21,9 @@ a `created_at`, unless its columns say otherwise.
 
 | Owner | Table | Columns |
 |---|---|---|
-| `email_code` | `email_codes` | `user_id`, `confirmation`, `code_hash`, `attempts`, `again` (to prove the user again), `session_id` (that asked), `created_at` |
+| `email_code` | `email_codes` | `request_hash`, `user_id` and `code_hash` (neither, for tries at a request with no code), `attempts`, `session_id` (that asked, to prove the user again), `created_at` |
 | `email_code` | `email_code_tries` | `user_id`, `attempts`, `attempted_at`: tries at codes to prove the user again |
-| `magic_link` | `magic_link_tokens` | `user_id`, `confirmation`, `again`, `token_hash`, `flow_id`, `created_at` |
+| `magic_link` | `magic_link_tokens` | `token_hash`, `user_id`, `confirmation`, `flow_id`, `created_at` |
 | `magic_link` | `magic_link_flows` | `id`, `user_id`, `code_challenge`, `created_at`, `auth_code_hash`, `code_issued_at`, `code_used_at`, `session_id` (that its code made), `asked_by` (the session that asked, to prove the user again) |
 | `passkeys` | `passkeys` | `identity_id`, `credential` (as webauthn-rs keeps it), `sign_count`, `name`, `created_at` |
 | `passkeys` | `passkey_challenges` | `id`, `user_id` (a registration's), `state`, `created_at` |

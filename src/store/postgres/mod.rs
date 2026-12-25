@@ -87,17 +87,19 @@ pub const CORE: Migrations = Migrations {
 /// The tables of e-mailed codes ([`crate::methods::email_code`]).
 pub const EMAIL_CODE: Migrations = Migrations {
     owner: crate::methods::email_code::NAME,
-    steps: &[include_str!(
-        "../../../migrations/postgres/email_code/0001_email_codes.sql"
-    )],
+    steps: &[
+        include_str!("../../../migrations/postgres/email_code/0001_email_codes.sql"),
+        include_str!("../../../migrations/postgres/email_code/0002_requests.sql"),
+    ],
 };
 
 /// The tables of magic links ([`crate::methods::magic_link`]).
 pub const MAGIC_LINK: Migrations = Migrations {
     owner: crate::methods::magic_link::NAME,
-    steps: &[include_str!(
-        "../../../migrations/postgres/magic_link/0001_magic_links.sql"
-    )],
+    steps: &[
+        include_str!("../../../migrations/postgres/magic_link/0001_magic_links.sql"),
+        include_str!("../../../migrations/postgres/magic_link/0002_side_by_side.sql"),
+    ],
 };
 
 /// The tables of the second step by an authenticator app ([`crate::methods::totp`]).

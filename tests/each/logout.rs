@@ -183,11 +183,7 @@ async fn every_session_that_ends_is_told_of_however_it_ended() {
     assert_eq!(told(&h), set([&l, &m]));
     // One of its own, by its id, after a fresh proof.
     let (here, there) = (h.sign_in(&other).await, h.sign_in(&other).await);
-    h.as_user(&token(&here), "POST", "/email-code", json!({"email": other.email}))
-        .await
-        .ok();
-    let again = json!({"email": other.email, "code": h.code_to(&other.email)});
-    h.as_user(&token(&here), "POST", "/email-code/verify", again).await.ok();
+    h.prove_again(&token(&here), &other).await;
     let ended = format!("/session/{}", sid(&there));
     assert_eq!(
         h.as_user(&token(&here), "DELETE", &ended, Value::Null).await.status,

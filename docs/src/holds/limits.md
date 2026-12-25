@@ -1,7 +1,7 @@
 # Secrets, limits and settings
 
-- **A link's token is 224 random bits and a refresh token 256**, from the operating system's generator. Only
-  their SHA-256 is stored. A link is good for `MagicLinkSettings::lifetime` (ten minutes, the most ASVS
+- **A link's token is 224 random bits; a refresh token and a code's `request` 256**, from the operating system's
+  generator. Only their SHA-256 is stored. A link is good for `MagicLinkSettings::lifetime` (ten minutes, the most ASVS
   6.5.5 allows).
 - **Links land only where allowed**: on the page asked for, else the page the request came from, each only if the
   allow list has it, else on the site.
@@ -29,8 +29,8 @@ Past either, nothing is sent and nothing is said; the audit log knows. Two excep
 - **[the notices](users.md#what-the-user-is-told)** are held by no interval either. That of a way in added or removed
   is always sent; that of a suspicious attempt takes one of the hour's allowance.
 
-Whoever names enough users can spend the hour's allowance. Limiting each client is the host's, in front of
-the server.
+Whoever names enough users can spend the hour's allowance, and whoever asks for one address each interval can take
+every turn it has, so that its user is sent nothing. Limiting each client is the host's, in front of the server.
 
 ## Settings
 

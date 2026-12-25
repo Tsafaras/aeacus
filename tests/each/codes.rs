@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use crate::common::*;
 use serde_json::json;
-use sha2::{Digest, Sha224};
 
 /// The backend this copy of the tests runs on: its module's name.
 const BACKEND: Backend = Backend::of(module_path!());
@@ -28,6 +27,12 @@ fn wrong(right: &str) -> String {
     format!("{:06}", (right.parse::<u32>().unwrap() + 1) % 1_000_000)
 }
 
+/// Whether the audit log tells of a try at a request with no code, about nobody.
+async fn a_try_is_about_nobody(h: &Harness) -> bool {
+    let reasons = h.reasons(|entry| entry["action"] == "sign_in_refused" && entry["user_id"].is_null());
+    reasons.await.contains(&"no_code".to_owned())
+}
+
 async fn stored(h: &Harness, user: &User) -> Vec<(String, i64)> {
     let mut stored = Vec::new();
     for hash in h.db.cells("email_codes", "code_hash", "user_id", &user.id).await {
@@ -38,20 +43,20 @@ async fn stored(h: &Harness, user: &User) -> Vec<(String, i64)> {
     stored
 }
 
-fn sha224(text: &str) -> String {
-    Sha224::digest(text).iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 #[tokio::test]
 async fn a_code_is_e_mailed_typed_and_gives_a_session_once() {
     let h = by_code!();
     let user = h.user(json!({})).await;
     let account = h.add_account(&user, "student").await;
 
-    // Asked for with fields the route doesn't take (a PKCE challenge, a page): they are left unused.
+    // Asked for with fields the route doesn't take (a PKCE challenge, a page): they are left unused. The
+    // answer names the request, so no cache keeps it.
     let asked = json!({"email": user.email, "code_challenge": pkce().1, "code_challenge_method": "S256",
         "redirect_to": LANDING});
-    assert_eq!(h.call("POST", "/email-code", asked).await.ok(), &code_terms());
+    let answer = h.call("POST", "/email-code", asked).await;
+    assert!(answer.not_stored());
+    assert_eq!(h.kept(&user.email, answer).ok(), &code_terms());
+    let request = h.request_of(&user.email);
     let message = h.outbox.sent.lock().unwrap().last().unwrap().clone();
     assert_eq!(
         (message.subject.as_str(), message.to.as_str()),
@@ -60,17 +65,19 @@ async fn a_code_is_e_mailed_typed_and_gives_a_session_once() {
     // The e-mail has the code, six digits (the test's template is the code alone): no link.
     let code = message.html.expose().clone();
     assert!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()), "{code}");
-    // Only its hash is kept; no link, and no flow waits for a browser.
+    // Only its hash is kept, and its request's; no link, and no flow waits for a browser.
     let kept = stored(&h, &user).await;
-    assert_eq!(kept, [(sha224(&format!("{}{code}", user.email)), 0)]);
+    assert_eq!(kept, [(sha256_hex(&format!("{request}{code}")), 0)]);
+    let kept = h.db.the_cell("email_codes", "request_hash", "user_id", &user.id).await;
+    assert_eq!(kept, sha256_hex(&request));
     let links = h.db.count("magic_link_flows", "user_id", &user.id).await
         + h.db.count("magic_link_tokens", "user_id", &user.id).await;
     assert_eq!(links, 0);
 
     // Typed, with the role the session is for, and a field the server doesn't know, which it ignores: a
     // session like any other, with the hook's say.
-    let body = json!({"email": user.email, "code": code, "confirmation": false, "redirect_to": null,
-        "unknown": {"field": null}, "account_role": "student"});
+    let body = json!({"request": request, "code": code, "redirect_to": null, "unknown": {"field": null},
+        "account_role": "student"});
     let session = h.call("POST", "/email-code/verify", body).await.ok().clone();
     let keys: Vec<&str> = session.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
@@ -103,7 +110,6 @@ async fn a_code_is_e_mailed_typed_and_gives_a_session_once() {
     assert_eq!(
         h.audited(&user.id).await,
         [
-            "sign_in_refused:no_code",
             "sign_in_requested",
             "signed_in",
             "token_refreshed",
@@ -115,6 +121,8 @@ async fn a_code_is_e_mailed_typed_and_gives_a_session_once() {
         (audit[1]["method"].as_str(), audit[2]["method"].as_str()),
         (Some("email_code"), Some("email_code"))
     );
+    // The second try was at a request with no code left, so it is about nobody.
+    assert!(a_try_is_about_nobody(&h).await);
 }
 
 #[tokio::test]
@@ -229,7 +237,7 @@ async fn tries_made_at_once_are_each_counted_and_one_code_gives_one_session() {
 }
 
 #[tokio::test]
-async fn a_code_lasts_its_lifetime_and_a_new_one_replaces_it() {
+async fn a_code_lasts_its_lifetime_and_a_new_one_for_its_request_replaces_it() {
     let h = by_code!();
     // Good to the last second of its ten minutes, and not a second after.
     let (in_time, late) = (h.user(json!({})).await, h.user(json!({})).await);
@@ -249,7 +257,7 @@ async fn a_code_lasts_its_lifetime_and_a_new_one_replaces_it() {
             .contains(&"sign_in_refused:expired".to_owned())
     );
 
-    // A new code makes the one before worthless, used or not.
+    // Asked again by the same request, the new code makes the one before worthless.
     let user = h.user(json!({})).await;
     h.ask_code(&user.email).await.ok();
     let first = h.code_to(&user.email);
@@ -260,7 +268,75 @@ async fn a_code_lasts_its_lifetime_and_a_new_one_replaces_it() {
     if first != second {
         h.verify_code(&user.email, &first).await.refused(401, "code_invalid");
     }
+    // Too soon after it nothing is sent, and the code that waits is left as it is.
+    h.ask_code(&user.email).await.ok();
     h.verify_code(&user.email, &second).await.ok();
+
+    // Asked by another request, each is good, tried where it was asked for; the first used ends the rest.
+    let user = h.user(json!({})).await;
+    let mut asked = Vec::new();
+    for _ in 0..3 {
+        let request = asks(&h, &user.email).await;
+        asked.push((request, h.code_to(&user.email)));
+        h.advance(60);
+    }
+    let [(first, one), (second, two), (third, three)] = &asked[..] else {
+        panic!("{asked:?}")
+    };
+    if one != two {
+        typed_at(&h, first, two).await.refused(401, "code_invalid");
+    }
+    typed_at(&h, second, two).await.ok();
+    typed_at(&h, first, one).await.refused(401, "code_invalid");
+    typed_at(&h, third, three).await.refused(401, "code_invalid");
+}
+
+/// A `request` is the server's to make: what is not of its form is refused by its shape, wherever it is sent.
+#[tokio::test]
+async fn a_request_that_is_not_of_the_form_given_out_is_refused_by_its_shape() {
+    let h = by_code!();
+    let user = h.user(json!({})).await;
+    let well_formed = "0123456789abcdef".repeat(4);
+    let malformed = [
+        well_formed.to_uppercase(),
+        well_formed[1..].to_owned(),
+        format!("{well_formed}0"),
+        format!("{}g", &well_formed[1..]),
+        format!("{} ", &well_formed[1..]),
+        "\u{0391}".repeat(32),
+    ];
+    for request in malformed {
+        for route in ["/email-code", "/email-code/resend"] {
+            let asked = json!({"email": user.email, "request": request});
+            h.call("POST", route, asked).await.refused(400, "invalid_request");
+        }
+        typed_at(&h, &request, "123456").await.refused(400, "invalid_request");
+    }
+    h.call("POST", "/email-code", json!({"email": user.email, "request": 1}))
+        .await
+        .refused(400, "invalid_json");
+    assert_eq!(h.emails_to(&user.email), 0);
+    // None sent is a new one, each time; and a code is tried with one.
+    let mut given = std::collections::BTreeSet::new();
+    for none in [json!(null), json!("")] {
+        let asked = h
+            .call("POST", "/email-code", json!({"email": user.email, "request": none}))
+            .await;
+        given.insert(asked.ok()["request"].as_str().unwrap().to_owned());
+        let tried = json!({"request": none, "code": "123456"});
+        h.call("POST", "/email-code/verify", tried)
+            .await
+            .refused(400, "invalid_request");
+    }
+    given.insert(asks(&h, &user.email).await);
+    assert_eq!(given.len(), 3);
+    for request in given {
+        assert!(request.len() == 64 && request.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        // One sent is given back.
+        let asked = json!({"email": user.email, "request": request});
+        let answer = h.call("POST", "/email-code", asked).await;
+        assert_eq!(answer.ok()["request"], request);
+    }
 }
 
 #[tokio::test]
@@ -307,7 +383,7 @@ async fn codes_are_e_mailed_no_oftener_than_links() {
     assert_eq!(h.audited(&nobody).await, ["sign_in_request_refused:no_user"]);
 }
 
-/// A guess learns nothing from how it is refused: no user for the address, no code waiting, a wrong
+/// A guess learns nothing from how it is refused: a request that sent no code, whatever the reason, a wrong
 /// code, an expired one, a dead one and a used one are answered alike, to the byte.
 #[tokio::test]
 async fn every_refusal_of_a_code_reads_the_same() {
@@ -318,17 +394,14 @@ async fn every_refusal_of_a_code_reads_the_same() {
         answer.refused(401, "code_invalid");
         refusals.push((answer.status, answer.text.clone(), answer.headers.len()));
     };
-    // No user has the address.
-    refused(
-        &format!("nobody-{}@example.test", uuid::Uuid::new_v4().simple()),
-        "123456",
-    )
-    .await;
-    // A user, and no code waiting; a user whose address was never confirmed.
-    let idle = h.user(json!({})).await;
-    refused(&idle.email, "123456").await;
+    // A request that never was; one for an address no user has, and one for an address never confirmed.
+    refused("never-asked@example.test", "123456").await;
+    let nobody = format!("nobody-{}@example.test", uuid::Uuid::new_v4().simple());
     let unconfirmed = h.user(json!({"confirmed": false})).await;
-    refused(&unconfirmed.email, "123456").await;
+    for email in [&nobody, &unconfirmed.email] {
+        h.ask_code(email).await.ok();
+        refused(email, "123456").await;
+    }
     // A wrong code; an expired one; a used one; a dead one.
     let user = h.user(json!({})).await;
     h.ask_code(&user.email).await.ok();
@@ -357,16 +430,18 @@ async fn every_refusal_of_a_code_reads_the_same() {
         json!({"type": "about:blank", "status": 401, "title": "Unauthorized", "code": "code_invalid", "detail": REFUSED})
             .to_string()
     );
-    // The audit log is where the difference is kept.
-    assert_eq!(h.audited(&idle.id).await, ["sign_in_refused:no_code", "user_created"]);
-    assert!(
-        h.audited(&unconfirmed.id)
-            .await
-            .contains(&"sign_in_refused:no_code".to_owned())
-    );
-    for reason in ["wrong_code", "expired", "no_code", "too_many_attempts"] {
-        let said = format!("sign_in_refused:{reason}");
-        assert!(h.audited(&user.id).await.contains(&said), "{said}");
+    // The audit log is where the difference is kept: a try at a request with no code, a used one's too, is
+    // about nobody.
+    assert!(a_try_is_about_nobody(&h).await);
+    let said = h.audited(&user.id).await;
+    for (reason, tries) in [
+        ("wrong_code", 6),
+        ("expired", 1),
+        ("too_many_attempts", 1),
+        ("no_code", 0),
+    ] {
+        let reason = format!("sign_in_refused:{reason}");
+        assert_eq!(said.iter().filter(|said| **said == reason).count(), tries, "{reason}");
     }
 }
 
@@ -431,7 +506,7 @@ async fn a_code_s_hash_is_not_a_link_and_a_link_is_not_a_code() {
     let code = h.code_to(&user.email);
 
     // Whoever could post the hash of a guess would have a million tries: the link routes take no code's.
-    let hash = sha224(&format!("{}{code}", user.email));
+    let hash = sha256_hex(&format!("{}{code}", h.request_of(&user.email)));
     for token in [hash.clone(), format!("code_{hash}"), format!("pkce_{hash}")] {
         for confirmation in [false, true] {
             let posted = h
@@ -493,19 +568,9 @@ async fn an_address_is_confirmed_by_a_code_too() {
     assert_eq!(h.ask_code(&user.email).await.ok(), &code_terms());
     assert_eq!(h.emails_to(&user.email), 0);
     let resent = h.call("POST", "/email-code/resend", json!({"email": user.email})).await;
-    assert_eq!(resent.ok(), &code_terms());
-    let code = h.code_to(&user.email);
-    // The confirmation's code confirms; it is not a sign-in code.
-    h.verify_code(&user.email, &code).await.refused(401, "code_invalid");
-    let confirmed = h
-        .call(
-            "POST",
-            "/email-code/verify",
-            json!({"email": user.email, "code": code, "confirmation": true}),
-        )
-        .await
-        .ok()
-        .clone();
+    assert!(resent.not_stored());
+    assert_eq!(h.kept(&user.email, resent).ok(), &code_terms());
+    let confirmed = h.verify_code(&user.email, &h.code_to(&user.email)).await.ok().clone();
     assert!(confirmed["user"]["confirmed_at"].is_string());
     assert!(confirmed["user"]["user_metadata"].get("email_verified").is_none());
     // Confirmed, it signs in by code like any other.
@@ -513,20 +578,9 @@ async fn an_address_is_confirmed_by_a_code_too() {
     h.ask_code(&user.email).await.ok();
     h.verify_code(&user.email, &h.code_to(&user.email)).await.ok();
     // A request that is not one.
-    h.call(
-        "POST",
-        "/email-code/verify",
-        json!({"email": user.email, "code": "123456", "confirmation": "yes"}),
-    )
-    .await
-    .refused(400, "invalid_json");
-    h.call(
-        "POST",
-        "/email-code/verify",
-        json!({"email": "not-an-address", "code": "123456"}),
-    )
-    .await
-    .refused(400, "invalid_request");
+    h.call("POST", "/email-code/verify", json!({"code": 123456}))
+        .await
+        .refused(400, "invalid_json");
     h.call("POST", "/email-code/verify", json!({"code": "123456"}))
         .await
         .refused(400, "invalid_request");
@@ -575,4 +629,94 @@ async fn a_notice_of_an_attempt_counts_against_the_hours_allowance() {
     h.verify_code(&user.email, &wrong(&code)).await;
     h.verify_code(&user.email, &code).await.ok();
     assert!(h.attempts_to(&user.email).is_empty());
+}
+
+// --- a code belongs to the request that asked for it (OWASP ASVS 5.0, 6.6.2) ------------------------------------
+
+/// Someone who knows an address asks for a code to it from a page of its own, or the user from another
+/// device: the new request.
+async fn asks(h: &Harness, email: &str) -> String {
+    let asked = h.call("POST", "/email-code", json!({"email": email})).await;
+    asked.ok()["request"].as_str().unwrap().to_owned()
+}
+
+async fn typed_at(h: &Harness, request: &str, code: &str) -> Answer {
+    let body = json!({"request": request, "code": code});
+    h.call("POST", "/email-code/verify", body).await
+}
+
+/// Neither by guessing nor by asking for another does a stranger end a code that waits, nor a link.
+#[tokio::test]
+async fn a_stranger_who_knows_the_address_does_not_end_its_code_or_its_link() {
+    let h = by_code!();
+    // Asked for too soon, so nothing is sent for it; and five wrong guesses, at once.
+    let user = h.user(json!({})).await;
+    h.ask_code(&user.email).await.ok();
+    let code = h.code_to(&user.email);
+    let request = asks(&h, &user.email).await;
+    for _ in 0..5 {
+        typed_at(&h, &request, &wrong(&code))
+            .await
+            .refused(401, "code_invalid");
+    }
+    assert_eq!(h.emails_to(&user.email), 1);
+    h.verify_code(&user.email, &code).await.ok();
+
+    // Nor its link, by asking for a link or for a code.
+    h.advance(61);
+    let (verifier, challenge) = pkce();
+    h.ask_link(&user.email, &challenge).await.ok();
+    let link = h.link_to(&user.email);
+    for _ in 0..2 {
+        h.advance(60);
+        h.ask_link(&user.email, &pkce().1).await.ok();
+        h.advance(60);
+        asks(&h, &user.email).await;
+    }
+    assert_eq!(h.emails_to(&user.email), 6);
+    let (_, landed, _) = h.open(&link).await.landing();
+    h.exchange(&landed["code"], &verifier).await.ok();
+
+    // Asked for each minute, so a code is sent each time, and guessed at.
+    h.advance(61);
+    h.ask_code(&user.email).await.ok();
+    let code = h.code_to(&user.email);
+    for _ in 0..3 {
+        h.advance(60);
+        let sent = h.emails_to(&user.email);
+        let request = asks(&h, &user.email).await;
+        assert_eq!(h.emails_to(&user.email), sent + 1);
+        for _ in 0..5 {
+            typed_at(&h, &request, &wrong(&h.code_to(&user.email)))
+                .await
+                .refused(401, "code_invalid");
+        }
+    }
+    h.verify_code(&user.email, &code).await.ok();
+}
+
+/// A try writes the same whatever became of its request: one that wrote only where a code waits would tell, by
+/// the time its commit takes, that an e-mail was sent, and so that the address has a user.
+#[tokio::test]
+async fn a_try_is_written_down_whether_or_not_its_request_has_a_code() {
+    let h = by_code!();
+    let user = h.user(json!({})).await;
+    let nobody = format!("nobody-{}@example.test", uuid::Uuid::new_v4().simple());
+    let mut requests = vec![format!("{0}{0}", uuid::Uuid::new_v4().simple())];
+    // Sent, too soon after it, and no user to send one to.
+    for email in [&user.email, &user.email, &nobody] {
+        requests.push(asks(&h, email).await);
+    }
+    assert_eq!(h.emails_to(&user.email), 1);
+    let code = wrong(&h.code_to(&user.email));
+    for request in &requests {
+        for tries in 1..=3 {
+            typed_at(&h, request, &code)
+                .await
+                .refused(401, "code_invalid");
+            let hash = sha256_hex(request);
+            let counted = h.db.the_cell("email_codes", "attempts", "request_hash", &hash).await;
+            assert_eq!(counted, tries);
+        }
+    }
 }

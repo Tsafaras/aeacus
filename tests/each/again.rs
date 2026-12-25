@@ -56,14 +56,8 @@ fn token(session: &Value) -> String {
     session["access_token"].as_str().unwrap().to_owned()
 }
 
-/// A code asked for with the caller's token.
-async fn ask_code_again(h: &Harness, token: &str, email: &str) -> Answer {
-    h.as_user(token, "POST", "/email-code", json!({"email": email})).await
-}
-
 async fn verify_again(h: &Harness, token: &str, email: &str, code: &str) -> Answer {
-    let body = json!({"email": email, "code": code});
-    h.as_user(token, "POST", "/email-code/verify", body).await
+    h.as_user(token, "POST", "/email-code/verify", h.typed(email, code)).await
 }
 
 /// The second step turned on: a way in added, which needs a fresh proof.
@@ -97,7 +91,7 @@ async fn a_user_just_signed_up_proves_itself_again_by_code_and_adds_a_way_in_at_
     turn_on(&h, &token)
         .await
         .refused(401, "insufficient_user_authentication");
-    assert_eq!(ask_code_again(&h, &token, &user.email).await.ok(), &code_terms());
+    assert_eq!(h.ask_code_again(&token, &user.email).await.ok(), &code_terms());
     assert_eq!(h.emails_to(&user.email), 2);
     let proved = verify_again(&h, &token, &user.email, &h.code_to(&user.email)).await;
     assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
@@ -148,7 +142,7 @@ async fn a_bearer_that_is_no_good_is_no_bearer_and_the_interval_holds_in_silence
     h.revoke(&format!("token={}", ended["refresh_token"].as_str().unwrap()))
         .await;
     for bearer in ["not-a-token".to_owned(), token(&theirs), token(&ended)] {
-        assert_eq!(ask_code_again(&h, &bearer, &user.email).await.ok(), &code_terms());
+        assert_eq!(h.ask_code_again(&bearer, &user.email).await.ok(), &code_terms());
         let link = json!({"email": user.email, "code_challenge": pkce().1, "code_challenge_method": "S256"});
         assert_eq!(
             h.as_user(&bearer, "POST", "/magic-link", link).await.ok(),
@@ -170,7 +164,7 @@ async fn a_bearer_that_is_no_good_is_no_bearer_and_the_interval_holds_in_silence
     h.ask_code(&user.email).await.ok();
     assert_eq!(h.emails_to(&user.email), 2);
     assert_eq!(
-        ask_code_again(&h, &expired_later, &user.email).await.ok(),
+        h.ask_code_again(&expired_later, &user.email).await.ok(),
         &code_terms()
     );
     assert_eq!(h.emails_to(&user.email), 2);
@@ -181,7 +175,7 @@ async fn the_anonymous_interval_still_holds_right_after_an_e_mail_to_prove_onese
     let h = open!();
     let (user, session) = signed_up(&h).await;
     let stamped = email_sent_at(&h, &user).await;
-    ask_code_again(&h, &token(&session), &user.email).await.ok();
+    h.ask_code_again(&token(&session), &user.email).await.ok();
     assert_eq!(h.emails_to(&user.email), 2);
     h.advance(30);
     assert_eq!(h.ask_code(&user.email).await.ok(), &code_terms());
@@ -204,14 +198,14 @@ async fn tries_at_codes_to_prove_oneself_again_are_the_user_s_across_codes_until
     let (user, session) = signed_up(&h).await;
     let token = token(&session);
     // Three wrong tries at one code, two at the next: five, the user's all.
-    ask_code_again(&h, &token, &user.email).await.ok();
+    h.ask_code_again(&token, &user.email).await.ok();
     let first = h.code_to(&user.email);
     for _ in 0..3 {
         verify_again(&h, &token, &user.email, &wrong(&first))
             .await
             .refused(401, "code_invalid");
     }
-    ask_code_again(&h, &token, &user.email).await.ok();
+    h.ask_code_again(&token, &user.email).await.ok();
     let second = h.code_to(&user.email);
     for _ in 0..2 {
         verify_again(&h, &token, &user.email, &wrong(&second))
@@ -220,7 +214,7 @@ async fn tries_at_codes_to_prove_oneself_again_are_the_user_s_across_codes_until
     }
     // A new code is no way round them: the right one is refused, the same to the byte, until no try was
     // made for the quiet spell (five minutes). Without the token the code is not reached at all.
-    ask_code_again(&h, &token, &user.email).await.ok();
+    h.ask_code_again(&token, &user.email).await.ok();
     let third = h.code_to(&user.email);
     let refused = verify_again(&h, &token, &user.email, &third).await;
     let wrong_one = verify_again(&h, &token, &user.email, &wrong(&third)).await;
@@ -229,13 +223,13 @@ async fn tries_at_codes_to_prove_oneself_again_are_the_user_s_across_codes_until
     let anonymous = h.verify_code(&user.email, &third).await;
     assert_eq!(anonymous.text, wrong_one.text);
     h.advance(299);
-    ask_code_again(&h, &token, &user.email).await.ok();
+    h.ask_code_again(&token, &user.email).await.ok();
     let fourth = h.code_to(&user.email);
     verify_again(&h, &token, &user.email, &fourth)
         .await
         .refused(401, "code_invalid");
     h.advance(301);
-    ask_code_again(&h, &token, &user.email).await.ok();
+    h.ask_code_again(&token, &user.email).await.ok();
     let fifth = h.code_to(&user.email);
     let proved = verify_again(&h, &token, &user.email, &fifth).await;
     assert_eq!(proved.ok(), &json!({"auth_time": h.clock.now().timestamp()}));
@@ -260,10 +254,10 @@ async fn the_hour_s_allowance_refuses_the_caller_with_a_wait_and_strangers_in_si
     let (user, session) = signed_up(&h).await;
     let token = token(&session);
     h.advance(10);
-    ask_code_again(&h, &token, &user.email).await.ok();
+    h.ask_code_again(&token, &user.email).await.ok();
     // Spent: RFC 6585 section 4's 429, with how long until the oldest e-mail leaves the hour (RFC 9110
     // section 10.2.3's delay-seconds).
-    let refused = ask_code_again(&h, &token, &user.email).await;
+    let refused = h.ask_code_again(&token, &user.email).await;
     assert_eq!(
         refused.refused(429, "too_many_emails"),
         "Too many e-mails were sent: try later"
@@ -309,10 +303,10 @@ async fn strangers_tries_while_a_code_to_prove_oneself_again_waits_reach_nothing
     let (user, session) = signed_up(&h).await;
     let (nobody_waiting, _) = signed_up(&h).await;
     let mine = token(&session);
-    ask_code_again(&h, &mine, &user.email).await.ok();
+    h.ask_code_again(&mine, &user.email).await.ok();
     let code = h.code_to(&user.email);
-    // Far past the user's tries, anonymously: each refused as at an address with no code waiting, or
-    // with no user, to the byte, and none counted.
+    // Far past the user's tries, anonymously, by someone who has its request even: each refused as at a
+    // request whose code was used, or that never was, to the byte, and none counted.
     let no_code = h.verify_code(&nobody_waiting.email, &code).await;
     no_code.refused(401, "code_invalid");
     assert_eq!(h.verify_code(&new_address(), &code).await.text, no_code.text);
@@ -332,7 +326,7 @@ async fn a_code_to_prove_oneself_again_is_taken_only_with_the_session_that_asked
     let (_, theirs) = signed_up(&h).await;
     let mine = token(&session);
     let another = token(&h.sign_in(&user).await);
-    ask_code_again(&h, &mine, &user.email).await.ok();
+    h.ask_code_again(&mine, &user.email).await.ok();
     let code = h.code_to(&user.email);
     let wrong_one = verify_again(&h, &mine, &user.email, &wrong(&code)).await;
     wrong_one.refused(401, "code_invalid");
@@ -346,12 +340,13 @@ async fn a_code_to_prove_oneself_again_is_taken_only_with_the_session_that_asked
     // Only the wrong try with the session that asked counted for the user.
     assert_eq!(again_tries(&h, &user).await, Some(1));
 
-    // A request for a sign-in code takes the waiting one away no more, and tries at it count for it
-    // alone.
+    // A code to sign in with, asked for elsewhere, takes the waiting one away no more, and tries at it
+    // count for it alone.
     h.advance(61);
-    h.ask_code(&user.email).await.ok();
-    let sign_in = h.code_to(&user.email);
-    h.verify_code(&user.email, &wrong(&sign_in))
+    let elsewhere = h.call("POST", "/email-code", json!({"email": user.email})).await;
+    let request = &elsewhere.ok()["request"];
+    let tried = json!({"request": request, "code": wrong(&h.code_to(&user.email))});
+    h.call("POST", "/email-code/verify", tried)
         .await
         .refused(401, "code_invalid");
     assert_eq!(again_tries(&h, &user).await, Some(1));
@@ -394,7 +389,7 @@ async fn a_caller_that_could_not_be_looked_up_is_not_taken_for_a_stranger() {
     let (user, session) = signed_up(&h).await;
     let mine = token(&session);
     let sid = claims_of(&mine)["sid"].as_str().unwrap().to_owned();
-    ask_code_again(&h, &mine, &user.email).await.ok();
+    h.ask_code_again(&mine, &user.email).await.ok();
     let code = h.code_to(&user.email);
     let (verifier, challenge) = pkce();
     let link = json!({"email": user.email, "code_challenge": challenge, "code_challenge_method": "S256"});
@@ -412,7 +407,7 @@ async fn a_caller_that_could_not_be_looked_up_is_not_taken_for_a_stranger() {
     };
     set("\"no steps\"").await;
     for (path, body) in [
-        ("/email-code/verify", json!({"email": user.email, "code": code})),
+        ("/email-code/verify", h.typed(&user.email, &code)),
         ("/magic-link/session", traded.clone()),
         ("/email-code", json!({"email": user.email})),
         ("/magic-link", link),
@@ -480,7 +475,7 @@ async fn a_user_sees_its_sessions_and_ends_any_one_after_proving_itself_again() 
     let challenge = stale.headers["www-authenticate"].to_str().unwrap();
     assert!(challenge.contains(r#"max_age="300""#), "{challenge}");
     h.as_user(&token(&second), "PATCH", "/me", json!({})).await.ok();
-    ask_code_again(&h, &token(&here), &user.email).await.ok();
+    h.ask_code_again(&token(&here), &user.email).await.ok();
     verify_again(&h, &token(&here), &user.email, &h.code_to(&user.email))
         .await
         .ok();

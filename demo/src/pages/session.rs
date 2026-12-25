@@ -106,9 +106,7 @@ async fn end_or_ask(asked: &str) -> Result<(), ServerFnError> {
         Err(ServerFnError::ServerError(refusal)) if refusal.contains(STALE_PROOF) => {
             let email = super::totp::signed_in_email().ok_or_else(|| ServerFnError::new("Not signed in."))?;
             // Asked with the access token: sent at once.
-            api.as_user("POST", "/email-code", &serde_json::json!({ "email": email }))
-                .await
-                .map_err(ServerFnError::new)?;
+            api.ask_code(&email, true).await.map_err(ServerFnError::new)?;
             leptos_axum::redirect(&format!("/session?confirm={asked}"));
         }
         Err(refused) => return Err(refused),
@@ -134,8 +132,7 @@ pub async fn end_others() -> Result<(), ServerFnError> {
 pub async fn confirm(code: String, asked: String) -> Result<(), ServerFnError> {
     use crate::server;
     let api = server::api()?;
-    let email = super::totp::signed_in_email().ok_or_else(|| ServerFnError::new("Not signed in."))?;
-    let body = serde_json::json!({ "email": email, "code": code.trim() });
+    let body = server::Api::typed_code(&code).map_err(ServerFnError::new)?;
     let answer = api
         .as_user("POST", "/email-code/verify", &body)
         .await
