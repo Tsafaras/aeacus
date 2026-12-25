@@ -26,8 +26,8 @@ use crate::core::secret::{Secret, random_hex, sha256_hex};
 use crate::core::template::EmailTemplate;
 use crate::methods::{Asked, Proof, SecondStep, SignInMethod, fits};
 use crate::store::{
-    Expired, Grant, Kept, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, Seen, SignOutScope, Store,
-    UserChange,
+    Changed, Expired, Grant, Kept, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, Seen, SignOutScope,
+    Store, UserChange,
 };
 
 /// What the service and its sign-in methods work with.
@@ -371,6 +371,12 @@ fn no_identity() -> AuthError {
 /// A refresh token: 256 bits from the operating system's generator, in hex. Only its hash is stored.
 fn new_refresh_token() -> Result<Secret<String>, AuthError> {
     random_hex::<32>().ok_or_else(|| AuthError::internal("Error generating a refresh token"))
+}
+
+/// Refuses more metadata of a user's than it may have ([`AuthConfig::max_user_metadata`]).
+pub(super) fn metadata_too_large(most: u32) -> AuthError {
+    let message = format!("A user's metadata is {most} bytes at most");
+    AuthError::bad_request("user_metadata_too_large", message)
 }
 
 pub(super) fn store_failed(doing: &'static str) -> impl FnOnce(StoreError) -> AuthError {
@@ -1828,13 +1834,20 @@ impl AuthService {
         let core = &self.core;
         let trail = Trail::of(caller.user.id).with("keys", keys);
         let entry = core.entry(origin, "user_metadata_changed", trail);
-        let updated = core
+        let most = core.config.max_user_metadata;
+        let changed = core
             .store
-            .update_user(caller.user.id, change, core.clock.now(), entry)
+            .update_user(caller.user.id, change, most, core.clock.now(), entry)
             .await;
-        updated
-            .map_err(store_failed("Error updating user"))?
-            .ok_or_else(|| AuthError::new(401, "user_not_found", "The token's user no longer exists"))
+        match changed.map_err(store_failed("Error updating user"))? {
+            Changed::User(user) => Ok(*user),
+            Changed::NoUser => Err(AuthError::new(
+                401,
+                "user_not_found",
+                "The token's user no longer exists",
+            )),
+            Changed::TooLarge => Err(metadata_too_large(most)),
+        }
     }
 
     // --- a user's ways in ---------------------------------------------------------------------------

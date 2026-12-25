@@ -19,8 +19,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    EmailClaim, Expired, Grant, Link, Linked, NewSession, NewTicket, NewUser, Outlived, Removal, Rotation, Seen,
-    SignOutScope, Store, UserAfter, UserChange,
+    Changed, EmailClaim, Expired, Grant, Link, Linked, NewSession, NewTicket, NewUser, Outlived, Removal, Rotation,
+    Seen, SignOutScope, Store, UserAfter, UserChange,
 };
 use crate::core::audit::{AuditEntry, Who};
 use crate::core::model::{AmrEntry, Ban, EMAIL, Json, Ticket, User};
@@ -28,6 +28,9 @@ use crate::core::secret::Secret;
 
 /// How many tasks do at once what must be done once.
 pub const TASKS: usize = 12;
+
+/// The most metadata a user may have, where a check is of something else.
+const MOST: u32 = 2048;
 
 /// The kind of the way in the suite gives its users to make their sessions by.
 const KIND: &str = "suite";
@@ -194,6 +197,7 @@ where
 /// The core's part: users, ways in, sessions and their refresh tokens, and what has run out.
 pub async fn suite<S: Store + 'static>(store: Arc<S>) {
     users(&store).await;
+    metadata_held_to_its_size(&store).await;
     listing(&store).await;
     email_claimed_once(&store).await;
     ways_in(&store).await;
@@ -234,7 +238,7 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
         user_metadata: object(json!({"kept": 1, "removed": 2})),
         ..UserChange::default()
     };
-    store.update_user(user.id, change, at(1), entry()).await.unwrap();
+    store.update_user(user.id, change, MOST, at(1), entry()).await.unwrap();
     let change = UserChange {
         user_metadata: object(json!({"removed": null, "added": 3})),
         ban: Some(Ban::Until(at(100))),
@@ -244,9 +248,10 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     // before the ban makes nothing.
     let before = signed_in(&**store, &user, at(1)).await;
     let changed = store
-        .update_user(user.id, change, at(2), entry())
+        .update_user(user.id, change, MOST, at(2), entry())
         .await
         .unwrap()
+        .user()
         .unwrap();
     assert_eq!(object(json!({"kept": 1, "added": 3})), Some(changed.user_metadata));
     assert_eq!((changed.ban, changed.updated_at), (Ban::Until(at(100)), at(2)));
@@ -267,16 +272,16 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     };
     // A ban with no end ends the sessions too, and is kept as one.
     let before = signed_in(&**store, &user, at(101)).await;
-    let changed = store.update_user(user.id, change, at(3), entry()).await;
-    let changed = changed.unwrap().unwrap();
+    let changed = store.update_user(user.id, change, MOST, at(3), entry()).await;
+    let changed = changed.unwrap().user().unwrap();
     assert_eq!(changed.ban, Ban::NoEnd, "a ban with no end was not kept");
     assert!(!alive(&**store, before.id).await, "a session outlived its user's ban");
     let change = UserChange {
         ban: Some(Ban::None),
         ..UserChange::default()
     };
-    let changed = store.update_user(user.id, change, at(3), entry()).await;
-    let changed = changed.unwrap().unwrap();
+    let changed = store.update_user(user.id, change, MOST, at(3), entry()).await;
+    let changed = changed.unwrap().user().unwrap();
     assert_eq!(changed.ban, Ban::None, "a ban was not lifted");
 
     // What is a user's goes with it.
@@ -289,8 +294,70 @@ async fn users<S: Store + 'static>(store: &Arc<S>) {
     let owner = store.refresh_token_owner(&session.refresh_token_hash).await.unwrap();
     assert!(owner.is_none(), "a refresh token outlived its user");
     let change = UserChange::default();
-    let changed = store.update_user(user.id, change, at(5), entry()).await;
-    assert!(changed.unwrap().is_none());
+    let changed = store.update_user(user.id, change, MOST, at(5), entry()).await;
+    assert!(matches!(changed.unwrap(), Changed::NoUser));
+}
+
+/// A user's own metadata is held to a size, measured in the bytes of the whole once merged: at the limit it
+/// is saved, and past it no part of the change is.
+async fn metadata_held_to_its_size<S: Store + 'static>(store: &Arc<S>) {
+    let object = |value: serde_json::Value| value.as_object().cloned();
+    let metadata = |value| UserChange {
+        user_metadata: object(value),
+        ..UserChange::default()
+    };
+    let owner = unconfirmed(&**store).await;
+    let update = |change, most| store.update_user(owner.id, change, most, at(1), entry());
+    let too_large = |changed| matches!(changed, Ok(Changed::TooLarge));
+
+    // `{"a":"ωω"}` is eight letters and signs and two letters of two bytes each: twelve bytes. No other
+    // text of it is measured, such as PostgreSQL's, which has spaces.
+    let saved = update(metadata(json!({"a": "ωω"})), 12).await.unwrap().user();
+    assert_eq!(saved.map(|user| user.user_metadata), object(json!({"a": "ωω"})));
+    forget_entries(&**store).await;
+    assert!(too_large(update(metadata(json!({"a": "ωωx"})), 12).await));
+    // What is kept counts, not only what is sent; and nothing beside it is done, nor written.
+    let all = UserChange {
+        app_metadata: object(json!({"plan": "paid"})),
+        confirm: true,
+        ban: Some(Ban::NoEnd),
+        ..metadata(json!({"b": 1}))
+    };
+    assert!(too_large(update(all, 17).await), "{{\"a\":\"ωω\",\"b\":1}} is 18 bytes");
+    let kept = store.user_by_id(owner.id).await.unwrap().unwrap();
+    assert_eq!(Some(kept.user_metadata), object(json!({"a": "ωω"})));
+    assert_eq!(
+        (kept.app_metadata, kept.confirmed_at, kept.ban),
+        (Json::new(), None, Ban::None)
+    );
+    wrote(&**store, 0, "a change past the limit").await;
+
+    // A user past a limit since lowered: what does not touch its metadata is done, and its metadata is
+    // saved again once what remains fits.
+    let ban = UserChange {
+        ban: Some(Ban::NoEnd),
+        app_metadata: object(json!({"plan": "longer than the limit"})),
+        ..UserChange::default()
+    };
+    assert!(
+        update(ban, 7).await.unwrap().user().is_some(),
+        "a ban was held to the limit"
+    );
+    assert!(too_large(update(metadata(json!({"b": 1})), 7).await));
+    let saved = update(metadata(json!({"a": null, "b": 1})), 7).await.unwrap().user();
+    assert_eq!(saved.map(|user| user.user_metadata), object(json!({"b": 1})));
+
+    // Of changes at once that each fit by themselves and not together, one is saved.
+    let changed = at_once(|task| {
+        let (store, id) = (store.clone(), owner.id);
+        let change = metadata(json!({"b": null, format!("k{task:02}"): 1}));
+        async move { store.update_user(id, change, 9, at(2), entry()).await.unwrap().user() }
+    })
+    .await;
+    let times = changed.iter().flatten().count();
+    assert_eq!(times, 1, "a user with room for one key got {times} at once");
+    let kept = store.user_by_id(owner.id).await.unwrap().unwrap();
+    assert_eq!(kept.user_metadata.len(), 1);
 }
 
 async fn listing<S: Store + 'static>(store: &Arc<S>) {
@@ -1054,11 +1121,11 @@ async fn entries_of_users<S: Store>(store: &S) {
         confirm: true,
         ..UserChange::default()
     };
-    let changed = store.update_user(user.id, change(), at(1), entry()).await;
-    assert!(changed.unwrap().is_some());
+    let changed = store.update_user(user.id, change(), MOST, at(1), entry()).await;
+    assert!(changed.unwrap().user().is_some());
     wrote(store, 1, "a user changed").await;
-    let nobody = store.update_user(Uuid::new_v4(), change(), at(1), entry()).await;
-    assert!(nobody.unwrap().is_none());
+    let nobody = store.update_user(Uuid::new_v4(), change(), MOST, at(1), entry()).await;
+    assert!(matches!(nobody.unwrap(), Changed::NoUser));
     wrote(store, 0, "no user changed").await;
 
     let subject = hash().into_inner();

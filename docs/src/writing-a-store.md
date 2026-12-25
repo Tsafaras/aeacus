@@ -7,9 +7,10 @@ trait of each method. The crate's security rests on what it does in one step, an
 still signs users in. So **every store must pass the suite**, written against the traits, behind the `testing` feature:
 
 - **`store::testing::suite(store)`**, the core's part: one user to an address and one owner to a way in; the interval
-  claimed once; never the last way in removed; linking; sessions, tickets and steps made as granted or not at all;
-  refresh tokens rotated and reuse detected; the limits on a session's age and number; bans; sign-outs; ended sessions
-  kept to be told of; each audit entry written with its step; and `delete_expired` deleting nothing still needed.
+  claimed once; a user's metadata held to its size; never the last way in removed; linking; sessions, tickets and steps
+  made as granted or not at all; refresh tokens rotated and reuse detected; the limits on a session's age and number;
+  bans; sign-outs; ended sessions kept to be told of; each audit entry written with its step; and `delete_expired`
+  deleting nothing still needed.
 - **`methods::<name>::store::testing::suite(store)`**, each method's: a proof used once by one of the requests that come
   at once, and not used up by a step that makes nothing; tries at once each counted; a new code or link replacing the
   one before; no proof taken for another kind's.

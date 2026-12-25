@@ -51,6 +51,11 @@ pub struct AuthConfig {
     /// The most sessions a user may have at once. None, the default: any number. With one, a sign-in
     /// past it is never refused: the sessions last used longest ago are ended to make room.
     pub max_sessions: Option<u32>,
+    /// The most `user_metadata` a user may have, whoever writes it, in bytes of compact JSON: 2048 by
+    /// default. It is a claim of every access token of the user's, unless the host's hook leaves it out:
+    /// at the default, a token of some 3,500 characters, where a browser takes 4,096 bytes for a cookie
+    /// (RFC 6265 section 6.1). `app_metadata`, which only the host writes, has no limit.
+    pub max_user_metadata: u32,
     /// The wait between two e-mails to one address, whichever method sends them.
     #[serde(deserialize_with = "seconds")]
     pub email_interval: Duration,
@@ -157,6 +162,7 @@ impl AuthConfig {
             session_inactivity: Duration::days(7),
             session_lifetime: None,
             max_sessions: None,
+            max_user_metadata: 2048,
             email_interval: Duration::seconds(60),
             refresh_reuse_interval: Duration::zero(),
             fresh_proof: Duration::seconds(300),
@@ -236,6 +242,10 @@ impl AuthConfig {
         }
         if self.max_sessions == Some(0) {
             return Err("the most sessions a user may have must be at least one".to_owned());
+        }
+        // With no room for `{}`, an admin could make no user.
+        if self.max_user_metadata < 2 {
+            return Err("the most metadata a user may have must be at least 2 bytes".to_owned());
         }
         within("wait between two e-mails to an address", self.email_interval, 1, DAY)?;
         within("refresh token reuse interval", self.refresh_reuse_interval, 0, 60)?;

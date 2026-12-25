@@ -231,7 +231,7 @@ async fn good_only<S: Store + ClientStore>(store: &S) {
     };
     let banned = user(store).await;
     let held = client(store, &banned, true, at(0)).await;
-    store.update_user(banned.id, ban, at(1), entry()).await.unwrap();
+    store.update_user(banned.id, ban, 2, at(1), entry()).await.unwrap();
     let kept = assertion(at(60));
     assert!(
         !used(store, held.id, Some(&kept), at(2)).await,

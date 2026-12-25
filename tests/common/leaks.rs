@@ -24,7 +24,7 @@ use aeacus::methods::email_code::store::{EmailCodeStore, Tried};
 use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed};
 use aeacus::methods::{NotUsed, email_code, magic_link};
 use aeacus::store::{
-    AuditLog, EmailClaim, Ended, Expired, Expiry, Grant, Identities, Kept, Link, Linked, NewUser, Outlived,
+    AuditLog, Changed, EmailClaim, Ended, Expired, Expiry, Grant, Identities, Kept, Link, Linked, NewUser, Outlived,
     RefreshTokenOwner, Removal, Rotation, Sessions, SignOutScope, UserAfter, UserChange, Users,
 };
 use aeacus::{
@@ -209,9 +209,10 @@ recorded! {
         fn update_user(
             id: Uuid,
             change: UserChange,
+            most: u32,
             now: DateTime<Utc>,
             entry: AuditEntry
-        ) -> Result<Option<Account>, StoreError>;
+        ) -> Result<Changed, StoreError>;
         fn delete_user(id: Uuid, entry: AuditEntry) -> Result<bool, StoreError>;
         fn claim_email(
             id: Uuid,

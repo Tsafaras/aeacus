@@ -129,6 +129,7 @@
                   "refresh_token_invalid",
                   "refresh_token_reused",
                   "email_taken",
+                  "user_metadata_too_large",
                   "no_user",
                   "other_user",
                   "insufficient_user_authentication",
@@ -503,7 +504,7 @@
         "properties": {
           "user_metadata": {
             "type": "object",
-            "description": "Saved over the keys held; a key with null is removed."
+            "description": "Saved over the keys held; a key with null is removed. The whole, once merged, is 2048 bytes of compact JSON at most, or the settings' number: else a 400 `user_metadata_too_large`, and nothing is saved."
           }
         }
       },
@@ -518,7 +519,8 @@
             "type": "boolean"
           },
           "user_metadata": {
-            "type": "object"
+            "type": "object",
+            "description": "For a change, saved over the keys held; a key with null is removed. The whole, once merged, is 2048 bytes of compact JSON at most, or the settings' number: else a 400 `user_metadata_too_large`, and no part of the request is done."
           },
           "app_metadata": {
             "type": "object"

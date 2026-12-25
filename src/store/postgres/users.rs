@@ -10,9 +10,9 @@ use super::audit::record;
 use super::{PgStore, failed};
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
-use crate::core::model::{Ban, EMAIL, Json, User};
+use crate::core::model::{Ban, EMAIL, Json, User, json_size};
 use crate::store::trace;
-use crate::store::{EmailClaim, NewUser, UserAfter, UserChange, Users};
+use crate::store::{Changed, EmailClaim, NewUser, UserAfter, UserChange, Users};
 
 macro_rules! user_columns {
     () => {
@@ -203,9 +203,10 @@ impl Users for PgStore {
         &self,
         id: Uuid,
         change: UserChange,
+        most: u32,
         now: DateTime<Utc>,
         entry: AuditEntry,
-    ) -> Result<Option<User>, StoreError> {
+    ) -> Result<Changed, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         let found: Option<Uuid> = trace::query_scalar("SELECT id FROM users WHERE id = $1 FOR UPDATE")
             .bind(id)
@@ -213,8 +214,9 @@ impl Users for PgStore {
             .await
             .map_err(failed)?;
         if found.is_none() {
-            return Ok(None);
+            return Ok(Changed::NoUser);
         }
+        let measured = change.user_metadata.is_some();
         // Each part its own statement, naming only its column: a trigger on a column fires when that
         // column is written.
         if change.confirm {
@@ -266,10 +268,17 @@ impl Users for PgStore {
                     .map_err(failed)?;
             }
         }
-        let updated = user(&mut tx, id).await.map_err(failed)?;
+        let Some(updated) = user(&mut tx, id).await.map_err(failed)? else {
+            return Ok(Changed::NoUser);
+        };
+        // Measured as it is read back, as a token will hold it. Dropping the transaction saves no part of
+        // the change.
+        if measured && json_size(&updated.user_metadata) > most as usize {
+            return Ok(Changed::TooLarge);
+        }
         record(&mut *tx, &entry).await.map_err(failed)?;
         trace::commit(tx).await.map_err(failed)?;
-        Ok(updated)
+        Ok(Changed::User(Box::new(updated)))
     }
 
     async fn delete_user(&self, id: Uuid, entry: AuditEntry) -> Result<bool, StoreError> {
