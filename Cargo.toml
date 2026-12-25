@@ -169,7 +169,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "fmt",
     "std",
 ] }
-webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
 
 [[test]]
 name = "main"

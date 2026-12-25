@@ -1,4 +1,4 @@
-//! Passkeys, with a software authenticator: one added after a proof made again, listed, named and
+//! Passkeys, with an authenticator of the tests' own: one added after a proof made again, listed, named and
 //! removed as a way in; a sign-in that names nobody, two factors by itself; every refusal of an answer
 //! the same, a replayed one, one for another origin or site, a counter gone backwards, each thing wrong by
 //! itself; the standard's own test vectors; and what none of it tells.
@@ -24,15 +24,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::Timestamp;
 use rcgen::{KeyPair, PublicKeyData as _, SignatureAlgorithm, SigningKey as _};
 use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_RSA_SHA256};
-use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
-use webauthn_authenticator_rs::AuthenticatorBackend;
-use webauthn_authenticator_rs::prelude::{
-    CreationChallengeResponse, PublicKeyCredential, RequestChallengeResponse, Url, WebauthnAuthenticator,
-};
-use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 
 /// The backend this copy of the tests runs on: its module's name.
 const BACKEND: Backend = Backend::of(module_path!());
@@ -103,25 +97,8 @@ const REFUSED: &str = "passkey_invalid";
 
 // --- a device ----------------------------------------------------------------------------------------------
 
-/// A software authenticator that says it verified its user, as a device's fingerprint or PIN would.
-fn device() -> SoftPasskey {
-    SoftPasskey::new(true)
-}
-
-fn site() -> Url {
-    Url::parse(SITE).unwrap()
-}
-
-/// A passkey on a device: its credential's id, and the user handle it keeps.
-struct Key {
-    id: Vec<u8>,
-    user: Uuid,
-}
-
-// --- a device made by hand ---------------------------------------------------------------------------------
-
-/// A device made by hand, for what the soft authenticator can't do: a key of another algorithm than ES256,
-/// the backup flags, and anything else said otherwise than it should be, and signed all the same.
+/// A device made by hand, with its browser: a key of any algorithm, the user verified, and anything said
+/// otherwise than it should be, and signed all the same.
 #[derive(Clone)]
 struct ByHand {
     key: Arc<KeyPair>,
@@ -318,39 +295,6 @@ async fn fresh(h: &Harness, user: &User) -> String {
     token
 }
 
-/// A registration's challenge, as the device is given it: the soft authenticator keeps no credential, so
-/// it is told a server-side one will do (a browser would be given what the server answered).
-async fn to_register(h: &Harness, token: &str) -> (Value, CreationChallengeResponse) {
-    let asked = h.as_user(token, "POST", "/passkeys/register", json!({})).await;
-    assert!(asked.not_stored());
-    let asked = asked.ok().clone();
-    let mut options = asked["options"].clone();
-    let selection = &mut options["publicKey"]["authenticatorSelection"];
-    assert_eq!(selection["residentKey"], "required");
-    assert_eq!(selection["requireResidentKey"], true);
-    assert_eq!(selection["userVerification"], "required");
-    selection["requireResidentKey"] = false.into();
-    // No attestation is asked for, and three algorithms are offered: ES384, RS256 and ES256.
-    let options_asked = &options["publicKey"];
-    assert_eq!(options_asked["attestation"], "none");
-    let offered = options_asked["pubKeyCredParams"].as_array().unwrap();
-    let offered: Vec<&Value> = offered.iter().map(|offered| &offered["alg"]).collect();
-    assert_eq!(offered, [-35, -257, -7]);
-    (asked["challenge_id"].clone(), serde_json::from_value(options).unwrap())
-}
-
-/// A passkey made on the device for the user signed in, and the server's answer to it.
-async fn add(h: &Harness, user: &User, token: &str, device: &mut SoftPasskey, name: &str) -> (Answer, Key) {
-    let (id, options) = to_register(h, token).await;
-    let made = device.do_registration(site(), options).unwrap();
-    let key = Key {
-        id: made.raw_id.clone(),
-        user: user.id.parse().unwrap(),
-    };
-    let body = json!({"challenge_id": id, "credential": made, "name": name});
-    (h.as_user(token, "POST", "/passkeys", body).await, key)
-}
-
 /// A sign-in's challenge, asked by anyone: its id, and the options for the device.
 async fn ask(h: &Harness) -> (Value, Value) {
     let asked = h.call("POST", "/passkeys/challenge", json!({})).await;
@@ -359,32 +303,9 @@ async fn ask(h: &Harness) -> (Value, Value) {
     (asked["challenge_id"].clone(), asked["options"].clone())
 }
 
-/// The device's answer, made at an origin. A discoverable credential is found by the device itself and
-/// answers with the user handle it keeps; the soft authenticator is told which, and given it.
-fn answer_at(device: &mut SoftPasskey, options: &Value, key: &Key, origin: &str) -> PublicKeyCredential {
-    let mut options = options.clone();
-    assert_eq!(options["publicKey"]["allowCredentials"], json!([]));
-    options["publicKey"]["allowCredentials"] = json!([{"type": "public-key", "id": URL_SAFE_NO_PAD.encode(&key.id)}]);
-    let options: RequestChallengeResponse = serde_json::from_value(options).unwrap();
-    let mut answer = device.do_authentication(Url::parse(origin).unwrap(), options).unwrap();
-    answer.response.user_handle = Some(key.user.as_bytes().to_vec());
-    answer
-}
-
-fn answer(device: &mut SoftPasskey, options: &Value, key: &Key) -> PublicKeyCredential {
-    answer_at(device, options, key, SITE)
-}
-
-async fn verify(h: &Harness, id: &Value, answer: &impl Serialize) -> Answer {
+async fn verify(h: &Harness, id: &Value, answer: &Value) -> Answer {
     let body = json!({"challenge_id": id, "credential": answer});
     h.call("POST", "/passkeys/verify", body).await
-}
-
-/// A sign-in with the passkey, start to end.
-async fn sign_in_with(h: &Harness, device: &mut SoftPasskey, key: &Key) -> Answer {
-    let (id, options) = ask(h).await;
-    let made = answer(device, &options, key);
-    verify(h, &id, &made).await
 }
 
 /// Why an answer was refused, by the audit log's last entry about its user; None if it was let in. One for a
@@ -409,8 +330,8 @@ async fn kept(h: &Harness, column: &str, id: &[u8]) -> Value {
         .await
 }
 
-async fn sign_count(h: &Harness, key: &Key) -> i64 {
-    kept(h, "sign_count", &key.id).await.as_i64().unwrap()
+async fn sign_count(h: &Harness, device: &ByHand) -> i64 {
+    kept(h, "sign_count", &device.id).await.as_i64().unwrap()
 }
 
 fn notices(h: &Harness, email: &str) -> Vec<String> {
@@ -442,9 +363,23 @@ async fn a_passkey_is_added_after_a_proof_made_again_and_signs_in_naming_nobody(
     assert!(stale.headers.contains_key("www-authenticate"));
     again(&h, &user, &token).await;
 
-    let mut device = device();
-    let (added, key) = add(&h, &user, &token, &mut device, "  Laptop ").await;
-    let added = added.ok().clone();
+    // A credential the device keeps, its user verified, and no attestation; three algorithms are offered:
+    // ES384, RS256 and ES256.
+    let asked = h.as_user(&token, "POST", "/passkeys/register", json!({})).await;
+    assert!(asked.not_stored());
+    let asked = asked.ok().clone();
+    let options = &asked["options"]["publicKey"];
+    let selection = json!({"residentKey": "required", "requireResidentKey": true, "userVerification": "required"});
+    assert_eq!(options["authenticatorSelection"], selection);
+    assert_eq!(options["attestation"], "none");
+    let offered = options["pubKeyCredParams"].as_array().unwrap();
+    let offered: Vec<&Value> = offered.iter().map(|offered| &offered["alg"]).collect();
+    assert_eq!(offered, [-35, -257, -7]);
+
+    let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
+    let made = device.made(&asked["options"], 0);
+    let body = json!({"challenge_id": asked["challenge_id"], "credential": made, "name": "  Laptop "});
+    let added = h.as_user(&token, "POST", "/passkeys", body).await.ok().clone();
     assert_eq!(added["name"], "Laptop");
     let listed = h.as_user(&token, "GET", "/passkeys", json!({})).await.ok().clone();
     assert_eq!(listed, json!({"passkeys": [added.clone()]}));
@@ -455,18 +390,19 @@ async fn a_passkey_is_added_after_a_proof_made_again_and_signs_in_naming_nobody(
         (
             &added["id"],
             &json!("passkeys"),
-            URL_SAFE_NO_PAD.encode(&key.id).as_str()
+            URL_SAFE_NO_PAD.encode(&device.id).as_str()
         )
     );
     assert_eq!(notices(&h, &user.email), ["passkeys added"]);
-    assert_eq!(sign_count(&h, &key).await, 0);
+    assert_eq!(sign_count(&h, &device).await, 0);
 
     // A sign-in names nobody: the challenge is anyone's, and the answer says whose.
     let (id, options) = ask(&h).await;
     assert_eq!(options["publicKey"]["userVerification"], "required");
     assert_eq!(options["publicKey"]["rpId"], "localhost");
+    assert_eq!(options["publicKey"]["allowCredentials"], json!([]));
     assert!(options.get("mediation").is_none());
-    let made = answer(&mut device, &options, &key);
+    let made = device.answer(&options, 0);
     let signed_in = verify(&h, &id, &made).await;
     assert!(signed_in.not_stored());
     let signed_in = signed_in.ok().clone();
@@ -476,7 +412,7 @@ async fn a_passkey_is_added_after_a_proof_made_again_and_signs_in_naming_nobody(
     // second step.
     assert_eq!(claims["amr"], json!(["pop"]));
     assert_eq!(claims["acr"], format!("{ISSUER}/acr/second-step"));
-    assert_eq!(sign_count(&h, &key).await, 1);
+    assert_eq!(sign_count(&h, &device).await, 1);
     assert_eq!(
         h.told(&user.id).await,
         [
@@ -538,9 +474,8 @@ async fn a_passkey_is_two_factors_and_asks_no_second_step() {
     let h = harness!(|_| {}, None, PASSKEYS);
     let user = h.user(json!({})).await;
     let token = fresh(&h, &user).await;
-    let mut device = device();
-    let (added, key) = add(&h, &user, &token, &mut device, "Phone").await;
-    added.ok();
+    let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
+    device.add(&h, &token, 0, right).await.ok();
 
     // The same users, where every one must have a second step: a link's sign-in leaves a ticket, a
     // passkey's is the session.
@@ -548,7 +483,7 @@ async fn a_passkey_is_two_factors_and_asks_no_second_step() {
     required.advance(61);
     let link = required.sign_in(&user).await;
     assert_eq!(link["enroll"], true, "{link}");
-    let signed_in = sign_in_with(&required, &mut device, &key).await;
+    let signed_in = device.sign_in(&required, 0, right).await;
     assert!(signed_in.ok().get("access_token").is_some());
 }
 
@@ -557,8 +492,8 @@ async fn a_passkey_proves_its_user_again_and_no_other() {
     let h = harness!(|_| {}, None, PASSKEYS);
     let user = h.user(json!({})).await;
     let token = fresh(&h, &user).await;
-    let mut device = device();
-    let key = add(&h, &user, &token, &mut device, "Phone").await.1;
+    let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
+    device.add(&h, &token, 0, right).await.ok();
 
     // A session opened by a link, proved again by the passkey: a step, no new session.
     h.advance(400);
@@ -570,7 +505,7 @@ async fn a_passkey_proves_its_user_again_and_no_other() {
     let stale = h.as_user(token, "DELETE", &path, json!({})).await;
     stale.refused(401, "insufficient_user_authentication");
     let (id, options) = ask(&h).await;
-    let made = answer(&mut device, &options, &key);
+    let made = device.answer(&options, 0);
     let bearer = format!("Bearer {token}");
     let body = json!({"challenge_id": id, "credential": made}).to_string();
     let proved = h
@@ -586,7 +521,7 @@ async fn a_passkey_proves_its_user_again_and_no_other() {
     let theirs = h.sign_in(&other).await;
     let theirs = format!("Bearer {}", theirs["access_token"].as_str().unwrap());
     let (id, options) = ask(&h).await;
-    let made = answer(&mut device, &options, &key);
+    let made = device.answer(&options, 0);
     let body = json!({"challenge_id": id, "credential": made}).to_string();
     let refused = h
         .send("POST", "/passkeys/verify", &[("authorization", &theirs)], Some(&body))
@@ -599,8 +534,8 @@ async fn a_passkey_is_named_and_removed_as_a_way_in_never_the_last() {
     let h = harness!(|_| {}, None, PASSKEYS);
     let user = h.user(json!({})).await;
     let token = fresh(&h, &user).await;
-    let mut device = device();
-    let (added, key) = add(&h, &user, &token, &mut device, "Phone").await;
+    let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
+    let added = device.add(&h, &token, 0, right).await;
     let id = added.ok()["id"].as_str().unwrap().to_owned();
 
     let path = format!("/passkeys/{id}");
@@ -635,16 +570,16 @@ async fn a_passkey_is_named_and_removed_as_a_way_in_never_the_last() {
         .refused(409, "last_identity");
 
     // With a second passkey, the first is removed, and signs in no more.
-    let (second, second_key) = add(&h, &user, &token, &mut device, "Laptop").await;
-    second.ok();
+    let mut second = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
+    second.add(&h, &token, 0, right).await.ok();
     let gone = h
         .as_user(&token, "DELETE", &format!("/me/identities/{id}"), json!({}))
         .await;
     assert_eq!(gone.status, 204, "{}", gone.text);
     let listed = h.as_user(&token, "GET", "/passkeys", json!({})).await.ok().clone();
     assert_eq!(listed["passkeys"].as_array().unwrap().len(), 1);
-    sign_in_with(&h, &mut device, &key).await.refused(401, REFUSED);
-    sign_in_with(&h, &mut device, &second_key).await.ok();
+    device.sign_in(&h, 0, right).await.refused(401, REFUSED);
+    second.sign_in(&h, 0, right).await.ok();
     assert_eq!(
         notices(&h, &user.email),
         ["passkeys added", "email removed", "passkeys added", "passkeys removed"]
@@ -667,8 +602,8 @@ async fn every_refusal_of_a_sign_in_is_the_same_to_the_byte() {
     let h = harness!(|_| {}, None, PASSKEYS);
     let user = h.user(json!({})).await;
     let token = fresh(&h, &user).await;
-    let mut device = device();
-    let key = add(&h, &user, &token, &mut device, "Phone").await.1;
+    let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
+    device.add(&h, &token, 0, right).await.ok();
     let mut refusals = Vec::new();
     let mut refuse = |answer: Answer| {
         answer.refused(401, REFUSED);
@@ -679,72 +614,50 @@ async fn every_refusal_of_a_sign_in_is_the_same_to_the_byte() {
     // A counter gone backwards: two answers made, the later one sent first.
     let (early_id, early) = ask(&h).await;
     let (late_id, late) = ask(&h).await;
-    let early = answer(&mut device, &early, &key);
-    let late = answer(&mut device, &late, &key);
+    let early = device.answer(&early, 0);
+    let late = device.answer(&late, 0);
     verify(&h, &late_id, &late).await.ok();
     refuse(verify(&h, &early_id, &early).await);
     // The same answer again: its challenge is used up.
     refuse(verify(&h, &late_id, &late).await);
 
-    // Made at another origin.
-    let (id, options) = ask(&h).await;
-    refuse(
-        verify(
-            &h,
-            &id,
-            &answer_at(&mut device, &options, &key, "http://localhost:9999"),
-        )
-        .await,
-    );
-
-    // For another site's id, past the browser's own check of it.
-    let (id, options) = ask(&h).await;
-    let mut options = options.clone();
-    options["publicKey"]["allowCredentials"] = json!([{"type": "public-key", "id": URL_SAFE_NO_PAD.encode(&key.id)}]);
-    options["publicKey"]["rpId"] = "example.test".into();
-    let options: RequestChallengeResponse = serde_json::from_value(options).unwrap();
-    let mut made = device.perform_auth(site(), options.public_key, 60_000).unwrap();
-    made.response.user_handle = Some(key.user.as_bytes().to_vec());
-    refuse(verify(&h, &id, &made).await);
-
+    // Made at another origin; for another site's id; the user not verified by the device, only present; and
+    // naming another user than the passkey's.
+    let wrong: [Said; 4] = [
+        |d| d.page["origin"] = "http://localhost:9999".into(),
+        |d| d.site = "example.test",
+        |d| d.flags ^= VERIFIED,
+        |d| d.user = Uuid::new_v4(),
+    ];
+    for said in wrong {
+        let right = device.clone();
+        said(&mut device);
+        refuse(device.sign_in(&h, 0, |_| {}).await);
+        device = ByHand {
+            count: device.count,
+            ..right
+        };
+    }
     // Its signature changed.
-    let (id, options) = ask(&h).await;
-    let mut made = answer(&mut device, &options, &key);
-    let last = made.response.signature.len() - 1;
-    made.response.signature[last] ^= 1;
-    refuse(verify(&h, &id, &made).await);
-
-    // The user not verified by the device, only present.
-    let (id, options) = ask(&h).await;
-    let mut options = options.clone();
-    options["publicKey"]["userVerification"] = "discouraged".into();
-    refuse(verify(&h, &id, &answer(&mut device, &options, &key)).await);
-
-    // Naming another user than the passkey's.
-    let (id, options) = ask(&h).await;
-    let mut made = answer(&mut device, &options, &key);
-    made.response.user_handle = Some(Uuid::new_v4().as_bytes().to_vec());
-    refuse(verify(&h, &id, &made).await);
+    refuse(device.sign_in(&h, 0, forge).await);
 
     // After its challenge ran out.
     let (id, options) = ask(&h).await;
-    let made = answer(&mut device, &options, &key);
+    let made = device.answer(&options, 0);
     h.advance(301);
     refuse(verify(&h, &id, &made).await);
 
     // A credential nobody has, and a challenge nobody was given.
-    let (id, options) = ask(&h).await;
-    let mut made = answer(&mut device, &options, &key);
-    made.raw_id = vec![9; 16];
-    made.id = URL_SAFE_NO_PAD.encode(&made.raw_id);
-    refuse(verify(&h, &id, &made).await);
+    let nobody_s =
+        |a: &mut Value| (a["id"], a["rawId"]) = ("CQkJCQkJCQkJCQkJCQkJCQ".into(), "CQkJCQkJCQkJCQkJCQkJCQ".into());
+    refuse(device.sign_in(&h, 0, nobody_s).await);
     let (_, options) = ask(&h).await;
-    refuse(verify(&h, &json!(Uuid::new_v4()), &answer(&mut device, &options, &key)).await);
+    refuse(verify(&h, &json!(Uuid::new_v4()), &device.answer(&options, 0)).await);
 
     assert_eq!(refusals.len(), 10);
     assert!(refusals.iter().all(|text| text == &refusals[0]), "{refusals:?}");
     // The passkey still signs in, and the audit log says why each was refused.
-    sign_in_with(&h, &mut device, &key).await.ok();
+    device.sign_in(&h, 0, right).await.ok();
     let told = h.told(&user.id).await;
     for reason in [
         "counter_backwards",
@@ -1186,32 +1099,35 @@ async fn a_registration_s_answer_is_good_once_for_its_user_and_its_origin() {
     let h = harness!(|_| {}, None, PASSKEYS);
     let user = h.user(json!({})).await;
     let token = fresh(&h, &user).await;
-    let mut device = device();
+    let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
+    // An answer to a new challenge of the user's, to send.
+    let answered = async |device: &ByHand| {
+        let asked = h.as_user(&token, "POST", "/passkeys/register", json!({})).await;
+        let asked = asked.ok();
+        let made = device.made(&asked["options"], 0);
+        json!({"challenge_id": asked["challenge_id"], "credential": made, "name": "Phone"})
+    };
 
     // Sent twice: the challenge is used up by the first.
-    let (id, options) = to_register(&h, &token).await;
-    let made = device.do_registration(site(), options).unwrap();
-    let body = json!({"challenge_id": id, "credential": made, "name": "Phone"});
+    let body = answered(&device).await;
     h.as_user(&token, "POST", "/passkeys", body.clone()).await.ok();
     h.as_user(&token, "POST", "/passkeys", body).await.refused(401, REFUSED);
 
     // Another user's challenge is none of the caller's.
     let other = h.user(json!({})).await;
     let theirs = fresh(&h, &other).await;
-    let (id, options) = to_register(&h, &token).await;
-    let made = device.do_registration(site(), options).unwrap();
-    let body = json!({"challenge_id": id, "credential": made, "name": "Phone"});
+    device.id = Uuid::new_v4().as_bytes().to_vec();
+    let body = answered(&device).await;
     h.as_user(&theirs, "POST", "/passkeys", body)
         .await
         .refused(401, REFUSED);
 
     // Made at another origin.
-    let (id, options) = to_register(&h, &token).await;
-    let made = device
-        .do_registration(Url::parse("http://localhost:9999").unwrap(), options)
-        .unwrap();
-    let body = json!({"challenge_id": id, "credential": made, "name": "Phone"});
-    h.as_user(&token, "POST", "/passkeys", body).await.refused(401, REFUSED);
+    let elsewhere = ByHand {
+        page: json!({"origin": "http://localhost:9999"}),
+        ..device.clone()
+    };
+    elsewhere.add(&h, &token, 0, right).await.refused(401, REFUSED);
 
     // Of a credential with no id.
     let mut nameless = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
@@ -1219,10 +1135,8 @@ async fn a_registration_s_answer_is_good_once_for_its_user_and_its_origin() {
     nameless.add(&h, &token, 0, |_| {}).await.refused(401, REFUSED);
 
     // Run out, and the proof made again gone stale meanwhile.
-    let (id, options) = to_register(&h, &token).await;
-    let made = device.do_registration(site(), options).unwrap();
+    let body = answered(&device).await;
     h.advance(301);
-    let body = json!({"challenge_id": id, "credential": made, "name": "Phone"});
     h.as_user(&token, "POST", "/passkeys", body.clone())
         .await
         .refused(401, "insufficient_user_authentication");
