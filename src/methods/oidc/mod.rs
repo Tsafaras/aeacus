@@ -42,11 +42,12 @@
 //! A link's flow is of its own kind in the store: its code is never a sign-in's, nor the other way round.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -341,9 +342,9 @@ impl OidcSettings {
     pub fn new(providers: Vec<Provider>) -> Self {
         Self {
             providers,
-            lifetime: Duration::seconds(600),
-            code_lifetime: Duration::seconds(300),
-            timeout: Duration::seconds(10),
+            lifetime: Duration::from_secs(600),
+            code_lifetime: Duration::from_secs(300),
+            timeout: Duration::from_secs(10),
             roots: None,
         }
     }
@@ -484,8 +485,7 @@ impl Oidc {
                 return Err(format!("two providers are named {}", provider.name));
             }
         }
-        let timeout = settings.timeout.to_std().map_err(|_| "the timeout".to_owned())?;
-        let http = Http::new(timeout, settings.roots.as_deref())?;
+        let http = Http::new(settings.timeout, settings.roots.as_deref())?;
         Ok(Self {
             store,
             settings,
@@ -1066,7 +1066,7 @@ impl Oidc {
         let mut url = Url::parse(&format!("{}/oidc/{}/link", core.config.issuer, provider.name))
             .map_err(|_| AuthError::internal("The issuer is not a URL"))?;
         url.query_pairs_mut().append_pair("start", start.expose());
-        Ok(json!({"url": url.as_str(), "expires_in": self.settings.lifetime.num_seconds()}))
+        Ok(json!({"url": url.as_str(), "expires_in": self.settings.lifetime.as_secs()}))
     }
 
     /// A link's flow kept for a caller who has just proved itself again, bound to it and to its
@@ -1273,7 +1273,7 @@ impl SignInMethod for Oidc {
             .iter()
             .map(|provider| provider.name.as_str())
             .collect();
-        json!({"providers": providers, "lifetime": self.settings.lifetime.num_seconds()})
+        json!({"providers": providers, "lifetime": self.settings.lifetime.as_secs()})
     }
 
     /// A flow goes `kept` after it ran out, answered, traded or not.

@@ -8,6 +8,7 @@
 //! (draft-ietf-httpbis-rfc6265bis-22, in the RFC Editor's queue), which browsers follow.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -60,7 +61,7 @@ pub struct SessionCookies {
     access: String,
     refresh: String,
     secure: bool,
-    refresh_age: i64,
+    refresh_age: u64,
     refusal: Arc<dyn Fn(AuthError) -> Response + Send + Sync>,
     /// The renewals of the last moments, by the hash of the refresh token each came with.
     renewals: Arc<Mutex<HashMap<String, Arc<Renewal>>>>,
@@ -97,7 +98,7 @@ impl SessionCookies {
             access: name("aeacus_access"),
             refresh: name("aeacus_refresh"),
             secure,
-            refresh_age: config.session_inactivity.num_seconds(),
+            refresh_age: config.session_inactivity.as_secs(),
             refusal: Arc::new(refuse),
             renewals: Arc::default(),
         }
@@ -136,7 +137,7 @@ impl SessionCookies {
         self
     }
 
-    fn cookie(&self, name: &str, value: &str, max_age: i64) -> Option<HeaderValue> {
+    fn cookie(&self, name: &str, value: &str, max_age: impl Display) -> Option<HeaderValue> {
         if name.len() + value.len() > LARGEST {
             tracing::warn!(
                 name,

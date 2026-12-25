@@ -426,7 +426,7 @@ async fn e_mail_is_limited_by_address_and_by_the_hour() {
     h.advance(1);
     h.ask_link(&user.email, &challenge).await.ok();
     // Half a second from the end of the minute is still too soon.
-    *h.clock.0.lock().unwrap() += chrono::Duration::milliseconds(58_500);
+    *h.clock.0.lock().unwrap() += std::time::Duration::from_millis(58_500);
     h.ask_link(&user.email, &challenge).await.ok();
     assert_eq!(h.emails_to(&user.email), 1);
     h.advance(1);
@@ -877,7 +877,7 @@ async fn a_session_is_renewed_and_its_refresh_token_replaced() {
 
 /// A host that lets a used refresh token renew for ten seconds, for clients that send one twice at once.
 fn with_reuse_interval(config: &mut aeacus::AuthConfig) {
-    config.refresh_reuse_interval = chrono::Duration::seconds(10);
+    config.refresh_reuse_interval = std::time::Duration::from_secs(10);
 }
 
 /// The default is RFC 9700 section 4.14.2's: a used token is good for no interval. Two requests at
@@ -2793,7 +2793,7 @@ async fn a_sign_in_after_a_long_time_away_is_told_to_the_user() {
 
     // The host's own length, or none at all.
     let h = harness!(
-        |config| config.notify_after_away = Some(chrono::Duration::days(2)),
+        |config| config.notify_after_away = Some(std::time::Duration::from_hours(2 * 24)),
         None
     );
     let user = h.user(json!({})).await;

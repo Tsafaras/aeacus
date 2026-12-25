@@ -14,23 +14,23 @@ fn unsafe_settings_are_refused() {
     let check = |settings: MagicLinkSettings| settings.validate();
     assert_eq!(check(good), Ok(()));
     let short = MagicLinkSettings {
-        lifetime: Duration::seconds(0),
+        lifetime: Duration::from_secs(0),
         ..good
     };
     assert!(check(short).unwrap_err().contains("link lifetime"));
     let long = MagicLinkSettings {
-        code_lifetime: Duration::hours(2),
+        code_lifetime: Duration::from_hours(2),
         ..good
     };
     assert!(check(long).unwrap_err().contains("code lifetime"));
     let limit = |seconds| MagicLinkSettings {
-        code_lifetime: Duration::seconds(seconds),
+        code_lifetime: Duration::from_secs(seconds),
         ..good
     };
     assert_eq!(check(limit(600)), Ok(()));
     assert!(check(limit(601)).is_err());
     let link = |seconds| MagicLinkSettings {
-        lifetime: Duration::seconds(seconds),
+        lifetime: Duration::from_secs(seconds),
         ..good
     };
     assert_eq!(check(link(600)), Ok(()));

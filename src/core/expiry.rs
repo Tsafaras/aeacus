@@ -3,15 +3,16 @@
 //! all, and a host calls that on a schedule (the library starts no task of its own).
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::core::config::AuthConfig;
 use crate::core::error::StoreError;
 use crate::store::Expired;
 
 /// The longest an e-mailed code or link is good for, by either method's settings.
-const LONGEST_EMAILED_PROOF: Duration = Duration::seconds(600);
+const LONGEST_EMAILED_PROOF: Duration = Duration::from_secs(600);
 
 /// How many rows one step deletes: few enough that it is over in milliseconds.
 pub const BATCH: u32 = 1000;
@@ -84,8 +85,9 @@ pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> 
     // older than allowed by then, with no run in between to delete it, so it goes now. Deleting those
     // older than `now - audit_retention` instead would leave entries up to `audit_retention +
     // next_run_in` old.
-    let next_run = now
-        .checked_add_signed(next_run_in.max(Duration::zero()))
+    let next_run = TimeDelta::from_std(next_run_in)
+        .ok()
+        .and_then(|next_run_in| now.checked_add_signed(next_run_in))
         .unwrap_or(DateTime::<Utc>::MAX_UTC);
     let written_before = next_run - config.audit_retention;
     vec![

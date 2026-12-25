@@ -39,12 +39,12 @@ fn unsafe_settings_are_refused() {
     let good = EmailCodeSettings::default();
     assert_eq!(good.validate(), Ok(()));
     let long = EmailCodeSettings {
-        lifetime: Duration::days(1),
+        lifetime: Duration::from_hours(24),
         ..good
     };
     assert!(long.validate().unwrap_err().contains("e-mailed code"));
     let lifetime = |seconds| EmailCodeSettings {
-        lifetime: Duration::seconds(seconds),
+        lifetime: Duration::from_secs(seconds),
         ..good
     };
     assert_eq!(lifetime(600).validate(), Ok(()));
@@ -54,7 +54,7 @@ fn unsafe_settings_are_refused() {
         assert!(settings.validate().unwrap_err().contains("tries"));
     }
     let quiet = |seconds| EmailCodeSettings {
-        again_quiet: Duration::seconds(seconds),
+        again_quiet: Duration::from_secs(seconds),
         ..good
     };
     assert_eq!(quiet(60).validate(), Ok(()));

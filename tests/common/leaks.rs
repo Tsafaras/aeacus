@@ -13,6 +13,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use aeacus::core::audit::AuditEntry;
 use aeacus::core::error::StoreError;
@@ -35,7 +36,7 @@ use aeacus::{
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{HeaderValue, Request};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -522,7 +523,7 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
                 user_metadata: Json::new(),
                 app_metadata: Json::new(),
                 ban: match situation {
-                    Situation::Banned => Ban::Until(now + Duration::hours(1)),
+                    Situation::Banned => Ban::Until(now + Duration::from_hours(1)),
                     Situation::BannedNoEnd => Ban::NoEnd,
                     _ => Ban::None,
                 },
@@ -532,7 +533,7 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
         }
     };
     if let (Situation::InInterval, Some(user)) = (situation, &user) {
-        let claim = base.claim_email(user.id, now, Duration::seconds(60), &|| true).await;
+        let claim = base.claim_email(user.id, now, Duration::from_secs(60), &|| true).await;
         assert_eq!(claim.unwrap(), EmailClaim::Claimed);
     }
     for part in parts {

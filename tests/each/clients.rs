@@ -7,6 +7,7 @@
 use crate::harness;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::common::clients::*;
 use crate::common::leaks::{Part, Probe, Recording, Rule, Situation, check};
@@ -20,7 +21,7 @@ use aeacus::{Clients, Secret, SignInMethod};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
@@ -280,7 +281,7 @@ async fn every_refusal_of_a_client_s_key_is_the_same() {
         json!({}),
     )
     .await;
-    let body = json!({"name": "soon", "jwk": public(STRANGER_JWKS), "expires_at": (h.clock.now() + Duration::seconds(30)).to_rfc3339()});
+    let body = json!({"name": "soon", "jwk": public(STRANGER_JWKS), "expires_at": (h.clock.now() + Duration::from_secs(30)).to_rfc3339()});
     let ran_out = h
         .admin("POST", &format!("/admin/users/{}/clients", user.id), body)
         .await
@@ -548,7 +549,7 @@ async fn a_client_revoked_or_run_out_is_deleted_after_a_while_and_an_assertion_a
         json!({}),
     )
     .await;
-    let body = json!({"name": "soon", "jwk": public(STRANGER_JWKS), "expires_at": (h.clock.now() + Duration::seconds(30)).to_rfc3339()});
+    let body = json!({"name": "soon", "jwk": public(STRANGER_JWKS), "expires_at": (h.clock.now() + Duration::from_secs(30)).to_rfc3339()});
     let ran_out = h
         .admin("POST", &format!("/admin/users/{}/clients", user.id), body)
         .await
@@ -562,14 +563,14 @@ async fn a_client_revoked_or_run_out_is_deleted_after_a_while_and_an_assertion_a
         let db = h.db.clone();
         async move { db.count(table, by, &id).await }
     };
-    h.service.delete_expired(Duration::hours(1)).await.unwrap();
+    h.service.delete_expired(Duration::from_hours(1)).await.unwrap();
     assert_eq!(count("clients", "user_id", user.id.clone()).await, 3);
     assert_eq!(count("client_assertions", "client_id", kept.clone()).await, 1);
     // Its assertion run out, it is forgotten; revoked or run out a day ago and more, a client goes.
     back(&h, "client_assertions", "expires_at", "client_id", &kept, 61).await;
     back(&h, "clients", "revoked_at", "id", &revoked, 86_400 + 60).await;
     back(&h, "clients", "expires_at", "id", &ran_out, 86_400 + 60).await;
-    let deleted = h.service.delete_expired(Duration::hours(1)).await.unwrap();
+    let deleted = h.service.delete_expired(Duration::from_hours(1)).await.unwrap();
     assert!(deleted.methods["clients"] >= 3, "{deleted:?}");
     assert_eq!(count("client_assertions", "client_id", kept.clone()).await, 0);
     for gone in [revoked, ran_out] {

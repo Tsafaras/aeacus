@@ -5,6 +5,7 @@
 //! token), the store decides it, under its own locks.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -387,7 +388,7 @@ pub trait Users: Send + Sync {
         &self,
         id: Uuid,
         now: DateTime<Utc>,
-        interval: chrono::Duration,
+        interval: Duration,
         allowed: &(dyn Fn() -> bool + Sync),
     ) -> Result<EmailClaim, StoreError>;
 }
@@ -452,7 +453,7 @@ pub trait Sessions: Send + Sync {
         replacement_hash: &Secret<String>,
         account_role: Option<&str>,
         seen: &Seen,
-        reuse_interval: chrono::Duration,
+        reuse_interval: Duration,
         outlived: Outlived,
         now: DateTime<Utc>,
         entry: AuditEntry,

@@ -26,11 +26,12 @@
 //! code up (OWASP ASVS 5.0 requirement 11.2.2: "possible to replace keys ... and re-encrypt data").
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use rand::TryRng;
 use rand::rngs::SysRng;
@@ -71,7 +72,7 @@ pub const RECOVERY_CODES: usize = 10;
 /// plain hash to be enough for a lookup secret.
 const RECOVERY_BYTES: usize = 15;
 /// A secret never confirmed is deleted this long after it was made, and the retention.
-const UNCONFIRMED: Duration = Duration::hours(1);
+const UNCONFIRMED: Duration = Duration::from_hours(1);
 
 /// Who it is asked of, and the tries it allows.
 ///
@@ -755,7 +756,7 @@ impl SignInMethod for Totp {
             "digits": DIGITS,
             "period": PERIOD,
             "max_attempts": self.settings.attempts,
-            "ticket_lifetime": config.second_step_lifetime.num_seconds(),
+            "ticket_lifetime": config.second_step_lifetime.as_secs(),
         })
     }
 

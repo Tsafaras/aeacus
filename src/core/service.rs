@@ -3,8 +3,9 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::Instrument;
@@ -695,7 +696,7 @@ impl Core {
                 };
                 let signed_in = SignedIn::SecondStep {
                     ticket,
-                    expires_in: self.config.second_step_lifetime.num_seconds(),
+                    expires_in: self.config.second_step_lifetime.as_secs(),
                     method: second.name(),
                     enroll: asked == Asked::Enroll,
                 };
@@ -751,7 +752,7 @@ impl Core {
         };
         // The user as it was found, before the store's step stamps this sign-in.
         let last = user.last_sign_in_at.zip(self.config.notify_after_away);
-        let away = last.is_some_and(|(last, away)| now - last > away);
+        let away = last.is_some_and(|(last, away)| last < now - away);
         let opened = Some((session.id, session.seen.clone()));
         let signed_in = self.session(access_token, expires_at, refresh_token, user, now);
         Ok(Planned {
@@ -972,8 +973,8 @@ impl Core {
     /// such as email address, phone number, MFA configuration". Refused as RFC 9470 section 3 says
     /// (`insufficient_user_authentication`; the HTTP API adds its `max_age`).
     pub fn require_fresh_proof(&self, caller: &Authenticated) -> Result<(), AuthError> {
-        let (now, fresh) = (self.clock.now().timestamp(), self.config.fresh_proof.num_seconds());
-        let again = |step: &AmrEntry| step.again && step.factor != Factor::Second && now - step.at <= fresh;
+        let since = (self.clock.now() - self.config.fresh_proof).timestamp();
+        let again = |step: &AmrEntry| step.again && step.factor != Factor::Second && step.at >= since;
         if caller.steps.iter().any(again) {
             return Ok(());
         }

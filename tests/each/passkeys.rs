@@ -9,6 +9,7 @@ use crate::harness;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::common::leaks::{Part, Probe, Recording, Rule, Situation, check};
 use crate::common::*;
@@ -20,7 +21,7 @@ use aeacus::{PasskeySettings, Passkeys, Secret, SignInMethod, TotpKeys};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use rcgen::{KeyPair, PublicKeyData as _, SignatureAlgorithm, SigningKey as _};
 use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_RSA_SHA256};
 use serde::Serialize;
@@ -1247,12 +1248,12 @@ async fn a_challenge_that_ran_out_is_deleted() {
     let h = harness!(|_| {}, None, PASSKEYS);
     let (id, _) = ask(&h).await;
     let count = || h.db.count("passkey_challenges", "id", id.as_str().unwrap());
-    h.service.delete_expired(Duration::hours(1)).await.unwrap();
+    h.service.delete_expired(Duration::from_hours(1)).await.unwrap();
     assert_eq!(count().await, 1);
     // Aged rather than the clock moved: the tests share a database.
     h.db.age("passkey_challenges", "id", id.as_str().unwrap(), 2 * 86_400)
         .await;
-    let deleted = h.service.delete_expired(Duration::hours(1)).await.unwrap();
+    let deleted = h.service.delete_expired(Duration::from_hours(1)).await.unwrap();
     assert!(deleted.methods["passkeys"] >= 1, "{deleted:?}");
     assert_eq!(count().await, 0);
 }

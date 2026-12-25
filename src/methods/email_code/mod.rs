@@ -20,9 +20,10 @@
 //!   nothing: not whether the address has a user, nor whether a code is waiting, nor how close it was.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use rand::TryRng;
 use rand::rngs::SysRng;
 use serde::Deserialize;
@@ -99,9 +100,9 @@ impl EmailCodeSettings {
 impl Default for EmailCodeSettings {
     fn default() -> Self {
         Self {
-            lifetime: Duration::seconds(600),
+            lifetime: Duration::from_secs(600),
             attempts: 5,
-            again_quiet: Duration::seconds(300),
+            again_quiet: Duration::from_secs(300),
         }
     }
 }
@@ -318,7 +319,7 @@ impl EmailCode {
             )
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending email code"))?;
-        let minutes = self.settings.lifetime.num_minutes().to_string();
+        let minutes = (self.settings.lifetime.as_secs() / 60).to_string();
         let html = self.template.render(&[
             ("code", code.expose()),
             ("email", &to.user.email),
@@ -500,9 +501,9 @@ impl SignInMethod for EmailCode {
     /// the terms whoever asks for one is answered, the same for every address.
     fn settings(&self, config: &AuthConfig) -> Value {
         json!({
-            "lifetime": self.settings.lifetime.num_seconds(),
+            "lifetime": self.settings.lifetime.as_secs(),
             "max_attempts": self.settings.attempts,
-            "interval": config.email_interval.num_seconds(),
+            "interval": config.email_interval.as_secs(),
         })
     }
 

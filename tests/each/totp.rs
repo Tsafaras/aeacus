@@ -7,6 +7,7 @@
 use crate::harness;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::common::leaks::{EmailCodePart, Part, Probe, Recording, Rule, Situation, check};
 use crate::common::totp::{KEY, code_at, totp, totp_with, unbase32};
@@ -17,7 +18,7 @@ use aeacus::methods::totp::store::{Code, Confirm, Sealed, TotpStore, Use};
 use aeacus::store::{Grant, NewTicket};
 use aeacus::{SecondStep, Secret, SignInMethod};
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -853,7 +854,7 @@ async fn a_ticket_run_out_and_a_secret_never_confirmed_are_deleted() {
     // The steps above moved this clock on by five minutes, a ticket's life. Other tests' tickets are in the
     // same database, and would be deleted as run out: back to where it started.
     h.advance((started - h.clock.now()).num_seconds());
-    let run = || async { h.service.delete_expired(Duration::hours(1)).await.unwrap() };
+    let run = || async { h.service.delete_expired(Duration::from_hours(1)).await.unwrap() };
 
     // Neither has run out.
     run().await;
@@ -960,7 +961,7 @@ impl Part for TotpPart {
         if situation == Situation::OutOfTries {
             for _ in 0..6 {
                 store
-                    .attempt(user.id, None, now, now - Duration::minutes(5))
+                    .attempt(user.id, None, now, now - Duration::from_mins(5))
                     .await
                     .unwrap();
             }

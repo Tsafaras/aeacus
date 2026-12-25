@@ -151,7 +151,7 @@ pub fn refuse_stale(config: &AuthConfig, error: AuthError) -> Response {
     let challenge = format!(
         "Bearer error=\"{STALE_PROOF}\", error_description=\"More recent authentication is required\", \
          max_age=\"{}\"",
-        config.fresh_proof.num_seconds()
+        config.fresh_proof.as_secs()
     );
     if let (true, Ok(value)) = (stale, HeaderValue::from_str(&challenge)) {
         response.headers_mut().insert(WWW_AUTHENTICATE, value);

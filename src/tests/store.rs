@@ -13,8 +13,9 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -394,7 +395,7 @@ async fn listing<S: Store + 'static>(store: &Arc<S>) {
 }
 
 async fn email_claimed_once<S: Store + 'static>(store: &Arc<S>) {
-    let minute = Duration::seconds(60);
+    let minute = Duration::from_secs(60);
     let user = user(&**store).await;
     // Of the requests made at once, one has the address's interval.
     let claims = at_once(|_| {
@@ -681,10 +682,11 @@ async fn grants<S: Store + 'static>(store: &Arc<S>) {
 
 /// The reuse interval the checks of rotation renew with.
 const INTERVAL: i64 = 10;
+const REUSE: Duration = Duration::from_secs(INTERVAL.unsigned_abs());
 
 /// A refresh token sent for another: what became of it, and the other.
 async fn rotate<S: Store>(store: &S, token: &Secret<String>, seconds: i64) -> (Rotation, Secret<String>) {
-    let (next, interval) = (hash(), Duration::seconds(INTERVAL));
+    let (next, interval) = (hash(), REUSE);
     let rotation = store.rotate_refresh_token(token, &next, None, &NOWHERE, interval, NO_LIMIT, at(seconds), entry());
     (rotation.await.unwrap(), next)
 }
@@ -726,7 +728,7 @@ async fn seen<S: Store + 'static>(store: &Arc<S>) {
     assert_eq!(listed.seen, home, "the list and the session disagree");
 
     // A renewal's replaces both, and only its own session's.
-    let (interval, away) = (Duration::seconds(INTERVAL), from("Safari on iOS", "198.51.100.9"));
+    let (interval, away) = (REUSE, from("Safari on iOS", "198.51.100.9"));
     let (token, next) = (&new.refresh_token_hash, hash());
     let renewed = store.rotate_refresh_token(token, &next, None, &away, interval, NO_LIMIT, at(100), entry());
     assert!(matches!(renewed.await.unwrap(), Rotation::Issued));
@@ -775,7 +777,7 @@ async fn rotation<S: Store + 'static>(store: &Arc<S>) {
     issued(store, &first, 120).await;
     issued(store, &sibling, 121).await;
     // With the swap, the session takes the role named.
-    let (next, interval) = (hash(), Duration::seconds(INTERVAL));
+    let (next, interval) = (hash(), REUSE);
     let role = Some("role");
     let named = store.rotate_refresh_token(&sibling, &next, role, &NOWHERE, interval, NO_LIMIT, at(122), entry());
     assert!(matches!(named.await.unwrap(), Rotation::Issued));
@@ -788,7 +790,7 @@ async fn rotation<S: Store + 'static>(store: &Arc<S>) {
     let mut given = Vec::new();
     for _ in 0..2 {
         let next = hash();
-        let (token, none) = (&strict.refresh_token_hash, Duration::zero());
+        let (token, none) = (&strict.refresh_token_hash, Duration::ZERO);
         let rotated = store.rotate_refresh_token(token, &next, None, &NOWHERE, none, NO_LIMIT, at(100), entry());
         assert!(matches!(rotated.await.unwrap(), Rotation::Issued));
         given.push(next);
@@ -865,7 +867,7 @@ async fn rotation_at_once<S: Store + 'static>(store: &Arc<S>) {
 async fn outlived<S: Store + 'static>(store: &Arc<S>) {
     let store = &**store;
     let user = user(store).await;
-    let interval = Duration::seconds(INTERVAL);
+    let interval = REUSE;
     let limits = |made: i64, used: i64| Outlived {
         made_before: at(made),
         used_before: at(used),
@@ -1016,7 +1018,7 @@ async fn ended<S: Store + 'static>(store: &Arc<S>) {
         made_before: long_ago(-99),
         used_before: DateTime::UNIX_EPOCH,
     };
-    let interval = Duration::seconds(INTERVAL);
+    let interval = REUSE;
     let (token, next) = (&sessions[2].refresh_token_hash, hash());
     let aged = store.rotate_refresh_token(token, &next, None, &NOWHERE, interval, old, at(0), entry());
     assert!(matches!(aged.await.unwrap(), Rotation::Ended(_)));
@@ -1216,7 +1218,7 @@ async fn entries_of_sessions<S: Store>(store: &S) {
         made_before: at(1),
         used_before: at(1),
     };
-    let (token, next, interval) = (&old.refresh_token_hash, hash(), Duration::seconds(INTERVAL));
+    let (token, next, interval) = (&old.refresh_token_hash, hash(), REUSE);
     let aged = store.rotate_refresh_token(token, &next, None, &NOWHERE, interval, limits, at(300), entry());
     assert!(matches!(aged.await.unwrap(), Rotation::Ended(_)));
     wrote(store, 1, "a session ended by its age").await;
@@ -1244,7 +1246,7 @@ async fn expiry<S: Store + 'static>(store: &Arc<S>) {
         revoked_before: long_ago(seconds),
     };
     let renew = |token: Secret<String>, seconds| async move {
-        let (next, interval) = (hash(), Duration::seconds(INTERVAL));
+        let (next, interval) = (hash(), REUSE);
         let now = long_ago(seconds);
         let rotation = store.rotate_refresh_token(&token, &next, None, &NOWHERE, interval, NO_LIMIT, now, entry());
         assert!(matches!(rotation.await.unwrap(), Rotation::Issued));
@@ -1354,7 +1356,7 @@ async fn expiry<S: Store + 'static>(store: &Arc<S>) {
     };
     let never = made(store, false, true, long_ago(50)).await;
     let emailed = made(store, false, true, long_ago(50)).await;
-    let claim = store.claim_email(emailed.id, long_ago(60), Duration::seconds(60), &|| true);
+    let claim = store.claim_email(emailed.id, long_ago(60), Duration::from_secs(60), &|| true);
     assert_eq!(claim.await.unwrap(), EmailClaim::Claimed);
     let confirmed = made(store, true, true, long_ago(50)).await;
     let admins = made(store, false, false, long_ago(50)).await;

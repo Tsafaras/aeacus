@@ -26,9 +26,10 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -75,7 +76,7 @@ const ASSERTION_TYP: &str = "client-authentication+jwt";
 /// used is remembered until then.
 const LONGEST_ASSERTION: i64 = 3600;
 /// How old the stamp of a client's last use is before a use moves it, in seconds.
-const STAMP_EVERY: i64 = 3600;
+const STAMP_EVERY: u64 = 3600;
 const LONGEST_NAME: usize = 64;
 const LONGEST_SUBJECT: usize = 1024;
 const LONGEST_JTI: usize = 256;
@@ -124,7 +125,7 @@ impl ClientSettings {
             keys: true,
             issuers: Vec::new(),
             most: 20,
-            timeout: Duration::seconds(10),
+            timeout: Duration::from_secs(10),
             roots: None,
         }
     }
@@ -343,11 +344,11 @@ impl Clients {
         let issuers = if settings.issuers.is_empty() {
             None
         } else {
-            let timeout = settings
-                .timeout
-                .to_std()
-                .map_err(|_| "the call to an issuer's timeout".to_owned())?;
-            Some(Issuers::new(client(timeout, settings.roots.as_deref(), "issuers'")?))
+            Some(Issuers::new(client(
+                settings.timeout,
+                settings.roots.as_deref(),
+                "issuers'",
+            )?))
         };
         Ok(Self {
             store,
@@ -416,7 +417,7 @@ impl Clients {
         let store = self.store.clone();
         let redeem = move |entry, now: DateTime<Utc>| async move {
             let Some((id, assertion)) = used else { return Ok(None) };
-            let stamp_before = now - Duration::seconds(STAMP_EVERY);
+            let stamp_before = now - Duration::from_secs(STAMP_EVERY);
             store.use_client(id, Some(&assertion), now, stamp_before, entry).await
         };
         let issued = core.sign_in_client(origin, self, delegated, assertion_refused(), trail, redeem);
@@ -569,7 +570,7 @@ impl Clients {
             .unwrap_or_default();
         let store = self.store.clone();
         let redeem = move |entry, now: DateTime<Utc>| async move {
-            let stamp_before = now - Duration::seconds(STAMP_EVERY);
+            let stamp_before = now - Duration::from_secs(STAMP_EVERY);
             store.use_client(id, None, now, stamp_before, entry).await
         };
         let issued = core.sign_in_client(origin, self, delegated, subject_refused(), trail, redeem);

@@ -1,7 +1,9 @@
 //! The users, in `users`.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;

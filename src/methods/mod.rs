@@ -42,8 +42,10 @@
 //! and the rule it is held to, in its part of the harness (`tests/common/leaks.rs`); a route without
 //! one fails it.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::core::audit::{Origin, Trail, Who};

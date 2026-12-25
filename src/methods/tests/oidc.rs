@@ -148,7 +148,7 @@ fn unsafe_settings_are_refused() {
         assert!(refused.is_err());
     }
     let mut settings = OidcSettings::new(vec![Provider::google("id", secret())]);
-    settings.lifetime = Duration::seconds(3600);
+    settings.lifetime = Duration::from_secs(3600);
     assert!(Oidc::new(Arc::new(Nowhere), settings).is_err());
     let mut settings = OidcSettings::new(vec![Provider::google("id", secret())]);
     settings.roots = Some("no certificate".to_owned());

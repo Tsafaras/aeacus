@@ -1,7 +1,9 @@
 //! Sessions, how each was authenticated, and their refresh tokens: `sessions`, `refresh_tokens`.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use sqlx::types::Json as SqlJson;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;

@@ -10,11 +10,12 @@
 //! [`MagicLink::admin_links`], it e-mails nothing and has the last two alone.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -76,8 +77,8 @@ impl MagicLinkSettings {
 impl Default for MagicLinkSettings {
     fn default() -> Self {
         Self {
-            lifetime: Duration::seconds(600),
-            code_lifetime: Duration::seconds(300),
+            lifetime: Duration::from_secs(600),
+            code_lifetime: Duration::from_secs(300),
         }
     }
 }
@@ -359,7 +360,7 @@ impl MagicLink {
         } else {
             &emails.sign_in
         };
-        let minutes = self.settings.lifetime.num_minutes().to_string();
+        let minutes = (self.settings.lifetime.as_secs() / 60).to_string();
         let html = template.render(&[
             ("link", &link),
             ("email", &to.user.email),
@@ -736,7 +737,7 @@ impl SignInMethod for MagicLink {
         if !self.is_public() {
             return Value::Null;
         }
-        json!({"lifetime": self.settings.lifetime.num_seconds(), "interval": config.email_interval.num_seconds()})
+        json!({"lifetime": self.settings.lifetime.as_secs(), "interval": config.email_interval.as_secs()})
     }
 
     /// A link's token and the flow of a link never opened go `kept` after the link ran out; a flow

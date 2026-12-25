@@ -28,7 +28,7 @@ fn settings_are_refused_unless_every_origin_is_secure_and_of_the_site_s_id() {
 fn a_challenge_is_good_for_five_to_ten_minutes() {
     let with = |seconds| {
         let settings = PasskeySettings {
-            lifetime: Duration::seconds(seconds),
+            lifetime: Duration::from_secs(seconds),
             ..PasskeySettings::new("example.com", &["https://example.com"])
         };
         settings.webauthn().map(|_| ())

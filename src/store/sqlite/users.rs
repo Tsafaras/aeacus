@@ -1,7 +1,9 @@
 //! The users, in `auth_users`.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use sqlx::sqlite::SqliteRow;
 use sqlx::types::Json as SqlJson;
 use sqlx::{Executor, Row, Sqlite, SqliteConnection};

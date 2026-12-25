@@ -20,11 +20,12 @@
 //!   signatures checked, whatever is stored for its credential, or if nothing is (section 14.6.2).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -90,7 +91,7 @@ pub struct PasskeySettings {
 
 /// Section 15.1's default.
 fn five_minutes() -> Duration {
-    Duration::seconds(300)
+    Duration::from_secs(300)
 }
 
 /// An origin as a host names it: of a secure context, which WebAuthn is for alone (section 5.1), and with no
@@ -140,17 +141,13 @@ impl PasskeySettings {
         if name.trim().is_empty() {
             return Err("the name a device shows the site as must be set".to_owned());
         }
-        let timeout = self
-            .lifetime
-            .to_std()
-            .map_err(|_| "the passkey challenge's lifetime".to_owned())?;
         let builder = WebauthnBuilder::new(&self.rp_id, first).map_err(|_| "the passkey site's id".to_owned())?;
         let builder = others
             .iter()
             .fold(builder, |builder, origin| builder.append_allowed_origin(origin));
         builder
             .rp_name(name)
-            .timeout(timeout)
+            .timeout(self.lifetime)
             .build()
             .map_err(|error| format!("the passkey settings: {error}"))
     }
@@ -682,7 +679,7 @@ impl SignInMethod for Passkeys {
 
     /// How long a challenge is good for: the same for everyone.
     fn settings(&self, _: &AuthConfig) -> Value {
-        json!({ "lifetime": self.settings.lifetime.num_seconds() })
+        json!({ "lifetime": self.settings.lifetime.as_secs() })
     }
 
     /// A challenge goes `kept` after it ran out; a used one went as it was used.

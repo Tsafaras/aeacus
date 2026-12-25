@@ -504,11 +504,18 @@ async fn flows_that_ran_out_are_deleted() {
     let state_hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     let count = || h.db.count("oidc_flows", "state_hash", &state_hash);
     assert_eq!(count().await, 1);
-    h.service.delete_expired(chrono::Duration::hours(1)).await.unwrap();
+    h.service
+        .delete_expired(std::time::Duration::from_hours(1))
+        .await
+        .unwrap();
     assert_eq!(count().await, 1);
     // Aged rather than the clock moved: the tests share a database.
     h.db.age("oidc_flows", "state_hash", &state_hash, 2 * 86_400).await;
-    let deleted = h.service.delete_expired(chrono::Duration::hours(1)).await.unwrap();
+    let deleted = h
+        .service
+        .delete_expired(std::time::Duration::from_hours(1))
+        .await
+        .unwrap();
     assert!(deleted.methods["oidc"] >= 1, "{deleted:?}");
     assert_eq!(count().await, 0);
 }
@@ -1589,7 +1596,7 @@ async fn a_hosted_user_links_an_account_through_start_and_landing_once_it_proved
 /// with no token code of the host's: the routes take the cookies, and say who is signed in.
 #[tokio::test]
 async fn a_host_with_the_crate_s_cookies_signs_in_proves_again_and_links_with_no_token_code() {
-    let short = |config: &mut aeacus::AuthConfig| config.access_token_lifetime = chrono::Duration::seconds(30);
+    let short = |config: &mut aeacus::AuthConfig| config.access_token_lifetime = std::time::Duration::from_secs(30);
     let mut h = harness!(short, None, COOKIE_HOSTED);
     h.app = aeacus::cookies::SessionCookies::new(h.service.config()).api(h.service.clone());
     let user = h.user(json!({})).await;

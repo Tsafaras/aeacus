@@ -1,8 +1,10 @@
 //! Sessions, how each was authenticated, and their refresh tokens: `auth_sessions`,
 //! `auth_refresh_tokens`, `auth_second_step_tickets`.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use sqlx::types::Json as SqlJson;
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;

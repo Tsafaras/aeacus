@@ -85,7 +85,7 @@ fn unsafe_settings_are_refused() {
         &|settings| settings.issuers = vec!["http://gitlab.com".to_owned()],
         &|settings| settings.issuers = vec!["https://gitlab.com?a".to_owned()],
         &|settings| settings.issuers = vec!["https://a.test".to_owned(), "https://a.test".to_owned()],
-        &|settings| settings.timeout = Duration::seconds(0),
+        &|settings| settings.timeout = Duration::from_secs(0),
         &|settings| settings.most = 0,
     ] {
         assert!(with(change).is_err());

@@ -219,7 +219,7 @@ pub enum SignedIn {
         /// The ticket, shown once: the store keeps its hash.
         ticket: Secret<String>,
         /// The seconds the ticket is good for.
-        expires_in: i64,
+        expires_in: u64,
         /// The second step's name.
         method: &'static str,
         /// The user has none yet and must have one: the ticket is good for turning it on.
