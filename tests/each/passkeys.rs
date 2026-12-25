@@ -761,6 +761,11 @@ async fn a_registration_s_answer_is_good_once_for_its_user_and_its_origin() {
     let body = json!({"challenge_id": id, "credential": made, "name": "Phone"});
     h.as_user(&token, "POST", "/passkeys", body).await.refused(401, REFUSED);
 
+    // Of a credential with no id.
+    let mut nameless = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
+    nameless.id.clear();
+    nameless.add(&h, &token, 0).await.refused(401, REFUSED);
+
     // Run out, and the proof made again gone stale meanwhile.
     let (id, options) = to_register(&h, &token).await;
     let made = device.do_registration(site(), options).unwrap();
