@@ -1467,6 +1467,70 @@ async fn metadata_is_saved_over_the_keys_held_and_nothing_else_is_the_client_s()
     assert_eq!(email, user.email.as_str());
 }
 
+/// A user's metadata that is this many bytes as JSON, its letters of two bytes each but for the last.
+fn metadata_of(bytes: usize) -> Value {
+    let left = bytes - r#"{"note":""}"#.len();
+    let metadata = json!({"note": "ω".repeat(left / 2) + &"x".repeat(left % 2)});
+    assert_eq!(metadata.to_string().len(), bytes);
+    metadata
+}
+
+#[tokio::test]
+async fn a_user_s_metadata_is_held_to_its_size_whoever_writes_it() {
+    const CODE: &str = "user_metadata_too_large";
+    let h = harness!();
+
+    // Made by an admin: two kilobytes, and not a byte more.
+    let email = format!("large-{}@example.test", Uuid::new_v4().simple());
+    let new = |bytes| json!({"email": email, "confirmed": true, "user_metadata": metadata_of(bytes)});
+    let past = h.admin("POST", "/admin/users", new(2049)).await;
+    assert_eq!(past.refused(400, CODE), "A user's metadata is 2048 bytes at most");
+    assert_eq!(h.db.count("users", "email", &email).await, 0);
+    let made = h.admin("POST", "/admin/users", new(2048)).await.ok().clone();
+    let user = User {
+        id: made["id"].as_str().unwrap().to_owned(),
+        email,
+    };
+
+    // As large as it may be, it leaves the access token small enough for the session's cookie.
+    let session = h.sign_in(&user).await;
+    let token = session["access_token"].as_str().unwrap();
+    assert_eq!(claims_of(token)["user_metadata"], metadata_of(2048));
+    assert!("__Host-aeacus_access".len() + token.len() <= 4096, "{}", token.len());
+
+    // Changed by the user: what is measured is the whole, not what is sent, and nothing is saved past it.
+    let me = |metadata: Value| h.as_user(token, "PATCH", "/me", json!({"user_metadata": metadata}));
+    me(json!({"k": 1})).await.refused(400, CODE);
+    me(metadata_of(2049)).await.refused(400, CODE);
+    assert_eq!(me(json!({"gone": null})).await.ok()["user_metadata"], metadata_of(2048));
+    let fits = me(json!({"k": 1, "note": null})).await.ok().clone();
+    assert_eq!(fits["user_metadata"], json!({"k": 1}));
+
+    // Changed by an admin: no part of a change past it is saved. What the host keeps has no such limit.
+    let path = format!("/admin/users/{}", user.id);
+    let change = json!({"user_metadata": metadata_of(2048), "app_metadata": {"plan": "paid"}, "banned": true});
+    h.admin("PATCH", &path, change).await.refused(400, CODE);
+    let kept = h.admin("GET", &path, Value::Null).await.ok().clone();
+    assert_eq!((&kept["user_metadata"], &kept["app_metadata"]), (&json!({"k": 1}), &json!({})));
+    assert_eq!(kept["banned"], false);
+    let change = json!({"user_metadata": {"k": null, "note": "ω"}, "app_metadata": metadata_of(4096)});
+    h.admin("PATCH", &path, change).await.ok();
+
+    // What was refused has no entry.
+    let audited = h.audited(&user.id).await;
+    let times = |action: &str| audited.iter().filter(|entry| *entry == action).count();
+    assert_eq!((times("user_metadata_changed"), times("user_changed")), (2, 1));
+
+    // The limit is the host's to set: `{"k":1}` is seven bytes.
+    let h = harness!(|config| config.max_user_metadata = 7, None);
+    let session = h.sign_in(&h.user(json!({})).await).await;
+    let token = session["access_token"].as_str().unwrap();
+    let me = |metadata: Value| h.as_user(token, "PATCH", "/me", json!({"user_metadata": metadata}));
+    me(json!({"k": 1})).await.ok();
+    let past = me(json!({"k": 10})).await;
+    assert_eq!(past.refused(400, CODE), "A user's metadata is 7 bytes at most");
+}
+
 #[tokio::test]
 async fn a_session_is_for_the_role_its_client_named_and_the_hook_accepted() {
     let h = harness!();

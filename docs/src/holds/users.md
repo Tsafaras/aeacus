@@ -95,3 +95,18 @@ event has a setting:
   one is told nothing.
 - A code whose tries ran out tells nothing, since anyone can cause it. The audit log has it.
 - One sign-in can set off more than one.
+
+## Metadata
+
+- **`user_metadata` is held to a size**, whoever writes it, the user or an admin:
+  `AuthConfig::max_user_metadata`, 2,048 bytes by default. Measured is the whole, once the change is merged, as
+  compact JSON.
+- **Why that much.** It is a claim of every access token, unless the claims hook leaves it out. At the default, a
+  token is some 3,500 characters, which still fits a cookie (4,096 bytes; RFC 6265 section 6.1) and the headers a
+  proxy takes. The figure is the crate's own: no standard names one. A host that raises it should have its hook
+  leave the claim out.
+- **Past it, a change is refused** with a 400 `user_metadata_too_large`, and no part of it is saved, nor an audit
+  entry written. The store decides it in the step that writes, so changes at once do not pass it together.
+- **Only a change to `user_metadata` is held to it.** A user past a limit the host has lowered signs in and can be
+  banned as before, and saves metadata again once what remains fits.
+- **`app_metadata` has no limit**, though it is a claim too: only the host writes it.

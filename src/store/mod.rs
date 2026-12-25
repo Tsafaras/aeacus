@@ -365,14 +365,18 @@ pub trait Users: Send + Sync {
         now: DateTime<Utc>,
         entry: AuditEntry,
     ) -> Result<Option<User>, StoreError>;
-    /// The user changed, in one step under its lock: None when there is no such user.
+    /// Changes the user, in one step under its lock. A change to its own metadata that would leave more
+    /// than `most` bytes of it, the whole once merged, as compact JSON, saves no part of itself: of changes
+    /// at once, none passes the limit with another. A change to anything else is not held to it, so that a
+    /// user past a limit since lowered can still be banned.
     async fn update_user(
         &self,
         id: Uuid,
         change: UserChange,
+        most: u32,
         now: DateTime<Utc>,
         entry: AuditEntry,
-    ) -> Result<Option<User>, StoreError>;
+    ) -> Result<Changed, StoreError>;
     /// Whether there was one to delete.
     async fn delete_user(&self, id: Uuid, entry: AuditEntry) -> Result<bool, StoreError>;
     /// Claims the address's interval for an e-mail in one statement: stamps `email_sent_at` with `now`
@@ -386,6 +390,27 @@ pub trait Users: Send + Sync {
         interval: chrono::Duration,
         allowed: &(dyn Fn() -> bool + Sync),
     ) -> Result<EmailClaim, StoreError>;
+}
+
+/// What became of a change to a user.
+#[derive(Debug, Clone)]
+pub enum Changed {
+    /// It was made: the user as it is now.
+    User(Box<User>),
+    /// There is no such user.
+    NoUser,
+    /// The user's own metadata would be larger than it may be: nothing was changed.
+    TooLarge,
+}
+
+impl Changed {
+    /// The user, if it was changed.
+    pub fn user(self) -> Option<User> {
+        match self {
+            Self::User(user) => Some(*user),
+            Self::NoUser | Self::TooLarge => None,
+        }
+    }
 }
 
 /// What became of a claim on an address's e-mail interval.

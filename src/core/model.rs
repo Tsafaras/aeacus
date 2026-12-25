@@ -10,6 +10,12 @@ use crate::core::secret::Secret;
 /// A JSON object: metadata, a token's claims, an audit entry's details.
 pub type Json = Map<String, Value>;
 
+/// The bytes of an object as the crate writes it, compact: a database's own text of it has other spaces.
+pub(crate) fn json_size(object: &Json) -> usize {
+    // An object can always be written: were it not so, it would be refused as too large.
+    serde_json::to_vec(object).map_or(usize::MAX, |json| json.len())
+}
+
 /// A user: a row of `users`. The API shows all but one of its fields ([`User::to_json`]); when an e-mail
 /// was last sent is the store's.
 #[derive(Debug, Clone)]

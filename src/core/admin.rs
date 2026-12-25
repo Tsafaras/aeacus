@@ -10,10 +10,10 @@ use crate::core::audit::{Origin, Trail};
 use crate::core::error::AuthError;
 use crate::core::expiry;
 use crate::core::input::{self, text};
-use crate::core::model::{Ban, Json, User};
+use crate::core::model::{Ban, Json, User, json_size};
 use crate::core::secret::Secret;
-use crate::core::service::{AuthService, store_failed};
-use crate::store::{NewUser, SignOutScope, UserAfter, UserChange};
+use crate::core::service::{AuthService, metadata_too_large, store_failed};
+use crate::store::{Changed, NewUser, SignOutScope, UserAfter, UserChange};
 
 /// What an admin sends to make a user or change one.
 #[derive(Debug, Default, Deserialize)]
@@ -108,6 +108,11 @@ impl AuthService {
             signed_up: false,
         };
         let core = self.core();
+        // A new user has none to merge it with, so the request says how large it is.
+        let most = core.config.max_user_metadata;
+        if json_size(&new.user_metadata) > most as usize {
+            return Err(metadata_too_large(most));
+        }
         let entry = core.entry(origin, "user_created", by_admin(new.id));
         let created = core.store.create_user(new, core.clock.now(), entry).await;
         let user = created
@@ -174,10 +179,13 @@ impl AuthService {
         }
         let core = self.core();
         let entry = core.entry(origin, "user_changed", trail);
-        let updated = core.store.update_user(id, change, core.clock.now(), entry).await;
-        let user = updated
-            .map_err(store_failed("Error updating user"))?
-            .ok_or_else(Self::no_user)?;
+        let most = core.config.max_user_metadata;
+        let changed = core.store.update_user(id, change, most, core.clock.now(), entry).await;
+        let user = match changed.map_err(store_failed("Error updating user"))? {
+            Changed::User(user) => *user,
+            Changed::NoUser => return Err(Self::no_user()),
+            Changed::TooLarge => return Err(metadata_too_large(most)),
+        };
         // A ban ended the user's sessions.
         core.tell_ended();
         Ok(user)

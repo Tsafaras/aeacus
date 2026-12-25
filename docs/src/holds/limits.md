@@ -5,6 +5,8 @@
   6.5.5 allows).
 - **Links land only where allowed**: on the page asked for, else the page the request came from, each only if the
   allow list has it, else on the site.
+- **A user's own metadata is 2,048 bytes at most**, or the host's number, so that its access token
+  [stays small enough to send](users.md#metadata).
 - **Nothing secret is logged.** Tokens, codes, links, hashes, e-mail bodies and keys are `Secret`s, which
   print as `[redacted]`. [Spans](../traces.md) hold ids and outcomes. `tests/logs.rs` listens to a whole run
   and looks for them.

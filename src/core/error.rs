@@ -63,7 +63,7 @@ const RETRY_AFTER: u64 = 5;
 /// The crate's own codes, which a claims hook's refusal can't have: a client tells by the code whether the
 /// server refused or the host did, the audit log leaves out a request that was malformed, and a refresh
 /// token used again is logged as a theft.
-pub(crate) const OWN_CODES: [&str; 43] = [
+pub(crate) const OWN_CODES: [&str; 44] = [
     "client_not_found",
     "client_revoked",
     "client_token",
@@ -106,6 +106,7 @@ pub(crate) const OWN_CODES: [&str; 43] = [
     "too_many_emails",
     "unsupported_grant_type",
     "user_banned",
+    "user_metadata_too_large",
     "user_not_found",
 ];
 

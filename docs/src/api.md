@@ -21,7 +21,7 @@ host names its method; any other is a 404 with no body. In the tables, a field w
 | `GET /session` | the caller's sessions, newest first |
 | `DELETE /session/{id}` | one of them ended; fresh proof |
 | `DELETE /session?scope=others\|all` | the others ended, or all (the default); fresh proof |
-| `PATCH /me` | `{user_metadata}`: merged over the keys held |
+| `PATCH /me` | `{user_metadata}`: merged over the keys held, [2,048 bytes at most](holds/users.md#metadata) |
 | `GET /me/identities` | the caller's ways in, oldest first |
 | `DELETE /me/identities/{id}` | one removed, never the last; fresh proof |
 
@@ -110,7 +110,9 @@ One of three things, each a 200:
   refused (`other_user`), and not used up.
 
 A user is `{id, email, confirmed_at, user_metadata, app_metadata, banned, ban_seconds_left, last_sign_in_at,
-created_at, updated_at}`. `ban_seconds_left` is rounded up, and 0 for a ban with no end.
+created_at, updated_at}`. `ban_seconds_left` is rounded up, and 0 for a ban with no end. A change that would leave
+`user_metadata` larger than [its limit](holds/users.md#metadata), the user's or an admin's, is a 400
+`user_metadata_too_large`, and none of it is saved.
 
 ## Refusals
 
@@ -124,7 +126,7 @@ A refusal is an RFC 9457 problem, `application/problem+json`:
 `token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `cross_site_request`, `code_invalid`,
 `second_step_invalid`, `second_step_on`, `second_step_not_found`, `passkey_invalid`, `link_invalid`,
 `link_without_flow`, `not_public`, `provider_invalid`, `provider_not_found`, `provider_unavailable`, `invalid_grant`,
-`refresh_token_invalid`, `refresh_token_reused`, `email_taken`, `no_user`, `other_user`,
+`refresh_token_invalid`, `refresh_token_reused`, `email_taken`, `user_metadata_too_large`, `no_user`, `other_user`,
 `insufficient_user_authentication`, `identity_not_found`, `session_not_found`, `identity_taken`, `identity_linked`,
 `last_identity`, `hook_refused`, `too_many_emails`, `too_many_clients`, `client_token`, `client_revoked`,
 `client_not_found`, `invalid_client`, `invalid_scope`, `invalid_target`, `unsupported_grant_type`, `server_error`,
