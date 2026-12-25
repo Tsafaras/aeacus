@@ -1466,7 +1466,10 @@ async fn the_gitlab_preset_proves_a_user_again_by_the_weaker_proof() {
         assert!(proved.ok()["auth_time"].is_number(), "{}", proved.text);
     }
     let entries = h.audit(&user.id).await;
-    let proofs: Vec<_> = entries.iter().filter(|entry| entry["action"] == "proved_again").collect();
+    let proofs: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["action"] == "proved_again")
+        .collect();
     assert_eq!(proofs.len(), 2);
     assert!(proofs.iter().all(|entry| entry["weak"] == json!(true)), "{proofs:?}");
     let renewed = h.refresh(&session.body["refresh_token"]).await;

@@ -177,7 +177,11 @@ impl ByHand {
         let data = [self.data(USER | CREATED | backup), id, self.public_key()].concat();
         let head = b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x59";
         let object = [&head[..], &length(&data), &data].concat();
-        self.says("webauthn.create", options, |_| json!({"attestationObject": URL_SAFE_NO_PAD.encode(object)}))
+        self.says(
+            "webauthn.create",
+            options,
+            |_| json!({"attestationObject": URL_SAFE_NO_PAD.encode(object)}),
+        )
     }
 
     /// A sign-in's answer.
@@ -193,7 +197,11 @@ impl ByHand {
 
     /// Adds its passkey to its user, signed in with the token.
     async fn add(&self, h: &Harness, token: &str, backup: u8) -> Answer {
-        let asked = h.as_user(token, "POST", "/passkeys/register", json!({})).await.ok().clone();
+        let asked = h
+            .as_user(token, "POST", "/passkeys/register", json!({}))
+            .await
+            .ok()
+            .clone();
         let made = self.made(&asked["options"], backup);
         let body = json!({"challenge_id": asked["challenge_id"], "credential": made, "name": "By hand"});
         h.as_user(token, "POST", "/passkeys", body).await
@@ -416,12 +424,20 @@ async fn a_passkey_of_each_algorithm_signs_in_and_its_eligibility_for_backup_nev
             device.sign_in(&h, changed, |_| {}).await.refused(401, REFUSED);
             let entries = h.audit(&user.id).await;
             let reasons: Vec<&str> = entries.iter().filter_map(|entry| entry["reason"].as_str()).collect();
-            assert_eq!(reasons, ["bad_signature", "bad_signature", "invalid_answer"], "{algorithm:?} {backup}");
+            assert_eq!(
+                reasons,
+                ["bad_signature", "bad_signature", "invalid_answer"],
+                "{algorithm:?} {backup}"
+            );
 
             // It still signs in, and what is kept is what its answers said: backed up no more, if it was.
             let state = |kept: &Value| {
                 let flag = |name: &str| kept["cred"][name].as_bool().unwrap();
-                (flag("backup_eligible"), flag("backup_state"), kept["cred"]["counter"].as_u64().unwrap())
+                (
+                    flag("backup_eligible"),
+                    flag("backup_state"),
+                    kept["cred"]["counter"].as_u64().unwrap(),
+                )
             };
             device.sign_in(&h, backup, |_| {}).await.ok();
             let synced = backup == SYNCED;
@@ -724,7 +740,12 @@ async fn an_origin_that_may_frame_a_sign_in_is_secure_and_has_no_path() {
         Passkeys::new(Arc::new(unreached_store()), settings).is_ok()
     };
     assert!(made("https://other.example.test:8443") && made("http://localhost:9000"));
-    for refused in ["http://other.example.test", "https://other.example.test/app", "other.example.test", "*"] {
+    for refused in [
+        "http://other.example.test",
+        "https://other.example.test/app",
+        "other.example.test",
+        "*",
+    ] {
         assert!(!made(refused), "{refused}");
     }
 }

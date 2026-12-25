@@ -4,7 +4,7 @@ The toolchain is pinned (`rust-toolchain.toml`) and the lockfile committed. `car
 and the git hooks (`prek install`) are there, and that PostgreSQL answers. A change passes all of these:
 
 ```sh
-cargo fmt --all --check
+cargo fmt --all --check -- tests/each/*.rs   # it doesn't see the files a macro loads
 cargo lint                  # clippy, all targets and features, warnings denied
 cargo test --all-features
 cargo deny check            # advisories, licences, sources

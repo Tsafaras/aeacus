@@ -76,8 +76,9 @@ No stubs for what isn't built. No new dependency for a few lines. An account is 
   the server `AUTH_TEST_DATABASE_URL` names, by default this repository's own (`compose.yaml`), and
   **skip silently** when none answers there: `docker compose up --detach --wait` starts it; never use
   another project's database.
-- A change passes: `cargo fmt --all --check`, `cargo clippy --all-features --all-targets -- -D warnings`,
-  a build of each feature alone, `cargo test --all-features`, `cargo deny check`.
+- A change passes: `cargo fmt --all --check -- tests/each/*.rs` (a macro loads those, and rustfmt doesn't see them),
+  `cargo clippy --all-features --all-targets -- -D warnings`, a build of each feature alone,
+  `cargo test --all-features`, `cargo deny check`.
 - `unsafe`, `unwrap`, `expect`, `panic`, `todo` and `dbg!` are denied.
 - Comments are short plain sentences that say why.
 

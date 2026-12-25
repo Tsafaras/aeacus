@@ -479,10 +479,7 @@ async fn a_mail_server_that_is_away_is_told_to_the_audit_log_alone() {
 #[tokio::test]
 async fn asking_for_an_e_mail_is_answered_the_same_whatever_becomes_of_it() {
     let request = "0123456789abcdef".repeat(4);
-    for (route, expected) in [
-        ("/magic-link", link_terms()),
-        ("/email-code", code_answer(&request)),
-    ] {
+    for (route, expected) in [("/magic-link", link_terms()), ("/email-code", code_answer(&request))] {
         let h = harness!(|config| config.emails_per_hour = 4, None);
         let nobody = format!("nobody-{}@example.test", Uuid::new_v4().simple());
         let unconfirmed = h.user(json!({"confirmed": false})).await;
@@ -1524,7 +1521,10 @@ async fn a_user_s_metadata_is_held_to_its_size_whoever_writes_it() {
     let change = json!({"user_metadata": metadata_of(2048), "app_metadata": {"plan": "paid"}, "banned": true});
     h.admin("PATCH", &path, change).await.refused(400, CODE);
     let kept = h.admin("GET", &path, Value::Null).await.ok().clone();
-    assert_eq!((&kept["user_metadata"], &kept["app_metadata"]), (&json!({"k": 1}), &json!({})));
+    assert_eq!(
+        (&kept["user_metadata"], &kept["app_metadata"]),
+        (&json!({"k": 1}), &json!({}))
+    );
     assert_eq!(kept["banned"], false);
     let change = json!({"user_metadata": {"k": null, "note": "ω"}, "app_metadata": metadata_of(4096)});
     h.admin("PATCH", &path, change).await.ok();

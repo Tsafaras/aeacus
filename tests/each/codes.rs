@@ -109,12 +109,7 @@ async fn a_code_is_e_mailed_typed_and_gives_a_session_once() {
     assert!(stored(&h, &user).await.is_empty());
     assert_eq!(
         h.audited(&user.id).await,
-        [
-            "sign_in_requested",
-            "signed_in",
-            "token_refreshed",
-            "user_created"
-        ]
+        ["sign_in_requested", "signed_in", "token_refreshed", "user_created"]
     );
     let audit = h.audit(&user.id).await;
     assert_eq!(
@@ -331,7 +326,12 @@ async fn a_request_that_is_not_of_the_form_given_out_is_refused_by_its_shape() {
     given.insert(asks(&h, &user.email).await);
     assert_eq!(given.len(), 3);
     for request in given {
-        assert!(request.len() == 64 && request.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(
+            request.len() == 64
+                && request
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
         // One sent is given back.
         let asked = json!({"email": user.email, "request": request});
         let answer = h.call("POST", "/email-code", asked).await;
@@ -655,9 +655,7 @@ async fn a_stranger_who_knows_the_address_does_not_end_its_code_or_its_link() {
     let code = h.code_to(&user.email);
     let request = asks(&h, &user.email).await;
     for _ in 0..5 {
-        typed_at(&h, &request, &wrong(&code))
-            .await
-            .refused(401, "code_invalid");
+        typed_at(&h, &request, &wrong(&code)).await.refused(401, "code_invalid");
     }
     assert_eq!(h.emails_to(&user.email), 1);
     h.verify_code(&user.email, &code).await.ok();
@@ -711,9 +709,7 @@ async fn a_try_is_written_down_whether_or_not_its_request_has_a_code() {
     let code = wrong(&h.code_to(&user.email));
     for request in &requests {
         for tries in 1..=3 {
-            typed_at(&h, request, &code)
-                .await
-                .refused(401, "code_invalid");
+            typed_at(&h, request, &code).await.refused(401, "code_invalid");
             let hash = sha256_hex(request);
             let counted = h.db.the_cell("email_codes", "attempts", "request_hash", &hash).await;
             assert_eq!(counted, tries);
