@@ -37,7 +37,9 @@ Kubernetes cluster's. A client is made with one of them and the `sub` its tokens
   its `iss` and `sub` exactly the client's; this server's issuer in its `aud`; its `exp` not passed, its
   `nbf` passed. The keys are fetched and kept as [a provider's](oidc.md#calls-to-a-provider).
 - **A key's algorithm** is one of RS256, RS384, RS512, PS256, PS384, PS512, ES256 and ES384 (RFC 7518 section 3.1),
-  or EdDSA with Ed25519 (RFC 8037): its `alg`, or, without one, the one its type and curve allow, RS256 for RSA.
+  or Ed25519: its `alg`, or, without one, the one its type and curve allow, RS256 for RSA. Ed25519 has two names, and
+  a token says its key's: `Ed25519` (RFC 9864 section 2.2), or the older `EdDSA` (RFC 8037 section 3.1). A key without
+  an `alg` is the same key by both (RFC 9864 section 5), so its tokens may say either.
 - **An issuer's key that can't be used is left out** (RFC 7517 section 5), and a token under it is under no key
   (`unknown_key`): an RSA key under 2048 bits (RFC 7518 sections 3.3 and 3.5), an Ed25519 key not of 32 bytes (RFC
   8032 section 5.1.5), a point that is not on its curve, a key whose type or curve is not its `alg`'s, or one for

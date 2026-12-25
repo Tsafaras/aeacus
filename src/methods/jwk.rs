@@ -16,7 +16,8 @@ use crate::core::jwt::{PublicKey, decoded, point};
 pub(crate) struct Key {
     /// Its name, if it has one.
     pub(crate) kid: Option<String>,
-    alg: &'static str,
+    /// What its tokens say as their `alg`: one algorithm, whose names may be two.
+    algs: &'static [&'static str],
     key: ParsedPublicKey,
 }
 
@@ -43,29 +44,31 @@ impl Key {
         let ec = |algorithm: &'static EcdsaVerificationAlgorithm, size| {
             ParsedPublicKey::new(algorithm, point(field("x")?, field("y")?, size)?).ok()
         };
-        let (alg, key) = match (field("kty")?, field("crv"), field("alg")) {
-            ("RSA", _, None | Some("RS256")) => ("RS256", rsa(&RSA_PKCS1_2048_8192_SHA256)),
-            ("RSA", _, Some("RS384")) => ("RS384", rsa(&RSA_PKCS1_2048_8192_SHA384)),
-            ("RSA", _, Some("RS512")) => ("RS512", rsa(&RSA_PKCS1_2048_8192_SHA512)),
-            ("RSA", _, Some("PS256")) => ("PS256", rsa(&RSA_PSS_2048_8192_SHA256)),
-            ("RSA", _, Some("PS384")) => ("PS384", rsa(&RSA_PSS_2048_8192_SHA384)),
-            ("RSA", _, Some("PS512")) => ("PS512", rsa(&RSA_PSS_2048_8192_SHA512)),
-            ("EC", Some("P-256"), None | Some("ES256")) => ("ES256", ec(&ECDSA_P256_SHA256_FIXED, 32)),
-            ("EC", Some("P-384"), None | Some("ES384")) => ("ES384", ec(&ECDSA_P384_SHA384_FIXED, 48)),
-            // RFC 8037 section 3.1.
-            ("OKP", Some("Ed25519"), None | Some("EdDSA")) => {
-                ("EdDSA", ParsedPublicKey::new(&ED25519, decoded(field("x")?)?).ok())
-            }
+        let ed25519 = || ParsedPublicKey::new(&ED25519, decoded(field("x")?)?).ok();
+        let (algs, key): (&[&str], _) = match (field("kty")?, field("crv"), field("alg")) {
+            ("RSA", _, None | Some("RS256")) => (&["RS256"], rsa(&RSA_PKCS1_2048_8192_SHA256)),
+            ("RSA", _, Some("RS384")) => (&["RS384"], rsa(&RSA_PKCS1_2048_8192_SHA384)),
+            ("RSA", _, Some("RS512")) => (&["RS512"], rsa(&RSA_PKCS1_2048_8192_SHA512)),
+            ("RSA", _, Some("PS256")) => (&["PS256"], rsa(&RSA_PSS_2048_8192_SHA256)),
+            ("RSA", _, Some("PS384")) => (&["PS384"], rsa(&RSA_PSS_2048_8192_SHA384)),
+            ("RSA", _, Some("PS512")) => (&["PS512"], rsa(&RSA_PSS_2048_8192_SHA512)),
+            ("EC", Some("P-256"), None | Some("ES256")) => (&["ES256"], ec(&ECDSA_P256_SHA256_FIXED, 32)),
+            ("EC", Some("P-384"), None | Some("ES384")) => (&["ES384"], ec(&ECDSA_P384_SHA384_FIXED, 48)),
+            // RFC 8037 section 3.1's name for it, or RFC 9864 section 2.2's. A key without an `alg` is the same key by
+            // either name (its section 5), so a token of it may say either.
+            ("OKP", Some("Ed25519"), None) => (&["EdDSA", "Ed25519"], ed25519()),
+            ("OKP", Some("Ed25519"), Some("EdDSA")) => (&["EdDSA"], ed25519()),
+            ("OKP", Some("Ed25519"), Some("Ed25519")) => (&["Ed25519"], ed25519()),
             _ => return None,
         };
         let kid = field("kid").map(str::to_owned);
-        Some(Self { kid, alg, key: key? })
+        Some(Self { kid, algs, key: key? })
     }
 }
 
 impl PublicKey for Key {
     fn is_for(&self, alg: &str) -> bool {
-        alg == self.alg
+        self.algs.contains(&alg)
     }
 
     fn verifies(&self, signed: &[u8], signature: &[u8]) -> bool {

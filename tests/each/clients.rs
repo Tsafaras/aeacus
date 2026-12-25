@@ -905,6 +905,8 @@ async fn an_issuer_s_key_that_does_not_fit_its_algorithm_is_left_out() {
     let cases = [
         ("P-256", p256(), ES256, json!({}), None),
         ("a zero before its modulus", rsa(), RS256, longer, None),
+        // RFC 9864 section 2.2.
+        ("by its new name", ed25519(), EdDSA, json!({"alg": "Ed25519"}), None),
         ("RSA as ES256", rsa(), RS256, json!({"alg": "ES256"}), unknown),
         ("P-256 as RS256", p256(), ES256, json!({"alg": "RS256"}), unknown),
         ("P-256 as ES384", p256(), ES256, json!({"alg": "ES384"}), unknown),
