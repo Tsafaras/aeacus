@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::common::clients::*;
 use crate::common::leaks::{Part, Probe, Recording, Rule, Situation, check};
+use crate::common::tokens::*;
 use crate::common::*;
 use aeacus::core::model::User as Account;
 use aeacus::core::ports::{Clock, Keys, Mailer};
@@ -17,7 +18,11 @@ use aeacus::methods::clients::store::{ClientStore, Credential, NewClient};
 use aeacus::methods::clients::{JWT_BEARER, TOKEN_EXCHANGE};
 use aeacus::{Clients, Secret, SignInMethod};
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use chrono::{Duration, Utc};
+use jsonwebtoken::jwk::Jwk;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -578,8 +583,14 @@ async fn a_client_revoked_or_run_out_is_deleted_after_a_while_and_an_assertion_a
 /// What a CI job's token says, as its platform signs it: about the job, for this server, for ten minutes.
 #[cfg(feature = "oidc")]
 fn job(h: &Harness, subject: &str) -> Value {
+    job_at(h, &ci(), subject)
+}
+
+/// The same of a job at an issuer.
+#[cfg(feature = "oidc")]
+fn job_at(h: &Harness, issuer: &str, subject: &str) -> Value {
     let now = h.clock.now().timestamp();
-    json!({"iss": ci(), "sub": subject, "aud": ISSUER, "iat": now, "exp": now + 600, "jti": Uuid::new_v4()})
+    json!({"iss": issuer, "sub": subject, "aud": ISSUER, "iat": now, "exp": now + 600, "jti": Uuid::new_v4()})
 }
 
 /// The token exchange, for a client, with a subject token.
@@ -598,20 +609,34 @@ async fn exchange(h: &Harness, client: &str, subject_token: &str, more: &[(&str,
 /// A client of a CI job's, made by an admin: its id.
 #[cfg(feature = "oidc")]
 async fn of_job(h: &Harness, user: &User, subject: &str) -> String {
-    let body = json!({"name": "CI", "scope": "deploy", "issuer": ci(), "subject": subject});
+    of_job_at(h, user, &ci(), subject).await
+}
+
+/// The same of a job at an issuer.
+#[cfg(feature = "oidc")]
+async fn of_job_at(h: &Harness, user: &User, issuer: &str, subject: &str) -> String {
+    let body = json!({"name": "CI", "scope": "deploy", "issuer": issuer, "subject": subject});
     let made = h
         .admin("POST", &format!("/admin/users/{}/clients", user.id), body)
         .await;
     let made = made.ok();
-    assert_eq!((&made["issuer"], &made["subject"]), (&json!(ci()), &json!(subject)));
+    assert_eq!((&made["issuer"], &made["subject"]), (&json!(issuer), &json!(subject)));
     made["id"].as_str().unwrap().to_owned()
 }
 
-/// An issuer the host trusts that is down: a tenant of the test's provider, this backend's own.
+/// A tenant of the test's provider that is this backend's own: one named `down` is down.
 #[cfg(feature = "oidc")]
-fn down() -> String {
+fn tenant(name: &str) -> String {
     let backend = if BACKEND.is_postgres() { "postgres" } else { "sqlite" };
-    format!("down-clients-{backend}")
+    format!("{name}-clients-{backend}")
+}
+
+/// The method with one more issuer the host trusts, a tenant.
+#[cfg(feature = "oidc")]
+fn trusting(store: &Arc<TestStore>, tenant: &str) -> Vec<Arc<dyn SignInMethod>> {
+    let mut settings = settings();
+    settings.issuers.push(crate::common::provider::issuer(tenant));
+    vec![Arc::new(Clients::new(store.clone(), settings).unwrap())]
 }
 
 #[cfg(feature = "oidc")]
@@ -619,17 +644,13 @@ fn down() -> String {
 async fn exchanges_at_once_share_one_fetch_of_an_issuer_that_is_down() {
     use crate::common::provider::{issuer, server};
     let methods = Methods {
-        others: |store| {
-            let mut settings = settings();
-            settings.issuers.push(issuer(&down()));
-            vec![Arc::new(Clients::new(store.clone(), settings).unwrap())]
-        },
+        others: |store| trusting(store, &tenant("down")),
         ..Methods::BOTH
     };
     let h = harness!(|_| {}, None, methods);
     // Signed by anyone, for a client nobody has: the issuer is asked for its keys all the same.
     let now = h.clock.now().timestamp();
-    let said = json!({"iss": issuer(&down()), "sub": "a-job", "aud": ISSUER, "exp": now + 600});
+    let said = json!({"iss": issuer(&tenant("down")), "sub": "a-job", "aud": ISSUER, "exp": now + 600});
     let (job_token, nobody) = (signed(STRANGER_JWKS, &said, None), Uuid::new_v4().to_string());
     let trade = || exchange(&h, &nobody, &job_token, &[]);
     let (a, b, c, d) = tokio::join!(trade(), trade(), trade(), trade());
@@ -638,9 +659,9 @@ async fn exchanges_at_once_share_one_fetch_of_an_issuer_that_is_down() {
         assert_eq!(answer.text, a.text, "the same refusal, to the byte");
     }
     // Those that waited on the fetch that failed made none of their own; the next tries again.
-    assert_eq!(server().hits(&down(), "discovery"), 1);
+    assert_eq!(server().hits(&tenant("down"), "discovery"), 1);
     trade().await;
-    assert_eq!(server().hits(&down(), "discovery"), 2);
+    assert_eq!(server().hits(&tenant("down"), "discovery"), 2);
 }
 
 #[cfg(feature = "oidc")]
@@ -786,18 +807,14 @@ async fn every_refusal_of_a_ci_job_s_token_is_the_same() {
 #[tokio::test]
 async fn an_issuer_s_key_of_the_wrong_length_is_no_key() {
     use crate::common::provider::{ODD_KEYS, RSA_1024, RSA_2048, Rsa};
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use jsonwebtoken::{Algorithm, Header};
     let h = harness!(|_| {}, None, CLIENTS);
     let user = h.user(json!({})).await;
     let subject = "project_path:group/app:ref_type:branch:ref:odd-keys";
     let id = of_job(&h, &user, subject).await;
     for (kid, _, _) in ODD_KEYS {
-        let header = json!({"alg": "EdDSA", "kid": kid}).to_string();
-        let said = URL_SAFE_NO_PAD.encode(job(&h, subject).to_string());
-        let signature = URL_SAFE_NO_PAD.encode([0; 64]);
-        let odd = format!("{}.{said}.{signature}", URL_SAFE_NO_PAD.encode(header));
+        let header = encoded(json!({"alg": "EdDSA", "kid": kid}).to_string());
+        let said = encoded(job(&h, subject).to_string());
+        let odd = format!("{header}.{said}.{}", encoded([0; 64]));
         refused_token(&exchange(&h, &id, &odd, &[]).await, "invalid_request");
     }
     let by = |key: Rsa| {
@@ -809,6 +826,198 @@ async fn an_issuer_s_key_of_the_wrong_length_is_no_key() {
     let reasons = h.reasons(|entry| entry["action"] == "client_token_refused" && entry["client_id"] == json!(id));
     assert_eq!(reasons.await, ["unknown_key"; ODD_KEYS.len() + 1]);
     exchange(&h, &id, &by(RSA_2048), &[]).await.ok();
+}
+
+#[cfg(feature = "oidc")]
+fn p384() -> EncodingKey {
+    let made = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    EncodingKey::from_ec_der(&made.serialize_der())
+}
+
+/// The key of RFC 8410 section 10.3.
+#[cfg(feature = "oidc")]
+fn ed25519() -> EncodingKey {
+    let der = "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+    EncodingKey::from_ed_der(&STANDARD.decode(der).unwrap())
+}
+
+/// Every algorithm an issuer may sign with, each by a key of its own `kid`; and none by a key that is
+/// another's, though it is the same RSA key: the algorithm is the key's (RFC 8725 section 3.1).
+#[cfg(feature = "oidc")]
+#[tokio::test]
+async fn an_issuer_signs_with_nine_algorithms_each_by_its_own_key() {
+    use crate::common::provider::{RSA_2048, issuer, server};
+    use Algorithm::{ES256, ES384, EdDSA, PS256, PS384, PS512, RS256, RS384, RS512};
+    let methods = Methods {
+        others: |store| trusting(store, &tenant("nine")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let rsa = [RS256, RS384, RS512, PS256, PS384, PS512].map(|algorithm| (algorithm, RSA_2048.signer()));
+    let mut signers = Vec::from(rsa);
+    signers.extend([(ES256, signer(JWKS)), (ES384, p384()), (EdDSA, ed25519())]);
+    let keys = signers.iter().map(|(algorithm, key)| {
+        let mut key = json!(Jwk::from_encoding_key(key, *algorithm).unwrap());
+        key["kid"] = json!(algorithm);
+        key
+    });
+    server().publish(&tenant("nine"), keys.collect());
+
+    let user = h.user(json!({})).await;
+    let issuer = issuer(&tenant("nine"));
+    let id = of_job_at(&h, &user, &issuer, "a-job").await;
+    let said = job_at(&h, &issuer, "a-job");
+    let kids = signers.iter().map(|(algorithm, _)| format!("{algorithm:?}"));
+    for ((algorithm, key), another) in signers.iter().zip(kids.cycle().skip(1)) {
+        let mut header = Header::new(*algorithm);
+        header.kid = Some(format!("{algorithm:?}"));
+        let good = jsonwebtoken::encode(&header, &said, key).unwrap();
+        let taken = exchange(&h, &id, &good, &[]).await;
+        assert_eq!(taken.status, 200, "{algorithm:?}: {}", taken.text);
+        header.kid = Some(another);
+        let another_s = jsonwebtoken::encode(&header, &said, key).unwrap();
+        refused_token(&exchange(&h, &id, &another_s, &[]).await, "invalid_request");
+    }
+    let reasons = h.reasons(|entry| entry["action"] == "client_token_refused" && entry["client_id"] == json!(id));
+    assert_eq!(reasons.await, ["wrong_algorithm"; 9]);
+}
+
+/// A key published for an algorithm that is not its kind's checks nothing, nor does one that is no point
+/// of its curve. One of a type or a curve not known is left out, and spoils none beside it (RFC 7517
+/// section 5).
+#[cfg(feature = "oidc")]
+#[tokio::test]
+async fn an_issuer_s_key_that_does_not_fit_its_algorithm_checks_nothing() {
+    use crate::common::provider::{RSA_2048, issuer, server};
+    use Algorithm::{ES256, ES384, EdDSA, RS256};
+    let methods = Methods {
+        others: |store| trusting(store, &tenant("misfit")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let (p256, rsa, x) = (|| signer(JWKS), RSA_2048.signer(), &public(JWKS)["x"]);
+    let (malformed, unknown) = (Some("malformed"), Some("unknown_key"));
+    // A key and what it signs with; what is published otherwise than it is; and why its token, which
+    // names the algorithm published, is refused.
+    let cases = [
+        ("P-256", p256(), ES256, json!({}), None),
+        ("RSA as ES256", rsa, RS256, json!({"alg": "ES256"}), malformed),
+        ("P-256 as RS256", p256(), ES256, json!({"alg": "RS256"}), malformed),
+        ("P-256 as ES384", p256(), ES256, json!({"alg": "ES384"}), malformed),
+        ("P-384 as ES256", p384(), ES384, json!({"alg": "ES256"}), malformed),
+        ("Ed25519 as ES256", ed25519(), EdDSA, json!({"alg": "ES256"}), malformed),
+        ("off its curve", p256(), ES256, json!({"y": x}), malformed),
+        ("a type not known", p256(), ES256, json!({"kty": "AKP"}), unknown),
+        ("a curve not known", p256(), ES256, json!({"crv": "secp256k1"}), unknown),
+    ];
+    let keys = cases.iter().map(|(kid, key, own, otherwise, _)| {
+        let mut key = json!(Jwk::from_encoding_key(key, *own).unwrap());
+        key["kid"] = json!(kid);
+        key.as_object_mut()
+            .unwrap()
+            .extend(otherwise.as_object().unwrap().clone());
+        key
+    });
+    let keys: Vec<Value> = keys.collect();
+    server().publish(&tenant("misfit"), keys.clone());
+
+    let user = h.user(json!({})).await;
+    let issuer = issuer(&tenant("misfit"));
+    let said = encoded(job_at(&h, &issuer, "a-job").to_string());
+    for ((kid, key, own, _, why), published) in cases.iter().zip(&keys) {
+        let id = of_job_at(&h, &user, &issuer, "a-job").await;
+        let header = encoded(json!({"alg": published["alg"], "kid": kid}).to_string());
+        let answer = exchange(&h, &id, &compact(&format!("{header}.{said}"), key, *own), &[]).await;
+        assert_eq!(answer.status == 200, why.is_none(), "{kid}: {}", answer.text);
+        let reasons = h.reasons(|entry| entry["action"] == "client_token_refused" && entry["client_id"] == json!(id));
+        assert_eq!(reasons.await, Vec::from_iter(*why), "{kid}");
+    }
+}
+
+/// RFC 7518 section 3.5: the salt is as long as the hash.
+#[cfg(feature = "oidc")]
+#[tokio::test]
+async fn an_issuer_s_pss_salt_is_as_long_as_the_hash() {
+    use crate::common::provider::{RSA_2048, issuer, server};
+    let methods = Methods {
+        others: |store| trusting(store, &tenant("salted")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let key = Jwk::from_encoding_key(&RSA_2048.signer(), Algorithm::PS256).unwrap();
+    server().publish(&tenant("salted"), vec![json!(key)]);
+    let user = h.user(json!({})).await;
+    let issuer = issuer(&tenant("salted"));
+    let id = of_job_at(&h, &user, &issuer, "a-job").await;
+    let said = job_at(&h, &issuer, "a-job").to_string();
+    let input = format!("{}.{}", encoded(r#"{"alg":"PS256"}"#), encoded(said));
+    let with_salt = |salt| format!("{input}.{}", encoded(RSA_2048.salted(&input, salt)));
+    exchange(&h, &id, &with_salt(32), &[]).await.ok();
+    // None, SHA-1's, one byte more, and the longest a key of 2048 bits has room for.
+    for salt in [0, 20, 33, 222] {
+        let answer = exchange(&h, &id, &with_salt(salt), &[]).await;
+        assert_eq!(answer.status, 400, "a salt of {salt}");
+    }
+    let reasons = h.reasons(|entry| entry["action"] == "client_token_refused" && entry["client_id"] == json!(id));
+    assert_eq!(reasons.await, ["bad_signature"; 4]);
+}
+
+/// What an assertion and an issuer's token are refused for in their form, each with the one refusal.
+#[cfg(feature = "oidc")]
+#[tokio::test]
+async fn a_token_good_but_for_its_form_is_refused() {
+    // An assertion whose claims can't be read names no client: the entries are told by the address.
+    let h = harness!(
+        |config| config.client_address_header = Some("X-Client-Address".to_owned()),
+        None,
+        CLIENTS
+    );
+    let user = h.user(json!({})).await;
+    let (id, job_s) = (keyed(&h, &user, "").await, of_job(&h, &user, "formed").await);
+    let made = |mut said: Value, jwks| {
+        said["nbf"] = json!(0);
+        tokens(
+            &json!({"alg": "ES256", "kid": "test-key", "typ": "JWT"}),
+            &said,
+            &signer(jwks),
+        )
+    };
+    let assertion = [
+        ("grant_type", "client_credentials"),
+        ("client_assertion_type", JWT_BEARER),
+    ];
+    let subject = [
+        ("grant_type", TOKEN_EXCHANGE),
+        ("client_id", &job_s),
+        ("subject_token_type", "urn:ietf:params:oauth:token-type:jwt"),
+    ];
+    let kinds = [
+        (&assertion[..], "client_assertion", made(claims(&h, &id), STRANGER_JWKS)),
+        (&subject[..], "subject_token", made(job(&h, "formed"), JWKS)),
+    ];
+    for (address, (pairs, name, (good, refused))) in ["192.0.2.1", "192.0.2.2"].into_iter().zip(kinds) {
+        let send = |token: &str| {
+            let form = form(&[pairs, &[(name, token)]].concat());
+            let form_type = ("content-type", "application/x-www-form-urlencoded");
+            let h = &h;
+            async move {
+                let headers = [form_type, ("x-client-address", address)];
+                h.send("POST", "/clients/token", &headers, Some(&form)).await
+            }
+        };
+        let refusal = send("no.token.").await.text;
+        let mut expected = vec![("no token".to_owned(), "malformed".to_owned())];
+        for (case, why, token) in refused {
+            assert_eq!(send(&token).await.text, refusal, "{case}");
+            // An assertion's `sub` is read first, for whose key to check it with.
+            let nobody_s = name == "client_assertion" && case == "`sub` a list";
+            expected.push((case, if nobody_s { "no_client" } else { why }.to_owned()));
+        }
+        let reasons = h.reasons(|entry| entry["action"] == "client_token_refused" && entry["ip"] == address);
+        let cases = expected.iter().map(|(case, _)| case.clone());
+        assert_eq!(cases.zip(reasons.await).collect::<Vec<_>>(), expected);
+        send(&good).await.ok();
+    }
 }
 
 // --- what none of it tells ------------------------------------------------------------------------------
