@@ -1402,7 +1402,7 @@ async fn a_token_nobody_signed_is_nobody_s() {
     // Its hour over, the token is refused; the refresh token outlives it.
     h.advance(3599);
     put(token.to_owned()).await.ok();
-    h.advance(2);
+    h.advance(1);
     let expired = put(token.to_owned()).await;
     assert_eq!(
         expired.refused(401, "token_invalid"),
@@ -2049,10 +2049,14 @@ async fn only_an_admin_key_is_an_admin() {
     claims["role"] = json!("admin");
     let token_with_role = h.keys.sign(claims.as_object().unwrap()).unwrap().into_inner();
     list(token_with_role).await.refused(403, "not_admin");
-    // An admin key is typed as one, signed by the host's key, made for this server alone, and not
-    // past its time: each without the others is no key.
+    // An admin key is typed as one, signed by the host's key, made for this server alone, and neither
+    // past its time nor before it: each without the others is no key.
     let good = json!({"aud": ISSUER, "exp": far});
     list(admin_signed(&good)).await.ok();
+    let now = h.clock.now().timestamp();
+    list(admin_signed(&json!({"aud": ISSUER, "exp": now + 1, "nbf": now})))
+        .await
+        .ok();
     for forged in [
         // The server's own key signs no admin key, and a stranger's none under the host's name.
         es256(Some("admin+jwt"), &good),
@@ -2066,6 +2070,9 @@ async fn only_an_admin_key_is_an_admin() {
         admin_signed(&json!({"exp": far})),
         // Past its time.
         admin_signed(&json!({"aud": ISSUER, "exp": far - 7200})),
+        admin_signed(&json!({"aud": ISSUER, "exp": now})),
+        // Before it.
+        admin_signed(&json!({"aud": ISSUER, "exp": far, "nbf": now + 1})),
         // A shared secret makes nothing: no HS256 token is taken.
         hs256(
             "a-secret-of-thirty-two-bytes-or-more-",

@@ -1398,8 +1398,19 @@ impl Core {
                 .as_f64()
                 .ok_or_else(|| token_invalid("exp claim must be a number"))?,
         };
-        if self.clock.now().timestamp() as f64 > exp {
+        // It ends in that second: "on or after which the JWT MUST NOT be accepted".
+        let now = self.clock.now().timestamp() as f64;
+        if now >= exp {
             return Err(token_invalid("token has invalid claims: token is expired"));
+        }
+        // Section 4.1.5: nor before its `nbf`, which a host may give an admin key.
+        if verified
+            .claims
+            .get("nbf")
+            .and_then(Value::as_f64)
+            .is_some_and(|nbf| now < nbf)
+        {
+            return Err(token_invalid("token has invalid claims: token is not valid yet"));
         }
         Ok(verified)
     }

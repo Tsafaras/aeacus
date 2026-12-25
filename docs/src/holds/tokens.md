@@ -26,8 +26,8 @@
     its claims (section 3.12);
   - `aud` is this server's issuer and nothing else (section 3.9), so a key for one server is none at
     another;
-  - `exp` is there and not passed (RFC 7519 section 4.1.4). How long it lasts is the host's choice; short is
-    safer.
+  - `exp` is there and not passed (RFC 7519 section 4.1.4), and an `nbf`, if there, has come (section 4.1.5).
+    How long it lasts is the host's choice; short is safer.
 - **Users are changed through the admin API, never in the database by hand.** A ban or a deletion made
   there skips the sessions it should end, the back ends it should tell, the notice and the audit entry.
 
