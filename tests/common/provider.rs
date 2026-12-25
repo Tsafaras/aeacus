@@ -53,6 +53,8 @@ pub enum Twist {
     ShortMac,
     /// The address only at UserInfo, and the access token to ask with ending in this.
     AccessTokenWith(&'static str),
+    /// The access token is of another type than `Bearer`.
+    OtherTokenType,
     /// The ID token is signed `RS256` by this key.
     Rsa(Rsa),
 }
@@ -70,6 +72,16 @@ pub struct Grant_ {
     /// When the user authenticated, said in the ID token: asked for by `max_age` (OpenID Connect Core
     /// section 3.1.2.1).
     pub auth_time: Option<i64>,
+}
+
+impl Grant_ {
+    fn token_type(&self) -> &'static str {
+        if self.twist == Twist::OtherTokenType {
+            "DPoP"
+        } else {
+            "Bearer"
+        }
+    }
 }
 
 pub struct Server {
@@ -221,7 +233,6 @@ pub async fn discovery(State(server): Provided, Path(tenant): Path<String>) -> R
     }))
 }
 
-/// The test's signing key, published: its public part.
 /// The test's signing key, published: its public part; and, once the tenant's key is rotated, the new
 /// one too, under its own `kid`.
 pub async fn jwks(State(server): Provided, Path(tenant): Path<String>) -> Response {
@@ -362,7 +373,7 @@ pub async fn token(State(server): Provided, Path(tenant): Path<String>, headers:
         (key, kid) = (signing_key(STRANGER_JWKS), ROTATED_KID.to_owned());
     }
     match grant.twist {
-        Twist::None => {}
+        Twist::None | Twist::OtherTokenType => {}
         Twist::WrongNonce => claims["nonce"] = json!("another-sign-in-s-nonce"),
         Twist::OtherKey => key = signing_key(STRANGER_JWKS),
         Twist::OtherIssuer => claims["iss"] = json!(issuer("other")),
@@ -394,8 +405,9 @@ pub async fn token(State(server): Provided, Path(tenant): Path<String>, headers:
     if let Twist::AccessTokenWith(end) = grant.twist {
         access.push_str(end);
     }
+    let kind = grant.token_type();
     server.tokens.lock().unwrap().insert(access.clone(), grant);
-    json(json!({"access_token": access, "token_type": "Bearer", "expires_in": 3600, "id_token": id_token}))
+    json(json!({"access_token": access, "token_type": kind, "expires_in": 3600, "id_token": id_token}))
 }
 
 /// UserInfo (OpenID Connect Core section 5.3), for the access token the token endpoint gave.
@@ -437,8 +449,9 @@ pub async fn github_token(State(server): Provided, body: Bytes) -> Response {
     };
     let access = Uuid::new_v4().to_string();
     server.issued.lock().unwrap().push(access.clone());
+    let kind = grant.token_type().to_ascii_lowercase();
     server.tokens.lock().unwrap().insert(access.clone(), grant);
-    json(json!({"access_token": access, "token_type": "bearer", "scope": "user:email"}))
+    json(json!({"access_token": access, "token_type": kind, "scope": "user:email"}))
 }
 
 pub fn github_grant(server: &Server, headers: &HeaderMap) -> Option<Grant_> {
