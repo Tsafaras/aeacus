@@ -1725,6 +1725,24 @@ async fn an_id_token_with_a_mac_is_refused_though_the_provider_lists_it() {
     signed_in_at(&h, &tenant("mac"), &user).await;
 }
 
+/// OpenID Connect Discovery 1.0 section 3: the authorization endpoint's URL "MUST use the https scheme". The
+/// browser is sent there with the `state`, so a document that names another is no more used than one that fails.
+#[tokio::test]
+async fn a_provider_whose_authorization_endpoint_is_not_https_is_not_used() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("plain")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let (_, challenge) = pkce();
+    let uri = format!(
+        "/oidc/{}/authorize?code_challenge={challenge}&code_challenge_method=S256",
+        tenant("plain")
+    );
+    let started = h.send("GET", &uri, &[], None).await;
+    started.refused(502, "provider_unavailable");
+}
+
 #[tokio::test]
 async fn sign_ins_at_once_share_one_fetch_of_a_provider_that_is_down() {
     let methods = Methods {

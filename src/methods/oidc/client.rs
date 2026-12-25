@@ -191,6 +191,14 @@ impl Http {
         if metadata.issuer() != issuer {
             return Err(refused("discovery_failed", "the document names another issuer"));
         }
+        // OpenID Connect Discovery 1.0 section 3: "This URL MUST use the https scheme". The browser is sent
+        // there, so it never goes through `To`, which holds our own calls to HTTPS.
+        if metadata.authorization_endpoint().url().scheme() != "https" {
+            return Err(refused(
+                "discovery_failed",
+                "the authorization endpoint is not at an https:// URL",
+            ));
+        }
         // A MAC is taken for no signature, though OpenID Connect Core section 3.1.3.7 (step 8) has one: its key
         // is the client secret, which is shared. Every verifier has its algorithms from here, so none computes one.
         let listed = metadata.id_token_signing_alg_values_supported().iter();

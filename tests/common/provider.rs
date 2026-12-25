@@ -193,9 +193,14 @@ pub async fn discovery(State(server): Provided, Path(tenant): Path<String>) -> R
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let issuer = format!("{}/{tenant}", server.base);
+    let mut authorize = format!("{issuer}/authorize");
+    // A tenant named `plain-...` sends the browser to sign in over plain HTTP.
+    if tenant.starts_with("plain-") {
+        authorize = authorize.replacen("https://", "http://", 1);
+    }
     cached(json!({
         "issuer": issuer,
-        "authorization_endpoint": format!("{issuer}/authorize"),
+        "authorization_endpoint": authorize,
         "token_endpoint": format!("{issuer}/token"),
         "jwks_uri": format!("{issuer}/jwks"),
         "userinfo_endpoint": format!("{issuer}/userinfo"),

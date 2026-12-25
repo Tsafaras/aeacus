@@ -128,7 +128,8 @@ A flow started without `intent` is a new sign-in, whoever's cookie the browser s
 ## Calls to a provider
 
 - **Over HTTPS, following no redirect**, with the timeout, and only to the URLs its discovery document names, or for
-  GitHub its settings.
+  GitHub its settings. The browser is sent over HTTPS too: a document whose `authorization_endpoint` is not
+  `https://` is refused (OpenID Connect Discovery 1.0 section 3).
   The client authenticates with `client_secret_basic`, unless the provider lists only `client_secret_post`; to
   GitHub, in the body.
 - **Its document and keys are kept in memory** for its answer's `max-age`, held between five minutes and a day;
