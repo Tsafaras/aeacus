@@ -12,6 +12,7 @@ use aeacus::{Oidc, OidcSettings, Secret, SignInMethod};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -94,9 +95,10 @@ pub struct Server {
     pub issued: Mutex<Vec<String>>,
     /// How often each tenant's discovery document and keys were asked for.
     pub hits: Mutex<HashMap<String, usize>>,
-    /// What a test has it answer at a path, in place of what it would: the status, the content type and
-    /// the body.
-    pub played: Mutex<HashMap<String, (u16, &'static str, String)>>,
+    /// What a test has it answer at a path, in place of what it would.
+    pub played: Mutex<HashMap<String, Played>>,
+    /// The last request each path had, with its body.
+    pub asked: Mutex<HashMap<String, (Parts, String)>>,
     /// The tenants whose signing key was rotated.
     pub rotated: Mutex<std::collections::HashSet<String>>,
     /// The logout requests a back end of the host's got here: how it was to answer, the request's
@@ -143,6 +145,7 @@ pub async fn serve(ready: std::sync::mpsc::Sender<&'static Server>) {
         issued: Mutex::default(),
         hits: Mutex::default(),
         played: Mutex::default(),
+        asked: Mutex::default(),
         rotated: Mutex::default(),
         logouts: Mutex::default(),
     }));
@@ -176,16 +179,34 @@ pub async fn serve(ready: std::sync::mpsc::Sender<&'static Server>) {
 
 pub type Provided = State<&'static Server>;
 
-/// What a test plays at a path, or else the providers' own answer.
+/// An answer as a test has it: the status, the content type if there is one, or a redirect's location,
+/// and the body.
+pub type Played = (u16, String, String);
+
+/// A good answer that is JSON.
+pub fn good(body: &Value) -> Played {
+    (200, "application/json".to_owned(), body.to_string())
+}
+
+/// What a test plays at a path, to be kept ten minutes, or else the providers' own answer.
 pub async fn played(State(server): Provided, request: Request, next: Next) -> Response {
-    let played = server.played.lock().unwrap().get(request.uri().path()).cloned();
-    match played {
-        Some((status, content_type, body)) => {
-            let status = StatusCode::from_u16(status).unwrap();
-            (status, [("content-type", content_type)], body).into_response()
-        }
-        None => next.run(request).await,
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let path = parts.uri.path().to_owned();
+    let asked = (parts.clone(), String::from_utf8(body.to_vec()).unwrap());
+    server.asked.lock().unwrap().insert(path.clone(), asked);
+    let played = server.played.lock().unwrap().get(&path).cloned();
+    let Some((status, said, text)) = played else {
+        return next.run(Request::from_parts(parts, body.into())).await;
+    };
+    let mut answer = Response::builder()
+        .status(status)
+        .header("cache-control", "max-age=600");
+    if !said.is_empty() {
+        let redirect = (300..400).contains(&status);
+        answer = answer.header(if redirect { "location" } else { "content-type" }, said);
     }
+    answer.body(text.into()).unwrap()
 }
 
 /// A back end of the host's, told that a session ended: it answers with the status its path names.
@@ -202,14 +223,18 @@ pub async fn logout(State(server): Provided, Path(answer): Path<String>, headers
 
 impl Server {
     /// Has a path of a tenant's (`token`) answer this from now on: a tenant no other test uses.
-    pub fn play(&self, tenant: &str, path: &str, answer: (u16, &'static str, String)) {
+    pub fn play(&self, tenant: &str, path: &str, answer: Played) {
         self.played.lock().unwrap().insert(format!("/{tenant}/{path}"), answer);
     }
 
     /// Has a tenant publish these keys and no other.
     pub fn publish(&self, tenant: &str, keys: Vec<Value>) {
-        let keys = json!({ "keys": keys }).to_string();
-        self.play(tenant, "jwks", (200, "application/json", keys));
+        self.play(tenant, "jwks", good(&json!({ "keys": keys })));
+    }
+
+    /// The last request a path of a tenant's had, with its body.
+    pub fn asked(&self, tenant: &str, path: &str) -> (Parts, String) {
+        self.asked.lock().unwrap()[&format!("/{tenant}/{path}")].clone()
     }
 
     fn hit(&self, tenant: &str, what: &str) {
@@ -238,13 +263,21 @@ pub async fn discovery(State(server): Provided, Path(tenant): Path<String>) -> R
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    let issuer = format!("{}/{tenant}", server.base);
+    cached(document(&tenant))
+}
+
+/// Where a tenant's discovery document is.
+pub const DOCUMENT: &str = ".well-known/openid-configuration";
+
+/// A tenant's discovery document.
+pub fn document(tenant: &str) -> Value {
+    let issuer = issuer(tenant);
     let mut authorize = format!("{issuer}/authorize");
     // A tenant named `plain-...` sends the browser to sign in over plain HTTP.
     if tenant.starts_with("plain-") {
         authorize = authorize.replacen("https://", "http://", 1);
     }
-    cached(json!({
+    json!({
         "issuer": issuer,
         "authorization_endpoint": authorize,
         "token_endpoint": format!("{issuer}/token"),
@@ -259,7 +292,7 @@ pub async fn discovery(State(server): Provided, Path(tenant): Path<String>) -> R
         "token_endpoint_auth_methods_supported": ["client_secret_basic"],
         // RFC 9207 section 3: this provider says it sends `iss` with its answers.
         "authorization_response_iss_parameter_supported": true,
-    }))
+    })
 }
 
 /// The test's signing key, published: its public part; and, once the tenant's key is rotated, the new
@@ -578,12 +611,15 @@ pub fn settings() -> OidcSettings {
 /// The method with one provider, the tenant of that name, alone: what it keeps is the test's own.
 pub fn at_tenant(store: &Arc<TestStore>, tenant: &str) -> Vec<Arc<dyn SignInMethod>> {
     let secret = Secret::new(CLIENT_SECRET.to_owned());
-    let mut settings = OidcSettings::new(vec![Provider::openid_connect(
-        tenant,
-        &issuer(tenant),
-        CLIENT_ID,
-        secret,
-    )]);
+    at_provider_of(
+        store,
+        Provider::openid_connect(tenant, &issuer(tenant), CLIENT_ID, secret),
+    )
+}
+
+/// The same, with a provider as the test sets it.
+pub fn at_provider_of(store: &Arc<TestStore>, provider: Provider) -> Vec<Arc<dyn SignInMethod>> {
+    let mut settings = OidcSettings::new(vec![provider]);
     settings.roots = Some(server().roots.clone());
     vec![Arc::new(Oidc::new(store.clone(), settings).unwrap())]
 }
