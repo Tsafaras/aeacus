@@ -33,7 +33,12 @@ A passkey is a key pair made on the user's device and bound to the site (WebAuth
 - **What is kept**: the public key, the counter, the flags, a name the user gives it, and when it was added.
   It is removed as any way in is.
 
-**A deviation**: the user handle is the user's id, 16 random bytes, where section 14.6.1 recommends 64.
+**A deviation**: EdDSA is not offered, though section 5.4 says a site that wants a wide range of authenticators
+SHOULD offer it with ES256 and RS256. `webauthn-rs` can't check its signatures. A device that makes no other kind of
+key can't be added; one that makes several makes a key of a kind that is offered (ES384, RS256 and ES256, in that
+order).
+
+**Another**: the user handle is the user's id, 16 random bytes, where section 14.6.1 recommends 64.
 `webauthn-rs` takes a UUID, and the id says nothing personal, which is what the section is after.
 
 ## In a frame
