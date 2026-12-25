@@ -15,8 +15,8 @@
 //! - a counter that goes backwards is refused, the audit log saying `counter_backwards` (section 6.1.1);
 //! - a sign-in names no user: the device offers the site's discoverable credentials, and the answer's
 //!   user handle names the user, checked against the passkey's owner (section 7.2 step 6);
-//! - every refusal of a sign-in is the same, to the byte, after the same store calls; a credential
-//!   nobody has is checked against one of nobody's (section 14.6.2).
+//! - every refusal of a sign-in is the same, to the byte, after the same store calls and as many
+//!   signatures checked, whatever is stored for its credential, or if nothing is (section 14.6.2).
 
 use std::sync::Arc;
 
@@ -29,8 +29,8 @@ use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 use webauthn_rs::prelude::{
-    DiscoverableAuthentication, Passkey, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
-    Webauthn, WebauthnBuilder, WebauthnError,
+    COSEKeyType, DiscoverableAuthentication, Passkey, PasskeyRegistration, PublicKeyCredential,
+    RegisterPublicKeyCredential, Webauthn, WebauthnBuilder, WebauthnError,
 };
 
 use super::{Proof, SignInMethod};
@@ -218,20 +218,73 @@ fn name_of(name: Option<String>) -> Result<String, AuthError> {
     Ok(name)
 }
 
-/// A record of nobody's, for a credential nobody has: its public key is one whose private key nobody
-/// here holds, so the answer is checked as fully as against a real one, and refused.
-fn nobody(credential_id: &str) -> Value {
-    json!({"cred": {
-        "cred_id": credential_id,
-        "cred": {"type_": "ES256", "key": {"EC_EC2": {"curve": "SECP256R1",
-            "x": [194, 126, 127, 109, 252, 23, 131, 21, 252, 6, 223, 99, 44, 254, 140, 27, 230, 17, 94, 5, 133, 28,
-                104, 41, 144, 69, 171, 149, 161, 26, 200, 243],
-            "y": [143, 123, 183, 156, 24, 178, 21, 248, 117, 159, 162, 69, 171, 52, 188, 252, 26, 59, 6, 47, 103, 92,
-                19, 58, 117, 103, 249, 0, 219, 8, 95, 196]}}},
-        "counter": 0, "transports": null, "user_verified": true, "backup_eligible": false, "backup_state": false,
-        "registration_policy": "required", "extensions": {},
-        "attestation": {"data": "None", "metadata": "None"}, "attestation_format": "none"
-    }})
+/// Where a record says whether its passkey may be backed up.
+const ELIGIBLE: &str = "/cred/backup_eligible";
+
+/// Records of nobody's, one of each algorithm the library offers at a registration: their public keys are
+/// ones whose private keys nobody here holds.
+fn nobody(credential_id: &str) -> Vec<Value> {
+    let keys = [
+        json!({"type_": "ES256", "key": {"EC_EC2": {"curve": "SECP256R1",
+            "x": "wn5_bfwXgxX8Bt9jLP6MG-YRXgWFHGgpkEWrlaEayPM",
+            "y": "j3u3nBiyFfh1n6JFqzS8_Bo7Bi9nXBM6dWf5ANsIX8Q"}}}),
+        json!({"type_": "ES384", "key": {"EC_EC2": {"curve": "SECP384R1",
+            "x": "0OvldoEnbcfeQNhEQXuQRxJAmuAVqA-kw0P0WbOpc406gQQN9mT1_GyGg-zVpLFJ",
+            "y": "74Ke8Ij4DlCO9n9R4ezlcs2N4-1h8h7kLmdYqB9XlnZJxYL75_d6DtPMVa7OapA6"}}}),
+        json!({"type_": "RS256", "key": {"RSA": {"e": [1, 0, 1], "n": concat!(
+            "0OG5QSH53oz6bnNn6wIaeCJyLBKhvdHhO9QI2Gd8Vc-ZU-h52lSuOiGdFZF8Jez7CqKsw6uTF4CAdo9J92YXRIBRY6",
+            "4B13gf8QlF5jnoPS_xDMHZ54zj5Xp4jA41S-cFgpdkQlJabyZ2GAtvjB_e55Ikqk_YfcD46_xAz2DukrhNjdUMSoWq",
+            "6ZTq3RP9A3r7Vyhgtu5cH6kAo4ZYnTkG2PrBHiuNqdv8Nog6FafJ1hNXIlTO8Bs_KD5RkgTjbGGZa7_N-8QfdR2iyB",
+            "pkRKCIEvZoCqqz8nwkzjXS2qYMoAvP3Zs8Beaok_wFvTLhAUpI1J2vJ69WoTQkvmr9lRFCuQ"
+        )}}}),
+    ];
+    let record = |key| {
+        json!({"cred": {
+            "cred_id": credential_id, "cred": key,
+            "counter": 0, "transports": null, "user_verified": true, "backup_eligible": false, "backup_state": false,
+            "registration_policy": "required", "extensions": {},
+            "attestation": {"data": "None", "metadata": "None"}, "attestation_format": "none"
+        }})
+    };
+    keys.into_iter().map(record).collect()
+}
+
+/// What a sign-in's answer is checked against, one after the other: the record stored for its credential
+/// first, if there is one, and nobody's of every other algorithm, since a signature of each takes its own
+/// time. All say of the backup what the answer says (the BE flag, section 6.1), which the library compares
+/// before the signature: the stored one is held to it after ([`Passkeys::check`]). So an answer costs the
+/// same whatever is stored for its credential, and if nothing is.
+fn records(answer: &PublicKeyCredential, credential_id: &str, stored: Option<&Value>) -> Vec<Value> {
+    let algorithm = |record: &Value| record.pointer("/cred/cred/type_").cloned();
+    let mut records = nobody(credential_id);
+    if let Some(stored) = stored {
+        records.retain(|record| algorithm(record) != algorithm(stored));
+        records.insert(0, stored.clone());
+    }
+    // The flags are the byte after the site's id's hash, of 32.
+    let flags = answer.response.authenticator_data.get(32);
+    let eligible = flags.is_some_and(|flags| flags & 0b1000 != 0);
+    for record in &mut records {
+        if let Some(kept) = record.pointer_mut(ELIGIBLE) {
+            *kept = eligible.into();
+        }
+    }
+    records
+}
+
+/// The answer as it is checked against a passkey. An RSA signature no less than the key's modulus is refused
+/// before any arithmetic (RFC 8017 section 5.2.2 step 1), so by one key and not by another: zero, which is
+/// no key's signature, is checked in its place, and is refused as late as any.
+fn for_key(answer: &PublicKeyCredential, passkey: &Passkey) -> PublicKeyCredential {
+    let mut answer = answer.clone();
+    let signature = &mut answer.response.signature;
+    if let COSEKeyType::RSA(key) = &passkey.get_public_key().key
+        && signature.len() == key.n.len()
+        && *signature >= key.n
+    {
+        signature.fill(0);
+    }
+    answer
 }
 
 /// What a client is shown of a passkey.
@@ -322,14 +375,18 @@ impl Passkeys {
         let state: DiscoverableAuthentication = serde_json::from_value(challenge.state).map_err(unreadable)?;
         // Section 14.6.2: "indistinguishable whether verification failed because the signature is invalid
         // or because no such user or credential is registered".
-        let record = found
-            .as_ref()
-            .map_or_else(|| nobody(&credential_id), |found| found.credential.clone());
-        let mut passkey: Passkey = serde_json::from_value(record).map_err(unreadable)?;
-        let checked = self
-            .webauthn
-            .finish_discoverable_authentication_v2(credential, state, &passkey);
-        let Some(found) = found else {
+        let stored = found.as_ref().map(|found| &found.credential);
+        let mut first = None;
+        for record in records(credential, &credential_id, stored) {
+            let passkey: Passkey = serde_json::from_value(record).map_err(unreadable)?;
+            let answer = for_key(credential, &passkey);
+            let checked = self
+                .webauthn
+                .finish_discoverable_authentication_v2(&answer, state.clone(), &passkey);
+            first.get_or_insert((passkey, checked));
+        }
+        // The first is the stored one's. What nobody's records said is let go.
+        let (Some(found), Some((mut passkey, checked))) = (found, first) else {
             return Err(trail.refuse("unknown_credential", refused()));
         };
         let result = match checked {
@@ -343,6 +400,12 @@ impl Passkeys {
                 return Err(trail.refuse(why, refused()));
             }
         };
+        // Step 19: whether a passkey may be backed up never changes. Not before the signature, as the library
+        // and the section have it: who can't sign would learn what is kept, by an answer that comes sooner.
+        let eligible = found.credential.pointer(ELIGIBLE).and_then(Value::as_bool);
+        if eligible != Some(result.backup_eligible()) {
+            return Err(trail.refuse("invalid_answer", refused()));
+        }
         // Section 7.2 step 6: with no user named before, the answer's user handle must be the owner's.
         if credential.get_user_unique_id() != Some(found.user.id.as_bytes().as_slice()) {
             return Err(trail.refuse("other_user_handle", refused()));

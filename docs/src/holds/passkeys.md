@@ -20,10 +20,15 @@ A passkey is a key pair made on the user's device and bound to the site (WebAuth
   step that makes the session. The client is never given the state to keep.
 - **A counter that goes backwards is refused** (section 7.2 step 22): the passkey may have been cloned. It is
   audited (`counter_backwards`) and logged. A device that keeps none, always zero, is accepted.
-- **Every refusal of a sign-in is the same `passkey_invalid`**, to the byte and after the same store calls. A
-  credential nobody has is checked against a record of nobody's, as fully (section 14.6.2). The library stops
-  at the first failed check, so times differ by what is wrong, never by whose credential it is. A banned user
-  is told so only for a right answer.
+- **Every refusal of a sign-in is the same `passkey_invalid`**, to the byte and after the same statements of the
+  store. A banned user is told so only for a right answer.
+- **Nor does its time tell whether a credential is someone's** (section 14.6.2). A signature of each algorithm
+  takes its own time, so an answer is checked against one record of each that a passkey may have (ES256, ES384,
+  RS256): the credential's own, if it is someone's, and nobody's for the rest. It stops at the first failed check,
+  so times differ by what is wrong with the answer, not by what is kept, but for the microseconds it takes to
+  read a row that is there.
+- **Whether a passkey may be backed up never changes** (section 7.2 step 19). An answer that says otherwise than
+  the registration is refused (`invalid_answer`), after its signature is checked, not before.
 - **What is kept**: the public key, the counter, the flags, a name the user gives it, and when it was added.
   It is removed as any way in is.
 

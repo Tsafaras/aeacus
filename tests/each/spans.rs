@@ -163,6 +163,51 @@ async fn a_request_is_a_span_and_its_statements_are_spans_under_it() {
     }
 }
 
+/// A passkey is looked up by the same statements whether its credential is someone's or nobody's: one more
+/// for a user's would tell, by the time it takes, that there is one (WebAuthn Level 3 section 14.6.2).
+#[cfg(feature = "passkeys")]
+#[tokio::test]
+async fn a_credential_is_looked_up_by_the_same_statements_whoever_has_it() {
+    use aeacus::methods::passkeys::store::{NewPasskey, PasskeyStore};
+
+    let h = harness!(|_| {}, None, Methods::CODE);
+    let user = h.user(json!({})).await;
+    let store = h.store();
+    let new = NewPasskey {
+        credential_id: Uuid::new_v4().to_string(),
+        credential: json!({}),
+        sign_count: 0,
+        name: "Phone".to_owned(),
+    };
+    let added = store.add_passkey(
+        user.id.parse().unwrap(),
+        &new,
+        chrono::Utc::now(),
+        entry("identity_added"),
+    );
+    assert!(added.await.unwrap().is_some());
+
+    let all = captured_spans();
+    let nobody_s = Uuid::new_v4().to_string();
+    let mut statements = Vec::new();
+    for (id, someone_s) in [(&new.credential_id, true), (&nobody_s, false)] {
+        let run = tracing::info_span!("a traced look-up", of = id.as_str());
+        let found = store.passkey(id).instrument(run).await.unwrap();
+        assert_eq!(found.is_some(), someone_s);
+        let all = all.0.lock().unwrap();
+        let is_run = |span: &Seen| span.name == "a traced look-up" && span.fields["of"] == *id;
+        let root = all.iter().position(is_run).unwrap();
+        let of_run = all.iter().filter(|span| span.root == root && span.name == "db.query");
+        statements.push(
+            of_run
+                .map(|span| span.fields["db.query.text"].clone())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(statements[0].len(), 2, "{statements:#?}");
+    assert_eq!(statements[0], statements[1]);
+}
+
 /// Two of a SQLite store's writers at once: the second's wait for its turn is a span, and the first, which
 /// waits for none, has no such span.
 #[tokio::test]

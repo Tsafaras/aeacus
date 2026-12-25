@@ -87,7 +87,8 @@ pub trait PasskeyStore: Send + Sync {
     async fn challenge(&self, id: Uuid) -> Result<Option<Challenge>, StoreError>;
     /// A user's registration challenge, used up as it is read, once.
     async fn take_challenge(&self, id: Uuid, user_id: Uuid) -> Result<Option<Challenge>, StoreError>;
-    /// The passkey of a credential's id, with its owner.
+    /// The passkey of a credential's id, with its owner. By the same statements when nobody has it, so that
+    /// the time it takes doesn't tell.
     async fn passkey(&self, credential_id: &str) -> Result<Option<Found>, StoreError>;
     /// A user's passkeys, oldest first.
     async fn passkeys(&self, user_id: Uuid) -> Result<Vec<Listed>, StoreError>;
