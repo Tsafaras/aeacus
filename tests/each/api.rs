@@ -15,6 +15,7 @@ use crate::harness;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
+use crate::common::tokens::tokens;
 use crate::common::*;
 use aeacus::core::ports::{Clock, Keys};
 use aeacus::{JwkKeys, Secret};
@@ -1417,6 +1418,35 @@ async fn a_token_nobody_signed_is_nobody_s() {
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
     let gone = put(renewed["access_token"].as_str().unwrap().to_owned()).await;
     assert_eq!(gone.refused(401, "user_not_found"), "The token's user no longer exists");
+}
+
+/// An access token and an admin key are held to the form of a token too, each signed by its own key.
+#[tokio::test]
+async fn a_token_good_but_for_its_form_is_no_bearer() {
+    let h = harness!();
+    let session = h.sign_in(&h.user(json!({})).await).await;
+    let mut access = claims_of(session["access_token"].as_str().unwrap());
+    access["nbf"] = json!(0);
+    let header = json!({"alg": "ES256", "kid": "test-key", "typ": "at+jwt"});
+    let access = tokens(&header, &access, &signing(PRIVATE_PART));
+    let far = h.clock.now().timestamp() + 3600;
+    let admin = json!({"iss": ISSUER, "sub": "the-host", "aud": ISSUER, "exp": far, "nbf": 0});
+    let header = json!({"alg": "ES256", "kid": "admin-key", "typ": "admin+jwt"});
+    let admin = tokens(&header, &admin, &signing(ADMIN_PRIVATE_PART));
+    for ((good, refused), verb, path) in [(access, "PATCH", "/me"), (admin, "GET", "/admin/users?per_page=1")] {
+        h.as_user(&good, verb, path, json!({})).await.ok();
+        for (case, why, token) in refused {
+            let answer = h.as_user(&token, verb, path, json!({})).await;
+            let said = match why {
+                // RFC 6750 section 2.1: a bearer token has no space in it.
+                _ if token.contains(' ') => "A bearer token is required",
+                "malformed" => "The bearer token is invalid: token is malformed",
+                _ => "The bearer token is invalid: token signature is invalid",
+            };
+            let refused = answer.status == 401 && answer.body["detail"].as_str().unwrap().starts_with(said);
+            assert!(refused, "{path}, {case}: {}", answer.text);
+        }
+    }
 }
 
 #[tokio::test]

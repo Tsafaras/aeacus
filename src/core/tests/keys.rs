@@ -72,6 +72,18 @@ fn an_access_token_is_held_to_its_type_issuer_and_audience() {
         let refused = keys.verify(&es256(Some("at+jwt"), without), ISS, AUD).unwrap_err();
         assert_eq!(refused, format!("missing {missing} claim"));
     }
+    // RFC 7519 section 4.1 says what each claim's value is: one that is something else is none.
+    for (name, value) in [
+        ("exp", serde_json::json!("1")),
+        ("exp", serde_json::json!(null)),
+        ("sub", serde_json::json!(1)),
+        ("aud", serde_json::json!(1)),
+        ("aud", serde_json::json!([AUD, 1])),
+        ("aud", serde_json::json!({ AUD: AUD })),
+    ] {
+        let refused = with(name, value.clone()).unwrap_err();
+        assert_eq!(refused, format!("missing {name} claim"), "{value}");
+    }
 }
 
 #[test]
@@ -127,6 +139,11 @@ fn an_admin_key_is_typed_signed_by_the_host_and_for_this_server_alone() {
         let mut without = good.clone();
         without.as_object_mut().unwrap().remove(missing);
         let refused = keys.verify(&signed(&host, "admin-key", "admin+jwt", without), ISS, AUD);
+        assert_eq!(refused.unwrap_err(), format!("missing {missing} claim"));
+        // Nor is one whose value is something else (RFC 7519 section 4.1).
+        let mut other = good.clone();
+        other[missing] = serde_json::json!({});
+        let refused = keys.verify(&signed(&host, "admin-key", "admin+jwt", other), ISS, AUD);
         assert_eq!(refused.unwrap_err(), format!("missing {missing} claim"));
     }
     // The server's own key signs no admin key; the host's signs no access token, even if it claims

@@ -54,6 +54,7 @@ mod hook;
 pub mod leaks;
 #[cfg(feature = "oidc")]
 pub mod provider;
+pub mod tokens;
 #[cfg(feature = "totp")]
 pub mod totp;
 
@@ -825,12 +826,17 @@ pub fn admin_public() -> String {
 
 /// A token of these claims signed with ES256 by a key's private part, under a name and a type.
 pub fn signed_by(private_part: &str, kid: &str, typ: Option<&str>, claims: &Value) -> String {
-    let private = URL_SAFE_NO_PAD.decode(private_part).unwrap();
-    let der = p256::SecretKey::from_slice(&private).unwrap().to_pkcs8_der().unwrap();
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some(kid.to_owned());
     header.typ = typ.map(str::to_owned);
-    jsonwebtoken::encode(&header, claims, &EncodingKey::from_ec_der(der.as_bytes())).unwrap()
+    jsonwebtoken::encode(&header, claims, &signing(private_part)).unwrap()
+}
+
+/// The key of a private part of the tests', to sign with.
+pub fn signing(private_part: &str) -> EncodingKey {
+    let private = URL_SAFE_NO_PAD.decode(private_part).unwrap();
+    let der = p256::SecretKey::from_slice(&private).unwrap().to_pkcs8_der().unwrap();
+    EncodingKey::from_ec_der(der.as_bytes())
 }
 
 /// A token of these claims typed as an admin key and signed by the host's key.

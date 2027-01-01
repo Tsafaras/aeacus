@@ -16,9 +16,15 @@ use std::sync::Arc;
 
 use crate::common::leaks::{Part, Probe, Recording, Rule, check};
 use crate::common::provider::*;
+use crate::common::tokens::{compact, encoded as base64url};
 use crate::common::*;
-use aeacus::core::ports::Mailer;
-use aeacus::{Oidc, SignInMethod};
+use aeacus::core::ports::{Clock, Mailer};
+use aeacus::methods::oidc::{Protocol, Provider};
+use aeacus::{Oidc, Secret, SignInMethod};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use jsonwebtoken::Algorithm;
+use jsonwebtoken::jwk::Jwk;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -1719,7 +1725,6 @@ async fn refused_at(h: &Harness, tenant: &str, user: &User, twist: Twist) -> Str
 /// this provider lists the three. None is taken, nor looked at: one of a wrong length is refused the same.
 #[tokio::test]
 async fn an_id_token_with_a_mac_is_refused_though_the_provider_lists_it() {
-    use jsonwebtoken::Algorithm;
     let methods = Methods {
         others: |store| at_tenant(store, &tenant("mac")),
         ..Methods::BOTH
@@ -1908,4 +1913,650 @@ async fn made_up_kids_fetch_the_keys_again_at_most_once_a_minute() {
     made_up().await;
     assert_eq!(server().hits(&tenant("made-up"), "jwks"), 3);
     assert_eq!(server().hits(&tenant("made-up"), "discovery"), 1);
+}
+
+// --- what a provider answers, as the test plays it -------------------------------------------------------
+
+/// What comes of a sign-in at a tenant that answers what `play` has it answer once the user is there: why
+/// the audit log says it is refused, or nothing.
+async fn attempt(h: &Harness, tenant: &str, play: impl FnOnce(&Started)) -> Option<String> {
+    let started = start(h, tenant).await;
+    play(&started);
+    let landed = callback(h, tenant, &answer(&started, "a-code", tenant), &started.cookie).await;
+    if landed.headers["location"] != refused_landing().as_str() {
+        assert!(landed.landing().1.contains_key("code"), "{:?}", landed.headers);
+        return None;
+    }
+    let refused = |entry: &Value| entry["action"] == "sign_in_refused" && entry["provider"] == tenant;
+    h.reasons(refused).await.pop()
+}
+
+/// What a good ID token of a tenant's says for a sign-in started.
+fn said(h: &Harness, tenant: &str, started: &Started) -> Value {
+    let now = h.clock.now().timestamp();
+    json!({"iss": issuer(tenant), "sub": "an-account", "aud": CLIENT_ID, "iat": now, "exp": now + 600,
+        "auth_time": now, "nonce": started.asked["nonce"], "email": "maria@example.test", "email_verified": true})
+}
+
+/// A token of this header and these claims, signed by the tests' key.
+fn signed(header: &Value, claims: &str) -> String {
+    let input = format!("{}.{}", base64url(header.to_string()), base64url(claims));
+    compact(&input, &signing_key(JWKS), Algorithm::ES256)
+}
+
+/// The header of the ID tokens the tests' key signs.
+fn header() -> Value {
+    json!({"alg": "ES256", "kid": "test-key", "typ": "JWT"})
+}
+
+/// The token endpoint's answer with an ID token (OpenID Connect Core section 3.1.3.3).
+fn with_id_token(id_token: impl Into<Value>) -> Value {
+    json!({"access_token": "an-access-token", "token_type": "Bearer", "id_token": id_token.into()})
+}
+
+/// An object with these members in place of its own, and without those that are null (RFC 7396).
+fn changed(object: &Value, change: &Value) -> Value {
+    let mut object = object.clone();
+    for (name, value) in change.as_object().unwrap() {
+        object[name] = value.clone();
+    }
+    object.as_object_mut().unwrap().retain(|_, value| !value.is_null());
+    object
+}
+
+/// OpenID Connect Core sections 2 and 3.1.3.7: what an ID token says, each thing changed alone.
+#[tokio::test]
+async fn an_id_token_is_held_to_what_it_says() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("said")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let at = tenant("said");
+    let now = h.clock.now().timestamp();
+    let headers = [
+        // RFC 7515 section 4.1.9: a type that says it is a JWT, or none; never another kind of one's (RFC
+        // 8725 section 3.11).
+        (json!({}), None),
+        (json!({"typ": null}), None),
+        (json!({"typ": "jwt"}), None),
+        (json!({"typ": "at+jwt"}), Some("invalid_id_token")),
+        (json!({"typ": "logout+jwt"}), Some("invalid_id_token")),
+        // RFC 7519 section 5.2: a token in the token. RFC 7515 section 4.1.11: `crit` names what its reader
+        // has to understand.
+        (json!({"cty": "JWT"}), Some("invalid_id_token")),
+        (json!({"crit": ["exp"]}), Some("invalid_id_token")),
+        // RFC 7515 section 4.1.1.
+        (json!({"alg": null}), Some("token_refused")),
+        (json!({"alg": "ES999"}), Some("token_refused")),
+    ];
+    let claims = [
+        (json!({"aud": [CLIENT_ID]}), None),
+        (json!({"exp": now + 1}), None),
+        // Step 4 asks for a check only where an extension brings the claim, and none is used.
+        (json!({"azp": "another-client"}), None),
+        // Step 3: no audience that is not trusted, beside this client.
+        (json!({"aud": [CLIENT_ID, "another-client"]}), Some("wrong_audience")),
+        (json!({"aud": null}), Some("wrong_audience")),
+        // Step 9: the time "MUST be before" it.
+        (json!({"exp": now}), Some("expired_token")),
+        // Step 11: a nonce was sent, so there is one.
+        (json!({"nonce": null}), Some("wrong_nonce")),
+        // Section 2: these are required.
+        (json!({"iss": null}), Some("token_refused")),
+        (json!({"sub": null}), Some("token_refused")),
+        (json!({"exp": null}), Some("token_refused")),
+        (json!({"iat": null}), Some("token_refused")),
+        // What is read here is of its own type.
+        (json!({"iss": 1}), Some("token_refused")),
+        (json!({"sub": 1}), Some("token_refused")),
+        (json!({"aud": 1}), Some("token_refused")),
+        (json!({"exp": "never"}), Some("token_refused")),
+        (json!({"nonce": 1}), Some("token_refused")),
+        (json!({"auth_time": "now"}), Some("token_refused")),
+        (json!({"email": 1}), Some("token_refused")),
+        (json!({"email_verified": "true"}), Some("token_refused")),
+    ];
+    let headers = headers.map(|(change, why)| (change, json!({}), why));
+    let claims = claims.map(|(change, why)| (json!({}), change, why));
+    for (head, change, why) in headers.into_iter().chain(claims) {
+        let reason = attempt(&h, &at, |started| {
+            let claims = changed(&said(&h, &at, started), &change);
+            let token = signed(&changed(&header(), &head), &claims.to_string());
+            server().play(&at, "token", good(&with_id_token(token)));
+        });
+        assert_eq!(reason.await.as_deref(), why, "{head} {change}");
+    }
+    // RFC 7519 section 4: a claim's name is there once.
+    for name in [
+        "iss",
+        "sub",
+        "aud",
+        "exp",
+        "nonce",
+        "auth_time",
+        "email",
+        "email_verified",
+    ] {
+        let reason = attempt(&h, &at, |started| {
+            let claims = said(&h, &at, started);
+            let again = format!(r#"{{"{name}":{},{}"#, claims[name], &claims.to_string()[1..]);
+            server().play(&at, "token", good(&with_id_token(signed(&header(), &again))));
+        });
+        assert_eq!(reason.await.as_deref(), Some("token_refused"), "{name} twice");
+    }
+    // RFC 7515 section 7.1: three parts, with no padding (section 2). Step 1: a token that is encrypted has
+    // five, and no encryption was asked for.
+    type Form = fn(&str) -> Value;
+    let forms: [(Form, _); 7] = [
+        (|token| json!(token), None),
+        (|token| json!(token.rsplit_once('.').unwrap().0), Some("token_refused")),
+        (|token| json!(format!("{token}.AA.AA")), Some("token_refused")),
+        (|token| json!(format!("{token}==")), Some("token_refused")),
+        (|token| json!([token]), Some("token_refused")),
+        (|_| Value::Null, Some("no_id_token")),
+        // A signature of 65 octets (RFC 7518 section 3.4).
+        (|token| json!(format!("{token}A")), Some("bad_signature")),
+    ];
+    for (form, why) in forms {
+        let reason = attempt(&h, &at, |started| {
+            let token = signed(&header(), &said(&h, &at, started).to_string());
+            server().play(&at, "token", good(&with_id_token(form(&token))));
+        });
+        assert_eq!(reason.await.as_deref(), why, "{}", form("a.token"));
+    }
+}
+
+/// A token wrong in all of these is refused for the first: when it runs out and its nonce are no reason
+/// before its signature is checked.
+#[tokio::test]
+async fn an_id_token_is_refused_for_the_first_thing_wrong_with_it() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("order")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let at = tenant("order");
+    let wrong = [
+        ("invalid_id_token", "typ", json!("at+jwt")),
+        ("wrong_issuer", "iss", json!(issuer("other"))),
+        ("wrong_audience", "aud", json!("another-client")),
+        ("bad_signature", "", json!(null)),
+        ("expired_token", "exp", json!(1)),
+        ("wrong_nonce", "nonce", json!("another-sign-in-s")),
+    ];
+    for right in 0..=wrong.len() {
+        let left = &wrong[right..];
+        let reason = attempt(&h, &at, |started| {
+            let (mut header, mut claims) = (header(), said(&h, &at, started));
+            let mut key = signing_key(JWKS);
+            for (_, name, value) in left {
+                match *name {
+                    "typ" => header["typ"] = value.clone(),
+                    "" => key = signing_key(STRANGER_JWKS),
+                    name => claims[name] = value.clone(),
+                }
+            }
+            let input = format!("{}.{}", base64url(header.to_string()), base64url(claims.to_string()));
+            let token = compact(&input, &key, Algorithm::ES256);
+            server().play(&at, "token", good(&with_id_token(token)));
+        });
+        assert_eq!(reason.await.as_deref(), left.first().map(|(why, _, _)| *why));
+    }
+}
+
+/// RFC 8725 section 3.1: the algorithm is the key's, whatever the token says and the provider lists. A key
+/// that is not to sign with, or does not fit its algorithm (RFC 7518 section 3.4), checks nothing, and
+/// one of a type not known spoils none beside it (RFC 7517 section 5).
+#[tokio::test]
+async fn an_id_token_s_algorithm_is_its_key_s() {
+    use Algorithm::{ES256, ES384, PS256, RS256, RS384};
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("keys")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let at = tenant("keys");
+    let listed = ["none", "RS256", "RS384", "PS256", "ES256", "ES384", "ES512"];
+    let document = changed(
+        &document(&at),
+        &json!({"id_token_signing_alg_values_supported": listed}),
+    );
+    server().play(&at, DOCUMENT, good(&document));
+    let p256 = || signing_key(JWKS);
+    let made = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let p384 = || jsonwebtoken::EncodingKey::from_ec_der(&made.serialize_der());
+    let published = |key, own, change: Value| changed(&json!(Jwk::from_encoding_key(&key, own).unwrap()), &change);
+    server().publish(
+        &at,
+        vec![
+            json!({"kty": "AKP", "alg": "ML-DSA-44", "kid": "ml-dsa", "pub": "AA"}),
+            json!({"kty": "EC", "kid": "no-curve"}),
+            published(p256(), ES256, json!({"kid": "ES256"})),
+            published(RSA_2048.signer(), RS256, json!({"kid": "RS256"})),
+            published(RSA_2048.signer(), RS384, json!({"kid": "RS384"})),
+            published(p384(), ES384, json!({"kid": "ES384"})),
+            published(p256(), ES256, json!({"kid": "to-encrypt", "use": "enc"})),
+            published(p384(), ES384, json!({"kid": "P-384 as ES256", "alg": "ES256"})),
+        ],
+    );
+    let (taken, bad) = (None, Some("bad_signature"));
+    // The key a token names, the algorithm it says, and what it is signed with.
+    let cases = [
+        ("ES256", "ES256", p256(), ES256, taken),
+        ("RS256", "RS256", RSA_2048.signer(), RS256, taken),
+        ("RS384", "RS384", RSA_2048.signer(), RS384, taken),
+        ("ES384", "ES384", p384(), ES384, taken),
+        ("RS256", "RS384", RSA_2048.signer(), RS384, bad),
+        ("RS256", "PS256", RSA_2048.signer(), PS256, bad),
+        ("ES256", "RS256", RSA_2048.signer(), RS256, bad),
+        ("RS256", "ES256", p256(), ES256, bad),
+        ("ES256", "ES512", p256(), ES256, bad),
+        ("ES256", "none", p256(), ES256, bad),
+        ("to-encrypt", "ES256", p256(), ES256, bad),
+        ("P-384 as ES256", "ES256", p384(), ES384, bad),
+        ("no-such-key", "ES256", p256(), ES256, bad),
+    ];
+    for (kid, alg, key, own, why) in cases {
+        let reason = attempt(&h, &at, |started| {
+            let header = base64url(json!({"alg": alg, "kid": kid}).to_string());
+            let claims = base64url(said(&h, &at, started).to_string());
+            let token = compact(&format!("{header}.{claims}"), &key, own);
+            server().play(&at, "token", good(&with_id_token(token)));
+        });
+        assert_eq!(reason.await.as_deref(), why, "{alg} by {kid}");
+    }
+    // `none` as RFC 7519 section 6 has it, without a signature.
+    let reason = attempt(&h, &at, |started| {
+        let claims = base64url(said(&h, &at, started).to_string());
+        let token = format!("{}.{claims}.", base64url(r#"{"alg":"none"}"#));
+        server().play(&at, "token", good(&with_id_token(token)));
+    });
+    assert_eq!(reason.await.as_deref(), Some("bad_signature"));
+
+    // OpenID Connect Core section 10.1: a `kid` is asked for where there are several keys. One alone needs
+    // no name, and no `alg` where its type says it.
+    h.advance(600);
+    server().publish(&at, vec![published(p256(), ES256, json!({"kid": null, "alg": null}))]);
+    let reason = attempt(&h, &at, |started| {
+        let claims = said(&h, &at, started).to_string();
+        let token = signed(&json!({"alg": "ES256"}), &claims);
+        server().play(&at, "token", good(&with_id_token(token)));
+    });
+    assert_eq!(reason.await, None);
+}
+
+/// RFC 6749 section 5.1: what the token endpoint answers a code it takes.
+#[tokio::test]
+async fn a_token_endpoint_s_answer_is_held_to_its_form() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("answers")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let at = tenant("answers");
+    let json_type = "application/json";
+    let elsewhere = format!("{}/elsewhere", issuer(&at));
+    // The status, the content type or where a redirect goes, what is changed in a body that is good, and
+    // why the answer is refused.
+    let cases = [
+        (200, json_type, json!({}), None),
+        (200, "application/json; charset=utf-8", json!({}), None),
+        (200, "", json!({}), None),
+        (200, "text/html", json!({}), Some("token_refused")),
+        (201, json_type, json!({}), Some("token_refused")),
+        (400, json_type, json!({}), Some("token_refused")),
+        (500, json_type, json!({}), Some("token_refused")),
+        (307, &elsewhere, json!({}), Some("token_refused")),
+        (200, json_type, json!({"access_token": null}), Some("token_refused")),
+        (200, json_type, json!({"token_type": null}), Some("token_refused")),
+        (200, json_type, json!({"id_token": null}), Some("no_id_token")),
+    ];
+    for (status, said_type, change, why) in cases {
+        let reason = attempt(&h, &at, |started| {
+            let token = signed(&header(), &said(&h, &at, started).to_string());
+            let body = with_id_token(token);
+            // Followed, a redirect would come to a good answer.
+            server().play(&at, "elsewhere", good(&body));
+            let body = changed(&body, &change).to_string();
+            server().play(&at, "token", (status, said_type.to_owned(), body));
+        });
+        assert_eq!(reason.await.as_deref(), why, "{status} {said_type} {change}");
+    }
+    for body in ["", "{", "[]"] {
+        let answered = (200, json_type.to_owned(), body.to_owned());
+        let reason = attempt(&h, &at, |_| server().play(&at, "token", answered));
+        assert_eq!(reason.await.as_deref(), Some("token_refused"), "{body}");
+    }
+}
+
+/// OpenID Connect Discovery 1.0 sections 3 and 4.3: a document that is not the issuer's own, or lacks an
+/// address used here, is not used; nor are keys that are no JWK Set (RFC 7517 section 5). What was kept
+/// of either has run out, and is not used in their place.
+#[tokio::test]
+async fn a_document_or_keys_that_are_not_good_are_not_used() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("documents")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let at = tenant("documents");
+    let document = document(&at);
+    let without = |name: &str| good(&changed(&document, &json!({name: null})));
+    let of_issuer = |issuer: String| good(&changed(&document, &json!({"issuer": issuer})));
+    let text = |status, text: &str| (status, "application/json".to_owned(), text.to_owned());
+    let elsewhere = || (302, format!("{}/elsewhere", issuer(&at)), String::new());
+    let keys = json!({"keys": [Jwk::from_encoding_key(&signing_key(JWKS), Algorithm::ES256).unwrap()]});
+    let cases = [
+        ("good", DOCUMENT, good(&document), None),
+        ("good", "jwks", good(&keys), None),
+        (
+            "404",
+            DOCUMENT,
+            text(404, &document.to_string()),
+            Some("discovery_failed"),
+        ),
+        (
+            "500",
+            DOCUMENT,
+            text(500, &document.to_string()),
+            Some("discovery_failed"),
+        ),
+        ("a redirect", DOCUMENT, elsewhere(), Some("discovery_failed")),
+        ("no JSON", DOCUMENT, text(200, "{"), Some("discovery_failed")),
+        (
+            "another's",
+            DOCUMENT,
+            of_issuer(issuer("other")),
+            Some("discovery_failed"),
+        ),
+        (
+            "a slash more",
+            DOCUMENT,
+            of_issuer(format!("{}/", issuer(&at))),
+            Some("discovery_failed"),
+        ),
+        ("no issuer", DOCUMENT, without("issuer"), Some("discovery_failed")),
+        (
+            "no page",
+            DOCUMENT,
+            without("authorization_endpoint"),
+            Some("discovery_failed"),
+        ),
+        (
+            "no keys' address",
+            DOCUMENT,
+            without("jwks_uri"),
+            Some("discovery_failed"),
+        ),
+        (
+            "no token endpoint",
+            DOCUMENT,
+            without("token_endpoint"),
+            Some("discovery_failed"),
+        ),
+        ("404", "jwks", text(404, &keys.to_string()), Some("keys_failed")),
+        ("500", "jwks", text(500, &keys.to_string()), Some("keys_failed")),
+        ("a redirect", "jwks", elsewhere(), Some("keys_failed")),
+        ("no JSON", "jwks", text(200, "{"), Some("keys_failed")),
+        ("no `keys`", "jwks", text(200, "{}"), Some("keys_failed")),
+        (
+            "`keys` no list",
+            "jwks",
+            text(200, r#"{"keys":{}}"#),
+            Some("keys_failed"),
+        ),
+    ];
+    for (case, path, answered, why) in cases {
+        server().play(&at, DOCUMENT, good(&document));
+        server().play(&at, "jwks", good(&keys));
+        // Followed, a redirect would come to a good answer.
+        let followed = if path == DOCUMENT { &document } else { &keys };
+        server().play(&at, "elsewhere", good(followed));
+        let reason = attempt(&h, &at, |started| {
+            // What the start fetched has run out as the browser comes back.
+            h.advance(600);
+            server().play(&at, path, answered);
+            let token = signed(&json!({"alg": "ES256"}), &said(&h, &at, started).to_string());
+            server().play(&at, "token", good(&with_id_token(token)));
+        });
+        assert_eq!(reason.await.as_deref(), why, "{case}, {path}");
+    }
+}
+
+/// OpenID Connect Core sections 5.3.1 and 5.3.2: how UserInfo is asked, and what it answers. Its `sub` is
+/// the ID token's, or its values "MUST NOT be used".
+#[tokio::test]
+async fn userinfo_is_asked_with_the_access_token_and_held_to_its_form() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("userinfo")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let at = tenant("userinfo");
+    let json_type = "application/json";
+    let elsewhere = format!("{}/elsewhere", issuer(&at));
+    let failed = Some("userinfo_failed");
+    let cases = [
+        (200, json_type, json!({}), None),
+        (200, "", json!({}), None),
+        (200, "text/html", json!({}), failed),
+        (201, json_type, json!({}), failed),
+        (401, json_type, json!({}), failed),
+        (500, json_type, json!({}), failed),
+        (307, &elsewhere, json!({}), failed),
+        (200, json_type, json!({"sub": null}), failed),
+        (200, json_type, json!({"sub": 1}), failed),
+        (200, json_type, json!({"email": 1}), failed),
+        (200, json_type, json!({"email_verified": "true"}), failed),
+        (200, json_type, json!({"sub": "another-account"}), Some("wrong_subject")),
+    ];
+    let info = json!({"sub": "an-account", "email": "maria@example.test", "email_verified": true});
+    // Followed, a redirect would come to a good answer.
+    server().play(&at, "elsewhere", good(&info));
+    let without_address = |started: &Started| {
+        let claims = said(&h, &at, started);
+        let claims = changed(&claims, &json!({"email": null, "email_verified": null}));
+        let token = signed(&header(), &claims.to_string());
+        server().play(&at, "token", good(&with_id_token(token)));
+    };
+    for (status, said_type, change, why) in cases {
+        let reason = attempt(&h, &at, |started| {
+            without_address(started);
+            let body = changed(&info, &change).to_string();
+            server().play(&at, "userinfo", (status, said_type.to_owned(), body));
+        });
+        assert_eq!(reason.await.as_deref(), why, "{status} {said_type} {change}");
+    }
+    for body in ["", "{", "[]"] {
+        let reason = attempt(&h, &at, |started| {
+            without_address(started);
+            server().play(&at, "userinfo", (200, json_type.to_owned(), body.to_owned()));
+        });
+        assert_eq!(reason.await.as_deref(), failed, "{body}");
+    }
+    let (asked, body) = server().asked(&at, "userinfo");
+    assert_eq!((asked.method.as_str(), body.as_str()), ("GET", ""));
+    // RFC 6750 section 2.1.
+    assert_eq!(asked.headers["authorization"], "Bearer an-access-token");
+    assert_eq!(asked.headers["accept"], json_type);
+}
+
+/// OpenID Connect Discovery 1.0 section 3: each of these addresses "MUST use the https scheme". One that does
+/// not is not asked at all.
+#[tokio::test]
+async fn a_provider_is_asked_nothing_over_plain_http() {
+    let methods = Methods {
+        others: |store| at_tenant(store, &tenant("tls")),
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let at = tenant("tls");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let plain = format!("http://{}", listener.local_addr().unwrap());
+    for (name, why) in [
+        ("jwks_uri", "keys_failed"),
+        ("token_endpoint", "token_refused"),
+        ("userinfo_endpoint", "userinfo_failed"),
+    ] {
+        server().play(&at, DOCUMENT, good(&document(&at)));
+        let reason = attempt(&h, &at, |started| {
+            h.advance(600);
+            server().play(&at, DOCUMENT, good(&changed(&document(&at), &json!({name: plain}))));
+            let claims = changed(&said(&h, &at, started), &json!({"email": null}));
+            let token = signed(&header(), &claims.to_string());
+            server().play(&at, "token", good(&with_id_token(token)));
+        });
+        assert_eq!(reason.await.as_deref(), Some(why), "{name}");
+        assert!(listener.accept().is_err(), "{name} was asked");
+        h.advance(600);
+    }
+}
+
+/// What a provider is asked, as it receives it: the browser's request, and the code's with the client
+/// authenticated in one way (RFC 6749 section 2.3), `client_secret_basic` unless the provider lists
+/// `client_secret_post` without it (OpenID Connect Discovery 1.0 section 3).
+#[tokio::test]
+async fn a_provider_is_asked_as_oauth_has_it() {
+    // RFC 6749 appendix B's example of a value that has to be encoded, and as it is encoded there.
+    const SECRET: &str = " %&+£€";
+    const ENCODED: &str = "+%25%26%2B%C2%A3%E2%82%AC";
+    let methods = Methods {
+        others: |store| {
+            let secret = Secret::new(SECRET.to_owned());
+            let at = tenant("asked");
+            at_provider_of(store, Provider::openid_connect(&at, &issuer(&at), CLIENT_ID, secret))
+        },
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let at = tenant("asked");
+    let (basic, post) = ("client_secret_basic", "client_secret_post");
+    for (listed, posted) in [
+        (json!([basic]), false),
+        (json!([post]), true),
+        (json!(["private_key_jwt", post]), true),
+        (json!([post, basic]), false),
+        (json!(["private_key_jwt"]), false),
+        (Value::Null, false),
+    ] {
+        // Sections 3.1 and 3.2: a query the provider's own addresses have is kept.
+        let change = json!({
+            "token_endpoint_auth_methods_supported": listed,
+            "authorization_endpoint": format!("{}/authorize?p=a%20policy", issuer(&at)),
+            "token_endpoint": format!("{}/token?p=a%20policy", issuer(&at)),
+        });
+        server().play(&at, DOCUMENT, good(&changed(&document(&at), &change)));
+        let mut sent = Vec::new();
+        let reason = attempt(&h, &at, |started| {
+            assert_eq!(started.asked["p"], "a policy");
+            // OpenID Connect Core section 3.1.2.1: `openid` among the scopes.
+            assert_eq!(started.asked["scope"], "openid email");
+            sent = ["redirect_uri", "code_challenge"]
+                .map(|name| started.asked[name].clone())
+                .into();
+            let token = signed(&header(), &said(&h, &at, started).to_string());
+            server().play(&at, "token", good(&with_id_token(token)));
+        });
+        assert_eq!(reason.await, None, "{listed}");
+
+        let (asked, body) = server().asked(&at, "token");
+        assert_eq!(asked.method, "POST");
+        assert_eq!(asked.uri.query(), Some("p=a%20policy"));
+        assert_eq!(asked.headers["accept"], "application/json");
+        assert_eq!(asked.headers["content-type"], "application/x-www-form-urlencoded");
+        let mut form = form_of(&body.into());
+        // RFC 7636 section 4.5.
+        let verifier = form.remove("code_verifier").unwrap();
+        assert_eq!(base64url(Sha256::digest(verifier)), sent[1]);
+        let mut expected = vec![
+            ("grant_type", "authorization_code"),
+            ("code", "a-code"),
+            ("redirect_uri", &sent[0]),
+        ];
+        let authorization = asked.headers.get("authorization").map(|value| value.to_str().unwrap());
+        if posted {
+            expected.extend([("client_id", CLIENT_ID), ("client_secret", SECRET)]);
+            assert_eq!(authorization, None, "{listed}");
+        } else {
+            let pair = STANDARD.encode(format!("{CLIENT_ID}:{ENCODED}"));
+            assert_eq!(authorization, Some(format!("Basic {pair}").as_str()), "{listed}");
+        }
+        let expected = expected
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        assert_eq!(form, expected.collect(), "{listed}");
+        h.advance(600);
+    }
+}
+
+/// GitHub's token endpoint says an error with a status of 200, and its API is held to its form.
+#[tokio::test]
+async fn an_answer_of_github_s_that_is_not_good_is_refused() {
+    let methods = Methods {
+        others: |store| {
+            let at = tenant("hub");
+            let protocol = Protocol::GitHub {
+                authorization: format!("{}/authorize", issuer(&at)),
+                token: format!("{}/token", issuer(&at)),
+                api: issuer(&at),
+            };
+            let github = Provider::github(CLIENT_ID, Secret::new(CLIENT_SECRET.to_owned()));
+            let provider = Provider {
+                name: at,
+                protocol,
+                ..github
+            };
+            at_provider_of(store, provider)
+        },
+        ..Methods::BOTH
+    };
+    let h = harness!(|_| {}, None, methods);
+    let at = tenant("hub");
+    let token = json!({"access_token": "an-access-token", "token_type": "bearer", "scope": "user:email"});
+    let user = json!({"id": 1});
+    let emails = json!([{"email": "maria@example.test", "primary": true, "verified": true}]);
+    let good_at = |path: &str| match path {
+        "token" => &token,
+        "user" => &user,
+        _ => &emails,
+    };
+    let failing = |path| (500, "application/json".to_owned(), good_at(path).to_string());
+    let moved = || (302, format!("{}/elsewhere", issuer(&at)), String::new());
+    let cases = [
+        ("token", good(&token), None),
+        (
+            "token",
+            good(&json!({"error": "bad_verification_code"})),
+            Some("token_refused"),
+        ),
+        ("user", failing("user"), Some("api_failed")),
+        ("user", moved(), Some("api_failed")),
+        ("user", good(&json!({"login": "maria"})), Some("api_failed")),
+        ("user", good(&json!({"id": "maria"})), Some("api_failed")),
+        ("user/emails", failing("user/emails"), Some("api_failed")),
+        ("user/emails", moved(), Some("api_failed")),
+        (
+            "user/emails",
+            good(&json!({"message": "Not Found"})),
+            Some("api_failed"),
+        ),
+        ("user/emails", good(&json!([{"primary": true}])), Some("api_failed")),
+    ];
+    for (path, answered, why) in cases {
+        let case = format!("{path}: {answered:?}");
+        let reason = attempt(&h, &at, |_| {
+            for path in ["token", "user", "user/emails"] {
+                server().play(&at, path, good(good_at(path)));
+            }
+            // Followed, a redirect would come to a good answer.
+            server().play(&at, "elsewhere", good(good_at(path)));
+            server().play(&at, path, answered);
+        });
+        assert_eq!(reason.await.as_deref(), why, "{case}");
+    }
+    // Asked for no JSON, GitHub answers a form.
+    let (asked, _) = server().asked(&at, "token");
+    assert_eq!(asked.headers["accept"], "application/json");
 }
