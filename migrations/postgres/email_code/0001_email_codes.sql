@@ -1,22 +1,21 @@
--- E-mailed codes: the hash of a user's code, one for signing in and one for a confirmation, and the
--- tries at it.
---
--- A code asked for while signed in, to prove the user again (`again`), is sent without the address's
--- interval, so its tries are counted for the user too. It is good only with the session that asked
--- for it (`session_id`), and waits beside the user's sign-in code, which neither replaces: a
--- stranger's try, or a stranger's request for a sign-in code, never reaches it.
+-- E-mailed codes: the hash of a code, and the tries at it. A code belongs to the request that asked for it, so
+-- that nobody who only knows an address ends the one its user waits for.
+
+-- A row to a request, by its SHA-256. One whose request has no code, as nothing was e-mailed for it, has no user:
+-- the first try at it makes the row, so that a try is counted, and committed, the same either way.
 CREATE TABLE auth.email_codes (
-    user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
-    confirmation boolean NOT NULL,
-    code_hash text NOT NULL,
+    request_hash text PRIMARY KEY,
+    user_id uuid REFERENCES auth.users ON DELETE CASCADE,
+    code_hash text,
     attempts smallint NOT NULL DEFAULT 0,
-    created_at timestamptz NOT NULL,
-    again boolean NOT NULL DEFAULT false,
+    -- A code to prove the user again: the session that asked, the only one it is good with.
     session_id uuid,
-    CONSTRAINT email_codes_again_session CHECK (again = (session_id IS NOT NULL)),
-    PRIMARY KEY (user_id, confirmation, again)
+    created_at timestamptz NOT NULL,
+    CONSTRAINT email_codes_user_code CHECK ((user_id IS NULL) = (code_hash IS NULL))
 );
 
+-- A code used ends all its user's, and a user's deletion finds them by this too.
+CREATE INDEX email_codes_user_id_idx ON auth.email_codes (user_id);
 CREATE INDEX email_codes_created_at_idx ON auth.email_codes (created_at);
 
 -- A user's tries at codes that prove it again, since the last quiet spell, and the time of the last:

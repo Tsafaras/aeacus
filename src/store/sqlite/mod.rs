@@ -115,28 +115,23 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<SqlitePool, sqlx
 /// The core's tables: always applied.
 pub const CORE: Migrations = Migrations {
     owner: "core",
-    steps: &[
-        include_str!("../../../migrations/sqlite/core/0001_core.sql"),
-        include_str!("../../../migrations/sqlite/core/0002_last_time.sql"),
-    ],
+    steps: &[include_str!("../../../migrations/sqlite/core/0001_core.sql")],
 };
 
 /// The tables of e-mailed codes ([`crate::methods::email_code`]).
 pub const EMAIL_CODE: Migrations = Migrations {
     owner: crate::methods::email_code::NAME,
-    steps: &[
-        include_str!("../../../migrations/sqlite/email_code/0001_email_codes.sql"),
-        include_str!("../../../migrations/sqlite/email_code/0002_requests.sql"),
-    ],
+    steps: &[include_str!(
+        "../../../migrations/sqlite/email_code/0001_email_codes.sql"
+    )],
 };
 
 /// The tables of magic links ([`crate::methods::magic_link`]).
 pub const MAGIC_LINK: Migrations = Migrations {
     owner: crate::methods::magic_link::NAME,
-    steps: &[
-        include_str!("../../../migrations/sqlite/magic_link/0001_magic_links.sql"),
-        include_str!("../../../migrations/sqlite/magic_link/0002_side_by_side.sql"),
-    ],
+    steps: &[include_str!(
+        "../../../migrations/sqlite/magic_link/0001_magic_links.sql"
+    )],
 };
 
 /// The tables of the second step by an authenticator app ([`crate::methods::totp`]).
@@ -150,20 +145,14 @@ pub const TOTP: Migrations = Migrations {
 #[cfg(feature = "passkeys")]
 pub const PASSKEYS: Migrations = Migrations {
     owner: crate::methods::passkeys::NAME,
-    steps: &[
-        include_str!("../../../migrations/sqlite/passkeys/0001_passkeys.sql"),
-        include_str!("../../../migrations/sqlite/passkeys/0002_own_records.sql"),
-    ],
+    steps: &[include_str!("../../../migrations/sqlite/passkeys/0001_passkeys.sql")],
 };
 
 /// The tables of users' clients ([`crate::methods::clients`]).
 #[cfg(feature = "clients")]
 pub const CLIENTS: Migrations = Migrations {
     owner: crate::methods::clients::NAME,
-    steps: &[
-        include_str!("../../../migrations/sqlite/clients/0001_clients.sql"),
-        include_str!("../../../migrations/sqlite/clients/0002_last_time.sql"),
-    ],
+    steps: &[include_str!("../../../migrations/sqlite/clients/0001_clients.sql")],
 };
 
 /// The table of signing in with a provider ([`crate::methods::oidc`]).

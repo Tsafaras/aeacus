@@ -56,5 +56,5 @@ postgres::migrate(&pool, &[postgres::EMAIL_CODE, FAKE]).await?;
   PostgreSQL, when the `auth` schema has tables but no record of migrations.
 - **`pending(&pool, methods)` says how many steps `migrate` would apply**, for a host that copies its database before
   an upgrade. It decides as `migrate` does, refuses what it refuses, and changes nothing.
-- **A step once published never changes**: a change is a step added. A database made before 0.8.0 must be made again:
-  its steps were rewritten, and not every such database is refused.
+- **A step once published never changes**: a change is a step added. A database made by version 0.11 or older must be
+  made again: each owner's steps were merged into one, and not every such database is refused.
