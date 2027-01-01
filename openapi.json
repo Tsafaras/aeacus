@@ -3408,7 +3408,7 @@
     },
     "/oidc/{provider}/callback": {
       "get": {
-        "summary": "The provider's answer (its redirection URI, one for each provider: register `{issuer}/oidc/{provider}/callback` with it). A redirect to the sign-in's landing page with `code` in the query; or, whatever went wrong, the one refusal, the same to the byte: a redirect to the site with `error=access_denied`, `error_code=provider_invalid` and `error_description`. The cookie is cleared either way. The audit log says why. For a browser that started at `GET /oidc/{provider}/start` (it has the verifier's cookie), the refusal is given to the host's `Landing` instead, which answers with a page of its own, and that cookie is cleared too.",
+        "summary": "The provider's answer (its redirection URI, one for each provider: register `{issuer}/oidc/{provider}/callback` with it). A redirect to the sign-in's landing page with `code` in the query; or, whatever went wrong, the one refusal, the same to the byte: a redirect to the site with `error=access_denied`, `error_code=provider_invalid` and `error_description`. The cookie is cleared either way. The audit log says why. For a host that gave `Oidc::landing` its answer, the refusal is given to its `Landing` instead, which answers with a page of its own, and the verifier's cookie is cleared too; but not for a flow an app started, at `GET /oidc/{provider}/authorize` or by `POST /oidc/{provider}/link`, as the `state` says.",
         "tags": [
           "oidc"
         ],

@@ -448,11 +448,27 @@ fn refused_landing(core: &Core) -> String {
     landing(&core.config.site_url, &said)
 }
 
-/// The same refusal, as the host's [`Landing`] is given it for a browser that started at `start`.
+/// The same refusal, as the host's [`Landing`] is given it.
 #[cfg(feature = "axum")]
 fn provider_refused() -> AuthError {
     let description = "The provider's answer is wrong, used or has run out";
     AuthError::new(401, "provider_invalid", description)
+}
+
+/// What the `state` of a flow an app started ends with. The app holds the verifier itself and is told of a
+/// refusal on the site; the browser of a host's own pages is answered by its `Landing`. The state says which,
+/// since the provider gives back its "exact value" (RFC 6749 sections 4.1.2 and 4.1.2.1), to a browser whose
+/// cookies ran out too. The store is not what says it: the answer would tell whether the flow is there.
+const BY_APP: &str = ".app";
+
+/// A new flow's `state`: 256 random bits, its "non-guessable value" (RFC 6749 section 10.12), and whether an app
+/// started it.
+fn new_state(by_app: bool) -> Option<Secret<String>> {
+    let state = random_hex::<32>()?;
+    Some(match by_app {
+        true => Secret::new(format!("{}{BY_APP}", state.expose())),
+        false => state,
+    })
 }
 
 /// The nonce of a browser's key: a hash of it (OpenID Connect Core section 15.5.2: "use a cryptographic
@@ -538,7 +554,7 @@ impl Oidc {
         let provider = self.provider(provider)?;
         let challenge = input::pkce(request.code_challenge, request.code_challenge_method)?;
         let page = core.landing_page(request.redirect_to.as_deref(), referer);
-        self.begin(core, provider, challenge, page, request.again).await
+        self.begin(core, provider, challenge, page, request.again, true).await
     }
 
     /// The verifier a browser with no client keeps in its cookie (RFC 7636 section 4.1: 256 random
@@ -595,7 +611,7 @@ impl Oidc {
         // A role is the client's to name, and the claims hook's to grant.
         let told = account_role.as_deref().map(|role| ("account_role", role));
         let (verifier, challenge, landing) = Self::held(core, provider, redirect_to, told)?;
-        let started = self.begin(core, provider, challenge, landing, again).await?;
+        let started = self.begin(core, provider, challenge, landing, again, false).await?;
         Ok((started, verifier))
     }
 
@@ -624,7 +640,7 @@ impl Oidc {
             // The landing is told it lands a link's code: a sign-in's is never found as one.
             let (verifier, challenge, landing) = Self::held(core, found, redirect_to, Some(("intent", "link")))?;
             let start = self.keep_link(core, &caller, found, challenge, landing).await?;
-            let started = self.opened(core, provider, Some(start), &mut trail).await?;
+            let started = self.opened(core, provider, Some(start), &mut trail, false).await?;
             Ok((started, verifier))
         }
         .await;
@@ -696,7 +712,7 @@ impl Oidc {
     /// browser, and its key.
     ///
     /// `again`: the flow is to prove a user again, by the one rule of both routes that start one
-    /// ([`Oidc::authorize`], [`Oidc::start`], which states it).
+    /// ([`Oidc::authorize`], [`Oidc::start`], which states it). `by_app`: an app started it ([`BY_APP`]).
     async fn begin(
         &self,
         core: &Core,
@@ -704,6 +720,7 @@ impl Oidc {
         challenge: Secret<String>,
         page: String,
         again: bool,
+        by_app: bool,
     ) -> Result<Started, AuthError> {
         if again && !provider.protocol.has_id_token() && !provider.weak_proof_again {
             return Err(AuthError::validation(
@@ -714,7 +731,7 @@ impl Oidc {
         // RFC 7636 section 4.1: a verifier of unreserved characters, 43 to 128, of high entropy: 256 bits,
         // in hex.
         let key = random_hex::<32>().ok_or_else(failed)?;
-        let state = random_hex::<32>().ok_or_else(failed)?;
+        let state = new_state(by_app).ok_or_else(failed)?;
         let callback = Self::callback_url(&core.config, &provider.name);
         let now = core.clock.now();
         let start = client::Start {
@@ -1111,17 +1128,19 @@ impl Oidc {
             .with("by", "user")
             .with("kind", NAME)
             .with("provider", provider);
-        let opened = self.opened(core, provider, start, &mut trail).await;
+        let opened = self.opened(core, provider, start, &mut trail, true).await;
         core.refused(origin, "identity_add_refused", trail, &opened).await;
         opened.map_err(|_| Secret::new(refused_landing(core)))
     }
 
+    /// A link's start used up for the browser that brought it. `by_app`: an app sent it ([`BY_APP`]).
     async fn opened(
         &self,
         core: &Core,
         provider: &str,
         start: Option<Secret<String>>,
         trail: &mut Trail,
+        by_app: bool,
     ) -> Result<Started, AuthError> {
         let refused = || AuthError::new(401, "provider_invalid", "The link's start is wrong");
         let provider = self.provider(provider)?;
@@ -1131,7 +1150,7 @@ impl Oidc {
         }
         let failed = || AuthError::internal("Error starting a link");
         let key = random_hex::<32>().ok_or_else(failed)?;
-        let state = random_hex::<32>().ok_or_else(failed)?;
+        let state = new_state(by_app).ok_or_else(failed)?;
         let now = core.clock.now();
         let made_after = now - self.settings.lifetime;
         let (start_hash, state_hash, browser_hash) = (sha256_hex(&start), sha256_hex(&state), sha256_hex(&key));

@@ -59,7 +59,9 @@ Every one of these secrets is 256 random bits, and only hashes are stored.
 - **A `state` and a code are each good once.** A code traded twice is refused, and the session it made is
   ended (RFC 6749 section 4.1.2).
 - **Every refusal of the callback is the same**, to the byte: a 303 to the site with `error=access_denied`
-  and `error_code=provider_invalid`. Every refusal of a code is `invalid_grant`. The audit log says why.
+  and `error_code=provider_invalid`, or the page of [a host with a
+  `Landing`](#a-host-that-renders-its-pages-on-the-server). Every refusal of a code is `invalid_grant`. The audit log
+  says why.
 - **Whose account it is** is [the linking rules'](users.md#linking-an-account) to say.
 
 ## Proving a user again
@@ -124,6 +126,11 @@ With `Oidc::new(...).landing(hook)`, the server holds the verifier, and the host
   the outcome to `Landing::landed(outcome, redirect_to)`, which answers. A refusal is `provider_invalid` for the
   provider's answer or `invalid_grant` for the code, whatever the cause; or what any sign-in may be refused
   (`user_banned`, `no_user`, the claims hook's). `start`'s own refusals come here too.
+- **A refusal of the callback comes to `landed` as well**, with the site as its `redirect_to`, but for a flow an app
+  started, at `authorize` or by `POST /oidc/{provider}/link`: that one lands on the site, which reads `error_code`. A
+  host may serve both, and the `state` says which it was: the provider gives it back (RFC 6749 sections 4.1.2 and
+  4.1.2.1), though the browser's cookies ran out. An answer with no `state` is `landed`'s. What the store has of the
+  flow decides nothing here, or the answer would tell it.
 - **`Landing::signed_in(&headers)`** says who is signed in on the browser, for the two flows below. A host that
   serves the routes with `SessionCookies::api` writes nothing: its cookies say it. One that keeps its session
   another way reads it there.
