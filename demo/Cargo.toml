@@ -79,8 +79,9 @@ dbg_macro = "deny"
 
 [package.metadata.leptos]
 output-name = "aeacus-demo"
-# Under the package (demo/target/site): the wasm and its JS, which the server serves.
-site-root = "target/site"
+# From the workspace's root, and not its target/site, which is the book's: the wasm and its JS, which the
+# server serves.
+site-root = "demo/target/site"
 site-pkg-dir = "pkg"
 site-addr = "127.0.0.1:3000"
 reload-port = 3001
