@@ -138,10 +138,12 @@ async fn a_bearer_that_is_no_good_is_no_bearer_and_the_interval_holds_in_silence
     let (other, theirs) = signed_up(&h).await;
     let expired_later = token(&session);
     // Garbage, a token of another user (its address not this one), and a session ended: each is the
-    // anonymous request, answered the same, held by the sign-up's interval, and nothing sent.
+    // anonymous request, answered the same, held by the address's interval, and nothing sent.
     let ended = h.sign_in(&user).await;
     h.revoke(&format!("token={}", ended["refresh_token"].as_str().unwrap()))
         .await;
+    // An e-mail not used yet: the interval runs.
+    h.ask_code(&user.email).await.ok();
     for bearer in ["not-a-token".to_owned(), token(&theirs), token(&ended)] {
         assert_eq!(h.ask_code_again(&bearer, &user.email).await.ok(), &code_terms());
         let link = json!({"email": user.email, "code_challenge": pkce().1, "code_challenge_method": "S256"});
@@ -150,7 +152,7 @@ async fn a_bearer_that_is_no_good_is_no_bearer_and_the_interval_holds_in_silence
             &link_terms()
         );
     }
-    assert_eq!(h.emails_to(&user.email), 1);
+    assert_eq!(h.emails_to(&user.email), 2);
     let too_soon = h
         .audited(&user.id)
         .await
@@ -163,21 +165,23 @@ async fn a_bearer_that_is_no_good_is_no_bearer_and_the_interval_holds_in_silence
     // Expired: the access token's lifetime passes, an e-mail is asked anonymously, then with the token.
     h.advance(3601);
     h.ask_code(&user.email).await.ok();
-    assert_eq!(h.emails_to(&user.email), 2);
+    assert_eq!(h.emails_to(&user.email), 3);
     assert_eq!(h.ask_code_again(&expired_later, &user.email).await.ok(), &code_terms());
-    assert_eq!(h.emails_to(&user.email), 2);
+    assert_eq!(h.emails_to(&user.email), 3);
 }
 
 #[tokio::test]
 async fn the_anonymous_interval_still_holds_right_after_an_e_mail_to_prove_oneself_again() {
     let h = open!();
     let (user, session) = signed_up(&h).await;
+    // One not used yet: the sign-up's own ended its interval.
+    h.ask_code(&user.email).await.ok();
     let stamped = email_sent_at(&h, &user).await;
     h.ask_code_again(&token(&session), &user.email).await.ok();
-    assert_eq!(h.emails_to(&user.email), 2);
+    assert_eq!(h.emails_to(&user.email), 3);
     h.advance(30);
     assert_eq!(h.ask_code(&user.email).await.ok(), &code_terms());
-    assert_eq!(h.emails_to(&user.email), 2);
+    assert_eq!(h.emails_to(&user.email), 3);
     assert_eq!(email_sent_at(&h, &user).await, stamped);
     assert!(
         h.audited(&user.id)
@@ -187,7 +191,29 @@ async fn the_anonymous_interval_still_holds_right_after_an_e_mail_to_prove_onese
     // Once the interval from the anonymous e-mail is out, one goes as before.
     h.advance(31);
     h.ask_code(&user.email).await.ok();
+    assert_eq!(h.emails_to(&user.email), 4);
+}
+
+#[tokio::test]
+async fn an_e_mail_that_signed_its_user_in_holds_back_no_other() {
+    let h = open!();
+    let (user, session) = signed_up(&h).await;
+    // Signed out at once, and back by either method within the same second.
+    h.revoke(&format!("token={}", session["refresh_token"].as_str().unwrap()))
+        .await;
+    h.ask_code(&user.email).await.ok();
+    assert_eq!(h.emails_to(&user.email), 2);
+    h.verify_code(&user.email, &h.code_to(&user.email)).await.ok();
+    let (verifier, challenge) = pkce();
+    h.ask_link(&user.email, &challenge).await.ok();
     assert_eq!(h.emails_to(&user.email), 3);
+    // A link only opened still holds the next; traded, it no longer does.
+    let (_, query, _) = h.open(&h.link_to(&user.email)).await.landing();
+    h.ask_code(&user.email).await.ok();
+    assert_eq!(h.emails_to(&user.email), 3);
+    h.exchange(&query["code"], &verifier).await.ok();
+    h.ask_code(&user.email).await.ok();
+    assert_eq!(h.emails_to(&user.email), 4);
 }
 
 #[tokio::test]

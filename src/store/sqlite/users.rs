@@ -15,7 +15,7 @@ use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{Ban, EMAIL, Json, User, json_size};
 use crate::store::trace::{self, On};
-use crate::store::{Changed, EmailClaim, NewUser, UserAfter, UserChange, Users};
+use crate::store::{Changed, EmailClaim, Grant, NewUser, UserAfter, UserChange, Users};
 
 macro_rules! user_columns {
     () => {
@@ -117,6 +117,18 @@ pub(super) async fn stamp_email(
         .bind(micros(now))
         .execute(&mut *connection)
         .await?;
+    Ok(())
+}
+
+/// Ends the address's interval once an e-mail signed its user in: the next may be sent at once. A proof made
+/// again leaves it, as its e-mail did.
+pub(super) async fn email_used(connection: &mut SqliteConnection, grant: &Grant) -> Result<(), sqlx::Error> {
+    if grant.signs_in() {
+        trace::query("UPDATE auth_users SET email_sent_at = NULL WHERE id = $1")
+            .bind(grant.user_id())
+            .execute(&mut *connection)
+            .await?;
+    }
     Ok(())
 }
 

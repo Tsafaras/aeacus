@@ -16,7 +16,9 @@
 Two limits. A request refused by one uses up neither.
 
 - **One e-mail to an address in an interval** (`email_interval`), whichever method sends it. An admin's
-  link takes the interval too.
+  link takes the interval too. An e-mail that signs its user in ends the interval, in the step that uses it up: whoever
+  signs out at once, or signs in on another device, is sent the next without a wait. One never used holds it still, and
+  so does one only opened.
 - **`emails_per_hour` in all**, over any sixty minutes. Each instance counts its own, in memory: *n*
   instances send up to *n* times as many, and a restart starts over. Size it to what the mail provider
   allows, divided by the instances, and to the busiest hour. The [odds](email-code.md#the-odds) of guessing

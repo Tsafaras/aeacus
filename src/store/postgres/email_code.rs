@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::identities::has_identity;
 use super::sessions::grant as make;
-use super::users::{confirm, lock_user, stamp_email, user};
+use super::users::{confirm, email_used, lock_user, stamp_email, user};
 use super::{PgStore, at, failed};
 use crate::core::error::StoreError;
 use crate::core::model::{EMAIL, User};
@@ -155,6 +155,7 @@ impl EmailCodeStore for PgStore {
         if !make(&mut tx, &grant, now).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
         }
+        email_used(&mut tx, &grant).await.map_err(failed)?;
         let signed_in = user(&mut tx, user_id).await.map_err(failed)?;
         trace::commit(tx).await.map_err(failed)?;
         Ok(signed_in.ok_or(NotUsed::Gone))

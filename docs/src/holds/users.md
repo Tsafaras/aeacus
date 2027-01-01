@@ -87,7 +87,7 @@ store, under the user's lock, so of two sign-ins at once the second finds what t
   section 3's: a 401 `insufficient_user_authentication`, with `max_age` in `WWW-Authenticate`. The admin
   key needs none.
 - **An e-mail to prove oneself again is sent at once.** The address's interval is there to keep strangers
-  from an inbox, so it neither holds this request nor is moved by it. The hour's allowance does hold it
+  from an inbox, so it neither holds this request nor is moved by it, nor ended by the proof it makes. The hour's allowance does hold it
   ([limits](limits.md#e-mail)).
 - **The code or link is taken only with the session that asked for it** ([codes](email-code.md#proving-oneself-again)).
 

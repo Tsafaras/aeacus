@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::audit::record;
 use super::identities::has_identity;
 use super::sessions::grant as make;
-use super::users::{confirm, lock_user, stamp_email, user};
+use super::users::{confirm, email_used, lock_user, stamp_email, user};
 use super::{PgStore, at, at_or_never, failed};
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
@@ -183,6 +183,7 @@ impl MagicLinkStore for PgStore {
                 if !make(&mut tx, &grant, now).await.map_err(failed)? {
                     return Ok(None);
                 }
+                email_used(&mut tx, &grant).await.map_err(failed)?;
                 user(&mut tx, id)
                     .await
                     .map_err(failed)?
@@ -303,6 +304,7 @@ impl MagicLinkStore for PgStore {
         if !make(&mut tx, &grant, now).await.map_err(failed)? {
             return Ok(Err(NotUsed::Gone));
         }
+        email_used(&mut tx, &grant).await.map_err(failed)?;
         let signed_in = user(&mut tx, user_id).await.map_err(failed)?;
         trace::commit(tx).await.map_err(failed)?;
         Ok(signed_in.ok_or(NotUsed::Gone))

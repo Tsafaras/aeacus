@@ -73,7 +73,8 @@ pub trait EmailCodeStore: Send + Sync {
     /// Uses the request's code up, once, with all the user's others and its tries at codes that prove it
     /// again, and makes what is granted in the same step: `Gone` when that code is no longer the request's;
     /// `WayInRemoved`, using nothing up, when the user no longer has its address as a way in, decided under
-    /// the user's lock. `confirm` confirms the address too.
+    /// the user's lock. `confirm` confirms the address too. A grant that signs in ([`Grant::signs_in`]) also
+    /// clears the user's `email_sent_at`: the address's interval is over.
     async fn redeem_code(
         &self,
         request_hash: &Secret<String>,

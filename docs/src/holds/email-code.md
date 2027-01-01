@@ -59,4 +59,5 @@ One guess is right one time in a million, and a code's five tries one time in 20
 | the holder of a session, at its user's codes | the user's count, at the default `again_quiet` | 60 | 0.006 % | 0.14 % |
 
 At the shortest `again_quiet`, a minute, the last is 300 an hour. Whoever holds the session can add the
-first path to it.
+first path to it. A sign-in by e-mail ends the address's interval, so each one leaves a stranger room for one code
+more, five tries, in the first row.
