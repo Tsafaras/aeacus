@@ -46,7 +46,7 @@ use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
-use crate::core::model::{Factor, Ticket, User};
+use crate::core::model::{Factor, SignedIn, Ticket, User};
 use crate::core::secret::{Secret, sha256_hex};
 use crate::core::service::Core;
 use crate::store::Grant;
@@ -182,6 +182,16 @@ pub struct CodeRequest {
     pub code: Option<Secret<String>>,
     /// A recovery code, in place of `code`.
     pub recovery_code: Option<Secret<String>>,
+}
+
+/// What a code got its user ([`Totp::verify`]).
+#[derive(Debug, Clone)]
+pub struct Verified {
+    /// The session, or the step added to the one the user has.
+    pub signed_in: SignedIn,
+    /// With the first code of a secret, which turned it on, its recovery codes, shown once: the store
+    /// keeps their hashes.
+    pub recovery_codes: Option<Vec<Secret<String>>>,
 }
 
 /// RFC 4226 section 5.3: HMAC-SHA-1 of the counter, high-order byte first, truncated dynamically to
@@ -542,7 +552,7 @@ impl Totp {
         origin: Origin,
         request: CodeRequest,
         bearer: Option<&Secret<String>>,
-    ) -> Result<Value, AuthError> {
+    ) -> Result<Verified, AuthError> {
         let given = Given::of(&request)?;
         let ticket = request.ticket.filter(|ticket| !ticket.expose().is_empty());
         // Whose step it is: the ticket's user, else the caller, who is refused as any caller without a
@@ -579,12 +589,13 @@ impl Totp {
             (Err(refusal), _) => (Err(refusal), None),
         };
         let signed_in = core.sign_in(origin, self, proof, None, bearer, trail).await?;
-        let mut answer = signed_in.to_json();
-        if let (Some(codes), Some(user)) = (recovery_codes, user) {
+        if let (Some(_), Some(user)) = (&recovery_codes, user) {
             core.notify(user, "added", NAME);
-            answer["recovery_codes"] = codes.iter().map(|code| code.expose().as_str()).collect();
         }
-        Ok(answer)
+        Ok(Verified {
+            signed_in,
+            recovery_codes,
+        })
     }
 
     /// `POST /totp/disable`: the caller's second step turned off, with a code or a recovery code: a

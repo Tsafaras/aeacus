@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, post};
 
-use super::Totp;
+use super::{Totp, Verified};
 use crate::core::service::Core;
 use crate::http::{bearer, no_store, origin, parse, refuse, refuse_stale, respond};
 
@@ -51,7 +51,14 @@ async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> R
         let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
         method.verify(&core, from, parse(&body)?, bearer.as_ref()).await
     };
-    no_store(respond(verified.await))
+    let answer = |verified: Verified| {
+        let mut answer = verified.signed_in.to_json();
+        if let Some(codes) = verified.recovery_codes {
+            answer["recovery_codes"] = codes.iter().map(|code| code.expose().as_str()).collect();
+        }
+        answer
+    };
+    no_store(respond(verified.await.map(answer)))
 }
 
 async fn status(State((method, core)): Of, headers: HeaderMap) -> Response {
