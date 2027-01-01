@@ -231,7 +231,7 @@ impl SessionCookies {
     /// - **Cookies that are no good are cleared**, both: a forged token, a client's (`act`), a
     ///   session that ended, a refresh token reused or unknown, a user banned or gone.
     /// - **A request that could not be checked is refused**: when the store cannot be asked the
-    ///   answer is the server's failure (a 500), the cookies kept, whichever layer.
+    ///   answer is the server's failure (a 503), the cookies kept, whichever layer.
     /// - **An answer to a caller its cookies named is not stored**: `Cache-Control: no-store`
     ///   unless the route says otherwise (RFC 9111 section 3.5 keeps a shared cache from reusing an
     ///   answer to a request with `Authorization`, and says nothing of a cookie).
