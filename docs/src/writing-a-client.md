@@ -24,6 +24,9 @@ What an app must do for the rules not to work against its own user. Switch on a 
 
 ## Signing in
 
+- **Say what signing in will do**: `sign_up` in `GET /settings` is `public` where anyone can make an account,
+  `invitation` where one has to be invited, `off` where accounts are made for people. An address that may not sign up is
+  answered as any other, so say beside the field that the e-mail comes only to those who may.
 - **Trade a code from the address bar once**, then take it out of the address bar. A second trade (a reload, an
   effect that runs twice) ends the session the first one made.
 - **An answer with a `ticket` is not a session.** Ask for the authenticator app's code and trade both at

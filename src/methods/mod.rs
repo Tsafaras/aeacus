@@ -37,7 +37,7 @@
 //!
 //! `tests/each/leaks.rs` holds every route the server registers to them: each is sent the same request with
 //! the address in each situation (no user, a user, unconfirmed, banned, out of tries, inside its
-//! interval, the hour's allowance spent, the mailer failing), with sign-up on and off, and must answer
+//! interval, the hour's allowance spent, the mailer failing), with each kind of sign-up, and must answer
 //! the same to the byte after the same store calls, none before a rule 1 answer. A method declares a probe of each of its routes,
 //! and the rule it is held to, in its part of the harness (`tests/common/leaks.rs`); a route without
 //! one fails it.
@@ -49,7 +49,7 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::core::audit::{Origin, Trail, Who};
-use crate::core::config::AuthConfig;
+use crate::core::config::{AuthConfig, SignUp};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::model::{Ban, EMAIL, Factor, Json, Ticket, User};
 use crate::core::secret::Secret;
@@ -254,8 +254,8 @@ pub(crate) fn again(core: &Core, (user, session): (User, Uuid), trail: &mut Trai
     }
 }
 
-/// What every way to sign in by e-mail does before it sends one: finds the user, or makes one when
-/// sign-up is on, and holds the address to its interval and all addresses to the hour's allowance.
+/// What every way to sign in by e-mail does before it sends one: finds the user, or makes one where the
+/// address may sign up, and holds the address to its interval and all addresses to the hour's allowance.
 /// None when nothing is sent, with the reason on the trail: whoever asked is never told which.
 pub(crate) async fn recipient(
     core: &Core,
@@ -264,18 +264,23 @@ pub(crate) async fn recipient(
     confirmation: bool,
     trail: &mut Trail,
 ) -> Result<Option<Recipient>, AuthError> {
-    let now = core.clock.now();
     let find = || async {
         // By the address as a way in: a user who removed it is signed in by it no more.
         let found = core.store.user_by_identity(EMAIL, email).await;
         found.map_err(|error| AuthError::from_store(error, "Database error finding user"))
     };
     let mut found = find().await?;
-    let sign_up = core.config.sign_up && !confirmation;
+    trail.who = Who::of(found.as_ref(), email);
+    // Before the allowance, of which an address not invited takes nothing. A confirmation asked for an
+    // address with no user signs nobody up: there is nothing to ask.
+    if (found.is_some() || !confirmation) && core.uninvited(email, found.as_ref()).await? {
+        return trail.refuse("not_invited", Ok(None));
+    }
+    let now = core.clock.now();
+    let sign_up = core.config.sign_up != SignUp::Off && !confirmation;
     if found.is_none() && sign_up {
         // The hour's allowance first: a user is made only to be e-mailed, or anyone could fill the table.
         if !core.email_limiter.allow(now) {
-            trail.who = Who::Address(email.to_owned());
             tracing::warn!("the hourly e-mail limit is reached");
             return trail.refuse("hourly_limit", Ok(None));
         }
@@ -298,16 +303,13 @@ pub(crate) async fn recipient(
         }
         // Made by a request at the same moment: that one is answered as any user is.
         found = find().await?;
+        trail.who = Who::of(found.as_ref(), email);
     }
-    trail.who = match &found {
-        Some(user) => Who::User(user.id),
-        None => Who::Address(email.to_owned()),
-    };
     let user = match found {
         // A confirmation is resent only to a user still waiting for one.
         Some(user) if confirmation && !user.is_confirmed() => user,
         _ if confirmation => return trail.refuse("nothing_to_confirm", Ok(None)),
-        // With sign-up on, a user never confirmed asks again as it would sign up: its proof confirms it.
+        // Unless sign-up is off, a user never confirmed asks again as it would sign up: its proof confirms it.
         Some(user) if user.is_confirmed() || sign_up => user,
         Some(_) => return trail.refuse("not_confirmed", Ok(None)),
         None => return trail.refuse("no_user", Ok(None)),

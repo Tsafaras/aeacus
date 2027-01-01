@@ -16,8 +16,8 @@ pub(crate) fn json_size(object: &Json) -> usize {
     serde_json::to_vec(object).map_or(usize::MAX, |json| json.len())
 }
 
-/// A user: a row of `users`. The API shows all but one of its fields ([`User::to_json`]); when an e-mail
-/// was last sent is the store's.
+/// A user: a row of `users`. The API shows all but two of its fields ([`User::to_json`]): when an e-mail
+/// was last sent, and whether the user signed up, are the crate's own.
 #[derive(Debug, Clone)]
 pub struct User {
     /// Its id, a token's `sub`. Never reassigned.
@@ -40,6 +40,8 @@ pub struct User {
     pub updated_at: Timestamp,
     /// Its ban, if an admin set one.
     pub ban: Ban,
+    /// Made by signing up, not by an admin.
+    pub signed_up: bool,
 }
 
 /// A user's ban, as an admin set it.

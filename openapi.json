@@ -350,8 +350,13 @@
         ],
         "properties": {
           "sign_up": {
-            "type": "boolean",
-            "description": "Whether asking for an e-mail with an address no user has makes one, which the e-mailed proof confirms."
+            "type": "string",
+            "enum": [
+              "public",
+              "invitation",
+              "off"
+            ],
+            "description": "Who may sign up, by asking for an e-mail with an address no user has, which the e-mailed proof confirms, or with an account at a provider: anyone (`public`), whoever the host invited (`invitation`), or nobody (`off`)."
           },
           "methods": {
             "type": "object",
@@ -1402,7 +1407,7 @@
     },
     "/settings": {
       "get": {
-        "summary": "The ways to sign in that are on, each with its terms, and whether sign-up is.",
+        "summary": "The ways to sign in that are on, each with its terms, and who may sign up.",
         "responses": {
           "200": {
             "description": "OK",
@@ -2302,7 +2307,7 @@
       },
     "/email-code": {
       "post": {
-        "summary": "E-mails a code to sign in with; with sign-up on, makes an unconfirmed user for an address no user has, which the code confirms. Answers the `request` the code belongs to. The same answer for every well-formed request, but for that random `request`, made before the address is looked at. With the token of a user signed in and its own address, a code to prove the user again (for `/email-code/verify` with the token): sent at once, without the address's interval, and answered once sent; a 429 when the hour's e-mails are spent. Any other token is no token.",
+        "summary": "E-mails a code to sign in with; where the address may sign up, makes an unconfirmed user for one no user has, which the code confirms. Answers the `request` the code belongs to. The same answer for every well-formed request, but for that random `request`, made before the address is looked at. With the token of a user signed in and its own address, a code to prove the user again (for `/email-code/verify` with the token): sent at once, without the address's interval, and answered once sent; a 429 when the hour's e-mails are spent. Any other token is no token.",
         "tags": [
           "email_code"
         ],
@@ -2440,7 +2445,7 @@
     },
     "/magic-link": {
       "post": {
-        "summary": "E-mails a link to sign in with; with sign-up on, makes an unconfirmed user for an address no user has, which the link confirms. The same answer for every well-formed request, made before the address is looked at. With the token of a user signed in and its own address, a link to prove the user again (its code for `/magic-link/session` with the token): sent at once, without the address's interval, and answered once sent; a 429 when the hour's e-mails are spent. Any other token is no token.",
+        "summary": "E-mails a link to sign in with; where the address may sign up, makes an unconfirmed user for one no user has, which the link confirms. The same answer for every well-formed request, made before the address is looked at. With the token of a user signed in and its own address, a link to prove the user again (its code for `/magic-link/session` with the token): sent at once, without the address's interval, and answered once sent; a 429 when the hour's e-mails are spent. Any other token is no token.",
         "tags": [
           "magic_link"
         ],
@@ -3641,7 +3646,7 @@
       },
     "/oidc/session": {
       "post": {
-        "summary": "The code a provider's sign-in landed with, and the app's PKCE verifier, for a session. Every refusal of the code is `invalid_grant` (400): unknown, expired, used, or a wrong verifier; a code traded a second time also ends the session it made (RFC 6749 section 4.1.2). The account the provider vouched for is matched by the core's rules of linking: by itself, else by a verified address, which links it; when neither has a user, the verified address signs one up if sign-up is on (confirmed, with the address and the account as its ways in), else a 403 `no_user`. The code of a flow started with `intent=again` never makes a session: with the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`); without one it is a 401 `token_missing`; a proof that is another user's is a 403 `other_user`; a provider's `auth_time` not after the sign-in that opened the session is a 401 `insufficient_user_authentication`; none uses the code up. A bearer with the code of a flow not started so is `invalid_request` (400), the code left for the sign-in it was started as. A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
+        "summary": "The code a provider's sign-in landed with, and the app's PKCE verifier, for a session. Every refusal of the code is `invalid_grant` (400): unknown, expired, used, or a wrong verifier; a code traded a second time also ends the session it made (RFC 6749 section 4.1.2). The account the provider vouched for is matched by the core's rules of linking: by itself, else by a verified address, which links it; when neither has a user, the verified address signs one up if it may sign up (confirmed, with the address and the account as its ways in), else a 403 `no_user`. The code of a flow started with `intent=again` never makes a session: with the token of a user signed in, the proof is added to that session as a step (`ProvedAgain`); without one it is a 401 `token_missing`; a proof that is another user's is a 403 `other_user`; a provider's `auth_time` not after the sign-in that opened the session is a 401 `insufficient_user_authentication`; none uses the code up. A bearer with the code of a flow not started so is `invalid_request` (400), the code left for the sign-in it was started as. A user with a second step gets a ticket for it (`SecondStepAsked`) and no session.",
         "tags": [
           "oidc"
         ],

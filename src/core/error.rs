@@ -27,7 +27,8 @@ impl DatabaseError {
     }
 }
 
-/// What a store could not do.
+/// What a store could not do, or the host could not say of who is invited
+/// ([`Invitations`](crate::core::ports::Invitations)).
 #[derive(Debug, Clone)]
 pub enum StoreError {
     /// The database refused or failed, and said how.

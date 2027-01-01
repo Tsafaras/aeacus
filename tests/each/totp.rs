@@ -319,7 +319,7 @@ async fn where_it_is_required_a_user_turns_it_on_before_any_session() {
 /// unconfirmed, and is deleted as any never confirmed.
 #[tokio::test]
 async fn where_it_is_required_a_new_user_the_hook_refuses_is_not_confirmed() {
-    let h = harness!(|config| config.sign_up = true, Some(ALLOW_LIST), REQUIRED);
+    let h = harness!(|config| config.sign_up = SignUp::Public, Some(ALLOW_LIST), REQUIRED);
     let outsider = format!("new-{}@example.test", Uuid::new_v4().simple());
     h.ask_code(&outsider).await.ok();
     let refused = h.verify_code(&outsider, &h.code_to(&outsider)).await;
@@ -332,7 +332,11 @@ async fn where_it_is_required_a_new_user_the_hook_refuses_is_not_confirmed() {
 /// without a second step still signs up whoever is to make one.
 #[tokio::test]
 async fn where_it_is_required_a_hook_that_wants_it_lets_a_new_user_turn_it_on() {
-    let h = harness!(|config| config.sign_up = true, Some(SECOND_STEP_ONLY), REQUIRED);
+    let h = harness!(
+        |config| config.sign_up = SignUp::Public,
+        Some(SECOND_STEP_ONLY),
+        REQUIRED
+    );
     let email = format!("new-{}@example.test", Uuid::new_v4().simple());
     h.ask_code(&email).await.ok();
     let asked = h.verify_code(&email, &h.code_to(&email)).await.ok().clone();

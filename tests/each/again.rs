@@ -30,7 +30,7 @@ macro_rules! open {
     ($per_hour:expr) => {
         harness!(
             |config| {
-                config.sign_up = true;
+                config.sign_up = SignUp::Public;
                 config.emails_per_hour = $per_hour;
             },
             None,

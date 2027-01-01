@@ -1,7 +1,7 @@
 //! The harness that holds every route to the rules of `aeacus::methods` (no answer tells
 //! whoever has not proved who they are whether an address has a user). It walks the routes the server
 //! registered, the core's and each method's, and fails for one without a declared probe. Each probe is
-//! sent once in each [`Situation`] of the address it names, with sign-up on and off, each time on a
+//! sent once in each [`Situation`] of the address it names, with each kind of sign-up, each time on a
 //! fresh server whose store
 //! records the name of every store call; the answers (status, headers, body) and the calls must be the
 //! same in all of them, and what the probe's [`Rule`] asks besides.
@@ -18,7 +18,7 @@ use std::time::Duration;
 use aeacus::core::audit::AuditEntry;
 use aeacus::core::error::StoreError;
 use aeacus::core::model::{Ban, Identity, Json, Ticket, User as Account};
-use aeacus::core::ports::Mailer;
+use aeacus::core::ports::{Invitations, Mailer};
 use aeacus::core::secret::sha256_hex;
 use aeacus::core::service::Required;
 use aeacus::core::template::EmailTemplate;
@@ -31,7 +31,7 @@ use aeacus::store::{
 };
 use aeacus::{
     AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, SecondStep, Secret,
-    SignInMethod,
+    SignInMethod, SignUp,
 };
 use async_trait::async_trait;
 use axum::body::Body;
@@ -183,6 +183,15 @@ impl Recording {
     /// The calls since the last time.
     pub fn take(&self) -> Vec<&'static str> {
         std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+}
+
+/// What says who is invited, noted as a store call is: the host too is asked only after the answer.
+#[async_trait]
+impl Invitations for Recording {
+    async fn invited(&self, _: &str) -> Result<bool, StoreError> {
+        self.note("invited");
+        Ok(false)
     }
 }
 
@@ -405,7 +414,7 @@ pub async fn check(backend: Backend, parts: &[&dyn Part]) -> Option<Result<(), S
 
     // Every route registered has a probe, and every probe a route.
     let store = Arc::new(Recording::new(db.store()));
-    let registered: BTreeSet<&str> = aeacus::http::routes(server(&store, parts, Situation::NoUser, true))
+    let registered: BTreeSet<&str> = aeacus::http::routes(server(&store, parts, Situation::NoUser, SignUp::Public))
         .into_iter()
         .map(|(route, _)| route)
         .collect();
@@ -420,14 +429,10 @@ pub async fn check(backend: Backend, parts: &[&dyn Part]) -> Option<Result<(), S
         }
     }
 
-    // Sign-up changes what is done after the answer, never the answer: held to it both ways.
-    for (probe, sign_up) in probes.iter().flat_map(|probe| [(probe, true), (probe, false)]) {
-        let name = format!(
-            "{} {} (sign-up {})",
-            probe.method,
-            probe.uri,
-            if sign_up { "on" } else { "off" }
-        );
+    // Sign-up changes what is done after the answer, never the answer: held to it with each kind.
+    let kinds = [SignUp::Public, SignUp::Invitation, SignUp::Off];
+    for (probe, sign_up) in probes.iter().flat_map(|probe| kinds.map(|kind| (probe, kind))) {
+        let name = format!("{} {} (sign-up {sign_up:?})", probe.method, probe.uri);
         let mut seen = Vec::new();
         for situation in SITUATIONS {
             seen.push((situation, send(&db, parts, probe, situation, &email, sign_up).await));
@@ -479,7 +484,7 @@ pub async fn check(backend: Backend, parts: &[&dyn Part]) -> Option<Result<(), S
 }
 
 /// A server on `store` with the parts' methods, the mailer failing in that situation.
-fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation, sign_up: bool) -> Arc<AuthService> {
+fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation, sign_up: SignUp) -> Arc<AuthService> {
     let outbox = Outbox::default();
     outbox
         .broken
@@ -496,6 +501,9 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation, sig
         notice: notice(mailer.clone()),
     };
     let mut builder = AuthService::builder(config, required);
+    if sign_up == SignUp::Invitation {
+        builder = builder.invitations(store.clone());
+    }
     if let Some(second) = parts.iter().find_map(|part| part.second_step(store)) {
         builder = builder.second_step(second);
     }
@@ -506,7 +514,7 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation, sig
 }
 
 /// The probe sent in a situation, on a server of its own.
-async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation, email: &str, sign_up: bool) -> Seen {
+async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation, email: &str, sign_up: SignUp) -> Seen {
     let store = Arc::new(Recording::new(db.store()));
     let base = &store.inner;
     if let Some(before) = base.user_by_email(email).await.unwrap() {

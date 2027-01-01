@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::core::model::{Identity, Json};
+use crate::core::model::{Identity, Json, User};
 
 /// Where a request came from: the client's address, if the host trusts a header to say it, and what
 /// the client says it is.
@@ -97,6 +97,13 @@ pub enum Who {
     User(Uuid),
     /// An e-mail address that no user has.
     Address(String),
+}
+
+impl Who {
+    /// The user found for an address, or the address when none was.
+    pub(crate) fn of(found: Option<&User>, email: &str) -> Self {
+        found.map_or_else(|| Self::Address(email.to_owned()), |user| Self::User(user.id))
+    }
 }
 
 /// What a use case learns on its way, for its entry.

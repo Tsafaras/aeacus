@@ -478,7 +478,7 @@ async fn more_than_a_batch_is_deleted_a_batch_at_a_time_and_nothing_twice() {
 #[tokio::test]
 async fn a_user_signed_up_and_never_confirmed_goes_a_day_after_its_proof_ran_out() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let h = harness!(|config| config.sign_up = true, None);
+    let h = harness!(|config| config.sign_up = SignUp::Public, None);
     let address = || format!("new-{}@example.test", uuid::Uuid::new_v4().simple());
     let (kept, gone) = (address(), address());
     h.ask_code(&gone).await.ok();

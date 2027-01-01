@@ -23,7 +23,7 @@ A refusal's `reason` is one named here, or else the [error code](api.md#refusals
 | `action` | Written when | Details and reasons |
 |---|---|---|
 | `sign_in_requested` | an e-mail was sent | `sent: confirmation`; `again: true` to prove a user again |
-| `sign_in_request_refused` | one was asked for and not sent | `no_user`, `not_confirmed`, `too_soon`, `hourly_limit`, `send_failed`, `nothing_to_confirm` |
+| `sign_in_request_refused` | one was asked for and not sent | `no_user`, `not_invited`, `not_confirmed`, `too_soon`, `hourly_limit`, `send_failed`, `nothing_to_confirm` |
 | `signed_up` | a user was made by signing up | |
 | `link_opened` | an e-mailed link landed with its code | |
 | `provider_answered` | a provider's answer was taken | a link's: `by: user`, `kind` |
@@ -86,4 +86,4 @@ The reasons of `sign_in_refused`, by what was tried:
 | a passkey | `no_challenge`, `expired`, `unknown_credential`, `wrong_origin`, `wrong_rp_id`, `wrong_challenge`, `wrong_ceremony`, `bad_signature`, `user_not_present`, `user_not_verified`, `counter_backwards`, `other_user_handle`, `invalid_answer` |
 | a provider's answer | `no_state`, `no_flow`, `wrong_provider`, `expired`, `other_browser`, `provider_error`, `no_code`, `discovery_failed`, `keys_failed`, `token_refused`, `no_id_token`, `wrong_issuer`, `no_issuer`, `wrong_audience`, `wrong_nonce`, `expired_token`, `bad_signature`, `invalid_id_token`, `wrong_subject` (UserInfo's), `userinfo_failed`, `api_failed` (GitHub's), `provider_not_found`, `not_authenticated_again` |
 | a provider's code | `no_flow`, `flow_expired`, `wrong_verifier`, `code_reused`, `no_code` and `no_verifier` (a landing without them), `not_signed_in` (a proof again, with nobody signed in) |
-| an address vouched for | `unverified_address`, `no_user` |
+| an address vouched for | `unverified_address`, `no_user`, `not_invited` |

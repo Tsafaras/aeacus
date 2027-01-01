@@ -204,7 +204,7 @@ async fn a_method_of_the_host_s_own_is_added_without_changing_the_core() {
     let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
     assert_eq!(
         settings,
-        json!({"methods": {"magic_link": link_terms(), "fake": {"trusts": "anyone"}}, "sign_up": false})
+        json!({"methods": {"magic_link": link_terms(), "fake": {"trusts": "anyone"}}, "sign_up": "off"})
     );
     let off = h.ask_code(&user.email).await;
     assert_eq!((off.status, off.text.as_str()), (StatusCode::NOT_FOUND, ""));
@@ -327,7 +327,7 @@ async fn a_server_with_one_method_has_no_route_of_the_other() {
             );
         }
         let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
-        assert_eq!(settings, json!({"methods": {named: terms}, "sign_up": false}));
+        assert_eq!(settings, json!({"methods": {named: terms}, "sign_up": "off"}));
         // The method that is on works.
         let user = h.user(json!({})).await;
         if named == "email_code" {
@@ -370,7 +370,7 @@ async fn links_that_are_not_public_are_an_admin_s_alone() {
     let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
     assert_eq!(
         settings,
-        json!({"methods": {"email_code": code_terms()}, "sign_up": false})
+        json!({"methods": {"email_code": code_terms()}, "sign_up": "off"})
     );
     let user = h.user(json!({})).await;
     let link = h
@@ -382,11 +382,12 @@ async fn links_that_are_not_public_are_an_admin_s_alone() {
     assert_eq!(session["user"]["id"], user.id.as_str());
 }
 
-/// A host names at least one method, and no two of one name.
+/// A host names at least one method, and no two of one name; and what says who is invited for sign-up by
+/// invitation, and for no other.
 #[tokio::test]
-async fn a_host_that_names_no_method_is_refused() {
+async fn a_host_that_names_no_method_or_nothing_to_ask_is_refused() {
     let store = Arc::new(unreached_store());
-    let make = |methods: Vec<Arc<dyn SignInMethod>>| {
+    let builder = |sign_up| {
         let keys = JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap();
         let required = Required {
             store: store.clone(),
@@ -394,11 +395,11 @@ async fn a_host_that_names_no_method_is_refused() {
             background: Arc::new(Later::default()),
             notice: notice(Arc::new(Outbox::default())),
         };
-        AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE), required)
-            .methods(methods)
-            .build()
-            .map(|_| ())
+        let mut config = AuthConfig::new(ISSUER, SITE, AUDIENCE);
+        config.sign_up = sign_up;
+        AuthService::builder(config, required)
     };
+    let make = |methods| builder(SignUp::Public).methods(methods).build().map(|_| ());
     assert!(make(Vec::new()).unwrap_err().contains("at least one"));
     let fake = || -> Arc<dyn SignInMethod> { Arc::new(Fake { store: store.clone() }) };
     assert!(
@@ -407,4 +408,18 @@ async fn a_host_that_names_no_method_is_refused() {
             .contains("two sign-in methods are named fake")
     );
     assert_eq!(make(vec![fake()]), Ok(()));
+
+    let invitations = Arc::new(Recording::new(unreached_store()));
+    for sign_up in [SignUp::Public, SignUp::Invitation, SignUp::Off] {
+        let (unasked, asked) = (builder(sign_up).method(fake()), builder(sign_up).method(fake()));
+        let (unasked, asked) = (unasked.build(), asked.invitations(invitations.clone()).build());
+        let by_invitation = sign_up == SignUp::Invitation;
+        assert_eq!(
+            (unasked.is_ok(), asked.is_ok()),
+            (!by_invitation, by_invitation),
+            "{sign_up:?}"
+        );
+        let refused = if by_invitation { unasked } else { asked };
+        assert!(refused.err().unwrap().contains("who is invited"));
+    }
 }

@@ -7,7 +7,8 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use aeacus::{
-    AuthConfig, ClientSettings, EmailCodeSettings, MagicLinkSettings, OidcSettings, PasskeySettings, TotpSettings,
+    AuthConfig, ClientSettings, EmailCodeSettings, MagicLinkSettings, OidcSettings, PasskeySettings, SignUp,
+    TotpSettings,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -67,6 +68,12 @@ fn the_core_settings_are_read_over_their_defaults() {
     assert_eq!(with("client_id", json!("app")).unwrap().client_id(), "app");
     let config = with("redirect_allow_list", json!(["https://*.example.com/**"])).unwrap();
     assert!(config.redirect_allow_list[0].matches("https://app.example.com/landing"));
+
+    assert_eq!(made.sign_up, SignUp::Public);
+    let config = with("sign_up", json!("invitation")).unwrap();
+    assert_eq!(config.sign_up, SignUp::Invitation);
+    // Neither on nor off says who.
+    assert!(with("sign_up", json!(true)).is_err());
 
     // A pattern the code refuses is refused here; so are a misspelt field and one left out.
     assert!(with("redirect_allow_list", json!(["https://[ab].example.com"])).is_err());

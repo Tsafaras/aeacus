@@ -9,7 +9,7 @@ host names its method; any other is a 404 with no body. In the tables, a field w
 | Route | |
 |---|---|
 | `GET /health` | the server's name, version and description |
-| `GET /settings` | the ways to sign in, each with its terms; whether sign-up is on; the second step, if any |
+| `GET /settings` | the ways to sign in, each with its terms; [who may sign up](holds/users.md#signing-up): `public`, `invitation` or `off`; the second step, if any |
 | `GET /.well-known/jwks.json` | the public keys |
 
 ## The caller

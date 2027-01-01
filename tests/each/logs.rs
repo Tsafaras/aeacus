@@ -150,6 +150,11 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         .unwrap();
     secrets.extend(["the body of a dropped e-mail", "nobody-mailed@example.test"].map(str::to_owned));
 
+    // A host that fails to say who is invited: nobody else would know why no e-mail came.
+    let unsaid = harness!(|config| config.sign_up = SignUp::Invitation, None);
+    unsaid.db.host_says("unsaid@example.test", None).await;
+    unsaid.ask_code("unsaid@example.test").await.ok();
+
     #[cfg(feature = "totp")]
     second_step(&mut secrets).await;
     #[cfg(feature = "oidc")]
@@ -182,6 +187,8 @@ async fn no_secret_reaches_a_log_line_or_a_span() {
         "user created",
         "sending a link failed",
         "A subject of a dropped e-mail",
+        "Error asking whether an address is invited",
+        "the invitations broke",
     ];
     for expected in expected.into_iter().chain([user.id.as_str()]) {
         assert!(logged.contains(expected), "{expected:?} is not in the log");
