@@ -1,6 +1,6 @@
 //! Signing in with a link e-mailed and opened: `POST /magic-link` with a PKCE challenge whose verifier
 //! the server keeps in a cookie; the link lands on [`LANDING`] with a code, which the server trades with
-//! the verifier at `POST /magic-link/session`.
+//! the verifier, as `POST /magic-link/session` does.
 
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
@@ -85,7 +85,8 @@ async fn landing(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> axum::response::Response {
     use crate::server;
-    let api = api.for_request(&headers);
+    use aeacus::Secret;
+    use aeacus::methods::magic_link::SessionRequest;
     let query = query.unwrap_or_default();
     let field = |name: &str| {
         url::form_urlencoded::parse(query.as_bytes())
@@ -99,15 +100,21 @@ async fn landing(
             field("error_code").unwrap_or_default()
         )),
         (Some(code), Some(verifier)) if !verifier.is_empty() => {
-            let body = serde_json::json!({ "code": code, "code_verifier": verifier });
-            api.post_json("/magic-link/session", &body).await
+            let request = SessionRequest {
+                code: Some(Secret::new(code)),
+                code_verifier: Some(Secret::new(verifier)),
+                account_role: None,
+            };
+            let (core, from) = (api.service.core(), aeacus::http::origin(api.service.config(), &headers));
+            let traded = api.methods.link.trade(core, from, request, None);
+            traded.await.map_err(server::said)
         }
         _ => Err("No code, or no verifier: open the link where it was asked for.".to_owned()),
     };
     let mut cookies = vec![api.cookie(VERIFIER_COOKIE, "", 0)];
     match outcome {
-        Ok(answer) => {
-            let (kept, next) = api.after_first_step(&answer);
+        Ok(signed_in) => {
+            let (kept, next) = api.after_first_step(&signed_in);
             cookies.extend(kept);
             server::see_other(next, &cookies)
         }

@@ -1,15 +1,18 @@
 //! The server: aeacus's API under `/auth/v1`, the pages and their server functions, on one axum
 //! router and so one origin. The server functions call the API as a client would, through its
-//! router, in the process. The session is kept in aeacus's cookies (`SessionCookies`): its layer
+//! router, in the process, but for a proof: its method is called itself, and says what it got in a
+//! type and not in JSON. The session is kept in aeacus's cookies (`SessionCookies`): its layer
 //! is in front of the pages, renews the session and hands a request its access token.
 
 use std::sync::Arc;
 
 use aeacus::cookies::SessionCookies;
+use aeacus::core::audit::Origin;
 use aeacus::core::model::SignedIn;
 use aeacus::core::ports::Mailer;
 use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
+use aeacus::methods::email_code::VerifyCodeRequest;
 use aeacus::methods::oidc::Landing;
 use aeacus::methods::{email_code, magic_link};
 use aeacus::runtime::Spawn;
@@ -68,10 +71,18 @@ pub struct Api {
     router: Router,
     pub site: String,
     pub service: Arc<AuthService>,
+    pub methods: Methods,
     /// The session's cookies: aeacus's, with its own names and attributes.
     pub cookies: SessionCookies,
-    /// What the browser said of itself, for a call made outside a server function.
-    seen: HeaderMap,
+}
+
+/// The ways in whose proofs the demo takes itself, and the second step.
+#[derive(Clone)]
+pub struct Methods {
+    code: Arc<EmailCode>,
+    pub link: Arc<MagicLink>,
+    pub passkeys: Arc<Passkeys>,
+    pub totp: Arc<Totp>,
 }
 
 /// What a browser's request says of where it comes from, which the API keeps with a session: its
@@ -84,14 +95,6 @@ fn seen(headers: &HeaderMap) -> HeaderMap {
 }
 
 impl Api {
-    /// The API called for a request that is not a server function's (a link's landing).
-    pub fn for_request(&self, headers: &HeaderMap) -> Self {
-        Self {
-            seen: seen(headers),
-            ..self.clone()
-        }
-    }
-
     /// POSTs to the API: the answer's JSON (null for no body), or the refusal's `detail` and `code`.
     pub async fn post(&self, path: &str, content_type: &str, body: String) -> Result<Value, String> {
         self.send("POST", path, None, content_type, body).await
@@ -119,8 +122,7 @@ impl Api {
         if let Some(token) = bearer {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
         }
-        let browser = use_context::<Parts>().map_or_else(|| self.seen.clone(), |parts| seen(&parts.headers));
-        for (name, value) in &browser {
+        for (name, value) in &seen(&headers()) {
             request = request.header(name, value);
         }
         let request = request.body(Body::from(body)).map_err(|error| error.to_string())?;
@@ -169,10 +171,23 @@ impl Api {
         Ok(())
     }
 
-    /// What a code typed is sent with: the request the browser asked for it by.
-    pub fn typed_code(code: &str) -> Result<Value, String> {
-        let request = request_cookie(CODE_REQUEST_COOKIE).ok_or("Ask for a code in this browser first.")?;
-        Ok(serde_json::json!({ "request": request, "code": code.trim() }))
+    /// Where the request a server function answers came from, for the audit log and the session.
+    pub fn origin(&self) -> Origin {
+        aeacus::http::origin(self.service.config(), &headers())
+    }
+
+    /// What a code typed got, with the request the browser asked for it by: for the user signed in, who
+    /// proves itself again, or for anyone.
+    pub async fn typed_code(&self, code: &str, signed_in: bool) -> Result<SignedIn, String> {
+        let asked_by = request_cookie(CODE_REQUEST_COOKIE).ok_or("Ask for a code in this browser first.")?;
+        let request = VerifyCodeRequest {
+            request: Some(Secret::new(asked_by)),
+            code: Some(Secret::new(code.trim().to_owned())),
+            account_role: None,
+        };
+        let (core, bearer) = (self.service.core(), bearer(signed_in)?);
+        let proved = self.methods.code.verify(core, self.origin(), request, bearer.as_ref());
+        proved.await.map_err(said)
     }
 
     /// A cookie of the demo's own (a ticket, a verifier, what a page shows once), never the
@@ -185,23 +200,14 @@ impl Api {
     /// The cookies a first step's answer is kept in, and the page to go to: the session's, or, for a
     /// user with a second step, the ticket and the page that trades it with a code. A proof made again
     /// keeps the cookies as they are.
-    pub fn after_first_step(&self, answer: &Value) -> (Vec<String>, &'static str) {
-        first_step(&self.cookies, &self.site, answer)
+    pub fn after_first_step(&self, signed_in: &SignedIn) -> (Vec<String>, &'static str) {
+        first_step(&self.cookies, &self.site, signed_in)
     }
 }
 
-fn site_cookie(site: &str, name: &str, value: &str, max_age: i64) -> String {
+fn site_cookie(site: &str, name: &str, value: &str, max_age: impl std::fmt::Display) -> String {
     let secure = if site.starts_with("https:") { "; Secure" } else { "" };
     format!("{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}")
-}
-
-/// The session's cookies, for a session the API answered as JSON: aeacus sets them.
-fn session_cookies(cookies: &SessionCookies, session: &Value) -> Vec<String> {
-    let token = |name: &str| Secret::new(session[name].as_str().unwrap_or_default().to_owned());
-    let lifetime = session["expires_in"].as_i64().unwrap_or_default();
-    let mut headers = HeaderMap::new();
-    cookies.set_tokens(&mut headers, &token("access_token"), lifetime, &token("refresh_token"));
-    set_cookies(&headers)
 }
 
 /// The `Set-Cookie` headers aeacus wrote, as the pages pass them on.
@@ -212,14 +218,25 @@ fn set_cookies(headers: &HeaderMap) -> Vec<String> {
 }
 
 /// [`Api::after_first_step`], for the site: what the provider's landing needs before there is an `Api`.
-fn first_step(cookies: &SessionCookies, site: &str, answer: &Value) -> (Vec<String>, &'static str) {
-    let lifetime = answer["expires_in"].as_i64().unwrap_or_default();
-    match answer["ticket"].as_str() {
-        Some(ticket) => (vec![site_cookie(site, TICKET_COOKIE, ticket, lifetime)], "/totp"),
-        // A proof made again while signed in (`{"auth_time"}`): the session is the one the cookies hold.
-        None if answer["access_token"].is_null() => (Vec::new(), "/session"),
-        None => (session_cookies(cookies, answer), "/session"),
+fn first_step(cookies: &SessionCookies, site: &str, signed_in: &SignedIn) -> (Vec<String>, &'static str) {
+    match signed_in {
+        SignedIn::Session(session) => {
+            let mut headers = HeaderMap::new();
+            cookies.set(&mut headers, session);
+            (set_cookies(&headers), "/session")
+        }
+        SignedIn::SecondStep { ticket, expires_in, .. } => (
+            vec![site_cookie(site, TICKET_COOKIE, ticket.expose(), expires_in)],
+            "/totp",
+        ),
+        // A proof made again while signed in: the session is the one the cookies hold.
+        SignedIn::Step { .. } => (Vec::new(), "/session"),
     }
+}
+
+/// A refusal as the pages show it.
+pub fn said(refusal: AuthError) -> String {
+    format!("{} ({})", refusal.message, refusal.code.unwrap_or("refused"))
 }
 
 /// The demo's answer to a browser back from a provider (`GET /oidc/{provider}/landing`): all a host
@@ -237,13 +254,10 @@ impl Landing for Landed {
         match outcome {
             Ok(signed_in) => {
                 // The demo's pages after a first step, whatever page the sign-in was started on.
-                let (cookies, next) = first_step(&self.cookies, &self.site, &signed_in.to_json());
+                let (cookies, next) = first_step(&self.cookies, &self.site, &signed_in);
                 see_other(next, &cookies)
             }
-            Err(error) => {
-                let said = format!("{} ({})", error.message, error.code.unwrap_or("refused"));
-                see_other(&format!("/providers?error={}", encode(&said)), &[])
-            }
+            Err(error) => see_other(&format!("/providers?error={}", encode(&said(error))), &[]),
         }
     }
 }
@@ -253,9 +267,14 @@ pub fn api() -> Result<Api, ServerFnError> {
     use_context::<Api>().ok_or_else(|| ServerFnError::new("the API is not provided"))
 }
 
+/// The headers of the request a server function answers.
+fn headers() -> HeaderMap {
+    use_context::<Parts>().map(|parts| parts.headers).unwrap_or_default()
+}
+
 /// A cookie of the demo's own, of the request a server function answers.
 pub fn request_cookie(name: &str) -> Option<String> {
-    cookie(&use_context::<Parts>()?.headers, name)
+    cookie(&headers(), name)
 }
 
 pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -266,12 +285,6 @@ pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 pub fn set_cookie(cookie: &str) {
     if let (Some(response), Ok(value)) = (use_context::<ResponseOptions>(), HeaderValue::from_str(cookie)) {
         response.append_header(SET_COOKIE, value);
-    }
-}
-
-pub fn keep_session(api: &Api, session: &Value) {
-    for cookie in session_cookies(&api.cookies, session) {
-        set_cookie(&cookie);
     }
 }
 
@@ -291,8 +304,13 @@ pub async fn sign_out(api: &Api) -> Result<(), String> {
 /// The access token of the user signed in, which the cookies' layer handed the request as its
 /// bearer, renewed if it had run out.
 pub fn access_token() -> Option<String> {
-    let token = aeacus::http::bearer(&use_context::<Parts>()?.headers)?;
-    Some(token.into_inner())
+    aeacus::http::bearer(&headers()).map(Secret::into_inner)
+}
+
+/// The bearer of a proof: the user's token when it proves itself again, none for a sign-in.
+pub fn bearer(signed_in: bool) -> Result<Option<Secret<String>>, String> {
+    let token = signed_in.then(|| access_token().ok_or("Not signed in.")).transpose()?;
+    Ok(token.map(Secret::new))
 }
 
 /// An access token's claims, its payload read and not verified: the API verifies it where it is used.
@@ -332,13 +350,14 @@ pub async fn run() -> Result<(), String> {
     // `localhost` rather than the address bound: the origin the browser, and WebAuthn, see.
     let site = format!("http://localhost:{}", address.port());
     let cookies = SessionCookies::new(&auth_config(&site));
-    let service = Arc::new(auth_service(&site, &cookies).await?);
+    let (service, methods) = auth_service(&site, &cookies).await?;
+    let service = Arc::new(service);
     let api = Api {
         router: aeacus::http::router(service.clone()),
         site: site.clone(),
         service: service.clone(),
+        methods,
         cookies: cookies.clone(),
-        seen: HeaderMap::new(),
     };
     let pages = Router::new()
         .leptos_routes_with_context(
@@ -385,7 +404,7 @@ async fn client_address(
 
 /// aeacus's ways to sign in (a code, a link, a passkey, and the providers set up), and the second step offered, on PostgreSQL,
 /// e-mailing through SMTP (Mailpit, locally).
-async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<AuthService, String> {
+async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<(AuthService, Methods), String> {
     let pool = postgres::connect(&setting("DATABASE_URL")?, 5)
         .await
         .map_err(|error| format!("PostgreSQL: {error}"))?;
@@ -459,12 +478,19 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<AuthServic
         let oidc = Oidc::new(store.clone(), OidcSettings::new(providers))?.landing(Arc::new(landed));
         builder = builder.method(Arc::new(oidc));
     }
-    builder
-        .second_step(Arc::new(totp))
-        .method(Arc::new(code))
-        .method(Arc::new(link))
-        .method(Arc::new(passkeys))
-        .build()
+    let methods = Methods {
+        code: Arc::new(code),
+        link: Arc::new(link),
+        passkeys: Arc::new(passkeys),
+        totp: Arc::new(totp),
+    };
+    let service = builder
+        .second_step(methods.totp.clone())
+        .method(methods.code.clone())
+        .method(methods.link.clone())
+        .method(methods.passkeys.clone())
+        .build()?;
+    Ok((service, methods))
 }
 
 /// The settings: the defaults, and a session kept with its device's name and its address, for the

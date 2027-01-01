@@ -93,39 +93,38 @@ pub async fn sign_in_challenge() -> Result<Challenge, ServerFnError> {
     Ok(challenge_of(&answer))
 }
 
-/// The device's answer traded for a session, kept in the cookies: the page to go to.
-#[server]
-pub async fn sign_in(challenge_id: String, credential: String) -> Result<String, ServerFnError> {
+/// What the device's answer got, kept in the cookies: the page to go to.
+#[cfg(feature = "ssr")]
+async fn prove(challenge_id: &str, credential: &str, signed_in: bool) -> Result<String, ServerFnError> {
     use crate::server;
     let api = server::api()?;
-    let body = serde_json::json!({ "challenge_id": challenge_id, "credential": credential_of(&credential)? });
-    let answer = api
-        .post_json("/passkeys/verify", &body)
-        .await
-        .map_err(ServerFnError::new)?;
-    let (cookies, next) = api.after_first_step(&answer);
+    let refused = |error| ServerFnError::new(server::said(error));
+    let body = serde_json::json!({ "challenge_id": challenge_id, "credential": credential_of(credential)? });
+    let request = aeacus::http::parse(&body.to_string().into()).map_err(refused)?;
+    let (core, bearer) = (
+        api.service.core(),
+        server::bearer(signed_in).map_err(ServerFnError::new)?,
+    );
+    let passkeys = &api.methods.passkeys;
+    let proved = passkeys.verify(core, api.origin(), request, bearer.as_ref());
+    let (cookies, next) = api.after_first_step(&proved.await.map_err(refused)?);
     for cookie in cookies {
         server::set_cookie(&cookie);
     }
     Ok(next.to_owned())
 }
 
+/// The device's answer traded for a session: the page to go to.
+#[server]
+pub async fn sign_in(challenge_id: String, credential: String) -> Result<String, ServerFnError> {
+    prove(&challenge_id, &credential, false).await
+}
+
 /// The device's answer sent with the access token: the user signed in proved again, a step added to
 /// its session and no new one made. The page to go to.
 #[server]
 pub async fn prove_by_passkey(challenge_id: String, credential: String) -> Result<String, ServerFnError> {
-    use crate::server;
-    let api = server::api()?;
-    let body = serde_json::json!({ "challenge_id": challenge_id, "credential": credential_of(&credential)? });
-    let answer = api
-        .as_user("POST", "/passkeys/verify", &body)
-        .await
-        .map_err(ServerFnError::new)?;
-    let (cookies, next) = api.after_first_step(&answer);
-    for cookie in cookies {
-        server::set_cookie(&cookie);
-    }
-    Ok(next.to_owned())
+    prove(&challenge_id, &credential, true).await
 }
 
 /// A registration's challenge for the user signed in, after a fresh proof.
