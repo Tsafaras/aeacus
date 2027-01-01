@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use aeacus::cookies::SessionCookies;
 use aeacus::core::audit::Origin;
+use aeacus::core::error::StoreError;
 use aeacus::core::model::{Identity, SignedIn};
-use aeacus::core::ports::Mailer;
+use aeacus::core::ports::{Invitations, Mailer};
 use aeacus::core::service::{ATTEMPT_VARIABLES, Core, NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code::VerifyCodeRequest;
@@ -20,7 +21,7 @@ use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgStore};
 use aeacus::{
     AuthConfig, AuthError, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Oidc,
-    OidcSettings, PasskeySettings, Passkeys, Provider, Secret, Totp, TotpKeys, TotpSettings,
+    OidcSettings, PasskeySettings, Passkeys, Provider, Secret, SignUp, Totp, TotpKeys, TotpSettings,
 };
 use axum::Router;
 use axum::body::Body;
@@ -273,6 +274,20 @@ impl Landing for Landed {
     }
 }
 
+/// What the demo answers when aeacus asks whether an address may sign up: whether it is in `INVITED`, read
+/// again each time, so that one is invited, or no more, without a restart.
+struct Invited;
+
+#[async_trait::async_trait]
+impl Invitations for Invited {
+    async fn invited(&self, email: &str) -> Result<bool, StoreError> {
+        let invited = optional("INVITED").unwrap_or_default();
+        Ok(invited
+            .split(',')
+            .any(|address| address.trim().eq_ignore_ascii_case(email)))
+    }
+}
+
 /// The API, in a server function.
 pub fn api() -> Result<Api, ServerFnError> {
     use_context::<Api>().ok_or_else(|| ServerFnError::new("the API is not provided"))
@@ -463,7 +478,15 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<(AuthServi
             attempt: EmailTemplate::new("A sign-in attempt", ATTEMPT_EMAIL, ATTEMPT_VARIABLES)?,
         },
     };
-    let mut builder = AuthService::builder(auth_config(site), required);
+    let mut config = auth_config(site);
+    let by_invitation = optional("INVITED").is_some();
+    if by_invitation {
+        config.sign_up = SignUp::Invitation;
+    }
+    let mut builder = AuthService::builder(config, required);
+    if by_invitation {
+        builder = builder.invitations(Arc::new(Invited));
+    }
     // Each provider the host has a client of its own at (`demo/.env.example`): registered there with
     // the redirection URI `{site}/auth/v1/oidc/{name}/callback`.
     let client = |name: &str| {
