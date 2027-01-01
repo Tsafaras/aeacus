@@ -605,7 +605,7 @@ async fn a_sign_in_after_a_wrong_code_is_told_to_the_user_unless_the_host_turns_
         assert!(h.attempts_to(&user.email).is_empty());
         h.verify_code(&user.email, &code).await.ok();
         let told = if on {
-            vec!["after_failed_tries email_code"]
+            vec!["The right code was entered after one or more wrong ones. E-mailed code"]
         } else {
             Vec::new()
         };

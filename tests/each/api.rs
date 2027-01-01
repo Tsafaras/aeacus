@@ -2904,7 +2904,10 @@ async fn a_sign_in_after_a_long_time_away_is_told_to_the_user() {
     h.advance(91 * DAY);
     h.sign_in(&user).await;
     h.sign_in(&user).await;
-    assert_eq!(h.attempts_to(&user.email), ["after_away magic_link"]);
+    assert_eq!(
+        h.attempts_to(&user.email),
+        ["It was the first sign-in in a long time. E-mailed link"]
+    );
 
     // The host's own length, or none at all.
     let h = harness!(
@@ -2954,7 +2957,10 @@ async fn a_sign_in_from_a_new_device_or_address_is_told_only_where_the_host_keep
         },
         None
     );
-    assert_eq!(told_of_new_places(&h).await, ["new_device magic_link"]);
+    assert_eq!(
+        told_of_new_places(&h).await,
+        ["The sign-in was on a new browser or device. E-mailed link"]
+    );
 
     // Both asked for; and the device's turned off.
     let both = |config: &mut aeacus::AuthConfig| {
@@ -2966,7 +2972,10 @@ async fn a_sign_in_from_a_new_device_or_address_is_told_only_where_the_host_keep
     let h = harness!(both, None);
     assert_eq!(
         told_of_new_places(&h).await,
-        ["new_device magic_link", "new_address magic_link"]
+        [
+            "The sign-in was on a new browser or device. E-mailed link",
+            "The sign-in was from a new network address. E-mailed link"
+        ]
     );
     let h = harness!(
         |config| {
@@ -2975,5 +2984,8 @@ async fn a_sign_in_from_a_new_device_or_address_is_told_only_where_the_host_keep
         },
         None
     );
-    assert_eq!(told_of_new_places(&h).await, ["new_address magic_link"]);
+    assert_eq!(
+        told_of_new_places(&h).await,
+        ["The sign-in was from a new network address. E-mailed link"]
+    );
 }

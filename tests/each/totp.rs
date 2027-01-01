@@ -1002,10 +1002,16 @@ async fn a_second_step_failed_is_told_once_in_a_run() {
     for _ in 0..3 {
         trade(&h, &held, &wrong(&h, &on.secret)).await.refused(401, REFUSED);
     }
-    assert_eq!(h.attempts_to(&user.email), ["second_step_failed totp"]);
+    assert_eq!(
+        h.attempts_to(&user.email),
+        ["The second step was tried with a wrong code. Authenticator app"]
+    );
     // The right code after them tells nothing more: the user has heard of the run.
     trade(&h, &held, &code(&h, &on.secret, 1)).await.ok();
-    assert_eq!(h.attempts_to(&user.email), ["second_step_failed totp"]);
+    assert_eq!(
+        h.attempts_to(&user.email),
+        ["The second step was tried with a wrong code. Authenticator app"]
+    );
 
     // A right code starts a new run: the next wrong one is told again, a wrong recovery code as a code.
     let held = ticket(&h, &user).await;

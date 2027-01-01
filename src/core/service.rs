@@ -243,9 +243,49 @@ pub struct Notice {
 /// call the way in ([`SignInMethod::title_of`]): `E-mail`, `Passkey`, `Google`.
 pub const NOTICE_VARIABLES: &[&str] = &["email", "site_url", "kind", "change"];
 
-/// The variables the template of a suspicious attempt's notice may use: `event` is `after_failed_tries`,
-/// `after_away`, `second_step_failed`, `new_device` or `new_address`, `method` the name of the method the attempt was made with.
+/// The variables the template of a suspicious attempt's notice may use: `event` is a sentence that says what
+/// happened ([`Suspicion::sentence`]), `method` what people call the method it was made with
+/// ([`SignInMethod::title_of`]).
 pub const ATTEMPT_VARIABLES: &[&str] = &["email", "site_url", "event", "method"];
+
+/// What makes a sign-in attempt one its user is told of ([`Core::notify_attempt`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suspicion {
+    /// An e-mailed code was right after wrong tries at it.
+    AfterFailedTries,
+    /// A session was made long after the last sign-in.
+    AfterAway,
+    /// A second step was wrong.
+    SecondStepFailed,
+    /// A session was made on a device none of the user's others is on.
+    NewDevice,
+    /// A session was made from an address none of the user's others was used from.
+    NewAddress,
+}
+
+impl Suspicion {
+    /// Its name, for the logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AfterFailedTries => "after_failed_tries",
+            Self::AfterAway => "after_away",
+            Self::SecondStepFailed => "second_step_failed",
+            Self::NewDevice => "new_device",
+            Self::NewAddress => "new_address",
+        }
+    }
+
+    /// What the user's e-mail says of it.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::AfterFailedTries => "The right code was entered after one or more wrong ones.",
+            Self::AfterAway => "It was the first sign-in in a long time.",
+            Self::SecondStepFailed => "The second step was tried with a wrong code.",
+            Self::NewDevice => "The sign-in was on a new browser or device.",
+            Self::NewAddress => "The sign-in was from a new network address.",
+        }
+    }
+}
 
 /// What a method that vouches for an address (an account at a provider) has checked and used up, for
 /// [`Core::sign_in_vouched`].
@@ -587,9 +627,9 @@ impl Core {
         match redeemed.map_err(store_failed("Database error granting user"))? {
             Some(user) => {
                 tracing::info!(user_id = %user.id, method = method.name(), "proved");
-                self.opened(&user, method.name(), away, opened);
+                self.opened(&user, method.title_of(""), away, opened);
                 if self.config.notify_after_failed_tries && proof.failed_tries() > 0 {
-                    self.notify_attempt(&user, "after_failed_tries", method.name());
+                    self.notify_attempt(&user, Suspicion::AfterFailedTries, method.title_of(""));
                 }
                 Ok(signed_in.of(user))
             }
@@ -955,7 +995,7 @@ impl Core {
                 return Err(trail.refuse("unknown_or_used", no_user()));
             };
             tracing::info!(user_id = %linked.user.id, method = kind, signed_up = linked.signed_up, "proved");
-            self.opened(&linked.user, kind, away, opened);
+            self.opened(&linked.user, method.title_of(&vouched.subject), away, opened);
             return Ok((signed_in.of(linked.user.clone()), linked));
         }
     }
@@ -1148,11 +1188,11 @@ impl Core {
 
     /// E-mails the user's address that a sign-in attempt looks suspicious, once the request is answered:
     /// OWASP ASVS 5.0, 6.3.5 ("users are notified of suspicious authentication attempts (successful or
-    /// unsuccessful)"), which is guidance. `event` is one of [`ATTEMPT_VARIABLES`]'s. Called only after
+    /// unsuccessful)"), which is guidance. `method` is what people call the one it was made with. Called only after
     /// a proof of the user's, so nobody else sets one off; each takes one of the hour's allowance of
     /// e-mails, and is dropped when none is left. Not held to the address's interval, which the e-mail
     /// of the code just tried has claimed.
-    pub fn notify_attempt(&self, user: &User, event: &'static str, method: &str) {
+    pub fn notify_attempt(&self, user: &User, event: Suspicion, method: &str) {
         let send = self.attempt(user, event, method);
         self.after_answer(send());
     }
@@ -1161,14 +1201,14 @@ impl Core {
     fn attempt(
         &self,
         user: &User,
-        event: &'static str,
+        event: Suspicion,
         method: &str,
     ) -> impl FnOnce() -> BoxFuture + Send + 'static + use<> {
         let template = &self.notice.attempt;
         let html = template.render(&[
             ("email", &user.email),
             ("site_url", &self.config.site_url),
-            ("event", event),
+            ("event", event.sentence()),
             ("method", method),
         ]);
         let email = Email {
@@ -1177,7 +1217,7 @@ impl Core {
             html: Secret::new(html),
         };
         let (mailer, limiter) = (self.notice.mailer.clone(), self.email_limiter.clone());
-        let (user_id, now) = (user.id, self.clock.now());
+        let (user_id, now, event) = (user.id, self.clock.now(), event.name());
         move || {
             Box::pin(async move {
                 if !limiter.allow(now) {
@@ -1194,7 +1234,7 @@ impl Core {
     /// request is answered; a user with none that kept a name, or an address, is told nothing of it.
     fn opened(&self, user: &User, method: &str, away: bool, opened: Option<(Uuid, Seen)>) {
         if away {
-            self.notify_attempt(user, "after_away", method);
+            self.notify_attempt(user, Suspicion::AfterAway, method);
         }
         let config = &self.config;
         let Some((session_id, seen)) = opened else { return };
@@ -1203,8 +1243,8 @@ impl Core {
         if device.is_none() && address.is_none() {
             return;
         }
-        let new_device = self.attempt(user, "new_device", method);
-        let new_address = self.attempt(user, "new_address", method);
+        let new_device = self.attempt(user, Suspicion::NewDevice, method);
+        let new_address = self.attempt(user, Suspicion::NewAddress, method);
         let (store, user_id) = (self.store.clone(), user.id);
         let outlived = config.outlived(self.clock.now());
         self.after_answer(async move {

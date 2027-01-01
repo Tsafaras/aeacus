@@ -90,8 +90,9 @@ pub trait SignInMethod: Send + Sync {
     fn provider_of(&self, _subject: &str) -> Option<&str> {
         None
     }
-    /// What people call a way in of its kind, by the way in's `subject`: what the notice of one added or
-    /// removed says. Its name, unless the method has a better one.
+    /// What people call it, for the e-mails that tell a user of a way in changed or of a sign-in attempt: by
+    /// the way in's `subject` where its ways in are called differently (an account, by its provider), which
+    /// is empty where none is known. Its name, unless the method has a better one.
     fn title_of(&self, _subject: &str) -> &str {
         self.name()
     }
