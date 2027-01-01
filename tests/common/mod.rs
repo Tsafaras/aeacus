@@ -928,6 +928,7 @@ pub fn emails() -> Emails {
         ("attempt", ATTEMPT_SUBJECT, "{{ event }} {{ method }}"),
     ];
     let bare = Emails {
+        app_name: Some("Test".to_owned()),
         layout: Some(Layout {
             html: Some("{{ content }}".to_owned()),
             file: None,

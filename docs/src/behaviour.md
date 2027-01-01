@@ -83,5 +83,5 @@ in the log, when none is left.
 
 - **`app_metadata` is the host's**: the crate writes nothing in it. `user_metadata` is the user's own,
   [of a limited size](holds/users.md#metadata).
-- **`PATCH /me` changes `user_metadata` alone**, and refuses a body with any other field. The admin API changes no
+- **`PATCH /me` changes `user_metadata` and `language` alone**, and refuses a body with any other field. The admin API changes no
   user's address.

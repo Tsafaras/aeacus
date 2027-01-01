@@ -9,7 +9,7 @@ a `created_at`, unless its columns say otherwise.
 | Table | Columns |
 |---|---|
 | `migrations` | `owner`, `step`, `applied_at` |
-| `users` | `id`, `email` (unique, in lower case), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned`, `banned_until` (the epoch for none, or for a ban with no end), `signed_up` (not made by an admin), `created_at`, `updated_at` |
+| `users` | `id`, `email` (unique, in lower case), `confirmed_at`, `email_sent_at`, `last_sign_in_at`, `user_metadata`, `app_metadata`, `banned`, `banned_until` (the epoch for none, or for a ban with no end), `signed_up` (not made by an admin), `language` (of its e-mails, a tag; null until known), `created_at`, `updated_at` |
 | `identities` | `id`, `user_id`, `kind` (`email`, or the method's name), `subject`, `created_at`: a user's ways in; `kind` and `subject` are unique together |
 | `sessions` | `id`, `user_id`, `amr` (its steps, newest first: `{method, amr, at, again?, factor?}`), `account_role`, `created_at`, `refreshed_at`, `device_name`, `address` |
 | `refresh_tokens` | `id`, `token_hash`, `session_id`, `parent_hash`, `created_at`, `revoked_at` |

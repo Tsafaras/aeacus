@@ -161,7 +161,7 @@ impl Api {
 
     /// Where the request a server function answers came from, for the audit log and the session.
     pub fn origin(&self) -> Origin {
-        aeacus::http::origin(self.service.config(), &headers())
+        aeacus::http::origin(self.service.core(), &headers())
     }
 
     /// What a code typed got, with the request the browser asked for it by: for the user signed in, who

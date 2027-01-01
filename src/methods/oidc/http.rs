@@ -158,7 +158,7 @@ async fn start_link(
     body: Bytes,
 ) -> Response {
     let started = async {
-        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        let (from, bearer) = (origin(&core, &headers), bearer(&headers));
         method
             .start_link(&core, from, &provider, parse(&body)?, bearer.as_ref())
             .await
@@ -177,7 +177,7 @@ async fn open_link(
     RawQuery(query): RawQuery,
 ) -> Response {
     let start = parameter(&query, "start").map(Secret::new);
-    let from = origin(&core.config, &headers);
+    let from = origin(&core, &headers);
     no_store(match method.open_link(&core, from, &provider, start).await {
         Ok(started) => to_provider(&method, &core, started),
         Err(refused) => cleared(&core, see_other(refused.expose())),
@@ -199,7 +199,7 @@ fn without(core: &Core, name: &str, mut response: Response) -> Response {
 
 async fn finish_link(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let added = async {
-        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        let (from, bearer) = (origin(&core, &headers), bearer(&headers));
         method.finish_link(&core, from, parse(&body)?, bearer.as_ref()).await
     };
     no_store(match added.await {
@@ -231,7 +231,7 @@ async fn callback(
         .state
         .as_ref()
         .is_some_and(|state| state.expose().ends_with(BY_APP));
-    let from = origin(&core.config, &headers);
+    let from = origin(&core, &headers);
     let landed = method.answer_landing(&core, from, &provider, answer, key(&headers));
     let response = match (landed.await, &method.landing) {
         // The host's page, and no verifier left behind.
@@ -264,7 +264,7 @@ async fn start(
         Some("again") => method.start(&core, &provider, page, role, true).await,
         // The one start that acts for whoever the browser's cookies name: from the host's pages only.
         Some("link") if from_the_host(&core.config, &headers) => {
-            let (from, signed_in) = (origin(&core.config, &headers), landing.signed_in(&headers).await);
+            let (from, signed_in) = (origin(&core, &headers), landing.signed_in(&headers).await);
             let started = method.start_linking(&core, from, &provider, page, signed_in.as_ref());
             started.await
         }
@@ -303,7 +303,7 @@ async fn land(
     RawQuery(query): RawQuery,
 ) -> Response {
     let code = parameter(&query, "code").map(Secret::new);
-    let from = origin(&core.config, &headers);
+    let from = origin(&core, &headers);
     let verifier = kept(&headers, VERIFIER_COOKIE);
     let role = parameter(&query, "account_role");
     let signed_in = landing.signed_in(&headers).await;
@@ -323,7 +323,7 @@ async fn land(
 async fn session(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let session = match parse(&body) {
         Ok(request) => {
-            let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+            let (from, bearer) = (origin(&core, &headers), bearer(&headers));
             method.trade(&core, from, request, bearer.as_ref()).await
         }
         Err(error) => Err(error),

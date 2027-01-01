@@ -11,8 +11,8 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, PRAGMA, REFERER, RETRY_AFTER, USER_AGENT,
-    WWW_AUTHENTICATE,
+    ACCEPT_LANGUAGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, PRAGMA, REFERER, RETRY_AFTER,
+    USER_AGENT, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -23,8 +23,9 @@ use serde_json::{Value, json};
 use crate::core::audit::{Device, Origin};
 use crate::core::config::AuthConfig;
 use crate::core::error::AuthError;
+use crate::core::language::Language;
 use crate::core::secret::Secret;
-use crate::core::service::{AuthService, STALE_PROOF};
+use crate::core::service::{AuthService, Core, STALE_PROOF};
 use crate::methods::SignInMethod;
 
 type Service = State<Arc<AuthService>>;
@@ -245,15 +246,23 @@ pub fn parameter(query: &Option<String>, name: &str) -> Option<String> {
 
 /// Where the request came from: the address in the header the host trusts for it, if it names one. Of a
 /// list, the last address, which is the one the nearest proxy wrote. Anything that is not an address is
-/// no address. And the device its `User-Agent` names ([`Device::of`]).
-pub fn origin(config: &AuthConfig, headers: &HeaderMap) -> Origin {
-    let address = config.client_address_header.as_deref().and_then(|header| {
+/// no address. The device its `User-Agent` names ([`Device::of`]). And the language its `Accept-Language` asks for, of
+/// those the service has ([`Language::accepted`]).
+pub fn origin(core: &Core, headers: &HeaderMap) -> Origin {
+    let address = core.config.client_address_header.as_deref().and_then(|header| {
         let value = headers.get(header)?.to_str().ok()?;
         value.rsplit(',').next()?.trim().parse().ok()
     });
     let user_agent = headers.get(USER_AGENT).and_then(|value| value.to_str().ok());
     let device = user_agent.map(Device::of).unwrap_or_default();
-    Origin { address, device }
+    // Written on several lines, it is one list (RFC 9110 section 5.3).
+    let asked = headers.get_all(ACCEPT_LANGUAGE).iter();
+    let asked: Vec<&str> = asked.filter_map(|value| value.to_str().ok()).collect();
+    Origin {
+        address,
+        device,
+        language: Language::accepted(&asked.join(","), core.languages()),
+    }
 }
 
 /// The request's `Referer`, if it has one that is text.
@@ -318,7 +327,7 @@ async fn jwks(State(service): Service) -> Response {
 
 async fn refresh(State(service): Service, headers: HeaderMap, body: Bytes) -> Response {
     let session = match parse(&body) {
-        Ok(request) => service.refresh(origin(service.config(), &headers), request).await,
+        Ok(request) => service.refresh(origin(service.core(), &headers), request).await,
         Err(error) => Err(error),
     };
     no_store(respond(session.map(|session| session.to_json())))
@@ -330,7 +339,7 @@ async fn revoke(State(service): Service, headers: HeaderMap, body: Bytes) -> Res
     let mut tokens = url::form_urlencoded::parse(&body).filter(|(name, _)| name == "token");
     let revoked = match (tokens.next(), tokens.next()) {
         (Some((_, token)), None) if !token.is_empty() => {
-            let from = origin(service.config(), &headers);
+            let from = origin(service.core(), &headers);
             service.revoke(from, &Secret::new(token.into_owned())).await
         }
         // RFC 7009 section 2.2.1 refuses as RFC 6749 section 5.2 does: `invalid_request` for a request
@@ -346,7 +355,7 @@ async fn revoke(State(service): Service, headers: HeaderMap, body: Bytes) -> Res
 async fn update_me(State(service): Service, headers: HeaderMap, body: Bytes) -> Response {
     let updated = async {
         let caller = service.authenticate(bearer(&headers).as_ref()).await?;
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         let user = service.update_me(from, &caller, parse(&body)?).await?;
         Ok(user.to_json(service.core().clock.now()))
     };
@@ -356,7 +365,7 @@ async fn update_me(State(service): Service, headers: HeaderMap, body: Bytes) -> 
 async fn sign_out(State(service): Service, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
     let signed_out = async {
         let caller = service.authenticate(bearer(&headers).as_ref()).await?;
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service
             .sign_out(from, &caller, parameter(&query, "scope").as_deref())
             .await
@@ -378,7 +387,7 @@ async fn my_sessions(State(service): Service, headers: HeaderMap) -> Response {
 async fn end_session(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let ended = async {
         let caller = service.authenticate(bearer(&headers).as_ref()).await?;
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.end_session(from, &caller, &id).await
     };
     match ended.await {
@@ -389,7 +398,7 @@ async fn end_session(State(service): Service, headers: HeaderMap, Path(id): Path
 
 async fn admin_list_users(State(service): Service, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
     let listed = async {
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         // Ignored, it would answer the first page to every number, and a host's loop never end.
         if parameter(&query, "page").is_some() {
@@ -410,7 +419,7 @@ async fn admin_list_users(State(service): Service, headers: HeaderMap, RawQuery(
 
 async fn admin_create_user(State(service): Service, headers: HeaderMap, body: Bytes) -> Response {
     let created = async {
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         let user = service.admin_create_user(from, parse(&body)?).await?;
         Ok(user.to_json(service.core().clock.now()))
@@ -420,7 +429,7 @@ async fn admin_create_user(State(service): Service, headers: HeaderMap, body: By
 
 async fn admin_get_user(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let found = async {
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         Ok(service.admin_get_user(&id).await?.to_json(service.core().clock.now()))
     };
@@ -434,7 +443,7 @@ async fn admin_update_user(
     body: Bytes,
 ) -> Response {
     let updated = async {
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         let user = service.admin_update_user(from, &id, parse(&body)?).await?;
         Ok(user.to_json(service.core().clock.now()))
@@ -444,7 +453,7 @@ async fn admin_update_user(
 
 async fn admin_delete_user(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let deleted = async {
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         service.admin_delete_user(from, &id).await
     };
@@ -453,7 +462,7 @@ async fn admin_delete_user(State(service): Service, headers: HeaderMap, Path(id)
 
 async fn admin_end_sessions(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let ended = async {
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         service.admin_end_sessions(from, &id).await
     };
@@ -462,7 +471,7 @@ async fn admin_end_sessions(State(service): Service, headers: HeaderMap, Path(id
 
 async fn admin_sessions(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let listed = async {
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         service.admin_sessions(&id).await
     };
@@ -475,7 +484,7 @@ async fn admin_end_session(
     Path((id, session)): Path<(String, String)>,
 ) -> Response {
     let ended = async {
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         service.admin_end_session(from, &id, &session).await
     };
@@ -484,7 +493,7 @@ async fn admin_end_session(
 
 async fn admin_end_all_sessions(State(service): Service, headers: HeaderMap) -> Response {
     let ended = async {
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         service.admin_end_all_sessions(from).await
     };
@@ -502,7 +511,7 @@ async fn my_identities(State(service): Service, headers: HeaderMap) -> Response 
 async fn remove_my_identity(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let removed = async {
         let caller = service.authenticate(bearer(&headers).as_ref()).await?;
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.remove_my_identity(from, &caller, &id).await
     };
     match removed.await {
@@ -513,7 +522,7 @@ async fn remove_my_identity(State(service): Service, headers: HeaderMap, Path(id
 
 async fn admin_identities(State(service): Service, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let listed = async {
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         service.admin_identities(&id).await
     };
@@ -526,7 +535,7 @@ async fn admin_remove_identity(
     Path((id, identity)): Path<(String, String)>,
 ) -> Response {
     let removed = async {
-        let from = origin(service.config(), &headers);
+        let from = origin(service.core(), &headers);
         service.authorize_admin(from, bearer(&headers).as_ref()).await?;
         service.admin_remove_identity(from, &id, &identity).await
     };

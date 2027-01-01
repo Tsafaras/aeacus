@@ -74,7 +74,7 @@ fn the_book_has_every_key_and_variable() {
 #[test]
 fn the_crate_s_own_e_mails_are_whole_in_each_language() {
     let made = compiled(&Emails::default()).unwrap();
-    assert_eq!(made.languages(), [Language::ENGLISH, Language::GREEK]);
+    assert_eq!(made.languages.clone(), [Language::ENGLISH, Language::GREEK]);
     let values = [
         ("code", "123456"),
         ("link", "https://auth.example.test/open?a=1&b=2"),
@@ -82,7 +82,7 @@ fn the_crate_s_own_e_mails_are_whole_in_each_language() {
         ("way", "Google"),
         ("method", "Passkey"),
     ];
-    for language in made.languages() {
+    for language in made.languages.clone() {
         for kind in Kind::ALL {
             let email = made.email(Some(language), kind, "ann@example.test", &values);
             let html = email.html.expose();
@@ -214,7 +214,7 @@ fn a_language_of_the_host_s_own_falls_back_to_the_default_one_then_to_english() 
     .text("el", "code", "expiry", "Λίγα λεπτά.");
     let portuguese: Language = "pt-BR".parse().unwrap();
     let made = compiled(&emails).unwrap();
-    assert_eq!(made.languages(), [Language::GREEK, Language::ENGLISH, portuguese]);
+    assert_eq!(made.languages.clone(), [Language::GREEK, Language::ENGLISH, portuguese]);
     let (_, html) = sent(&emails, portuguese, Kind::Code, &[]);
     assert!(html.contains("lang=\"pt-BR\"") && html.contains("O seu código:") && html.contains("Λίγα λεπτά."));
     // A word only English has.
@@ -223,9 +223,8 @@ fn a_language_of_the_host_s_own_falls_back_to_the_default_one_then_to_english() 
         compiled(&emails).unwrap().word(Some(portuguese), "badge"),
         "Office badge"
     );
-    // The default for a language there is none of, and a longer tag finds its shorter one.
+    // The default for a language there is none of.
     assert_eq!(made.word(Some("de".parse().unwrap()), "email"), "Διεύθυνση e-mail");
-    assert_eq!(made.word(Some("en-GB".parse().unwrap()), "email"), "E-mail");
 }
 
 #[test]

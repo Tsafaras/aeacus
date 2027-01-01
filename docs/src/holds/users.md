@@ -125,6 +125,8 @@ is that of [its sentence](../emails.md#each-e-mail):
 - A code whose tries ran out tells nothing: anyone can ask for one to an address, and guess at it. The audit log
   has it. Such guesses are not counted at the user's own code, so they are not told with its sign-in either.
 - One sign-in can set off more than one.
+- **Every notice is in the user's own language, or in the default one**, never in
+  [the request's](../emails.md#which-language).
 
 ## Metadata
 

@@ -106,7 +106,7 @@ async fn landing(
                 code_verifier: Some(Secret::new(verifier)),
                 account_role: None,
             };
-            let (core, from) = (api.service.core(), aeacus::http::origin(api.service.config(), &headers));
+            let (core, from) = (api.service.core(), aeacus::http::origin(api.service.core(), &headers));
             let traded = api.methods.link.trade(core, from, request, None);
             traded.await.map_err(server::said)
         }

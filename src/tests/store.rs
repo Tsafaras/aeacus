@@ -24,6 +24,7 @@ use super::{
     Seen, SignOutScope, Store, UserAfter, UserChange,
 };
 use crate::core::audit::{AuditEntry, Who};
+use crate::core::language::Language;
 use crate::core::model::{AmrEntry, Ban, EMAIL, Json, Ticket, User};
 use crate::core::secret::Secret;
 
@@ -137,6 +138,7 @@ pub(crate) fn new_session(user_id: Uuid) -> NewSession {
         account_role: None,
         limit: None,
         seen: Seen::default(),
+        language: None,
         entry: entry(),
     }
 }
@@ -635,6 +637,32 @@ async fn grants<S: Store + 'static>(store: &Arc<S>) {
     assert_eq!((owner.session_id, owner.user.id), (new.id, user.id));
     assert_eq!(owner.account_role.as_deref(), Some("role"));
     assert_eq!(owner.user.last_sign_in_at, Some(at(1)));
+    assert_eq!(owner.user.language, None);
+
+    // The first session that says a language leaves it to the user, and no later one changes it.
+    for (said, kept) in [
+        (Some(Language::GREEK), Some(Language::GREEK)),
+        (Some(Language::ENGLISH), Some(Language::GREEK)),
+        (None, Some(Language::GREEK)),
+    ] {
+        let mut spoken = new_session(user.id);
+        spoken.language = said;
+        let made = grant(store, &user, Grant::Session(spoken), at(1)).await.unwrap();
+        assert_eq!(made.user.language, kept, "after a session in {said:?}");
+    }
+    // Chosen, as it is written; forgotten, and said again by the next.
+    for chosen in [Some("zh-Hant-TW".parse().unwrap()), None] {
+        let change = UserChange {
+            language: Some(chosen),
+            ..UserChange::default()
+        };
+        let changed = store.update_user(user.id, change, MOST, at(1), entry()).await;
+        assert_eq!(changed.unwrap().user().unwrap().language, chosen);
+    }
+    let mut spoken = new_session(user.id);
+    spoken.language = Some(Language::ENGLISH);
+    let made = grant(store, &user, Grant::Session(spoken), at(1)).await.unwrap();
+    assert_eq!(made.user.language, Some(Language::ENGLISH));
 
     // A ticket, and no session.
     let ticket = NewTicket {

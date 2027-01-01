@@ -113,6 +113,28 @@ it. Its layout has its styles inline, and fetches nothing.
 [en]: https://github.com/Tsafaras/aeacus/blob/main/src/core/emails/en.toml
 [el]: https://github.com/Tsafaras/aeacus/blob/main/src/core/emails/el.toml
 
+## Which language
+
+A user has one `language` for its e-mails, one of those there are texts in. `GET /settings` lists them.
+
+- **It is learned at a sign-in**, when the user has none: from the request's `Accept-Language` (RFC 9110 section
+  12.5.4), in the step that makes the session. So whoever only types an address into a page sets nothing. A later sign-in
+  changes nothing.
+- **The user chooses it** with `PATCH /me`, `{"language": "el"}`. `null` forgets it, and the next sign-in says it again.
+- **A tag is looked up** (RFC 4647 section 3.4): cut from its end until there is a language, so `el-CY` finds `el`. What
+  is kept is the language found, never the text sent. Where none is found, a sign-in keeps nothing, and a `PATCH` is
+  refused.
+
+| The e-mail | Is in |
+|---|---|
+| a code, a link | the user's language; else the request's; else the default |
+| `change`, `attempt` | the user's language; else the default. **Never the request's** |
+
+The last is a rule of safety. Such an e-mail may tell of someone else's sign-in, which would otherwise choose a language
+its reader does not know. So even a language that the same sign-in leaves the user waits for the next e-mail.
+
+Nothing about the language shows in an answer before a proof, and no token has a claim of it.
+
 ## A language of your own
 
 Name it by its tag (RFC 5646, at most 35 characters), and write what you have:

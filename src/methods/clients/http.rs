@@ -37,7 +37,7 @@ pub(super) fn routes(method: Arc<Clients>, core: Arc<Core>) -> Vec<(&'static str
 async fn token(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let issued = async {
         let form = Form::parse(&body)?;
-        method.token(&core, origin(&core.config, &headers), &form).await
+        method.token(&core, origin(&core, &headers), &form).await
     };
     no_store(match issued.await {
         Ok(answer) => respond(Ok(answer)),
@@ -51,7 +51,7 @@ async fn list(State((method, core)): Of, headers: HeaderMap) -> Response {
 
 async fn add(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let added = async {
-        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        let (from, bearer) = (origin(&core, &headers), bearer(&headers));
         method.add(&core, from, parse(&body)?, bearer.as_ref()).await
     };
     match added.await {
@@ -68,13 +68,13 @@ fn done(result: Result<(), AuthError>) -> Response {
 }
 
 async fn revoke(State((method, core)): Of, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+    let (from, bearer) = (origin(&core, &headers), bearer(&headers));
     done(method.revoke(&core, from, &id, bearer.as_ref()).await)
 }
 
 async fn admin_list(State((method, core)): Of, headers: HeaderMap, Path(user): Path<String>) -> Response {
     let listed = async {
-        let from = origin(&core.config, &headers);
+        let from = origin(&core, &headers);
         core.authorize_admin(from, bearer(&headers).as_ref()).await?;
         method.admin_list(&core, &user).await
     };
@@ -83,7 +83,7 @@ async fn admin_list(State((method, core)): Of, headers: HeaderMap, Path(user): P
 
 async fn admin_add(State((method, core)): Of, headers: HeaderMap, Path(user): Path<String>, body: Bytes) -> Response {
     let added = async {
-        let from = origin(&core.config, &headers);
+        let from = origin(&core, &headers);
         core.authorize_admin(from, bearer(&headers).as_ref()).await?;
         method.admin_add(&core, from, &user, parse(&body)?).await
     };
@@ -96,7 +96,7 @@ async fn admin_revoke(
     Path((user, client)): Path<(String, String)>,
 ) -> Response {
     let revoked = async {
-        let from = origin(&core.config, &headers);
+        let from = origin(&core, &headers);
         core.authorize_admin(from, bearer(&headers).as_ref()).await?;
         method.admin_revoke(&core, from, &user, &client).await
     };

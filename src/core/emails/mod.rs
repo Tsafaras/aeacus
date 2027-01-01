@@ -210,15 +210,13 @@ impl Emails {
         if app_name.trim().is_empty() {
             return Err("emails.app_name: it is blank".to_owned());
         }
+        let others: Vec<Language> = texts.keys().filter(|language| **language != default).copied().collect();
         Ok(Compiled {
             app_name,
             site_url: site_url.to_owned(),
+            languages: std::iter::once(default).chain(others.iter().copied()).collect(),
             default: made(&default)?,
-            others: texts
-                .keys()
-                .filter(|language| **language != default)
-                .map(made)
-                .collect::<Result<_, _>>()?,
+            others: others.iter().map(made).collect::<Result<_, _>>()?,
         })
     }
 
@@ -512,23 +510,17 @@ fn written(file: &str) -> Result<Sections, toml::de::Error> {
 pub(crate) struct Compiled {
     app_name: String,
     site_url: String,
+    /// The languages there are texts in, the default first and then by their tags.
+    pub(crate) languages: Vec<Language>,
     /// In the default language.
     default: Made,
     others: Vec<Made>,
 }
 
 impl Compiled {
-    /// The languages there are texts in, the default first and then by their tags.
-    pub(crate) fn languages(&self) -> Vec<Language> {
-        let made = std::iter::once(&self.default).chain(&self.others);
-        made.map(|made| made.language).collect()
-    }
-
-    /// What is written in a language. One kept of a user that the service has no more is looked up as a
-    /// client's is, and the default is for none.
+    /// What is written in a language, or in the default one.
     fn made(&self, language: Option<Language>) -> &Made {
-        let found = language.and_then(|language| Language::lookup(language.as_str(), &self.languages()));
-        let other = self.others.iter().find(|made| Some(made.language) == found);
+        let other = self.others.iter().find(|made| Some(made.language) == language);
         other.unwrap_or(&self.default)
     }
 

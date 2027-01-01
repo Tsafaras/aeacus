@@ -56,7 +56,6 @@ A refusal's `reason` is one named here, or else the [error code](api.md#refusals
 | `second_step_added`, `second_step_add_refused` | a second step turned on, or not | `by: user`; `no_ticket`, `insufficient_user_authentication`, `second_step_on`, `second_step_invalid` |
 | `second_step_removed`, `second_step_remove_refused` | turned off, or not | `by`; a second step's reasons, `second_step_not_found` |
 | `recovery_codes_renewed`, `recovery_codes_renew_refused` | new recovery codes, or not | `with: recovery_code`; a second step's reasons |
-| `user_metadata_changed` | a user saved metadata | `keys`, by name |
 
 ## Clients
 
@@ -71,6 +70,7 @@ A refusal's `reason` is one named here, or else the [error code](api.md#refusals
 | `action` | Written when | Details and reasons |
 |---|---|---|
 | `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`, by name; `ban` (`timed`, `no_end`) |
+| `user_changed` | a user changed itself (`PATCH /me`) | `by: user`; `changed`, by name; `keys` of its metadata, by name; its `language` |
 | `admin_refused` | the admin API was called without an admin key | `not_admin`, `token_invalid`, `token_missing` |
 
 ## Why a proof was refused

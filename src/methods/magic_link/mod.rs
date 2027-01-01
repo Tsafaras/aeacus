@@ -244,7 +244,7 @@ impl MagicLink {
         };
         let mut trail = Trail::of(caller.0.id).with("method", NAME).with("again", true);
         let sent = match again(core, caller, &mut trail) {
-            Ok(to) => self.send(core, to, asked, false, &mut trail).await,
+            Ok(to) => self.send(core, origin, to, asked, false, &mut trail).await,
             Err(refused) => Err(refused),
         };
         let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
@@ -289,7 +289,11 @@ impl MagicLink {
         let (method, work_core) = (self.clone(), core.clone());
         core.after_answer(async move {
             let sent = match recipient(&work_core, origin, &asked.email, confirmation, &mut trail).await {
-                Ok(Some(to)) => method.send(&work_core, to, asked, confirmation, &mut trail).await,
+                Ok(Some(to)) => {
+                    method
+                        .send(&work_core, origin, to, asked, confirmation, &mut trail)
+                        .await
+                }
                 Ok(None) => Ok(()),
                 Err(failed) => Err(failed),
             };
@@ -303,6 +307,7 @@ impl MagicLink {
     async fn send(
         &self,
         core: &Core,
+        origin: Origin,
         to: Recipient,
         asked: Asked,
         confirmation: bool,
@@ -334,7 +339,7 @@ impl MagicLink {
             ("redirect_to", &page),
             ("lifetime_minutes", &minutes),
         ];
-        let email = core.email(&to.user, kind, &values);
+        let email = core.email(&to.user, origin, kind, &values);
         if let Err(error) = core.mailer.send(email).await {
             tracing::error!(user_id = %to.user.id, error, "sending a link failed");
             return trail.refuse("send_failed", Ok(()));

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tracing::Instrument;
 use uuid::Uuid;
@@ -17,6 +17,7 @@ use crate::core::emails::{Compiled, Emails, Kind};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::{self, Deleted};
 use crate::core::input;
+use crate::core::language::Language;
 use crate::core::logout::Teller;
 use crate::core::model::{AmrEntry, Ban, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User};
 use crate::core::ports::{
@@ -621,9 +622,14 @@ impl Core {
         match redeemed.map_err(store_failed("Database error granting user"))? {
             Some(user) => {
                 tracing::info!(user_id = %user.id, method = method.name(), "proved");
-                self.opened(&user, method.name(), "", away, opened);
+                // Told in the language kept before this sign-in, which may have brought its own.
+                let told = User {
+                    language: proof.user().language,
+                    ..user.clone()
+                };
+                self.opened(&told, method.name(), "", away, opened);
                 if self.config.notify_after_failed_tries && proof.failed_tries() > 0 {
-                    self.notify_attempt(&user, Suspicion::AfterFailedTries, method.name(), "");
+                    self.notify_attempt(&told, Suspicion::AfterFailedTries, method.name(), "");
                 }
                 Ok(signed_in.of(user))
             }
@@ -802,6 +808,7 @@ impl Core {
             account_role,
             limit: self.config.max_sessions,
             seen: self.seen(origin),
+            language: origin.language,
             entry: self.entry(origin, "signed_in", trail.clone()),
         };
         // The user as it was found, before the store's step stamps this sign-in.
@@ -979,7 +986,7 @@ impl Core {
                 sign_up,
             };
             let linked = store_step(link, grant, now).await;
-            let Some(linked) = linked.map_err(store_failed("Database error granting user"))? else {
+            let Some(mut linked) = linked.map_err(store_failed("Database error granting user"))? else {
                 if signing_up && !raced {
                     // A sign-up at the same moment made the user: this one finds it, and only signs in.
                     raced = true;
@@ -989,8 +996,11 @@ impl Core {
                 return Err(trail.refuse("unknown_or_used", no_user()));
             };
             tracing::info!(user_id = %linked.user.id, method = kind, signed_up = linked.signed_up, "proved");
+            let signed_in = signed_in.of(linked.user.clone());
+            // Told in the language kept before this sign-in, which may have brought its own.
+            linked.user.language = user.language;
             self.opened(&linked.user, method.name(), &vouched.subject, away, opened);
-            return Ok((signed_in.of(linked.user.clone()), linked));
+            return Ok((signed_in, linked));
         }
     }
 
@@ -1039,6 +1049,7 @@ impl Core {
             updated_at: now,
             ban: Ban::None,
             signed_up: true,
+            language: None,
         };
         (user, new)
     }
@@ -1147,22 +1158,39 @@ impl Core {
 
     /// What people call a method or a way in of its kind, in the language of the e-mail that says it: the
     /// provider's own title for an account ([`SignInMethod::title_of`]), else the word for its name.
-    fn called(&self, kind: &str, subject: &str) -> String {
+    fn called(&self, language: Option<Language>, kind: &str, subject: &str) -> String {
         let method = self.methods.iter().find(|method| method.name() == kind);
         let title = method.and_then(|method| method.title_of(subject));
-        title.unwrap_or_else(|| self.emails.word(None, kind)).to_owned()
+        title.unwrap_or_else(|| self.emails.word(language, kind)).to_owned()
     }
 
-    /// An e-mail to a user, `values` its own variables'.
-    pub(crate) fn email(&self, user: &User, kind: Kind, values: &[(&str, &str)]) -> Email {
-        self.emails.email(None, kind, &user.email, values)
+    /// The languages the e-mails have texts in, the default first: the host's own, and the crate's.
+    pub fn languages(&self) -> &[Language] {
+        &self.emails.languages
+    }
+
+    /// The user's own language, of those there are texts in now.
+    fn language_of(&self, user: &User) -> Option<Language> {
+        Language::lookup(user.language?.as_str(), self.languages())
+    }
+
+    /// An e-mail a user asked for (a code, a link), `values` its own variables': in the user's language, else
+    /// in the request's, else in the default one.
+    pub(crate) fn email(&self, user: &User, origin: Origin, kind: Kind, values: &[(&str, &str)]) -> Email {
+        let language = self.language_of(user).or(origin.language);
+        self.emails.email(language, kind, &user.email, values)
     }
 
     /// E-mails the user's address that a way in, its second step or a client was added or removed, once the
     /// request is answered. `kind` is the way in's, or the method's name, and `subject` the way in's, empty
-    /// where there is none.
+    /// where there is none. It is in the user's own language or the default one, never in the request's: whoever
+    /// made the change may not be the user, and would choose the language of the warning.
     pub fn notify(&self, user: &User, change: Change, kind: &str, subject: &str) {
-        let email = self.email(user, Kind::Change(change), &[("way", &self.called(kind, subject))]);
+        let language = self.language_of(user);
+        let way = self.called(language, kind, subject);
+        let email = self
+            .emails
+            .email(language, Kind::Change(change), &user.email, &[("way", &way)]);
         let (mailer, user_id) = (self.mailer.clone(), user.id);
         self.after_answer(async move {
             if let Err(error) = mailer.send(email).await {
@@ -1177,7 +1205,7 @@ impl Core {
     /// way in's, empty where there is none. Called only after
     /// a proof of the user's, so nobody else sets one off; each takes one of the hour's allowance of
     /// e-mails, and is dropped when none is left. Not held to the address's interval, which the e-mail
-    /// of the code just tried has claimed.
+    /// of the code just tried has claimed. Its language is chosen as [`Core::notify`]'s is.
     pub fn notify_attempt(&self, user: &User, event: Suspicion, method: &str, subject: &str) {
         let send = self.attempt(user, event, method, subject);
         self.after_answer(send());
@@ -1191,7 +1219,11 @@ impl Core {
         method: &str,
         subject: &str,
     ) -> impl FnOnce() -> BoxFuture + Send + 'static + use<> {
-        let email = self.email(user, Kind::Attempt(event), &[("method", &self.called(method, subject))]);
+        let language = self.language_of(user);
+        let method = self.called(language, method, subject);
+        let email = self
+            .emails
+            .email(language, Kind::Attempt(event), &user.email, &[("method", &method)]);
         let (mailer, limiter) = (self.mailer.clone(), self.email_limiter.clone());
         let (user_id, now, event) = (user.id, self.clock.now(), event.name());
         move || {
@@ -1674,6 +1706,11 @@ pub struct RefreshRequest {
     pub account_role: Option<String>,
 }
 
+/// A field that is there, `null` or not: what tells `null` from a field left out.
+fn given<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(from).map(Some)
+}
+
 /// What a user sends to change itself. Any other field is refused, not left unused: nothing else of a
 /// user (its address least of all) is the client's to set, and a client is not left to think it was.
 #[derive(Debug, Default, Deserialize)]
@@ -1681,6 +1718,10 @@ pub struct RefreshRequest {
 pub struct UpdateMeRequest {
     /// Keys of its metadata to set, or with `null` to remove.
     pub user_metadata: Option<Json>,
+    /// The language of its e-mails: a tag, for the one of [`Core::languages`] that matches it, or `null` to
+    /// forget it, and the next sign-in says it again.
+    #[serde(deserialize_with = "given")]
+    pub language: Option<Option<String>>,
 }
 
 impl AuthService {
@@ -1927,7 +1968,8 @@ impl AuthService {
 
     // --- a user's own calls ------------------------------------------------------------------------
 
-    /// `PATCH /me`: saves user metadata over the keys held. Nothing else of a user is the client's to change.
+    /// `PATCH /me`: saves user metadata over the keys held, and the language of the user's e-mails. Nothing else
+    /// of a user is the client's to change.
     #[tracing::instrument(skip_all, fields(user_id = %caller.user.id))]
     pub async fn update_me(
         &self,
@@ -1935,18 +1977,37 @@ impl AuthService {
         caller: &Authenticated,
         request: UpdateMeRequest,
     ) -> Result<User, AuthError> {
-        let Some(data) = request.user_metadata else {
-            return Ok(caller.user.clone());
+        let core = &self.core;
+        let mut changed: Vec<Value> = Vec::new();
+        let mut trail = Trail::of(caller.user.id).with("by", "user");
+        if let Some(data) = &request.user_metadata {
+            changed.push("user_metadata".into());
+            // The names of the keys, never their values: a name is the user's own business.
+            let keys: Vec<Value> = data.keys().map(|key| key.as_str().into()).collect();
+            trail.set("keys", keys);
+        }
+        let language = match request.language {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(tag)) => {
+                let found = Language::lookup(&tag, core.languages());
+                let none = || AuthError::validation("There are no e-mails in this language: GET /settings has those");
+                Some(Some(found.ok_or_else(none)?))
+            }
         };
-        // The names of the keys, never their values: a name is the user's own business.
-        let keys: Vec<Value> = data.keys().map(|key| key.as_str().into()).collect();
+        if let Some(language) = language {
+            changed.push("language".into());
+            trail.set("language", language.map(|language| language.to_string()));
+        }
+        if changed.is_empty() {
+            return Ok(caller.user.clone());
+        }
         let change = UserChange {
-            user_metadata: Some(data),
+            user_metadata: request.user_metadata,
+            language,
             ..UserChange::default()
         };
-        let core = &self.core;
-        let trail = Trail::of(caller.user.id).with("keys", keys);
-        let entry = core.entry(origin, "user_metadata_changed", trail);
+        let entry = core.entry(origin, "user_changed", trail.with("changed", changed));
         let most = core.config.max_user_metadata;
         let changed = core
             .store
@@ -2035,7 +2096,8 @@ impl AuthService {
         self.core.keys.jwks()
     }
 
-    /// `GET /settings`: the ways to sign in that are on, each with its terms, and who may sign up.
+    /// `GET /settings`: the ways to sign in that are on, each with its terms, who may sign up, and the
+    /// languages of the e-mails, the default first.
     pub fn settings(&self) -> Value {
         let methods: Json = self
             .core
@@ -2044,7 +2106,11 @@ impl AuthService {
             .map(|method| (method.name().to_owned(), method.settings(&self.core.config)))
             .filter(|(_, terms)| !terms.is_null())
             .collect();
-        let mut settings = json!({ "methods": methods, "sign_up": self.core.config.sign_up });
+        let mut settings = json!({
+            "methods": methods,
+            "sign_up": self.core.config.sign_up,
+            "languages": self.core.languages(),
+        });
         if let Some(second) = &self.core.second_step {
             settings["second_step"] = json!({ second.name(): second.settings(&self.core.config) });
         }

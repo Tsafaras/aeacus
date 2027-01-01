@@ -32,14 +32,14 @@ async fn challenge(State((method, core)): Of) -> Response {
 
 async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let verified = async {
-        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        let (from, bearer) = (origin(&core, &headers), bearer(&headers));
         method.verify(&core, from, parse(&body)?, bearer.as_ref()).await
     };
     no_store(respond(verified.await.map(|signed_in| signed_in.to_json())))
 }
 
 async fn register(State((method, core)): Of, headers: HeaderMap) -> Response {
-    let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+    let (from, bearer) = (origin(&core, &headers), bearer(&headers));
     no_store(match method.register(&core, from, bearer.as_ref()).await {
         Ok(options) => respond(Ok(options)),
         Err(error) => refuse_stale(&core.config, error),
@@ -48,7 +48,7 @@ async fn register(State((method, core)): Of, headers: HeaderMap) -> Response {
 
 async fn add(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let added = async {
-        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        let (from, bearer) = (origin(&core, &headers), bearer(&headers));
         method.add(&core, from, parse(&body)?, bearer.as_ref()).await
     };
     match added.await {
@@ -63,7 +63,7 @@ async fn list(State((method, core)): Of, headers: HeaderMap) -> Response {
 
 async fn rename(State((method, core)): Of, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
     let renamed = async {
-        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        let (from, bearer) = (origin(&core, &headers), bearer(&headers));
         method.rename(&core, from, &id, parse(&body)?, bearer.as_ref()).await
     };
     match renamed.await {

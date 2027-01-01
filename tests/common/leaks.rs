@@ -550,7 +550,11 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
         while service.core().email_limiter.allow(now) {}
     }
 
-    let mut request = Request::builder().method(probe.method).uri(&probe.uri);
+    // A language the service has: it changes no answer, and no store call.
+    let mut request = Request::builder()
+        .method(probe.method)
+        .uri(&probe.uri)
+        .header("accept-language", "el");
     let mut body = probe
         .body
         .as_ref()

@@ -223,7 +223,7 @@ impl EmailCode {
         };
         let mut trail = Trail::of(caller.0.id).with("method", NAME).with("again", true);
         let sent = match again(core, caller, &mut trail) {
-            Ok(to) => self.send(core, to, &request, &mut trail).await,
+            Ok(to) => self.send(core, origin, to, &request, &mut trail).await,
             Err(refused) => Err(refused),
         };
         let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
@@ -263,7 +263,7 @@ impl EmailCode {
         let (method, work_core) = (self.clone(), core.clone());
         core.after_answer(async move {
             let asked = match recipient(&work_core, origin, &email, confirmation, &mut trail).await {
-                Ok(Some(to)) => method.send(&work_core, to, &request, &mut trail).await,
+                Ok(Some(to)) => method.send(&work_core, origin, to, &request, &mut trail).await,
                 Ok(None) => Ok(()),
                 Err(failed) => Err(failed),
             };
@@ -285,6 +285,7 @@ impl EmailCode {
     async fn send(
         &self,
         core: &Core,
+        origin: Origin,
         to: Recipient,
         request: &Secret<String>,
         trail: &mut Trail,
@@ -303,7 +304,7 @@ impl EmailCode {
             .map_err(|error| AuthError::from_store(error, "Error sending email code"))?;
         let minutes = (self.settings.lifetime.as_secs() / 60).to_string();
         let values = [("code", code.expose().as_str()), ("lifetime_minutes", &minutes)];
-        let email = core.email(&to.user, Kind::Code, &values);
+        let email = core.email(&to.user, origin, Kind::Code, &values);
         if let Err(error) = core.mailer.send(email).await {
             tracing::error!(user_id = %to.user.id, error, "sending a code failed");
             return trail.refuse("send_failed", Ok(()));

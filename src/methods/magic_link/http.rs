@@ -35,7 +35,7 @@ pub(super) fn routes(method: Arc<MagicLink>, core: Arc<Core>) -> Vec<(&'static s
 }
 
 async fn request(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
-    let (from, page) = (origin(&core.config, &headers), referer(&headers));
+    let (from, page) = (origin(&core, &headers), referer(&headers));
     let asked = match (parse(&body), bearer(&headers)) {
         // Signed in, maybe: a link to prove the caller again.
         (Ok(request), Some(bearer)) => method.request_again(&core, from, request, page, &bearer).await,
@@ -46,7 +46,7 @@ async fn request(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> 
 }
 
 async fn resend(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
-    let from = origin(&core.config, &headers);
+    let from = origin(&core, &headers);
     respond(parse(&body).and_then(|request| method.resend(&core, from, request, referer(&headers))))
 }
 
@@ -64,7 +64,7 @@ async fn opened(method: Arc<MagicLink>, core: Arc<Core>, headers: HeaderMap, que
     let opened = method
         .open(
             &core,
-            origin(&core.config, &headers),
+            origin(&core, &headers),
             parameter(&query, "token").map(Secret::new),
             confirmation,
             parameter(&query, "redirect_to").as_deref(),
@@ -81,7 +81,7 @@ async fn opened(method: Arc<MagicLink>, core: Arc<Core>, headers: HeaderMap, que
 async fn session(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let session = match parse(&body) {
         Ok(request) => {
-            let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+            let (from, bearer) = (origin(&core, &headers), bearer(&headers));
             method.trade(&core, from, request, bearer.as_ref()).await
         }
         Err(error) => Err(error),
@@ -92,7 +92,7 @@ async fn session(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> 
 async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let session = match parse(&body) {
         Ok(request) => {
-            let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+            let (from, bearer) = (origin(&core, &headers), bearer(&headers));
             method.verify(&core, from, request, bearer.as_ref()).await
         }
         Err(error) => Err(error),
@@ -102,7 +102,7 @@ async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> R
 
 async fn generate(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let generated = async {
-        let from = origin(&core.config, &headers);
+        let from = origin(&core, &headers);
         core.authorize_admin(from, bearer(&headers).as_ref()).await?;
         Ok(method
             .generate(&core, from, parse(&body)?)

@@ -52,6 +52,7 @@ fn new_session(user_id: Uuid) -> NewSession {
         account_role: None,
         limit: None,
         seen: Seen::default(),
+        language: None,
         entry: entry("signed_in"),
     }
 }

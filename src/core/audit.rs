@@ -17,6 +17,7 @@ use jiff::Timestamp;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::core::language::Language;
 use crate::core::model::{Identity, Json, User};
 
 /// Where a request came from: the client's address, if the host trusts a header to say it, and what
@@ -27,6 +28,9 @@ pub struct Origin {
     pub address: Option<IpAddr>,
     /// What the client says it is, for the name a session is shown by. Never in the audit log.
     pub device: Device,
+    /// The language its `Accept-Language` asks for, of those the service has: never the client's own text. Not
+    /// in the audit log.
+    pub language: Option<Language>,
 }
 
 /// A browser and a system a `User-Agent` header names, each one of a few fixed words: nothing of the

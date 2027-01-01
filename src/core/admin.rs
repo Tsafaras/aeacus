@@ -183,6 +183,7 @@ impl AuthService {
             user_metadata: request.user_metadata,
             app_metadata: request.app_metadata,
             confirm: request.confirmed.unwrap_or(false),
+            language: None,
         };
         // What was changed, by name: never the values.
         let changed: Vec<Value> = [
