@@ -268,7 +268,10 @@ impl Landing for Landed {
     ) -> Response {
         match outcome {
             // The session's page says so, above the user's ways in.
-            Ok(added) => see_other(&format!("/session?linked={}", encode(&added.kind)), &[]),
+            Ok(added) => {
+                let provider = core.provider_of(&added).unwrap_or(&added.kind);
+                see_other(&format!("/session?linked={}", encode(provider)), &[])
+            }
             Err(error) => self.landed(core, headers, Err(error), redirect_to).await,
         }
     }

@@ -1,9 +1,10 @@
-//! The session kept in the cookies: whose it is and by which ways they sign in (`GET /me/identities`), its
-//! access token's claims, and signing out, which ends it as `POST /session/revoke` does (RFC 7009) and
-//! clears the cookies (`SessionCookies::sign_out`). And the user's sessions (`GET /session`): one ended
-//! (`DELETE /session/{id}`), or all the others (`DELETE /session?scope=others`), after a fresh proof. Where
-//! the API wants one (RFC 9470 section 3, `insufficient_user_authentication`) the page e-mails a code, asks
-//! for it, and with it ends what was asked: the user presses a button, types a code, and it is done.
+//! The session kept in the cookies: whose it is and by which ways they sign in (`GET /me/identities`, a
+//! passkey by its name of `GET /passkeys`), whether they have a second step (`GET /totp`), its access token's
+//! claims, and signing out, which ends it as `POST /session/revoke` does (RFC 7009) and clears the cookies
+//! (`SessionCookies::sign_out`). And the user's sessions (`GET /session`): one ended (`DELETE
+//! /session/{id}`), or all the others (`DELETE /session?scope=others`), after a fresh proof. Where the API
+//! wants one (RFC 9470 section 3, `insufficient_user_authentication`) the page e-mails a code, asks for it,
+//! and with it ends what was asked: the user presses a button, types a code, and it is done.
 
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
@@ -37,6 +38,8 @@ pub struct State {
     email: String,
     /// Each way in the user has and since when, the oldest first, or why the API would not list them.
     ways: Result<Vec<String>, String>,
+    /// Whether the authenticator app is on, or why the API would not say.
+    second_step: Result<bool, String>,
     /// The user's sessions, the newest first, or why the API would not list them.
     sessions: Result<Vec<Session>, String>,
 }
@@ -63,10 +66,26 @@ pub async fn session_state() -> Result<Option<State>, ServerFnError> {
         current: session["current"].as_bool().unwrap_or_default(),
     };
     let api = server::api()?;
+    // A passkey's name is its method's to tell, by the way in's id.
+    let passkeys = api.as_user("GET", "/passkeys", &Value::Null).await;
+    let name_of = |id: &Value| {
+        let passkeys = passkeys.as_ref().ok()?["passkeys"].as_array()?;
+        passkeys.iter().find(|passkey| passkey["id"] == *id)?["name"].as_str()
+    };
     let way = |way: &Value| {
         let of = |name| way[name].as_str().unwrap_or_default();
-        format!("{}, since {}", of("kind"), of("created_at"))
+        let shown = match of("kind") {
+            "email" => format!("Email, by code or link: {}", of("subject")),
+            "passkeys" => format!("Passkey: {}", name_of(&way["id"]).unwrap_or("unnamed")),
+            kind => match way["provider"].as_str() {
+                Some(provider) => super::providers::title(provider).to_owned(),
+                None => kind.to_owned(),
+            },
+        };
+        format!("{shown}, since {}", of("created_at"))
     };
+    let second_step = api.as_user("GET", "/totp", &Value::Null).await;
+    let second_step = second_step.map(|totp| totp["on"].as_bool().unwrap_or_default());
     let ways = api.as_user("GET", "/me/identities", &Value::Null).await;
     let ways = ways.map(|ways| ways["identities"].as_array().into_iter().flatten().map(way).collect());
     let listed = api.as_user("GET", "/session", &Value::Null).await;
@@ -80,6 +99,7 @@ pub async fn session_state() -> Result<Option<State>, ServerFnError> {
         claims: serde_json::to_string_pretty(&claims).unwrap_or_default(),
         email: text(&claims, "email").unwrap_or_default(),
         ways,
+        second_step,
         sessions,
     }))
 }
@@ -227,11 +247,20 @@ pub fn Page() -> impl IntoView {
             }
             Err(refusal) => view! { <p role="alert">{refusal}</p> }.into_any(),
         };
+        let second_step = match state.second_step {
+            Ok(true) => {
+                view! { <p>"Authenticator app: on. It is asked after a way in, and is none by itself."</p> }.into_any()
+            }
+            Ok(false) => view! { <p>"Authenticator app: off."</p> }.into_any(),
+            Err(refusal) => view! { <p role="alert">{refusal}</p> }.into_any(),
+        };
         let email = StoredValue::new(state.email);
         view! {
             <p>"Signed in as " <strong>{move || email.get_value()}</strong> "."</p>
             <h2>"Your ways in"</h2>
             {ways}
+            <h2>"Your second step"</h2>
+            {second_step}
             <h2>"Access token claims"</h2>
             <pre>{state.claims}</pre>
             <ActionForm action=sign_out>
@@ -263,7 +292,7 @@ pub fn Page() -> impl IntoView {
     view! {
         <h1>"Session"</h1>
         <p role="status">
-            {move || linked().map(|provider| format!("Linked: your {provider} account signs you in from now on."))}
+            {move || linked().map(|provider| format!("Linked: your {} account signs you in from now on.", super::providers::title(&provider)))}
         </p>
         <Suspense fallback=|| "Loading…">
             {move || Suspend::new(async move {
