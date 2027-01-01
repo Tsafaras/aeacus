@@ -70,7 +70,7 @@ A refusal's `reason` is one named here, or else the [error code](api.md#refusals
 
 | `action` | Written when | Details and reasons |
 |---|---|---|
-| `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin` (`testing`, for one a host's test made); `changed`, by name; `ban` (`timed`, `no_end`) |
+| `user_created`, `user_changed`, `user_deleted`, `link_generated` | an admin did so | `by: admin`; `changed`, by name; `ban` (`timed`, `no_end`) |
 | `admin_refused` | the admin API was called without an admin key | `not_admin`, `token_invalid`, `token_missing` |
 
 ## Why a proof was refused

@@ -415,6 +415,61 @@ async fn an_address_is_found_as_the_crate_normalised_it() {
     assert!(index.ends_with("(email)"), "{index}");
 }
 
+/// A host that adds people itself asks for the user of an address, made if there is none: one who was there is
+/// left as it is, in the audit log too.
+#[tokio::test]
+async fn a_host_has_the_user_of_an_address_made_only_if_there_is_none() {
+    let h = harness!();
+    let email = format!("Added-{}@Example.Test", Uuid::new_v4().simple());
+    let ask = async |request: Value| {
+        let request = serde_json::from_value(request).unwrap();
+        let origin = aeacus::core::audit::Origin::default();
+        h.service.admin_find_or_create_user(origin, request).await
+    };
+    let first = json!({"email": email, "confirmed": true, "app_metadata": {"plan": "one"}});
+    let (made, new) = ask(first).await.unwrap();
+    assert_eq!((made.email.as_str(), new), (email.to_lowercase().as_str(), true));
+    assert!(made.confirmed_at.is_some());
+    assert_eq!(made.app_metadata["plan"], "one");
+
+    h.advance(1);
+    let other = json!({"email": email.to_uppercase(), "app_metadata": {"plan": "two"}, "banned": true});
+    let (found, new) = ask(other).await.unwrap();
+    assert!(!new);
+    assert_eq!(format!("{found:?}"), format!("{made:?}"));
+    assert_eq!(h.audited(&made.id.to_string()).await, ["user_created"]);
+
+    // Refused as an admin's request for a user is, whether or not the address has one.
+    for bad in [
+        json!({}),
+        json!({"email": "no address"}),
+        json!({"email": email, "ban_duration": "1h"}),
+    ] {
+        assert_eq!(ask(bad).await.unwrap_err().code, Some("invalid_request"));
+    }
+}
+
+/// Many calls at once for one address: one makes the user, and every one answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn calls_at_once_for_one_address_make_one_user_and_all_have_it() {
+    let h = harness!();
+    let email = format!("added-{}@example.test", Uuid::new_v4().simple());
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (service, request) = (h.service.clone(), json!({"email": email}));
+        calls.spawn(async move {
+            let request = serde_json::from_value(request).unwrap();
+            let origin = aeacus::core::audit::Origin::default();
+            service.admin_find_or_create_user(origin, request).await.unwrap()
+        });
+    }
+    let answers = calls.join_all().await;
+    assert_eq!(answers.iter().filter(|(_, made)| *made).count(), 1);
+    let id = answers[0].0.id;
+    assert!(answers.iter().all(|(user, _)| user.id == id));
+    assert_eq!(h.audited(&id.to_string()).await, ["user_created"]);
+}
+
 #[tokio::test]
 async fn e_mail_is_limited_by_address_and_by_the_hour() {
     let h = harness!(|config| config.emails_per_hour = 3, Some("public.token_hook"));
@@ -640,6 +695,42 @@ async fn requests_at_once_for_one_address_send_one_e_mail() {
     let mut expected = vec!["sign_in_request_refused:too_soon".to_owned(); 15];
     expected.push("sign_in_requested".to_owned());
     assert_eq!(told, expected);
+}
+
+/// The `tokio` feature's `Spawn`: a host that stops waits, for as long as it says, until the e-mail it answered
+/// for is sent; with no work, or with work that panicked, there is nothing to wait for.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn a_host_that_stops_waits_for_the_work_its_answers_left() {
+    use std::time::Duration;
+
+    use aeacus::core::ports::Background;
+
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    h.later.held.store(true, Ordering::SeqCst);
+    h.ask_code(&user.email).await.ok();
+    let left = std::mem::take(&mut *h.later.work.lock().unwrap());
+
+    let spawn = aeacus::runtime::Spawn::default();
+    spawn.finish().await;
+    // The service's own.
+    let service_s = spawn.clone();
+    let (open, gate) = tokio::sync::oneshot::channel::<()>();
+    service_s.run(Box::pin(async move {
+        gate.await.unwrap();
+        for work in left {
+            work.await;
+        }
+    }));
+    service_s.run(Box::pin(async { panic!("the test's own: work that fails") }));
+    let waited = tokio::time::timeout(Duration::from_millis(50), spawn.finish()).await;
+    assert!(waited.is_err());
+    assert_eq!(h.emails_to(&user.email), 0);
+    open.send(()).unwrap();
+    let waited = tokio::time::timeout(Duration::from_secs(20), spawn.finish()).await;
+    assert!(waited.is_ok());
+    assert_eq!(h.emails_to(&user.email), 1);
 }
 
 #[tokio::test]

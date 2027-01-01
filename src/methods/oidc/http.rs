@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 
-use super::{Answer, AuthorizeRequest, COOKIE as NAME, Oidc, Started, VERIFIER_COOKIE, provider_refused};
+use super::{Answer, AuthorizeRequest, BY_APP, COOKIE as NAME, Oidc, Started, VERIFIER_COOKIE, provider_refused};
 use crate::core::error::AuthError;
 use crate::core::model::{Identity, SignedIn};
 use crate::core::secret::Secret;
@@ -197,7 +197,8 @@ fn key(headers: &HeaderMap) -> Option<Secret<String>> {
     kept(headers, NAME)
 }
 
-/// The 303 to the landing page carries a code: never cached. The cookie is cleared, whatever the answer.
+/// The 303 to the landing page carries a code: never cached. The cookie is cleared, whatever the answer. A refusal
+/// is the host's [`Landing`]'s to answer, if it has one, but for a flow an app started ([`BY_APP`]).
 async fn callback(
     State((method, core)): Of,
     Path(provider): Path<String>,
@@ -210,11 +211,15 @@ async fn callback(
         iss: parameter(&query, "iss"),
         error: parameter(&query, "error"),
     };
+    let by_app = answer
+        .state
+        .as_ref()
+        .is_some_and(|state| state.expose().ends_with(BY_APP));
     let from = origin(&core.config, &headers);
     let landed = method.answer_landing(&core, from, &provider, answer, key(&headers));
     let response = match (landed.await, &method.landing) {
-        // Refused for a browser that started at `start`: the host's page, and no verifier left behind.
-        (Err(_), Some(landing)) if kept(&headers, VERIFIER_COOKIE).is_some() => {
+        // The host's page, and no verifier left behind.
+        (Err(_), Some(landing)) if !by_app => {
             let response = landing.landed(Err(provider_refused()), &core.config.site_url);
             without(&core, VERIFIER_COOKIE, response.await)
         }

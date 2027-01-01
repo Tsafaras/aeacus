@@ -56,5 +56,5 @@ code alone, since a database's message quotes the row. `tests/logs.rs` and `test
   `db.pool.acquire`. So a pool too small shows as slow ones of these. A host that wants the wait apart measures its
   pool.
 - **A step that ends without its commit** has no span for its end: sqlx rolls it back later.
-- **`migrate` is a span** with its statements under it. A step's whole script is one `db.query`.
+- **`migrate` is a span**, as `pending` is, with its statements under it. A step's whole script is one `db.query`.
 - **Every statement is a span**: `clippy.toml` refuses sqlx's own functions outside `store::trace`.

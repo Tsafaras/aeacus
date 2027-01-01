@@ -7,7 +7,7 @@ use aeacus::store::Migrations;
 use aeacus::store::postgres::CLIENTS;
 #[cfg(feature = "passkeys")]
 use aeacus::store::postgres::PASSKEYS;
-use aeacus::store::postgres::{EMAIL_CODE, MAGIC_LINK, migrate};
+use aeacus::store::postgres::{EMAIL_CODE, MAGIC_LINK, migrate, pending};
 use sqlx::PgPool;
 
 use crate::common::*;
@@ -77,6 +77,39 @@ async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_
     // Again: nothing to do, nothing done.
     assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 0);
     assert_eq!(recorded(&pool).await, all);
+}
+
+/// What `migrate` would apply is counted and nothing is made, the schema least of all.
+#[tokio::test]
+async fn what_is_pending_is_told_and_nothing_changes() {
+    let pool = empty!();
+    assert_eq!(pending(&pool, &BOTH).await.unwrap(), 6);
+    let made: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_namespace WHERE nspname = 'auth'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(made, 0);
+    assert_eq!(migrate(&pool, &[EMAIL_CODE]).await.unwrap(), 4);
+    assert_eq!(pending(&pool, &[EMAIL_CODE]).await.unwrap(), 0);
+    assert_eq!(pending(&pool, &BOTH).await.unwrap(), 2);
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 2);
+    assert_eq!(pending(&pool, &BOTH).await.unwrap(), 0);
+}
+
+/// Asked again and again while another server makes the tables, it is never told that they are not the
+/// crate's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_pending_is_told_while_another_server_migrates() {
+    let pool = empty!();
+    let asking = async {
+        loop {
+            pending(&pool, &BOTH).await.unwrap();
+        }
+    };
+    tokio::select! {
+        applied = migrate(&pool, &BOTH) => assert_eq!(applied.unwrap(), 6),
+        () = asking => {}
+    }
 }
 
 #[tokio::test]
@@ -233,6 +266,7 @@ async fn a_step_newer_than_the_build_knows_is_refused_and_nothing_changes() {
         .unwrap();
     let refused = migrate(&pool, &BOTH).await.unwrap_err().to_string();
     assert!(refused.contains("newer") && refused.contains("email_code"), "{refused}");
+    assert_eq!(pending(&pool, &BOTH).await.unwrap_err().to_string(), refused);
     assert!(!tables(&pool).await.contains(&"magic_link_tokens".to_owned()));
     // The core's own too.
     sqlx::query("INSERT INTO auth.migrations (owner, step) VALUES ('core', 99)")
@@ -260,6 +294,7 @@ async fn a_schema_with_tables_and_no_record_is_refused_and_left_as_it_is() {
         refused.contains("no record of migrations") && refused.contains("not this crate's"),
         "{refused}"
     );
+    assert_eq!(pending(&pool, &BOTH).await.unwrap_err().to_string(), refused);
     assert_eq!(tables(&pool).await, ["tokens", "users"]);
 }
 

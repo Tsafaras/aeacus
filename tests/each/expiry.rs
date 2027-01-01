@@ -125,19 +125,11 @@ async fn a_session_goes_only_when_nothing_can_renew_it() {
     h.refresh(&kept["refresh_token"]).await.ok();
 }
 
-/// The `tokio` feature's glue: work spawned runs, and the loop runs a deletion at once, then stops when
-/// its task is aborted.
+/// The `tokio` feature's loop runs a deletion at once, then stops when its task is aborted.
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn the_loop_deletes_at_once_and_stops_when_aborted() {
-    use aeacus::core::ports::Background;
     let _one = ONE_AT_A_TIME.lock().await;
-    let (told, ran) = tokio::sync::oneshot::channel();
-    aeacus::runtime::Spawn.run(Box::pin(async move {
-        told.send(()).unwrap();
-    }));
-    ran.await.unwrap();
-
     let h = harness!();
     let user = h.user(json!({})).await;
     let orphan = h.sign_in(&user).await;

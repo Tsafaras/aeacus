@@ -937,8 +937,8 @@ async fn a_hosted_sign_in_s_refusals_are_the_host_s_page_and_leave_no_cookie() {
     let landed = land(&h, &path, &verifier).await;
     assert_eq!(landed.landing().0, LANDING);
 
-    // The provider's answer refused, for a browser that started at `start`: the host's page, not the
-    // site with an error in its query, and both cookies cleared.
+    // The provider's answer refused: the host's page, not the site with an error in its query, and both
+    // cookies cleared.
     let both = format!("aeacus_oidc=k; {verifier}");
     let refused = callback(&h, "good", "code=x&state=nobody-s", &both).await;
     assert_eq!(refused.status.as_u16(), 401);
@@ -952,14 +952,72 @@ async fn a_hosted_sign_in_s_refusals_are_the_host_s_page_and_leave_no_cookie() {
         (VERIFIER.to_owned(), String::new()),
     ];
     assert_eq!(cookies(&refused), cleared);
-    // A browser the app sent itself still lands on the site with the one refusal.
-    let refused = callback(&h, "good", "code=x&state=nobody-s", "aeacus_oidc=k").await;
-    assert_eq!(refused.headers["location"], refused_landing().as_str());
+    // No state and no cookie, so nothing that says who started it: the host's page too.
+    let bare = callback(&h, "good", "error=access_denied", "").await;
+    assert_eq!(seen(&bare), seen(&refused));
 
     // A provider the host has not: its page too, and no cookie set.
     let nowhere = h.send("GET", "/oidc/nowhere/start", &[], None).await;
     assert_eq!((nowhere.status.as_u16(), cookies(&nowhere).len()), (404, 0));
     assert!(nowhere.text.starts_with("provider_not_found: "), "{}", nowhere.text);
+}
+
+/// A host with pages of its own and apps beside them: a provider's answer refused is told to whoever started
+/// the flow, a sign-in or a link, the same to the byte whatever the cause, its browser's cookies run out or not.
+#[tokio::test]
+async fn a_refused_answer_goes_to_the_host_s_page_or_to_the_site_by_who_started_the_flow() {
+    let h = harness!(|_| {}, None, HOSTED);
+    let user = h.user(json!({})).await;
+    let token = proved(&h, &user).await;
+    let signed_in = format!("host_session={token}");
+    let own = [("sec-fetch-site", "same-origin"), ("cookie", signed_in.as_str())];
+    // Two of each: one's time runs out, and the other is deleted.
+    let (mut hosted, mut apps, mut verifier) = (Vec::new(), Vec::new(), String::new());
+    for _ in 0..2 {
+        hosted.push(hosted_start(&h, "/oidc/good/start", &[], "good").await.0);
+        let link = hosted_start(&h, "/oidc/good/start?intent=link", &own, "good").await;
+        hosted.push(link.0);
+        verifier = link.1;
+        apps.push(start(&h, "good").await);
+        apps.push(link_started(&h, &token, "good").await);
+    }
+    let mut refusals = [Vec::new(), Vec::new()];
+    for (flows, refusals) in [&hosted, &apps].into_iter().zip(&mut refusals) {
+        for started in flows {
+            // The provider's refusal, to a browser that has every cookie, another tab's verifier too; then a
+            // code, to one that has none left.
+            let refused = format!("error=access_denied&state={}", started.asked["state"]);
+            let both = format!("{}; {verifier}", started.cookie);
+            refusals.push(seen(&callback(&h, "good", &refused, &both).await));
+            refusals.push(seen(
+                &callback(&h, "good", &answer(started, "a-code", "good"), "").await,
+            ));
+        }
+    }
+    h.advance(601);
+    for (flows, refusals) in [&hosted, &apps].into_iter().zip(&mut refusals) {
+        for (index, started) in flows.iter().enumerate() {
+            if index > 1 {
+                let state = sha256_hex(&started.asked["state"]);
+                assert_eq!(h.db.delete("oidc_flows", "state_hash", &state).await, 1);
+            }
+            refusals.push(seen(
+                &callback(&h, "good", &answer(started, "a-code", "good"), "").await,
+            ));
+        }
+    }
+    let [hosted, apps] = refusals;
+    assert!(hosted.iter().all(|refusal| *refusal == hosted[0]), "{hosted:#?}");
+    assert!(hosted[0].2.starts_with("provider_invalid: "), "{:?}", hosted[0]);
+    assert!(apps.iter().all(|refusal| *refusal == apps[0]), "{apps:#?}");
+    let location = ("location".to_owned(), refused_landing());
+    assert!(apps[0].1.contains(&location), "{:?}", apps[0]);
+    // The verifier the browser keeps for the host's pages is not the app's to clear.
+    assert!(!format!("{:?}", apps[0]).contains(VERIFIER));
+    let reasons = h.reasons(|entry| entry["action"] == "identity_add_refused").await;
+    for why in ["provider_error", "other_browser", "expired"] {
+        assert!(reasons.iter().any(|reason| reason == why), "{why} not in {reasons:?}");
+    }
 }
 
 #[tokio::test]

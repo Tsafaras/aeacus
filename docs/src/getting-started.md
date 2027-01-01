@@ -21,6 +21,7 @@ use aeacus::runtime::{Spawn, delete_expired_every};
 use aeacus::store::sqlite::{self, SqliteStore};
 use aeacus::{AuthConfig, AuthService, JwkKeys, Oidc, OidcSettings, Provider, Secret};
 use axum::Router;
+use tokio::signal::unix::{SignalKind, signal};
 
 // The file is made if it is missing; a write waits five seconds at most.
 let pool = sqlite::connect("sqlite://auth.db", 5).await?;
@@ -33,11 +34,13 @@ let google = Provider::google("<client id>", Secret::new(std::env::var("GOOGLE_C
 
 // The issuer (where the API is served), the site, and the host's services that take the tokens.
 let config = AuthConfig::new("https://example.com/auth/v1", "https://example.com", "https://api.example.com");
+// Runs what an answer leaves to do, an e-mail above all. Kept, to wait for it as the server stops.
+let work = Spawn::default();
 let required = Required {
     store: store.clone(),
     // The signing key: made in this file at the first start, readable by its owner alone.
     keys: Arc::new(JwkKeys::from_file(Path::new("signing.jwks"), None)?),
-    background: Arc::new(Spawn),
+    background: Arc::new(work.clone()),
     // The e-mails about a user's account. `LogMailer` sends nothing, and logs that it did not.
     notice: Notice {
         mailer: Arc::new(LogMailer),
@@ -55,6 +58,17 @@ let service = Arc::new(
 // What has run out is deleted at once, then every hour.
 tokio::spawn(delete_expired_every(service.clone(), Duration::from_secs(3600)));
 let app = Router::new().nest("/auth/v1", aeacus::http::router(service));
+
+let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
+// Told to stop, by systemd or Docker, it answers the requests it has and takes no more.
+let mut stop = signal(SignalKind::terminate())?;
+axum::serve(listener, app)
+    .with_graceful_shutdown(async move {
+        stop.recv().await;
+    })
+    .await?;
+// Then the work those answers left ends: ten seconds at most.
+tokio::time::timeout(Duration::from_secs(10), work.finish()).await.ok();
 ```
 
 ## Features
@@ -63,8 +77,8 @@ The core has no feature. The rest is optional:
 
 | Feature | Adds |
 |---|---|
-| `postgres` | `store::postgres`: `connect`, `PgStore` on the `auth` schema, `migrate`, and `PgFunctionHook`, a claims hook written as a database function |
-| `sqlite` | `store::sqlite`: `connect`, `SqliteStore` on tables named `auth_`, in a file, and `migrate`. SQLite is built in |
+| `postgres` | `store::postgres`: `connect`, `PgStore` on the `auth` schema, `migrate` and `pending`, and `PgFunctionHook`, a claims hook written as a database function |
+| `sqlite` | `store::sqlite`: `connect`, `SqliteStore` on tables named `auth_`, in a file, `migrate` and `pending`. SQLite is built in |
 | `axum` | `http::router`: the API as a `Router`; `cookies::SessionCookies`: a session kept in cookies |
 | `smtp` | `SmtpMailer`: sends each e-mail as HTML |
 | `totp` | `Totp`: a second step by an authenticator app |

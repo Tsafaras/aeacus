@@ -29,6 +29,9 @@
   audit log keeps it.
 - **A host that calls the service in its own process need not serve `/admin/*`**: `http::routes` gives
   each route with its path, to leave those out.
+- **A host that adds people itself** calls `AuthService::admin_find_or_create_user`. It answers the user of an address,
+  made if there is none, and whether it was made now. One who was there is left as it is, and nothing is written in the
+  audit log. Of two calls at once, one makes the user and both answer it.
 - **The host signs admin keys with a key of its own.** It keeps the private half, and gives the server the
   public half as `JwkKeys::from_json`'s `admin_keys`. A server given none takes none.
   `JwkKeys::admin_key` makes one, a JWT signed with ES256 under that key's `kid`:
@@ -47,6 +50,15 @@
   8725 section 3.5): `x`, `y` and `d` at their full 32 bytes (RFC 7518 section 6.2), `key_ops` and no `use`
   (RFC 7517 section 4.3), and its thumbprint as its `kid` (RFC 7638), so two keys never share one. The
   published half has `use` `sig` and no `key_ops`.
+- **The first key whose `key_ops` has `sign` signs** (RFC 7517 section 4.3); every key is published, and what it signed
+  is taken. A list with none to sign is refused at the start.
+- **A retired key is kept as its public half**: a JWK with no `d` (RFC 7518 section 6.2), as
+  `/.well-known/jwks.json` has it, takes the private one's place in the list. It is refused if its `key_ops` has
+  `sign`, or if its `use` or `key_ops` is for something other than signatures. To change keys:
+  1. add the new one at the end of the list, where it is published and does not sign yet. Services may keep the
+     published keys for ten minutes: wait as long;
+  2. put the old one's public half in its place, and the new one signs;
+  3. remove that half once the last token it checks has run out (`access_token_lifetime`).
 - **`JwkKeys::from_file(path, admin_keys)`** loads the JWKS in a file, and makes it if there is none:
   readable by its owner alone (mode 0600, on Unix), written whole beside it, then hard-linked into place, so
   nothing is ever overwritten and two processes starting at once load the same key. A file that is not

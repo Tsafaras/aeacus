@@ -27,7 +27,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, SqlitePool};
 
 use crate::core::error::{DatabaseError, StoreError};
-use crate::store::{Migrations, trace, unanswered};
+use crate::store::{Migrations, missing, trace, unanswered};
 
 mod audit;
 #[cfg(feature = "clients")]
@@ -184,38 +184,29 @@ pub const OIDC: Migrations = Migrations {
 #[tracing::instrument(skip_all)]
 pub async fn migrate(pool: &SqlitePool, methods: &[Migrations]) -> Result<usize, StoreError> {
     let mut tx = trace::begin_with(pool, "BEGIN IMMEDIATE").await.map_err(failed)?;
-    let sets: Vec<&Migrations> = std::iter::once(&CORE).chain(methods).collect();
-    let recorded = recorded(&mut tx).await?;
     // Every refusal before the first change.
-    for set in &sets {
-        let done = recorded.get(set.owner).copied().unwrap_or(0);
-        if done > set.steps.len() {
-            return Err(StoreError::Other(format!(
-                "the database has step {done} of {} recorded, and this build knows {}: it was migrated by a newer \
-                 one",
-                set.owner,
-                set.steps.len()
-            )));
-        }
-    }
-    let mut applied = 0;
-    for set in sets {
-        let done = recorded.get(set.owner).copied().unwrap_or(0);
-        for (number, step) in set.steps.iter().enumerate().skip(done) {
-            trace::script(*step, &mut *tx).await.map_err(failed)?;
-            trace::query("INSERT INTO auth_migrations (owner, step, applied_at) VALUES ($1, $2, $3)")
-                .bind(set.owner)
-                .bind(i64::try_from(number + 1).unwrap_or(i64::MAX))
-                .bind(micros(Timestamp::now()))
-                .execute(&mut *tx)
-                .await
-                .map_err(failed)?;
-            tracing::info!(owner = set.owner, step = number + 1, "migration applied");
-            applied += 1;
-        }
+    let steps = missing(&CORE, methods, &recorded(&mut tx).await?)?;
+    for (owner, number, step) in &steps {
+        trace::script(*step, &mut *tx).await.map_err(failed)?;
+        trace::query("INSERT INTO auth_migrations (owner, step, applied_at) VALUES ($1, $2, $3)")
+            .bind(*owner)
+            .bind(i64::try_from(*number).unwrap_or(i64::MAX))
+            .bind(micros(Timestamp::now()))
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        tracing::info!(owner, step = number, "migration applied");
     }
     trace::commit(tx).await.map_err(failed)?;
-    Ok(applied)
+    Ok(steps.len())
+}
+
+/// How many steps [`migrate`] would apply now to the same sets; what it would refuse is refused. It only
+/// reads, and waits for no writer: for a host that copies its file before a `migrate` that changes it.
+#[tracing::instrument(skip_all)]
+pub async fn pending(pool: &SqlitePool, methods: &[Migrations]) -> Result<usize, StoreError> {
+    let mut connection = trace::acquire(pool).await.map_err(failed)?;
+    Ok(missing(&CORE, methods, &recorded(&mut connection).await?)?.len())
 }
 
 /// The last step recorded of each owner; none when the database has no record yet.
