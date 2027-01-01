@@ -60,9 +60,11 @@ const LINK_EMAIL: &str = "<p><a href=\"{{ link }}\">Sign in to {{ site_url }}</a
     The link is good for {{ lifetime_minutes }} minutes.</p>";
 const CONFIRM_EMAIL: &str = "<p><a href=\"{{ link }}\">Confirm {{ email }}</a> for {{ site_url }}. \
     The link is good for {{ lifetime_minutes }} minutes.</p>";
-const NOTICE_EMAIL: &str = "<p>A way in to {{ site_url }} ({{ kind }}) was {{ change }} for {{ email }}.</p>";
-const ATTEMPT_EMAIL: &str = "<p>A sign-in attempt at {{ site_url }} for {{ email }} needs your attention: \
-    {{ event }}, by {{ method }}. If this was not you, end your sessions and check your ways in.</p>";
+const NOTICE_EMAIL: &str = "<p>How {{ email }} signs in to {{ site_url }} has changed: {{ kind }} was {{ change }}. \
+    If this was not you, end your sessions and check your ways in.</p>";
+const ATTEMPT_EMAIL: &str = "<p>There was a sign-in attempt at {{ site_url }} for {{ email }}. {{ event }} \
+    Method: {{ method }}.</p><p>If this was you, there is nothing to do. If it was not, end your sessions and check \
+    your ways in.</p>";
 
 /// aeacus's API as the server functions call it, and the site it serves.
 #[derive(Clone)]
