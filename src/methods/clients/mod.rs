@@ -28,11 +28,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
-use jsonwebtoken::errors::ErrorKind;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -44,6 +40,7 @@ use crate::core::config::{AuthConfig, seconds, within};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::text;
+use crate::core::jwt::{Token, audiences, es256};
 use crate::core::model::{Json, User, format_time};
 use crate::core::secret::{Secret, sha256_hex};
 use crate::core::service::{ClientToken, Core, Delegated};
@@ -230,13 +227,11 @@ fn no_client() -> AuthError {
     AuthError::not_found("client_not_found", "No such client")
 }
 
-/// A token's claims, read before anything is verified: only to find whose key to verify it with.
-fn unverified(token: &str) -> Option<Json> {
-    let mut parts = token.split('.');
-    let (Some(_), Some(payload), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
-        return None;
-    };
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
+/// A token, and its claims before anything is verified: only to find whose key to verify it with.
+fn read(token: &str) -> Option<(Token<'_>, Json)> {
+    let token = Token::read(token)?;
+    let claims = token.unverified()?;
+    Some((token, claims))
 }
 
 fn claim<'a>(claims: &'a Json, name: &str) -> Option<&'a str> {
@@ -265,17 +260,10 @@ pub fn public_key(jwk: &Value) -> Result<Value, AuthError> {
     if field("alg").is_some_and(|alg| alg != "ES256") || field("use").is_some_and(|use_| use_ != "sig") {
         return Err(AuthError::validation("The jwk must be for ES256 signatures"));
     }
-    let coordinate = |name: &str| URL_SAFE_NO_PAD.decode(field(name).unwrap_or_default()).ok();
-    let point = match (coordinate("x"), coordinate("y")) {
-        (Some(x), Some(y)) if x.len() == 32 && y.len() == 32 => [&[4u8][..], &x, &y].concat(),
-        _ => {
-            return Err(AuthError::validation(
-                "The jwk's x and y must be 32 bytes each, base64url",
-            ));
-        }
-    };
-    if p256::PublicKey::from_sec1_bytes(&point).is_err() {
-        return Err(AuthError::validation("The jwk's x and y are no point of P-256"));
+    if field("x").zip(field("y")).and_then(|(x, y)| es256(x, y)).is_none() {
+        return Err(AuthError::validation(
+            "The jwk's x and y must be a point of P-256, 32 bytes each, base64url",
+        ));
     }
     Ok(json!({"kty": "EC", "crv": "P-256", "x": field("x"), "y": field("y")}))
 }
@@ -445,7 +433,7 @@ impl Clients {
         trail: &mut Trail,
     ) -> Result<(Found, (Uuid, Assertion)), AuthError> {
         let refused = assertion_refused;
-        let claims = unverified(token).ok_or_else(|| trail.refuse("malformed", refused()))?;
+        let (token, claims) = read(token).ok_or_else(|| trail.refuse("malformed", refused()))?;
         // Section 3 item 2: for client authentication, "the subject MUST be the client_id".
         let id: Uuid = claim(&claims, "sub")
             .and_then(|sub| sub.parse().ok())
@@ -459,7 +447,7 @@ impl Clients {
             Some(Credential::Key(jwk)) => jwk.clone(),
             _ => json!({"x": NOBODY_X, "y": NOBODY_Y}),
         };
-        let checked = verify_assertion(token, &key);
+        let checked = verify_assertion(&token, &key);
         let Some(found) = found else {
             return Err(trail.refuse("no_client", refused()));
         };
@@ -475,12 +463,7 @@ impl Clients {
             return Err(trail.refuse("wrong_issuer", refused()));
         }
         // RFC 10070 section 4 (item 3, B): the issuer identifier "as its sole audience value".
-        let sole = match claims.get("aud") {
-            Some(Value::String(aud)) => aud == &core.config.issuer,
-            Some(Value::Array(all)) => matches!(all.as_slice(), [Value::String(aud)] if aud == &core.config.issuer),
-            _ => false,
-        };
-        if !sole {
+        if !matches!(audiences(&claims), [aud] if *aud == core.config.issuer) {
             return Err(trail.refuse("wrong_audience", refused()));
         }
         // Item 4: an `exp`, not passed, and not far ahead, for an assertion used is remembered until then.
@@ -605,7 +588,7 @@ impl Clients {
         trail: &mut Trail,
     ) -> Result<Found, AuthError> {
         let refused = subject_refused;
-        let claims = unverified(token).ok_or_else(|| trail.refuse("malformed", refused()))?;
+        let (token, claims) = read(token).ok_or_else(|| trail.refuse("malformed", refused()))?;
         let issuer = claim(&claims, "iss").filter(|iss| self.settings.issuers.iter().any(|ours| ours == iss));
         // An issuer the host does not trust is refused from the request and the settings alone.
         let issuer = issuer.ok_or_else(|| trail.refuse("unknown_issuer", refused()))?;
@@ -615,7 +598,7 @@ impl Clients {
             trail.who = Who::User(found.user.id);
         }
         let now = core.clock.now();
-        let verified = issuers.verify(issuer, token, now).await;
+        let verified = issuers.verify(issuer, &token, now).await;
         let Some(found) = found else {
             return Err(trail.refuse("no_client", refused()));
         };
@@ -631,13 +614,7 @@ impl Clients {
         }
         // RFC 7519 section 4.1.3: a principal not named in `aud` "MUST" reject the token. This server is
         // named by its issuer identifier.
-        let ours = |aud: &Value| aud.as_str() == Some(core.config.issuer.as_str());
-        let named = match claims.get("aud") {
-            Some(Value::Array(all)) => all.iter().any(ours),
-            Some(aud) => ours(aud),
-            None => false,
-        };
-        if !named {
+        if !audiences(&claims).iter().any(|aud| *aud == core.config.issuer) {
             return Err(trail.refuse("wrong_audience", refused()));
         }
         let seconds = now.timestamp();
@@ -927,32 +904,12 @@ impl Clients {
 /// An assertion's claims, if it is signed with ES256 by `key` (a JWK's `x` and `y`): the algorithm is
 /// the key's (RFC 8725 section 3.1), and its type, if it has one, a client authentication JWT's (RFC
 /// 10070 section 4) or a plain JWT's, never another kind's (RFC 8725 section 3.11).
-fn verify_assertion(token: &str, key: &Value) -> Result<Json, &'static str> {
-    let header = jsonwebtoken::decode_header(token).map_err(|_| "malformed")?;
-    if header.alg != Algorithm::ES256 {
-        return Err("wrong_algorithm");
-    }
-    let typ = header.typ.as_deref().map(str::to_ascii_lowercase);
-    let typed = |kind: &str| {
-        typ.as_deref()
-            .is_some_and(|typ| typ == kind || typ == format!("application/{kind}"))
-    };
-    if typ.is_some() && !typed("jwt") && !typed(ASSERTION_TYP) {
+fn verify_assertion(token: &Token, key: &Value) -> Result<Json, &'static str> {
+    if token.header.typ.is_some() && !token.typed("jwt") && !token.typed(ASSERTION_TYP) {
         return Err("wrong_type");
     }
     let field = |name: &str| key.get(name).and_then(Value::as_str).unwrap_or_default();
-    let key = DecodingKey::from_ec_components(field("x"), field("y")).map_err(|_| "bad_key")?;
-    let mut validation = Validation::new(Algorithm::ES256);
-    // Every claim is checked by the caller, against the service's clock, which tests move.
-    validation.required_spec_claims.clear();
-    validation.validate_exp = false;
-    validation.validate_nbf = false;
-    validation.validate_aud = false;
-    match jsonwebtoken::decode::<Json>(token, &key, &validation) {
-        Ok(data) => Ok(data.claims),
-        Err(error) if *error.kind() == ErrorKind::InvalidSignature => Err("bad_signature"),
-        Err(_) => Err("malformed"),
-    }
+    token.claims(&es256(field("x"), field("y")).ok_or("bad_key")?)
 }
 
 /// The answer of RFC 6749 section 5.1: the token, its type and life, and its scope; for an exchange,

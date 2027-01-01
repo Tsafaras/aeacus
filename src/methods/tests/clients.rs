@@ -2,6 +2,9 @@
 
 use serde_json::json;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
 use super::*;
 
 /// A point of P-256: the key nobody holds.
@@ -90,43 +93,31 @@ fn unsafe_settings_are_refused() {
 }
 
 #[test]
-fn a_token_is_read_before_it_is_verified_only_whole() {
-    let payload = URL_SAFE_NO_PAD.encode(br#"{"sub":"x"}"#);
-    assert_eq!(unverified(&format!("h.{payload}.s")).unwrap()["sub"], "x");
-    for token in ["", "h.p", &format!("h.{payload}.s.t"), "h.!.s"] {
-        assert!(unverified(token).is_none(), "{token}");
-    }
-}
-
-#[test]
 fn an_assertion_is_es256_typed_as_a_client_s_or_not_at_all() {
+    let why = |token: &str| verify_assertion(&Token::read(token).unwrap(), &key()).unwrap_err();
     // A token of another algorithm, or typed as another kind, is refused before its signature.
     let none = format!(
         "{}.{}.",
         URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#),
         URL_SAFE_NO_PAD.encode(b"{}")
     );
-    assert_eq!(verify_assertion(&none, &key()).unwrap_err(), "malformed");
+    assert_eq!(why(&none), "wrong_algorithm");
     let hs = format!(
         "{}.{}.c2ln",
         URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256"}"#),
         URL_SAFE_NO_PAD.encode(b"{}")
     );
-    assert_eq!(verify_assertion(&hs, &key()).unwrap_err(), "wrong_algorithm");
+    assert_eq!(why(&hs), "wrong_algorithm");
     let typed = |typ: &str| {
         let header = URL_SAFE_NO_PAD.encode(json!({"alg": "ES256", "typ": typ}).to_string());
         format!("{header}.{}.c2ln", URL_SAFE_NO_PAD.encode(b"{}"))
     };
-    assert_eq!(verify_assertion(&typed("at+jwt"), &key()).unwrap_err(), "wrong_type");
+    assert_eq!(why(&typed("at+jwt")), "wrong_type");
     for typ in [
         "JWT",
         "client-authentication+jwt",
         "application/client-authentication+jwt",
     ] {
-        assert_eq!(
-            verify_assertion(&typed(typ), &key()).unwrap_err(),
-            "bad_signature",
-            "{typ}"
-        );
+        assert_eq!(why(&typed(typ)), "bad_signature", "{typ}");
     }
 }

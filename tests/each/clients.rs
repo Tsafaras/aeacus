@@ -19,7 +19,7 @@ use aeacus::methods::clients::{JWT_BEARER, TOKEN_EXCHANGE};
 use aeacus::{Clients, Secret, SignInMethod};
 use async_trait::async_trait;
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::{Duration, Utc};
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
@@ -882,12 +882,11 @@ async fn an_issuer_signs_with_nine_algorithms_each_by_its_own_key() {
     assert_eq!(reasons.await, ["wrong_algorithm"; 9]);
 }
 
-/// A key published for an algorithm that is not its kind's checks nothing, nor does one that is no point
-/// of its curve. One of a type or a curve not known is left out, and spoils none beside it (RFC 7517
-/// section 5).
+/// A key published for an algorithm that is not its kind's is left out, as one is that is no point of its
+/// curve, or of a type or a curve not known; and it spoils none beside it (RFC 7517 section 5).
 #[cfg(feature = "oidc")]
 #[tokio::test]
-async fn an_issuer_s_key_that_does_not_fit_its_algorithm_checks_nothing() {
+async fn an_issuer_s_key_that_does_not_fit_its_algorithm_is_left_out() {
     use crate::common::provider::{RSA_2048, issuer, server};
     use Algorithm::{ES256, ES384, EdDSA, RS256};
     let methods = Methods {
@@ -895,18 +894,33 @@ async fn an_issuer_s_key_that_does_not_fit_its_algorithm_checks_nothing() {
         ..Methods::BOTH
     };
     let h = harness!(|_| {}, None, methods);
-    let (p256, rsa, x) = (|| signer(JWKS), RSA_2048.signer(), &public(JWKS)["x"]);
-    let (malformed, unknown) = (Some("malformed"), Some("unknown_key"));
+    let (p256, rsa, x) = (|| signer(JWKS), || RSA_2048.signer(), &public(JWKS)["x"]);
+    // RFC 7518 section 6.3.1.1: some libraries put a zero octet before the modulus.
+    let modulus = json!(Jwk::from_encoding_key(&rsa(), RS256).unwrap())["n"].take();
+    let modulus = URL_SAFE_NO_PAD.decode(modulus.as_str().unwrap()).unwrap();
+    let longer = json!({"n": encoded([&[0], &modulus[..]].concat())});
+    let unknown = Some("unknown_key");
     // A key and what it signs with; what is published otherwise than it is; and why its token, which
     // names the algorithm published, is refused.
     let cases = [
         ("P-256", p256(), ES256, json!({}), None),
-        ("RSA as ES256", rsa, RS256, json!({"alg": "ES256"}), malformed),
-        ("P-256 as RS256", p256(), ES256, json!({"alg": "RS256"}), malformed),
-        ("P-256 as ES384", p256(), ES256, json!({"alg": "ES384"}), malformed),
-        ("P-384 as ES256", p384(), ES384, json!({"alg": "ES256"}), malformed),
-        ("Ed25519 as ES256", ed25519(), EdDSA, json!({"alg": "ES256"}), malformed),
-        ("off its curve", p256(), ES256, json!({"y": x}), malformed),
+        ("a zero before its modulus", rsa(), RS256, longer, None),
+        // RFC 9864 section 2.2.
+        ("by its new name", ed25519(), EdDSA, json!({"alg": "Ed25519"}), None),
+        ("RSA as ES256", rsa(), RS256, json!({"alg": "ES256"}), unknown),
+        ("P-256 as RS256", p256(), ES256, json!({"alg": "RS256"}), unknown),
+        ("P-256 as ES384", p256(), ES256, json!({"alg": "ES384"}), unknown),
+        ("P-384 as ES256", p384(), ES384, json!({"alg": "ES256"}), unknown),
+        ("Ed25519 as ES256", ed25519(), EdDSA, json!({"alg": "ES256"}), unknown),
+        ("off its curve", p256(), ES256, json!({"y": x}), unknown),
+        ("to check with", p256(), ES256, json!({"key_ops": ["verify"]}), None),
+        (
+            "to encrypt with",
+            p256(),
+            ES256,
+            json!({"key_ops": ["encrypt"]}),
+            unknown,
+        ),
         ("a type not known", p256(), ES256, json!({"kty": "AKP"}), unknown),
         ("a curve not known", p256(), ES256, json!({"crv": "secp256k1"}), unknown),
     ];
@@ -1009,9 +1023,9 @@ async fn a_token_good_but_for_its_form_is_refused() {
         let mut expected = vec![("no token".to_owned(), "malformed".to_owned())];
         for (case, why, token) in refused {
             assert_eq!(send(&token).await.text, refusal, "{case}");
-            // An assertion's `sub` is read first, for whose key to check it with.
-            let nobody_s = name == "client_assertion" && case == "`sub` a list";
-            expected.push((case, if nobody_s { "no_client" } else { why }.to_owned()));
+            // The claims are read before the signature is checked: they say whose key it is by.
+            let unread = case == "`sub` twice, that nobody signed";
+            expected.push((case, if unread { "malformed" } else { why }.to_owned()));
         }
         let reasons = h.reasons(|entry| entry["action"] == "client_token_refused" && entry["ip"] == address);
         let cases = expected.iter().map(|(case, _)| case.clone());

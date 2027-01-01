@@ -1441,6 +1441,7 @@ async fn a_token_good_but_for_its_form_is_no_bearer() {
                 // RFC 6750 section 2.1: a bearer token has no space in it.
                 _ if token.contains(' ') => "A bearer token is required",
                 "malformed" => "The bearer token is invalid: token is malformed",
+                "wrong_algorithm" => "The bearer token is invalid: token is unverifiable",
                 _ => "The bearer token is invalid: token signature is invalid",
             };
             let refused = answer.status == 401 && answer.body["detail"].as_str().unwrap().starts_with(said);

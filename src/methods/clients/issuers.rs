@@ -8,17 +8,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Duration, Utc};
-use jsonwebtoken::errors::ErrorKind;
-use jsonwebtoken::jwk::Jwk;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
 use crate::calls::client;
+use crate::core::jwt::Token;
 use crate::core::model::Json;
-use crate::methods::fetch::{REFETCH_EVERY, Slot, kept_for, right_length};
+use crate::methods::fetch::{REFETCH_EVERY, Slot, kept_for};
+use crate::methods::jwk::Key;
 
 /// Why a token was refused, for the audit log.
 pub(super) type Why = &'static str;
@@ -26,14 +25,6 @@ pub(super) type Why = &'static str;
 fn refused(why: Why, error: impl std::fmt::Display) -> Why {
     tracing::info!(why, %error, "a client's token was refused");
     why
-}
-
-/// A key of an issuer's, with the algorithm it signs with.
-#[derive(Clone)]
-struct Key {
-    kid: Option<String>,
-    algorithm: Algorithm,
-    key: DecodingKey,
 }
 
 /// What is kept of an issuer: where its keys are, its keys, until when each is fresh, and when its keys
@@ -55,34 +46,6 @@ struct Document {
 #[derive(Deserialize)]
 struct KeySet {
     keys: Vec<Value>,
-}
-
-/// The algorithms an issuer's key may sign with: asymmetric ones (RFC 7518 section 3.1), never `none`
-/// nor a MAC, whose key would have to be shared.
-const SIGNING: [&str; 9] = [
-    "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA",
-];
-
-/// A key of a JWK Set, if it is one to verify signatures with: its `alg`, or, without one, the one its
-/// type and curve allow. A key for another use, of another kind or of the wrong length is left out.
-fn key_of(value: Value) -> Option<Key> {
-    let field = |name: &str| value.get(name).and_then(Value::as_str);
-    if field("use").is_some_and(|use_| use_ != "sig") || !right_length(&value) {
-        return None;
-    }
-    let algorithm = match (field("alg"), field("kty"), field("crv")) {
-        (Some(alg), _, _) if SIGNING.contains(&alg) => alg.parse().ok()?,
-        (Some(_), _, _) => return None,
-        (None, Some("RSA"), _) => Algorithm::RS256,
-        (None, Some("EC"), Some("P-256")) => Algorithm::ES256,
-        (None, Some("EC"), Some("P-384")) => Algorithm::ES384,
-        (None, Some("OKP"), Some("Ed25519")) => Algorithm::EdDSA,
-        _ => return None,
-    };
-    let kid = field("kid").map(str::to_owned);
-    let jwk: Jwk = serde_json::from_value(value).ok()?;
-    let key = DecodingKey::from_jwk(&jwk).ok()?;
-    Some(Key { kid, algorithm, key })
 }
 
 /// The key a token's `kid` names; without one, the issuer's only key.
@@ -146,7 +109,7 @@ impl Issuers {
     async fn key_set(&self, jwks_uri: &Url, now: DateTime<Utc>) -> Result<(Arc<Vec<Key>>, DateTime<Utc>), Why> {
         let (body, headers) = self.get(jwks_uri, "keys_failed").await?;
         let set: KeySet = serde_json::from_slice(&body).map_err(|error| refused("keys_failed", error))?;
-        let keys = set.keys.into_iter().filter_map(key_of).collect();
+        let keys = set.keys.iter().filter_map(Key::read).collect();
         Ok((Arc::new(keys), now + kept_for(&headers)))
     }
 
@@ -207,9 +170,8 @@ impl Issuers {
 
     /// A token's claims, if it is signed by a key of the issuer's, with that key's algorithm. Its claims
     /// are the caller's to check.
-    pub(super) async fn verify(&self, issuer: &str, token: &str, now: DateTime<Utc>) -> Result<Json, Why> {
-        let header = jsonwebtoken::decode_header(token).map_err(|error| refused("malformed", error))?;
-        let kid = header.kid.as_deref();
+    pub(super) async fn verify(&self, issuer: &str, token: &Token<'_>, now: DateTime<Utc>) -> Result<Json, Why> {
+        let kid = token.header.kid.as_deref();
         let key = match pick(&self.keys(issuer, now).await?, kid) {
             Some(key) => key,
             None => {
@@ -218,19 +180,7 @@ impl Issuers {
                 again.ok_or_else(|| refused("unknown_key", "no key of the issuer's has the token's kid"))?
             }
         };
-        if header.alg != key.algorithm {
-            return Err(refused("wrong_algorithm", "the token's alg is not its key's"));
-        }
-        let mut validation = Validation::new(key.algorithm);
-        // Every claim is checked by the caller, against the service's clock, which tests move.
-        validation.required_spec_claims.clear();
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        validation.validate_aud = false;
-        match jsonwebtoken::decode::<Json>(token, &key.key, &validation) {
-            Ok(data) => Ok(data.claims),
-            Err(error) if *error.kind() == ErrorKind::InvalidSignature => Err(refused("bad_signature", error)),
-            Err(error) => Err(refused("malformed", error)),
-        }
+        let claims = token.claims(&key);
+        claims.map_err(|why| refused(why, "checked by the issuer's key"))
     }
 }

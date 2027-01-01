@@ -14,15 +14,14 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use jsonwebtoken::errors::ErrorKind;
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use p256::pkcs8::EncodePrivateKey;
+use p256::ecdsa::{SigningKey, VerifyingKey};
 use rand::TryRng;
 use rand::rngs::SysRng;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::core::error::AuthError;
+use crate::core::jwt::{Token, audiences, es256, sign};
 use crate::core::model::Json;
 use crate::core::ports::{Keys, VerifiedToken};
 use crate::core::secret::{Secret, random_hex};
@@ -31,9 +30,9 @@ use crate::core::secret::{Secret, random_hex};
 /// verified by.
 pub struct JwkKeys {
     signing_kid: String,
-    signing: EncodingKey,
-    verifying: HashMap<String, DecodingKey>,
-    admin: HashMap<String, DecodingKey>,
+    signing: SigningKey,
+    verifying: HashMap<String, VerifyingKey>,
+    admin: HashMap<String, VerifyingKey>,
     public: Vec<Value>,
 }
 
@@ -53,13 +52,6 @@ pub const LOGOUT_TOKEN_TYPE: &str = "logout+jwt";
 /// An admin key's `typ`: a type of its own, so that no other token of the host's is taken for one
 /// (RFC 8725 section 3.11: "Explicit typing is RECOMMENDED for new uses of JWTs").
 pub const ADMIN_KEY_TYPE: &str = "admin+jwt";
-
-/// Whether a header's `typ` is `kind`, case aside (RFC 7515 section 4.1.9), with or without its
-/// `application/`.
-fn typed(typ: Option<&str>, kind: &str) -> bool {
-    let typ = typ.unwrap_or_default().to_ascii_lowercase();
-    typ == kind || typ == format!("application/{kind}")
-}
 
 impl JwkKeys {
     /// `jwks` is a JSON list of private EC P-256 JWKs. `admin_keys`, if any, is a JWK Set (RFC 7517
@@ -84,30 +76,21 @@ impl JwkKeys {
                     "signing key {kid} is not an EC P-256 key: user tokens are signed with ES256 only"
                 ));
             }
-            let decode = |name: &str| {
-                URL_SAFE_NO_PAD
-                    .decode(field(name))
-                    .map_err(|_| format!("signing key {kid} has no valid {name}"))
-            };
-            let secret = p256::SecretKey::from_slice(&decode("d")?)
-                .map_err(|_| format!("signing key {kid} has no valid private part (d)"))?;
-            let point = secret.public_key().to_sec1_bytes();
-            if point[1..] != [decode("x")?, decode("y")?].concat() {
+            let private = URL_SAFE_NO_PAD.decode(field("d")).ok();
+            let private = private.and_then(|d| SigningKey::from_slice(&d).ok());
+            let private = private.ok_or_else(|| format!("signing key {kid} has no valid private part (d)"))?;
+            let verified_by = *private.verifying_key();
+            if es256(&field("x"), &field("y")) != Some(verified_by) {
                 return Err(format!("signing key {kid}: x and y are not the public half of d"));
             }
-            let der = secret
-                .to_pkcs8_der()
-                .map_err(|_| format!("signing key {kid} cannot be encoded"))?;
             let signs = key
                 .get("key_ops")
                 .and_then(Value::as_array)
                 .is_some_and(|ops| ops.iter().any(|op| op == "sign"));
             if signs && signing.is_none() {
-                signing = Some((kid.clone(), EncodingKey::from_ec_der(der.as_bytes())));
+                signing = Some((kid.clone(), private));
             }
-            let decoding = DecodingKey::from_ec_components(&field("x"), &field("y"))
-                .map_err(|_| format!("signing key {kid} has no valid public part"))?;
-            if verifying.insert(kid.clone(), decoding).is_some() {
+            if verifying.insert(kid.clone(), verified_by).is_some() {
                 return Err(format!("two signing keys are named {kid}"));
             }
             public.push(public_jwk(key));
@@ -173,7 +156,7 @@ impl JwkKeys {
 }
 
 /// The public keys of a JWK Set, by `kid`: EC P-256 each, named, and with no private part.
-fn admin_keys_of(set: &str) -> Result<HashMap<String, DecodingKey>, String> {
+fn admin_keys_of(set: &str) -> Result<HashMap<String, VerifyingKey>, String> {
     let set: Value = serde_json::from_str(set).map_err(|_| "the admin keys are not a JWK Set")?;
     let keys = set.get("keys").and_then(Value::as_array);
     let mut admin = HashMap::new();
@@ -192,15 +175,10 @@ fn admin_keys_of(set: &str) -> Result<HashMap<String, DecodingKey>, String> {
                 "admin key {kid} has its private part (d): give the public half only"
             ));
         }
-        // Said here, not at the first admin token: 32 bytes each (RFC 7518 sections 6.2.1.2 and 6.2.1.3),
-        // and a point of the curve.
-        let coordinate = |name| URL_SAFE_NO_PAD.decode(field(name)).ok().filter(|c| c.len() == 32);
-        let decoding = coordinate("x")
-            .zip(coordinate("y"))
-            .filter(|(x, y)| p256::PublicKey::from_sec1_bytes(&[&[4], &x[..], y].concat()).is_ok())
-            .and_then(|_| DecodingKey::from_ec_components(field("x"), field("y")).ok())
-            .ok_or_else(|| format!("admin key {kid} has no valid public part"))?;
-        if admin.insert(kid.to_owned(), decoding).is_some() {
+        // Said here, not at the first admin token.
+        let key = es256(field("x"), field("y"));
+        let key = key.ok_or_else(|| format!("admin key {kid} has no valid public part"))?;
+        if admin.insert(kid.to_owned(), key).is_some() {
             return Err(format!("two admin keys are named {kid}"));
         }
     }
@@ -251,15 +229,11 @@ fn public_jwk(mut key: Json) -> Value {
 impl JwkKeys {
     /// A token of these claims and this type, signed with the signing key.
     fn signed(&self, claims: &Json, typ: &str) -> Result<Secret<String>, AuthError> {
-        let mut header = Header::new(Algorithm::ES256);
-        header.kid = Some(self.signing_kid.clone());
-        header.typ = Some(typ.to_owned());
-        jsonwebtoken::encode(&header, claims, &self.signing)
-            .map(Secret::new)
-            .map_err(|error| {
-                tracing::error!(kind = ?error.kind(), "signing a token failed");
-                AuthError::internal("error generating jwt token")
-            })
+        let token = sign(claims, typ, &self.signing_kid, &self.signing);
+        token.map(Secret::new).ok_or_else(|| {
+            tracing::error!("signing a token failed");
+            AuthError::internal("error generating jwt token")
+        })
     }
 
     /// An admin key signed with these keys, for a host's own back end that holds them: good until
@@ -289,59 +263,47 @@ impl Keys for JwkKeys {
         if token.split('.').count() != 3 {
             return Err("token is malformed: token contains an invalid number of segments".to_owned());
         }
-        let header = jsonwebtoken::decode_header(token).map_err(|_| "token is malformed".to_owned())?;
-        // The algorithm is the keys', never the token's to choose (RFC 8725 section 3.1): ES256, and so
-        // never `none`, and never HS256 with a published key as its secret.
-        if header.alg != Algorithm::ES256 {
-            return Err("token is unverifiable".to_owned());
-        }
+        let token = Token::read(token).ok_or("token is malformed")?;
         // The type says which keys may have signed it, so no key of one kind signs the other (RFC 8725
         // section 3.12).
-        let admin = typed(header.typ.as_deref(), ADMIN_KEY_TYPE);
+        let admin = token.typed(ADMIN_KEY_TYPE);
         let keys = if admin { &self.admin } else { &self.verifying };
-        let key = header.kid.as_deref().and_then(|kid| keys.get(kid));
+        let key = token.header.kid.as_deref().and_then(|kid| keys.get(kid));
         let key = key.ok_or("token is unverifiable")?;
-        let mut validation = Validation::new(Algorithm::ES256);
+        // RFC 9068 section 4: `typ` is `at+jwt`.
+        if !admin && !token.typed(ACCESS_TOKEN_TYPE) {
+            return Err("token is not an access token: typ is not at+jwt".to_owned());
+        }
+        let claims = token.claims(key).map_err(|why| match why {
+            "wrong_algorithm" => "token is unverifiable",
+            "bad_signature" => "token signature is invalid",
+            _ => "token is malformed",
+        })?;
         // `exp` the service checks against its own clock, which tests move.
-        validation.validate_exp = false;
+        let asked: &[&str] = if admin {
+            &["exp", "aud"]
+        } else {
+            &["exp", "iss", "aud", "sub"]
+        };
+        if let Some(missing) = asked.iter().find(|name| !claims.contains_key(**name)) {
+            return Err(format!("missing {missing} claim"));
+        }
         if admin {
             // Made for this server and no other: RFC 8725 section 3.9, held as RFC 10070 section 4
             // holds a client's assertion, the issuer identifier "as its sole audience value".
-            validation.set_required_spec_claims(&["exp", "aud"]);
-            validation.set_audience(&[issuer]);
+            if !matches!(audiences(&claims), [aud] if aud == issuer) {
+                return Err("token has invalid claims: aud is not this server alone".to_owned());
+            }
         } else {
-            // RFC 9068 section 4: `typ` is `at+jwt`.
-            if !typed(header.typ.as_deref(), ACCESS_TOKEN_TYPE) {
-                return Err("token is not an access token: typ is not at+jwt".to_owned());
+            // RFC 9068 section 4 and RFC 8725 sections 3.8 and 3.9: `iss` exactly ours, ours among the `aud`.
+            if claims.get("iss").is_none_or(|iss| iss != issuer) {
+                return Err("token has invalid claims: iss is not this server".to_owned());
             }
-            // Section 4 and RFC 8725 sections 3.8 and 3.9: `iss` exactly ours, ours among the `aud`.
-            validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-            validation.set_issuer(&[issuer]);
-            validation.set_audience(&[audience]);
-        }
-        match jsonwebtoken::decode::<Json>(token, key, &validation) {
-            Ok(data) => {
-                let sole = match data.claims.get("aud") {
-                    Some(Value::String(_)) => true,
-                    Some(Value::Array(all)) => all.len() == 1,
-                    _ => false,
-                };
-                if admin && !sole {
-                    return Err("token has invalid claims: aud is not this server alone".to_owned());
-                }
-                Ok(VerifiedToken {
-                    claims: data.claims,
-                    admin,
-                })
+            if !audiences(&claims).iter().any(|aud| aud == audience) {
+                return Err("token has invalid claims: aud is not this server's".to_owned());
             }
-            Err(error) => Err(match error.kind() {
-                ErrorKind::InvalidSignature => "token signature is invalid".to_owned(),
-                ErrorKind::InvalidIssuer => "token has invalid claims: iss is not this server".to_owned(),
-                ErrorKind::InvalidAudience => "token has invalid claims: aud is not this server's".to_owned(),
-                ErrorKind::MissingRequiredClaim(claim) => format!("missing {claim} claim"),
-                _ => "token is malformed".to_owned(),
-            }),
         }
+        Ok(VerifiedToken { claims, admin })
     }
 
     fn jwks(&self) -> Value {

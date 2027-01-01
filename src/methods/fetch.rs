@@ -102,8 +102,7 @@ pub(crate) fn right_length(jwk: &Value) -> bool {
             let first = n.get(zeros).map_or(8, |octet| octet.leading_zeros() as usize);
             (n.len() - zeros) * 8 >= 2048 + first
         }),
-        // Ed25519's are 32 octets (RFC 8032 section 5.1.5), the one kind of RFC 8037's that is taken. Whatever
-        // the `crv`: jsonwebtoken goes by the `alg`, cuts a longer key and panics at a shorter one.
+        // Ed25519's are 32 octets (RFC 8032 section 5.1.5), and no other kind of RFC 8037's is taken.
         Some("OKP") => octets("x").is_some_and(|x| x.len() == 32),
         _ => true,
     }

@@ -36,6 +36,9 @@ file's tests, `cargo test postgres::` one backend's.
 
   On macOS, one installed on the machine is about twice as fast as Docker's.
 
+The tests make their tokens, and read the crate's, with `jsonwebtoken`: a reader and a writer of our own could be wrong
+together, and agree.
+
 ## The versions
 
 `Cargo.toml` asks for the lowest version of each dependency the crate works with, and `Cargo.lock` holds the newest,

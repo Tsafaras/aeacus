@@ -9,6 +9,7 @@ pub mod config;
 pub mod error;
 pub mod expiry;
 pub mod input;
+pub(crate) mod jwt;
 pub mod keys;
 pub mod logout;
 pub mod model;
