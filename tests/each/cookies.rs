@@ -1,19 +1,25 @@
 //! A session kept in cookies (`aeacus::cookies`), as a host that renders its pages on the server
-//! uses it: its routes behind the layer, the crate's routes taking the cookies, signing out; and
-//! what must hold of each: no token a script reads, a request never passed unchecked, a refresh
-//! token rotated and its reuse detected, a client's token refused, a host without cookies untouched.
+//! uses it: what a proof got kept, its routes behind the layer, the crate's routes taking the cookies,
+//! signing out; and what must hold of each: no token a script reads, one session to a browser, a
+//! request never passed unchecked, a refresh token rotated and its reuse detected, a client's token
+//! refused, a host without cookies untouched.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::common::totp::{code_at, totp, unbase32};
 use crate::common::*;
 use aeacus::cookies::SessionCookies;
-use aeacus::core::model::Session;
-use aeacus::core::ports::{Keys, Mailer};
+use aeacus::core::audit::Origin;
+use aeacus::core::model::{Session, SignedIn};
+use aeacus::core::ports::{Clock, Keys, Mailer};
 use aeacus::core::service::{Authenticated, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code;
+use aeacus::methods::magic_link::VerifyLinkRequest;
+use aeacus::methods::totp::{CodeRequest, EnrollRequest, Totp};
 use aeacus::{AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, Secret};
 use axum::Router;
 use axum::extract::{Extension, State};
@@ -28,6 +34,7 @@ const BACKEND: Backend = Backend::of(module_path!());
 
 const ACCESS: &str = "__Host-aeacus_access";
 const REFRESH: &str = "__Host-aeacus_refresh";
+const TICKET: &str = "__Host-aeacus_ticket";
 /// A page of the site's own, and of another's.
 const OWN: (&str, &str) = ("origin", SITE);
 const OTHER: (&str, &str) = ("origin", "https://evil.example.test");
@@ -54,6 +61,18 @@ async fn sign_out(State((cookies, service)): Host, headers: HeaderMap) -> Respon
         Ok(()) => response,
         Err(error) => aeacus::http::refuse(error),
     }
+}
+
+/// The host's sign-in, once its method has answered: all of it.
+async fn sign_in(
+    State((cookies, service)): Host,
+    Extension(signed_in): Extension<SignedIn>,
+    headers: HeaderMap,
+) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let answer = response.headers_mut();
+    cookies.keep(service.core(), &headers, &signed_in, answer).await;
+    response
 }
 
 /// A host of a service: pages for users signed in (`/page`), for anyone (`/open`, `/sign-out`), and
@@ -99,30 +118,90 @@ fn kept(session: &Session) -> String {
     )
 }
 
-/// What an answer sets the two cookies to (empty for one cleared), each held to its attributes: never
-/// a script's, never another site's `POST`'s, the whole site's, only over HTTPS.
-fn set(answer: &Answer) -> Option<(String, String)> {
-    let mut values = Vec::new();
-    for (cookie, name) in answer.headers.get_all("set-cookie").iter().zip([ACCESS, REFRESH]) {
-        let cookie = cookie.to_str().unwrap();
-        let (pair, attributes) = cookie.split_once("; ").unwrap();
-        let value = pair.strip_prefix(name).unwrap().strip_prefix('=').unwrap();
+/// What an answer sets each cookie to (empty for one cleared), held to its attributes: never a
+/// script's, never another site's `POST`'s, the whole site's, only over HTTPS.
+fn written(headers: &HeaderMap) -> BTreeMap<String, String> {
+    let mut written = BTreeMap::new();
+    for cookie in headers.get_all("set-cookie") {
+        let (pair, attributes) = cookie.to_str().unwrap().split_once("; ").unwrap();
+        let (name, value) = pair.split_once('=').unwrap();
         let age = match (value.is_empty(), name) {
             (true, _) => 0,
             (false, ACCESS) => 3600,
-            (false, _) => 7 * 86_400,
+            (false, REFRESH) => 7 * 86_400,
+            (false, TICKET) => 300,
+            other => panic!("{other:?}"),
         };
         let expected = format!("Path=/; Max-Age={age}; HttpOnly; SameSite=Lax; Secure");
         assert_eq!(attributes, expected);
-        values.push(value.to_owned());
+        // Each once: the last of two would stand.
+        assert_eq!(written.insert(name.to_owned(), value.to_owned()), None, "{name}");
     }
-    assert_eq!(answer.headers.get_all("set-cookie").iter().count(), values.len());
-    let mut values = values.into_iter();
-    Some((values.next()?, values.next().unwrap()))
+    written
+}
+
+/// What an answer of the layer's sets the session's two cookies to, and no other.
+fn set(answer: &Answer) -> Option<(String, String)> {
+    let mut written = written(&answer.headers);
+    let (access, refresh) = (written.remove(ACCESS), written.remove(REFRESH));
+    assert!(written.is_empty(), "{written:?}");
+    assert_eq!(access.is_some(), refresh.is_some());
+    access.zip(refresh)
 }
 
 fn cleared(answer: &Answer) -> bool {
     set(answer) == Some((String::new(), String::new()))
+}
+
+/// What signing out clears: the ticket's cookie too.
+fn all_cleared(answer: &Answer) -> bool {
+    let nothing = |name: &str| (name.to_owned(), String::new());
+    written(&answer.headers) == BTreeMap::from([ACCESS, REFRESH, TICKET].map(nothing))
+}
+
+/// A browser: it sends the cookies it keeps, and keeps those it is answered.
+#[derive(Debug, Default, Clone)]
+struct Browser(BTreeMap<String, String>);
+
+impl Browser {
+    fn cookie(&self) -> String {
+        let pairs = self.0.iter().map(|(name, value)| format!("{name}={value}"));
+        pairs.collect::<Vec<_>>().join("; ")
+    }
+
+    fn headers(&self) -> HeaderMap {
+        HeaderMap::from_iter([(axum::http::header::COOKIE, self.cookie().parse().unwrap())])
+    }
+
+    fn holds(&self) -> Vec<&str> {
+        self.0.keys().map(String::as_str).collect()
+    }
+
+    fn take(&mut self, answer: &HeaderMap) {
+        self.0.extend(written(answer));
+        self.0.retain(|_, value| !value.is_empty());
+    }
+
+    /// The host's sign-in route asked by this browser, behind the layer, once its method has answered
+    /// `signed_in`. What the answer wrote: each cookie, and whether it was set.
+    async fn signs_in(&mut self, h: &Harness, signed_in: SignedIn) -> Vec<(String, bool)> {
+        use tower::ServiceExt;
+        let cookies = SessionCookies::new(h.service.config());
+        let route = Router::new()
+            .route("/sign-in", post(sign_in))
+            .with_state((cookies.clone(), h.service.clone()))
+            .layer(Extension(signed_in));
+        let request = axum::http::Request::post("/sign-in")
+            .header("cookie", self.cookie())
+            .header("origin", SITE);
+        let request = request.body(axum::body::Body::empty()).unwrap();
+        let answer = cookies.open(h.service.clone(), route).oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), 204);
+        self.take(answer.headers());
+        h.finish_work().await;
+        let written = written(answer.headers()).into_iter();
+        written.map(|(name, value)| (name, !value.is_empty())).collect()
+    }
 }
 
 async fn sessions(h: &Harness, session: &Session) -> i64 {
@@ -175,49 +254,284 @@ async fn a_session_in_cookies_passes_and_its_caller_is_handed_to_the_route() {
 
 #[tokio::test]
 async fn the_cookies_are_the_safest_a_browser_takes_where_the_server_is() {
-    let session = |access: &str, refresh: &str| {
-        let mut headers = HeaderMap::new();
-        let (access, refresh) = (Secret::new(access.to_owned()), Secret::new(refresh.to_owned()));
-        move |cookies: &SessionCookies| {
-            cookies.set_tokens(&mut headers, &access, 60, &refresh);
-            cookies.clear(&mut headers);
-            let set = headers.get_all("set-cookie").iter();
-            set.map(|cookie| cookie.to_str().unwrap().to_owned())
-                .collect::<Vec<_>>()
+    // Over HTTPS: `Secure`, and the prefix that holds a browser to it (the cookie draft, 4.1.3.2). On
+    // this machine, in the clear: neither, so that every browser keeps them.
+    for (issuer, prefix, secure) in [
+        (ISSUER, "__Host-", "; Secure"),
+        ("http://localhost:3000/auth/v1", "", ""),
+    ] {
+        let here = |config: &mut AuthConfig| config.issuer = issuer.to_owned();
+        let Some(h) = Harness::with(BACKEND, here, None).await else {
+            return;
+        };
+        let session = signed_in(&h).await;
+        let (access, refresh) = (session.access_token.expose(), session.refresh_token.expose());
+        let ticket = SignedIn::SecondStep {
+            ticket: Secret::new("abc".to_owned()),
+            expires_in: 300,
+            method: "totp",
+            enroll: false,
+        };
+        let cookies = SessionCookies::new(h.service.config());
+        let named = cookies.clone().named("sid", "renew", "step").unwrap();
+        for (cookies, names) in [
+            (cookies, ["aeacus_access", "aeacus_refresh", "aeacus_ticket"]),
+            (named, ["sid", "renew", "step"]),
+        ] {
+            let (nothing, mut answer) = (HeaderMap::new(), HeaderMap::new());
+            let signed_in = SignedIn::Session(Box::new(session.clone()));
+            cookies.keep(h.service.core(), &nothing, &ticket, &mut answer).await;
+            cookies.keep(h.service.core(), &nothing, &signed_in, &mut answer).await;
+            let signed_out = cookies.sign_out(&h.service, &nothing, &mut answer);
+            signed_out.await.unwrap();
+            let [a, r, t] = names;
+            let expected = [
+                (t, "abc", 300),
+                (a, access, 3600),
+                (r, refresh, 604_800),
+                (t, "", 0),
+                (a, "", 0),
+                (r, "", 0),
+                (t, "", 0),
+            ]
+            .map(|(name, value, age)| {
+                format!("{prefix}{name}={value}; Path=/; Max-Age={age}; HttpOnly; SameSite=Lax{secure}")
+            });
+            let written: Vec<_> = answer.get_all("set-cookie").iter().cloned().collect();
+            assert_eq!(written, expected);
+            // No log of a request's or an answer's headers writes what one holds.
+            assert!(written.iter().all(|cookie| cookie.is_sensitive()));
         }
-    };
-    // Over HTTPS: `Secure`, and the prefix that holds a browser to it (the cookie draft, 4.1.3.2).
+    }
     let config = AuthConfig::new(ISSUER, SITE, AUDIENCE);
-    let cookies = SessionCookies::new(&config).named("sid", "renew").unwrap();
-    let expected = [
-        "__Host-sid=a.b.c; Path=/; Max-Age=60; HttpOnly; SameSite=Lax; Secure",
-        "__Host-renew=abc; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax; Secure",
-        "__Host-sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure",
-        "__Host-renew=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure",
-    ];
-    assert_eq!(session("a.b.c", "abc")(&cookies), expected);
-    // On this machine, in the clear: neither, so that every browser keeps them.
-    let config = AuthConfig::new("http://localhost:3000/auth/v1", "http://localhost:3000", AUDIENCE);
-    let expected = [
-        "aeacus_access=a.b.c; Path=/; Max-Age=60; HttpOnly; SameSite=Lax",
-        "aeacus_refresh=abc; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax",
-        "aeacus_access=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
-        "aeacus_refresh=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
-    ];
-    assert_eq!(session("a.b.c", "abc")(&SessionCookies::new(&config)), expected);
-    for (access, refresh) in [
-        ("a", "a"),
-        ("", "b"),
-        ("a b", "c"),
-        ("a;b", "c"),
-        ("__Host-a", "b"),
-        ("a", "b=c"),
+    for [access, refresh, ticket] in [
+        ["a", "a", "b"],
+        ["a", "b", "a"],
+        ["b", "a", "a"],
+        ["", "b", "c"],
+        ["a", "", "c"],
+        ["a", "b", ""],
+        ["a b", "c", "d"],
+        ["a;b", "c", "d"],
+        ["__Host-a", "b", "c"],
+        ["a", "b=c", "d"],
+        ["a", "b", "__c"],
     ] {
         assert!(
-            SessionCookies::new(&config).named(access, refresh).is_err(),
-            "{access} {refresh}"
+            SessionCookies::new(&config).named(access, refresh, ticket).is_err(),
+            "{access} {refresh} {ticket}"
         );
     }
+}
+
+/// What the audit log says ended of a user's sessions without a sign-out: which, for which, and why.
+async fn gave_way(h: &Harness, session: &Session) -> Vec<(Value, Value, Value)> {
+    let entries = h.audit(&session.user.id.to_string()).await;
+    let ended = entries.iter().filter(|entry| entry["action"] == "session_ended");
+    let said = |entry: &Value| {
+        (
+            entry["session_id"].clone(),
+            entry["for_session"].clone(),
+            entry["reason"].clone(),
+        )
+    };
+    ended.map(said).collect()
+}
+
+fn sid(session: &Session) -> Value {
+    claims_of(session.access_token.expose())["sid"].clone()
+}
+
+/// OWASP ASVS 5.0, 7.2.4, as guidance: a sign-in "terminates the current session token". A browser
+/// holds one session, and the one a sign-in replaces is ended, whatever its cookies hold by then; and
+/// no answer says what they held.
+#[tokio::test]
+async fn a_sign_in_ends_the_session_the_browser_held_and_no_other() {
+    let Some(h) = Harness::new(BACKEND).await else {
+        return;
+    };
+    let again = async |email: &str| aeacus::testing::sign_in(&h.service, email).await.unwrap();
+    let got = |session: &Session| SignedIn::Session(Box::new(session.clone()));
+    let (mut browser, mut phone) = (Browser::default(), Browser::default());
+    let first = signed_in(&h).await;
+    let email = &first.user.email;
+    let wrote = browser.signs_in(&h, got(&first)).await;
+    phone.signs_in(&h, got(&again(email).await)).await;
+    assert_eq!(sessions(&h, &first).await, 2);
+
+    // The session before is ended, the other browser's is not; the audit log says for which.
+    let second = again(email).await;
+    assert_eq!(browser.signs_in(&h, got(&second)).await, wrote);
+    assert_eq!(sessions(&h, &first).await, 2);
+    let old = h.service.authenticate(Some(&first.access_token)).await;
+    assert_eq!(old.unwrap_err().code, Some("session_ended"));
+    let replaced = json!("replaced");
+    let mut told = vec![(sid(&first), sid(&second), replaced.clone())];
+    assert_eq!(gave_way(&h, &first).await, told);
+    assert!(
+        !h.audited(&first.user.id.to_string())
+            .await
+            .contains(&"signed_out".to_owned())
+    );
+
+    // Its access token ran out: the layer renews the session before the route ends it, and the cookies
+    // the browser is left with are the new session's.
+    h.advance(3601);
+    let third = again(email).await;
+    assert_eq!(browser.signs_in(&h, got(&third)).await, wrote);
+    assert_eq!(browser.0[ACCESS], *third.access_token.expose());
+    assert_eq!(sessions(&h, &first).await, 2);
+    told.push((sid(&second), sid(&third), replaced.clone()));
+    assert_eq!(gave_way(&h, &first).await, told);
+
+    // Another user signs in: the session ended is its owner's, and so is the entry.
+    let other = signed_in(&h).await;
+    assert_eq!(browser.signs_in(&h, got(&other)).await, wrote);
+    assert_eq!((sessions(&h, &first).await, sessions(&h, &other).await), (1, 1));
+    told.push((sid(&third), sid(&other), replaced));
+    assert_eq!(gave_way(&h, &first).await, told);
+    assert_eq!(gave_way(&h, &other).await, []);
+
+    // One that ended already, and cookies that never held any: the sign-in is as any, and nothing more
+    // is ended or said of it.
+    h.service.revoke(Origin::default(), &other.refresh_token).await.unwrap();
+    let rubbish = ["forged", "\"", "a=b", "%00"].map(|value| {
+        let pairs = [ACCESS, REFRESH, TICKET].map(|name| (name.to_owned(), value.to_owned()));
+        Browser(BTreeMap::from(pairs))
+    });
+    for mut browser in std::iter::once(browser).chain(rubbish) {
+        assert_eq!(browser.signs_in(&h, got(&again(email).await)).await, wrote);
+        assert_eq!(browser.holds(), [ACCESS, REFRESH]);
+    }
+    assert_eq!(sessions(&h, &first).await, 1 + 5);
+    assert_eq!((gave_way(&h, &first).await, gave_way(&h, &other).await), (told, vec![]));
+}
+
+/// The session is made by the time the one before is ended: a store that fails then takes nothing back.
+#[tokio::test]
+async fn a_session_that_could_not_be_ended_leaves_the_sign_in_as_it_is() {
+    let Some(h) = Harness::new(BACKEND).await else {
+        return;
+    };
+    let (old, new) = (signed_in(&h).await, signed_in(&h).await);
+    h.db.close().await;
+    let cookies = SessionCookies::new(h.service.config());
+    let (mut browser, mut answer) = (Browser::default(), HeaderMap::new());
+    browser.0.insert(REFRESH.to_owned(), old.refresh_token.expose().clone());
+    let new = SignedIn::Session(Box::new(new));
+    cookies
+        .keep(h.service.core(), &browser.headers(), &new, &mut answer)
+        .await;
+    browser.take(&answer);
+    assert_eq!(browser.holds(), [ACCESS, REFRESH]);
+    assert_ne!(browser.0[REFRESH], *old.refresh_token.expose());
+}
+
+/// A server with the second step on for a user, and the method, which the host's own routes call.
+struct Stepped {
+    h: Harness,
+    totp: Arc<Totp>,
+    user: User,
+    secret: Vec<u8>,
+}
+
+impl Stepped {
+    /// The user's first step: an admin's link, by anyone or as the user signed in.
+    async fn first(&self, bearer: Option<&Secret<String>>) -> SignedIn {
+        let (h, origin) = (&self.h, Origin::default());
+        let token = h.generate(&self.user).await["token"].as_str().unwrap().to_owned();
+        let request = VerifyLinkRequest {
+            token: Some(Secret::new(token)),
+            ..VerifyLinkRequest::default()
+        };
+        let link = h.link.as_ref().unwrap();
+        link.verify(h.service.core(), origin, request, bearer).await.unwrap()
+    }
+
+    /// The second, by the ticket the browser keeps and a code no earlier one used.
+    async fn second(&self, browser: &Browser) -> SignedIn {
+        self.h.advance(31);
+        let cookies = SessionCookies::new(self.h.service.config());
+        let request = CodeRequest {
+            ticket: cookies.ticket(&browser.headers()),
+            code: Some(Secret::new(code_at(&self.secret, self.h.clock.now().as_second()))),
+            recovery_code: None,
+        };
+        assert!(request.ticket.is_some());
+        let core = self.h.service.core();
+        let verified = self.totp.verify(core, Origin::default(), request, None).await.unwrap();
+        assert!(verified.recovery_codes.is_none());
+        verified.signed_in
+    }
+}
+
+/// The second step's ticket waits in a cookie of its own, and nothing is ended or set before the step is
+/// made: nobody is signed in by a first step alone.
+#[tokio::test]
+async fn a_ticket_is_kept_between_the_two_steps_and_the_session_before_until_the_second() {
+    let offered = Methods {
+        second: |store| Some(totp(store.clone(), false)),
+        ..Methods::BOTH
+    };
+    let Some(h) = Harness::with_methods(BACKEND, |_| {}, None, offered).await else {
+        return;
+    };
+    let user = h.user(json!({})).await;
+    let session = aeacus::testing::sign_in(&h.service, &user.email).await.unwrap();
+    let token = Some(&session.access_token);
+    let mut browser = Browser::default();
+    browser.signs_in(&h, SignedIn::Session(Box::new(session.clone()))).await;
+    let held = browser.clone();
+
+    // Turned on, by the method itself: a step of the session there is, and the recovery codes beside it.
+    h.prove_again(session.access_token.expose(), &user).await;
+    let (core, totp) = (h.service.core(), totp(Arc::new(h.store()), false));
+    let enrolled = totp.enroll(core, Origin::default(), EnrollRequest::default(), token);
+    let secret = unbase32(enrolled.await.unwrap()["secret"].as_str().unwrap());
+    let code = CodeRequest {
+        code: Some(Secret::new(code_at(&secret, h.clock.now().as_second()))),
+        ..CodeRequest::default()
+    };
+    let on = totp.verify(core, Origin::default(), code, token).await.unwrap();
+    assert!(matches!(on.signed_in, SignedIn::Step { .. }), "{on:?}");
+    assert_eq!(on.recovery_codes.map(|codes| codes.len()), Some(10));
+    assert_eq!(browser.signs_in(&h, on.signed_in).await, [(TICKET.to_owned(), false)]);
+    assert_eq!(browser.0, held.0);
+
+    let stepped = Stepped { h, totp, user, secret };
+    let h = &stepped.h;
+    // A sign-in's first step: the ticket, and the session as it was.
+    assert_eq!(
+        browser.signs_in(h, stepped.first(None).await).await,
+        [(TICKET.to_owned(), true)]
+    );
+    assert_eq!(browser.holds(), [ACCESS, REFRESH, TICKET]);
+    assert!(h.service.authenticate(token).await.is_ok());
+    // The second: a session, in place of the one before.
+    browser.signs_in(h, stepped.second(&browser).await).await;
+    assert_eq!(browser.holds(), [ACCESS, REFRESH]);
+    assert_ne!(browser.0, held.0);
+    assert_eq!(sessions(h, &session).await, 1);
+    assert_eq!(gave_way(h, &session).await.len(), 1);
+
+    // Both steps made again while signed in: steps of the session, whose cookies stay.
+    let held = browser.clone();
+    let token = Secret::new(held.0[ACCESS].clone());
+    browser.signs_in(h, stepped.first(Some(&token)).await).await;
+    assert_eq!(browser.holds(), [ACCESS, REFRESH, TICKET]);
+    let step = stepped.second(&browser).await;
+    assert!(matches!(step, SignedIn::Step { .. }), "{step:?}");
+    browser.signs_in(h, step).await;
+    assert_eq!(browser.0, held.0);
+    assert_eq!(sessions(h, &session).await, 1);
+
+    // A session that ended while the browser still had its cookies: the layer clears those, and leaves
+    // the ticket the route kept.
+    h.service.revoke(Origin::default(), &token).await.unwrap();
+    browser.signs_in(h, stepped.first(None).await).await;
+    assert_eq!(browser.holds(), [TICKET]);
+    browser.signs_in(h, stepped.second(&browser).await).await;
+    assert_eq!(browser.holds(), [ACCESS, REFRESH]);
 }
 
 #[tokio::test]
@@ -379,7 +693,7 @@ async fn signing_out_ends_the_session_and_leaves_no_cookie_behind() {
 
     let out = h.send("POST", "/sign-out", &[("cookie", &cookie), OWN], None).await;
     assert_eq!(out.status, 204);
-    assert!(cleared(&out));
+    assert!(all_cleared(&out));
     // The session is ended, its refresh token with it; the user's other session is not.
     assert_eq!(sessions(&h, &session).await, 1);
     let token = json!({"refresh_token": session.refresh_token.expose()}).to_string();
@@ -399,11 +713,11 @@ async fn signing_out_ends_the_session_and_leaves_no_cookie_behind() {
     let out = h
         .send("POST", "/sign-out", &[("cookie", &kept(&other)), OWN], None)
         .await;
-    assert_eq!((out.status.as_u16(), cleared(&out)), (204, true));
+    assert_eq!((out.status.as_u16(), all_cleared(&out)), (204, true));
     assert_eq!(sessions(&h, &session).await, 0);
     // Nobody signed in: the cookies cleared, nothing else.
     let nobody = h.send("POST", "/sign-out", &[OWN], None).await;
-    assert_eq!((nobody.status.as_u16(), cleared(&nobody)), (204, true));
+    assert_eq!((nobody.status.as_u16(), all_cleared(&nobody)), (204, true));
 }
 
 #[tokio::test]

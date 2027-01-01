@@ -123,24 +123,28 @@ With `Oidc::new(...).landing(hook)`, the server holds the verifier, and the host
   its own (`aeacus_oidc_verifier`). Open it by a full page load. Without an allowed `redirect_to` it lands on
   the site.
 - **`GET /oidc/{provider}/landing`** trades the code as `POST /oidc/session` does, clears the cookie, and gives
-  the outcome to `Landing::landed(outcome, redirect_to)`, which answers. A refusal is `provider_invalid` for the
-  provider's answer or `invalid_grant` for the code, whatever the cause; or what any sign-in may be refused
-  (`user_banned`, `no_user`, the claims hook's). `start`'s own refusals come here too.
+  the outcome to `Landing::landed`, which answers. A refusal is `provider_invalid` for the provider's answer or
+  `invalid_grant` for the code, whatever the cause; or what any sign-in may be refused (`user_banned`, `no_user`,
+  the claims hook's). `start`'s own refusals come here too.
 - **A refusal of the callback comes to `landed` as well**, with the site as its `redirect_to`, but for a flow an app
   started, at `authorize` or by `POST /oidc/{provider}/link`: that one lands on the site, which reads `error_code`. A
   host may serve both, and the `state` says which it was: the provider gives it back (RFC 6749 sections 4.1.2 and
   4.1.2.1), though the browser's cookies ran out. An answer with no `state` is `landed`'s. What the store has of the
   flow decides nothing here, or the answer would tell it.
+- **`landed` keeps what the sign-in got** with [`SessionCookies::keep`](sessions.md#sessions-in-cookies), and is
+  given the core and the request's headers for it. A host with cookies of its own ends the session they hold
+  with `Core::revoke` ([why](sessions.md#signing-in-again)).
 - **`Landing::signed_in(&headers)`** says who is signed in on the browser, for the two flows below. A host that
   serves the routes with `SessionCookies::api` writes nothing: its cookies say it. One that keeps its session
   another way reads it there.
 - **`start?intent=again`** proves that user again, and `landed` is given `SignedIn::Step`, or a ticket first for a
   user with a second step.
 - **`start?intent=link`** links an account to that user, after a fresh proof, and gives the outcome to
-  `linked(outcome, redirect_to)`; by default, a 303 to `redirect_to`. It acts by a `GET`, so it is taken only from
-  the host's own pages (`Sec-Fetch-Site`; ASVS 3.5.3).
+  `Landing::linked`; by default, a 303 to `redirect_to`. It acts by a `GET`, so it is taken only from the host's
+  own pages (`Sec-Fetch-Site`; ASVS 3.5.3).
 
-A flow started without `intent` is a new sign-in, whoever's cookie the browser still has.
+A flow started without `intent` is a new sign-in, whoever's cookie the browser still has, and its session takes
+[the place of that one](sessions.md#signing-in-again).
 
 ## Calls to a provider
 

@@ -134,11 +134,8 @@ pub async fn confirm(code: String, asked: String) -> Result<(), ServerFnError> {
     use aeacus::core::model::SignedIn;
     let api = server::api()?;
     let proved = api.typed_code(&code, true).await.map_err(ServerFnError::new)?;
+    let next = api.keep(&proved).await;
     if let SignedIn::SecondStep { .. } = proved {
-        let (cookies, next) = api.after_first_step(&proved);
-        for cookie in cookies {
-            server::set_cookie(&cookie);
-        }
         leptos_axum::redirect(next);
         return Ok(());
     }

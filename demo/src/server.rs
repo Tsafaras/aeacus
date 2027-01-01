@@ -10,7 +10,7 @@ use aeacus::cookies::SessionCookies;
 use aeacus::core::audit::Origin;
 use aeacus::core::model::SignedIn;
 use aeacus::core::ports::Mailer;
-use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
+use aeacus::core::service::{ATTEMPT_VARIABLES, Core, NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
 use aeacus::methods::email_code::VerifyCodeRequest;
 use aeacus::methods::oidc::Landing;
@@ -50,8 +50,6 @@ pub const API: &str = "/auth/v1";
 /// The header the demo writes the connection's address into, as a proxy in front of it would: the one
 /// aeacus is told to trust (`AuthConfig::client_address_header`).
 const CLIENT_ADDRESS: &str = "x-demo-client-address";
-/// The ticket of a first step, while the second waits.
-pub const TICKET_COOKIE: &str = "demo_ticket";
 /// The request a code was asked for by: the code is tried with it, and it is sent when asking again.
 const CODE_REQUEST_COOKIE: &str = "demo_code_request";
 
@@ -72,7 +70,7 @@ pub struct Api {
     pub site: String,
     pub service: Arc<AuthService>,
     pub methods: Methods,
-    /// The session's cookies: aeacus's, with its own names and attributes.
+    /// The session's cookies, and a second step's ticket's: aeacus's, with its own names and attributes.
     pub cookies: SessionCookies,
 }
 
@@ -190,47 +188,42 @@ impl Api {
         proved.await.map_err(said)
     }
 
-    /// A cookie of the demo's own (a ticket, a verifier, what a page shows once), never the
-    /// session's: `HttpOnly`, so no script reads it; `SameSite=Lax`, sent along when an e-mailed
-    /// link is opened, not with another site's POST.
+    /// A cookie of the demo's own (a verifier, what a page shows once), never the session's: `HttpOnly`,
+    /// so no script reads it; `SameSite=Lax`, sent along when an e-mailed link is opened, not with
+    /// another site's POST.
     pub fn cookie(&self, name: &str, value: &str, max_age: i64) -> String {
-        site_cookie(&self.site, name, value, max_age)
+        let secure = if self.site.starts_with("https:") {
+            "; Secure"
+        } else {
+            ""
+        };
+        format!("{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}")
     }
 
-    /// The cookies a first step's answer is kept in, and the page to go to: the session's, or, for a
-    /// user with a second step, the ticket and the page that trades it with a code. A proof made again
-    /// keeps the cookies as they are.
-    pub fn after_first_step(&self, signed_in: &SignedIn) -> (Vec<String>, &'static str) {
-        first_step(&self.cookies, &self.site, signed_in)
+    /// What a proof got, kept by aeacus in the cookies of a server function's answer: the page to go to.
+    pub async fn keep(&self, signed_in: &SignedIn) -> &'static str {
+        let (request, mut kept) = (headers(), HeaderMap::new());
+        let keeping = self.cookies.keep(self.service.core(), &request, signed_in, &mut kept);
+        keeping.await;
+        pass_on(kept);
+        page_after(signed_in)
     }
 }
 
-fn site_cookie(site: &str, name: &str, value: &str, max_age: impl std::fmt::Display) -> String {
-    let secure = if site.starts_with("https:") { "; Secure" } else { "" };
-    format!("{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}")
-}
-
-/// The `Set-Cookie` headers aeacus wrote, as the pages pass them on.
-fn set_cookies(headers: &HeaderMap) -> Vec<String> {
-    let set = headers.get_all(SET_COOKIE).iter();
-    set.filter_map(|cookie| Some(cookie.to_str().ok()?.to_owned()))
-        .collect()
-}
-
-/// [`Api::after_first_step`], for the site: what the provider's landing needs before there is an `Api`.
-fn first_step(cookies: &SessionCookies, site: &str, signed_in: &SignedIn) -> (Vec<String>, &'static str) {
+/// The demo's page after a proof: the one that asks for the second step, or the session's.
+pub fn page_after(signed_in: &SignedIn) -> &'static str {
     match signed_in {
-        SignedIn::Session(session) => {
-            let mut headers = HeaderMap::new();
-            cookies.set(&mut headers, session);
-            (set_cookies(&headers), "/session")
+        SignedIn::SecondStep { .. } => "/totp",
+        SignedIn::Session(_) | SignedIn::Step { .. } => "/session",
+    }
+}
+
+/// The cookies aeacus wrote, on the answer of a server function.
+fn pass_on(written: HeaderMap) {
+    if let Some(response) = use_context::<ResponseOptions>() {
+        for cookie in written.get_all(SET_COOKIE) {
+            response.append_header(SET_COOKIE, cookie.clone());
         }
-        SignedIn::SecondStep { ticket, expires_in, .. } => (
-            vec![site_cookie(site, TICKET_COOKIE, ticket.expose(), expires_in)],
-            "/totp",
-        ),
-        // A proof made again while signed in: the session is the one the cookies hold.
-        SignedIn::Step { .. } => (Vec::new(), "/session"),
     }
 }
 
@@ -240,22 +233,26 @@ pub fn said(refusal: AuthError) -> String {
 }
 
 /// The demo's answer to a browser back from a provider (`GET /oidc/{provider}/landing`): all a host
-/// writes to sign in with one, beside the link. A session is kept in aeacus's cookies, as every other
-/// way in's is, and a refusal is shown on the provider's page. Who is signed in on the browser is
-/// the trait's own to say: the API's routes take the cookies.
-struct Landed {
-    cookies: SessionCookies,
-    site: String,
-}
+/// writes to sign in with one, beside the link. What the sign-in got is kept in aeacus's cookies, as
+/// every other way in's is, and a refusal is shown on the provider's page. Who is signed in on the
+/// browser is the trait's own to say: the API's routes take the cookies.
+struct Landed(SessionCookies);
 
 #[async_trait::async_trait]
 impl Landing for Landed {
-    async fn landed(&self, outcome: Result<SignedIn, AuthError>, _redirect_to: &str) -> Response {
+    async fn landed(
+        &self,
+        core: &Core,
+        headers: &HeaderMap,
+        outcome: Result<SignedIn, AuthError>,
+        _redirect_to: &str,
+    ) -> Response {
         match outcome {
             Ok(signed_in) => {
                 // The demo's pages after a first step, whatever page the sign-in was started on.
-                let (cookies, next) = first_step(&self.cookies, &self.site, &signed_in);
-                see_other(next, &cookies)
+                let mut response = see_other(page_after(&signed_in), &[]);
+                self.0.keep(core, headers, &signed_in, response.headers_mut()).await;
+                response
             }
             Err(error) => see_other(&format!("/providers?error={}", encode(&said(error))), &[]),
         }
@@ -268,7 +265,7 @@ pub fn api() -> Result<Api, ServerFnError> {
 }
 
 /// The headers of the request a server function answers.
-fn headers() -> HeaderMap {
+pub fn headers() -> HeaderMap {
     use_context::<Parts>().map(|parts| parts.headers).unwrap_or_default()
 }
 
@@ -288,16 +285,13 @@ pub fn set_cookie(cookie: &str) {
     }
 }
 
-/// Signs the browser out: its session ended and both cookies cleared, by aeacus. A refusal (a
+/// Signs the browser out: its session ended and its cookies cleared, by aeacus. A refusal (a
 /// 500) keeps the cookies: the session may still be there, and signing out is tried again.
 pub async fn sign_out(api: &Api) -> Result<(), String> {
-    let request = use_context::<Parts>().ok_or("no request")?;
-    let mut cleared = HeaderMap::new();
-    let signed_out = api.cookies.sign_out(&api.service, &request.headers, &mut cleared);
+    let (request, mut cleared) = (headers(), HeaderMap::new());
+    let signed_out = api.cookies.sign_out(&api.service, &request, &mut cleared);
     signed_out.await.map_err(|error| error.message)?;
-    for cookie in set_cookies(&cleared) {
-        set_cookie(&cookie);
-    }
+    pass_on(cleared);
     Ok(())
 }
 
@@ -471,11 +465,8 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<(AuthServi
         ..Provider::github(&id, secret)
     }));
     if !providers.is_empty() {
-        let landed = Landed {
-            cookies: cookies.clone(),
-            site: site.to_owned(),
-        };
-        let oidc = Oidc::new(store.clone(), OidcSettings::new(providers))?.landing(Arc::new(landed));
+        let landed = Arc::new(Landed(cookies.clone()));
+        let oidc = Oidc::new(store.clone(), OidcSettings::new(providers))?.landing(landed);
         builder = builder.method(Arc::new(oidc));
     }
     let methods = Methods {

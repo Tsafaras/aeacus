@@ -25,11 +25,7 @@ pub async fn verify_code(code: String) -> Result<(), ServerFnError> {
     use crate::server;
     let api = server::api()?;
     let signed_in = api.typed_code(&code, false).await.map_err(ServerFnError::new)?;
-    let (cookies, next) = api.after_first_step(&signed_in);
-    for cookie in cookies {
-        server::set_cookie(&cookie);
-    }
-    leptos_axum::redirect(next);
+    leptos_axum::redirect(api.keep(&signed_in).await);
     Ok(())
 }
 

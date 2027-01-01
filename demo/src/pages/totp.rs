@@ -37,7 +37,7 @@ pub async fn totp_state() -> Result<State, ServerFnError> {
     use base64::Engine;
     let api = server::api()?;
     let mut state = State {
-        ticket: server::request_cookie(server::TICKET_COOKIE).is_some_and(|ticket| !ticket.is_empty()),
+        ticket: api.cookies.ticket(&server::headers()).is_some(),
         email: signed_in_email(),
         ..State::default()
     };
@@ -138,12 +138,9 @@ pub async fn prove_again(code: String, back: Option<String>) -> Result<(), Serve
     use aeacus::core::model::SignedIn;
     let api = server::api()?;
     let proved = api.typed_code(&code, true).await.map_err(ServerFnError::new)?;
+    let next = api.keep(&proved).await;
     if let SignedIn::SecondStep { .. } = proved {
-        let (cookies, _) = api.after_first_step(&proved);
-        for cookie in cookies {
-            server::set_cookie(&cookie);
-        }
-        leptos_axum::redirect("/totp");
+        leptos_axum::redirect(next);
     } else {
         leptos_axum::redirect(back_to(back.as_deref().unwrap_or_default()));
     }
@@ -190,19 +187,15 @@ pub async fn confirm(code: String) -> Result<(), ServerFnError> {
 pub async fn second_step(code: String) -> Result<(), ServerFnError> {
     use crate::server;
     use aeacus::core::model::SignedIn;
+    use aeacus::methods::totp::CodeRequest;
     let api = server::api()?;
     let refused = |error| ServerFnError::new(server::said(error));
-    let ticket = server::request_cookie(server::TICKET_COOKIE).unwrap_or_default();
-    let mut body = code_body(&code);
-    body["ticket"] = ticket.into();
-    let request = aeacus::http::parse(&body.to_string().into()).map_err(refused)?;
+    let typed = code_body(&code).to_string();
+    let mut request: CodeRequest = aeacus::http::parse(&typed.into()).map_err(refused)?;
+    request.ticket = api.cookies.ticket(&server::headers());
     let verified = api.methods.totp.verify(api.service.core(), api.origin(), request, None);
     let signed_in = verified.await.map_err(refused)?.signed_in;
-    server::set_cookie(&api.cookie(server::TICKET_COOKIE, "", 0));
-    let (cookies, next) = api.after_first_step(&signed_in);
-    for cookie in cookies {
-        server::set_cookie(&cookie);
-    }
+    let next = api.keep(&signed_in).await;
     // A step added to the session there is: back to what it was asked for.
     leptos_axum::redirect(match signed_in {
         SignedIn::Step { .. } => "/totp",

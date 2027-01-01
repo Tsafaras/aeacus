@@ -111,12 +111,15 @@ async fn landing(
         }
         _ => Err("No code, or no verifier: open the link where it was asked for.".to_owned()),
     };
-    let mut cookies = vec![api.cookie(VERIFIER_COOKIE, "", 0)];
+    let cookies = [api.cookie(VERIFIER_COOKIE, "", 0)];
     match outcome {
         Ok(signed_in) => {
-            let (kept, next) = api.after_first_step(&signed_in);
-            cookies.extend(kept);
-            server::see_other(next, &cookies)
+            let mut response = server::see_other(server::page_after(&signed_in), &cookies);
+            let keeping = api
+                .cookies
+                .keep(api.service.core(), &headers, &signed_in, response.headers_mut());
+            keeping.await;
+            response
         }
         Err(refusal) => server::see_other(&format!("/magic-link?error={}", server::encode(&refusal)), &cookies),
     }

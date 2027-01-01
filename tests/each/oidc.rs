@@ -1663,7 +1663,7 @@ async fn a_host_with_the_crate_s_cookies_signs_in_proves_again_and_links_with_no
     let session = |answer: &Answer| {
         let set = cookies(answer).into_iter();
         let kept: Vec<_> = set
-            .filter(|(name, _)| name.starts_with("__Host-aeacus_"))
+            .filter(|(name, value)| name.starts_with("__Host-aeacus_") && !value.is_empty())
             .map(|(name, value)| format!("{name}={value}"))
             .collect();
         assert_eq!(kept.len(), 2, "{kept:?}");
@@ -1675,6 +1675,10 @@ async fn a_host_with_the_crate_s_cookies_signs_in_proves_again_and_links_with_no
     // No token is in the URL the browser is sent to.
     assert!(!landed.headers["location"].to_str().unwrap().contains("ey"));
     let cookie = session(&landed);
+    // Signed in again in this browser: it holds one session, and the one before is ended.
+    let (path, verifier) = sent_to_landing(&h, &sub, &user.email, LANDING).await;
+    let cookie = session(&land(&h, &path, &format!("{verifier}; {cookie}")).await);
+    assert_eq!(h.db.count("sessions", "user_id", &user.id).await, 1);
     let own = [("cookie", cookie.as_str()), ("origin", SITE)];
     let ending = "/session?scope=others";
     let refused = h.send("DELETE", ending, &own, None).await;

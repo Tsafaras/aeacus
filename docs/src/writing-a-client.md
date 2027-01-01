@@ -17,6 +17,10 @@ What an app must do for the rules not to work against its own user. Switch on a 
 - **A 401 `refresh_token_reused` is the end of the session.** Sign the user in again.
 - **Sign out with `POST /session/revoke`** and the refresh token, then forget both. After a 503 the token is still
   good: try again before forgetting it.
+- **Signing in again makes another session.** Once it is there, end the one it replaces with `POST /session/revoke`
+  and that one's refresh token, whoever's it was ([ASVS 7.2.4](holds/sessions.md#signing-in-again)). The server can't
+  know that the app gives it up, and it would live on, held by nobody. A page whose host keeps the session in cookies
+  does none of this either.
 
 ## Signing in
 

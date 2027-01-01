@@ -1,7 +1,7 @@
 //! A session kept in the browser's cookies, for a host that renders its pages on the server or whose
-//! pages' script must never hold a token: the two cookies, a layer in front of the host's routes, the
-//! crate's own routes taking the cookies beside a bearer, and signing out. A host that keeps tokens
-//! its own way names none of it, and nothing here runs.
+//! pages' script must never hold a token: the cookies, what a proof got kept in them, a layer in front
+//! of the host's routes, the crate's own routes taking the cookies beside a bearer, and signing out. A
+//! host that keeps tokens its own way names none of it, and nothing here runs.
 //!
 //! The cookies' attributes are RFC 6265's (`HttpOnly`, `Secure`, `Path`, `Max-Age`) and, for
 //! `SameSite` and the `__Host-` prefix, those of the draft that is to replace it
@@ -24,9 +24,9 @@ use tokio::sync::OnceCell;
 use crate::core::audit::Origin;
 use crate::core::config::AuthConfig;
 use crate::core::error::AuthError;
-use crate::core::model::Session;
+use crate::core::model::{Session, SignedIn};
 use crate::core::secret::{Secret, sha256_hex};
-use crate::core::service::{AuthService, Authenticated, RefreshRequest};
+use crate::core::service::{AuthService, Authenticated, Core, RefreshRequest};
 use crate::http::{bearer, cookie, from_the_host, no_store, origin, refuse};
 
 /// What a browser takes for one cookie, name and value together (RFC 6265 section 6.1: "at least
@@ -44,9 +44,10 @@ struct Renewal {
     renewed: OnceCell<Result<Session, AuthError>>,
 }
 
-/// The session's two cookies, as a host names them once and uses them everywhere.
+/// The session's two cookies, and the one a second step's ticket waits in, as a host names them once and
+/// uses them everywhere.
 ///
-/// Both are `HttpOnly` (RFC 6265 section 4.1.2.6: no script reads them), `SameSite=Lax` (draft
+/// All are `HttpOnly` (RFC 6265 section 4.1.2.6: no script reads them), `SameSite=Lax` (draft
 /// section 4.1.2.7: sent with the host's own requests and with a navigation from elsewhere, as a
 /// provider's redirect back is, never with another site's `POST`), and host-only with `Path=/`.
 /// Over `https` they are `Secure` and named with the `__Host-` prefix (draft section 4.1.3.2: a
@@ -55,12 +56,13 @@ struct Renewal {
 /// other): there they are neither, since a browser may refuse a `Secure` cookie from `http`
 /// (section 4.1.2.5: what is secure "is defined by the user agent").
 ///
-/// The access token's cookie lasts as its token does, the refresh token's as long as a session may
-/// go unrenewed ([`AuthConfig::session_inactivity`]).
+/// The access token's cookie and the ticket's last as what they hold does, the refresh token's as long as
+/// a session may go unrenewed ([`AuthConfig::session_inactivity`]).
 #[derive(Clone)]
 pub struct SessionCookies {
     access: String,
     refresh: String,
+    ticket: String,
     secure: bool,
     refresh_age: u64,
     refusal: Arc<dyn Fn(AuthError) -> Response + Send + Sync>,
@@ -82,10 +84,10 @@ enum Mode {
 type Layered = State<(SessionCookies, Arc<AuthService>, Mode)>;
 
 impl SessionCookies {
-    /// The cookies of a service with these settings, named `aeacus_access` and `aeacus_refresh`
-    /// (`__Host-aeacus_access` and `__Host-aeacus_refresh` over `https`). Made from the settings,
-    /// not the service, so that a method's hook ([`crate::methods::oidc::Landing`]) holds them
-    /// before the service is built.
+    /// The cookies of a service with these settings, named `aeacus_access`, `aeacus_refresh` and
+    /// `aeacus_ticket` (`__Host-aeacus_access` and so on over `https`). Made from the settings, not the
+    /// service, so that a method's hook ([`crate::methods::oidc::Landing`]) holds them before the
+    /// service is built.
     pub fn new(config: &AuthConfig) -> Self {
         let secure = !config.issuer.starts_with("http:");
         let name = |name: &str| {
@@ -98,6 +100,7 @@ impl SessionCookies {
         Self {
             access: name("aeacus_access"),
             refresh: name("aeacus_refresh"),
+            ticket: name("aeacus_ticket"),
             secure,
             refresh_age: config.session_inactivity.as_secs(),
             refusal: Arc::new(refuse),
@@ -105,9 +108,9 @@ impl SessionCookies {
         }
     }
 
-    /// The same, named by the host: two different names of letters, digits, `-` and `_`. The prefix
+    /// The same, named by the host: three different names of letters, digits, `-` and `_`. The prefix
     /// is still added over `https`.
-    pub fn named(mut self, access: &str, refresh: &str) -> Result<Self, String> {
+    pub fn named(mut self, access: &str, refresh: &str, ticket: &str) -> Result<Self, String> {
         let name = |name: &str| {
             let fits = !name.is_empty()
                 && name
@@ -123,10 +126,10 @@ impl SessionCookies {
                 name.to_owned()
             })
         };
-        if access == refresh {
-            return Err("the two cookies must have different names".to_owned());
+        if access == refresh || ticket == access || ticket == refresh {
+            return Err("the cookies must have different names".to_owned());
         }
-        (self.access, self.refresh) = (name(access)?, name(refresh)?);
+        (self.access, self.refresh, self.ticket) = (name(access)?, name(refresh)?, name(ticket)?);
         Ok(self)
     }
 
@@ -138,7 +141,9 @@ impl SessionCookies {
         self
     }
 
-    fn cookie(&self, name: &str, value: &str, max_age: impl Display) -> Option<HeaderValue> {
+    /// Sets one of the cookies with an answer, or clears it: nothing, for no time (RFC 6265 section
+    /// 5.2.2: a `Max-Age` of zero is a time already past).
+    fn put(&self, answer: &mut HeaderMap, name: &str, value: &str, max_age: impl Display) {
         if name.len() + value.len() > LARGEST {
             tracing::warn!(
                 name,
@@ -147,45 +152,73 @@ impl SessionCookies {
         }
         let secure = if self.secure { "; Secure" } else { "" };
         let cookie = format!("{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}");
-        let mut cookie = HeaderValue::from_str(&cookie).ok()?;
-        cookie.set_sensitive(true);
-        Some(cookie)
+        if let Ok(mut cookie) = HeaderValue::from_str(&cookie) {
+            cookie.set_sensitive(true);
+            answer.append(SET_COOKIE, cookie);
+        }
     }
 
-    /// Keeps a session in the cookies of an answer: for [`crate::methods::oidc::Landing::landed`],
-    /// and for a host's own sign-in routes.
-    pub fn set(&self, answer: &mut HeaderMap, session: &Session) {
-        self.set_tokens(
-            answer,
-            &session.access_token,
-            session.expires_in,
-            &session.refresh_token,
-        );
+    fn set(&self, answer: &mut HeaderMap, session: &Session) {
+        self.put(answer, &self.access, session.access_token.expose(), session.expires_in);
+        self.put(answer, &self.refresh, session.refresh_token.expose(), self.refresh_age);
     }
 
-    /// The same, for a session a host was answered as JSON: its `access_token`, `expires_in` and
-    /// `refresh_token`.
-    pub fn set_tokens(
-        &self,
-        answer: &mut HeaderMap,
-        access: &Secret<String>,
-        expires_in: i64,
-        refresh: &Secret<String>,
-    ) {
-        let access = self.cookie(&self.access, access.expose(), expires_in);
-        let refresh = self.cookie(&self.refresh, refresh.expose(), self.refresh_age);
-        answer.extend(access.into_iter().chain(refresh).map(|cookie| (SET_COOKIE, cookie)));
+    /// Clears the session's two cookies, never the ticket's: a user may be between its two steps with the
+    /// cookies of a session that ended.
+    fn clear(&self, answer: &mut HeaderMap) {
+        self.put(answer, &self.access, "", 0);
+        self.put(answer, &self.refresh, "", 0);
     }
 
-    /// Clears both cookies with an answer (RFC 6265 section 5.2.2: a `Max-Age` of zero is a time
-    /// already past).
-    pub fn clear(&self, answer: &mut HeaderMap) {
-        let cleared = [&self.access, &self.refresh].map(|name| self.cookie(name, "", 0));
-        answer.extend(cleared.into_iter().flatten().map(|cookie| (SET_COOKIE, cookie)));
+    /// The token that names the session a request's cookies hold: the refresh token, which outlives the
+    /// access token and names its session whether it was renewed since or not.
+    fn held(&self, request: &HeaderMap) -> Option<Secret<String>> {
+        kept(request, &self.refresh).or_else(|| kept(request, &self.access))
+    }
+
+    /// Keeps in the browser what a proof got, by whichever way in: for a host's own sign-in routes, and
+    /// for [`crate::methods::oidc::Landing::landed`]. `request` is the headers of the request that brought
+    /// the proof.
+    ///
+    /// - **A session**: its cookies are set, and the session the request's own cookies hold is ended,
+    ///   whoever's it is: the browser holds one (OWASP ASVS 5.0, 7.2.4, as guidance: a sign-in
+    ///   "terminates the current session token"). The ticket's cookie is cleared.
+    /// - **A second step to make**: the ticket is kept for as long as it is good, for
+    ///   [`SessionCookies::ticket`]. Nobody is signed in yet, so the session there is, if any, stays.
+    /// - **A step added to the session there is**: its cookies stay as they are, and the ticket's is
+    ///   cleared.
+    ///
+    /// The answer is the same whatever the request's cookies hold: a session, one that ended, a made-up
+    /// token. It is the same too when the store fails to end the session: the sign-in is done by then, and
+    /// stands. The failure is logged, and the session lives until it is ended otherwise, by
+    /// [`AuthConfig::session_inactivity`] at the latest.
+    pub async fn keep(&self, core: &Core, request: &HeaderMap, signed_in: &SignedIn, answer: &mut HeaderMap) {
+        match signed_in {
+            SignedIn::SecondStep { ticket, expires_in, .. } => {
+                return self.put(answer, &self.ticket, ticket.expose(), expires_in);
+            }
+            SignedIn::Session(session) => {
+                self.set(answer, session);
+                if let Some(token) = self.held(request) {
+                    let from = origin(&core.config, request);
+                    if let Err(error) = core.revoke(from, &token, Some(session)).await {
+                        tracing::error!(%error, "the session a sign-in took the place of could not be ended");
+                    }
+                }
+            }
+            SignedIn::Step { .. } => {}
+        }
+        self.put(answer, &self.ticket, "", 0);
+    }
+
+    /// The ticket a first step left in the browser ([`SessionCookies::keep`]), for the second step to send
+    /// with its code.
+    pub fn ticket(&self, request: &HeaderMap) -> Option<Secret<String>> {
+        kept(request, &self.ticket)
     }
 
     /// Signs out the browser a request came from: its session ended as `POST /session/revoke` ends
-    /// one (RFC 7009), and both cookies cleared with the answer. When the session could not be
+    /// one (RFC 7009), and all the cookies cleared with the answer. When the session could not be
     /// ended the cookies are kept, for signing out to be tried again. For a route of the host's
     /// behind [`SessionCookies::guard`] or [`SessionCookies::open`], whose check of where a request
     /// came from it relies on.
@@ -195,13 +228,12 @@ impl SessionCookies {
         request: &HeaderMap,
         answer: &mut HeaderMap,
     ) -> Result<(), AuthError> {
-        let kept = |name| cookie(request, name).filter(|token| !token.expose().is_empty());
-        // The refresh token names its session whether it was renewed since or not.
-        if let Some(token) = kept(&self.refresh).or_else(|| kept(&self.access)) {
+        if let Some(token) = self.held(request) {
             let from = origin(service.config(), request);
             service.revoke(from, &token).await?;
         }
         self.clear(answer);
+        self.put(answer, &self.ticket, "", 0);
         Ok(())
     }
 
@@ -316,6 +348,11 @@ impl SessionCookies {
     }
 }
 
+/// What a cookie of the request keeps: nothing, for an empty one.
+fn kept(request: &HeaderMap, name: &str) -> Option<Secret<String>> {
+    cookie(request, name).filter(|value| !value.expose().is_empty())
+}
+
 /// `request` with `token` as its bearer.
 fn with_bearer(request: &mut Request, token: &Secret<String>) {
     if let Ok(mut bearer) = HeaderValue::from_str(&format!("Bearer {}", token.expose())) {
@@ -345,8 +382,7 @@ async fn layer(State((cookies, service, mode)): Layered, mut request: Request, n
         };
     }
     let headers = request.headers();
-    let [access, refresh] = [&cookies.access, &cookies.refresh]
-        .map(|name| cookie(headers, name).filter(|token| !token.expose().is_empty()));
+    let [access, refresh] = [&cookies.access, &cookies.refresh].map(|name| kept(headers, name));
     if access.is_none() && refresh.is_none() {
         return match service.authenticate(None).await {
             Err(nobody) if mode == Mode::Guard => (cookies.refusal)(nobody),

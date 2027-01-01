@@ -107,11 +107,7 @@ async fn prove(challenge_id: &str, credential: &str, signed_in: bool) -> Result<
     );
     let passkeys = &api.methods.passkeys;
     let proved = passkeys.verify(core, api.origin(), request, bearer.as_ref());
-    let (cookies, next) = api.after_first_step(&proved.await.map_err(refused)?);
-    for cookie in cookies {
-        server::set_cookie(&cookie);
-    }
-    Ok(next.to_owned())
+    Ok(api.keep(&proved.await.map_err(refused)?).await.to_owned())
 }
 
 /// The device's answer traded for a session: the page to go to.
