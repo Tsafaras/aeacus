@@ -581,6 +581,10 @@ impl Passkeys {
         if passkey.cred_id().len() > LONGEST_ID {
             return Err(trail.refuse("credential_id_too_long", refused()));
         }
+        // An id is 16 bytes or more (section 4), and by none no passkey is found again.
+        if passkey.cred_id().is_empty() {
+            return Err(trail.refuse("invalid_answer", refused()));
+        }
         let record = serde_json::to_value(&passkey).map_err(unreadable)?;
         // Section 7.1 step 27: the record's signCount is the authenticator data's.
         let counter = record.pointer("/cred/counter").and_then(Value::as_u64);

@@ -44,6 +44,16 @@ fn a_form_has_each_parameter_once_and_an_empty_one_is_none() {
     assert_eq!(twice.code, Some("invalid_request"));
 }
 
+/// Read in a moment, however many parameters a body has room for: held each to all before it, these would
+/// take a processor a minute.
+#[test]
+fn a_form_of_many_parameters_is_read_at_once() {
+    let many: Vec<String> = (0..100_000).map(|at| format!("{at:x}")).collect();
+    let started = std::time::Instant::now();
+    assert!(Form::parse(many.join("&").as_bytes()).is_ok());
+    assert!(started.elapsed().as_secs() < 10);
+}
+
 #[test]
 fn a_scope_is_plain_words() {
     assert_eq!(asked_scope(None).unwrap(), None);

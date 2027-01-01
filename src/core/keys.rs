@@ -192,8 +192,14 @@ fn admin_keys_of(set: &str) -> Result<HashMap<String, DecodingKey>, String> {
                 "admin key {kid} has its private part (d): give the public half only"
             ));
         }
-        let decoding = DecodingKey::from_ec_components(field("x"), field("y"))
-            .map_err(|_| format!("admin key {kid} has no valid public part"))?;
+        // Said here, not at the first admin token: 32 bytes each (RFC 7518 sections 6.2.1.2 and 6.2.1.3),
+        // and a point of the curve.
+        let coordinate = |name| URL_SAFE_NO_PAD.decode(field(name)).ok().filter(|c| c.len() == 32);
+        let decoding = coordinate("x")
+            .zip(coordinate("y"))
+            .filter(|(x, y)| p256::PublicKey::from_sec1_bytes(&[&[4], &x[..], y].concat()).is_ok())
+            .and_then(|_| DecodingKey::from_ec_components(field("x"), field("y")).ok())
+            .ok_or_else(|| format!("admin key {kid} has no valid public part"))?;
         if admin.insert(kid.to_owned(), decoding).is_some() {
             return Err(format!("two admin keys are named {kid}"));
         }

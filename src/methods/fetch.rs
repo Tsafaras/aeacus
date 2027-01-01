@@ -1,7 +1,5 @@
-//! What a call to another server shares, a provider's or a client's issuer's: an HTTP client that
-//! speaks HTTPS only, follows no redirect (openidconnect's documentation: following one "opens the
-//! client up to SSRF") and gives up after a timeout; how long what such a server answers is kept; and
-//! which of its keys are of no use.
+//! What is kept of another server's answers, a provider's or a client's issuer's: how long, one fetch of them
+//! at a time, and which of its keys are of no use.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -109,34 +107,6 @@ pub(crate) fn right_length(jwk: &Value) -> bool {
         Some("OKP") => octets("x").is_some_and(|x| x.len() == 32),
         _ => true,
     }
-}
-
-/// The HTTP client for the servers named `whose` (`providers'`): HTTPS only, no redirect, the timeout,
-/// and `roots`, the root certificates (PEM) to trust in place of the system's, if given.
-pub(crate) fn client(
-    timeout: std::time::Duration,
-    roots: Option<&str>,
-    whose: &str,
-) -> Result<reqwest::Client, String> {
-    let builder = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .connect_timeout(timeout);
-    let builder = match roots {
-        Some(pem) => {
-            let roots = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
-                .map_err(|_| format!("the {whose} root certificates are not PEM"))?;
-            if roots.is_empty() {
-                return Err(format!("the {whose} root certificates are none"));
-            }
-            builder.tls_certs_only(roots)
-        }
-        None => builder,
-    };
-    builder
-        .build()
-        .map_err(|error| format!("the HTTP client for {}: {error}", whose.trim_end_matches('\'')))
 }
 
 #[cfg(test)]

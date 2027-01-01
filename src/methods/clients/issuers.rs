@@ -16,8 +16,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
+use crate::calls::client;
 use crate::core::model::Json;
-use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for, right_length};
+use crate::methods::fetch::{REFETCH_EVERY, Slot, kept_for, right_length};
 
 /// Why a token was refused, for the audit log.
 pub(super) type Why = &'static str;
@@ -118,8 +119,10 @@ impl Issuers {
             return Err(refused(why, response.status()));
         }
         let headers = response.headers().clone();
-        let body = response.bytes().await.map_err(|error| refused(why, error))?;
-        Ok((body.to_vec(), headers))
+        let body = crate::calls::body(response)
+            .await
+            .map_err(|error| refused(why, error))?;
+        Ok((body, headers))
     }
 
     /// Where the issuer's keys are, from its discovery document, and until when that is kept.

@@ -125,10 +125,12 @@ impl ClientStore for SqliteStore {
             .fetch_optional(&mut reader)
             .await
             .map_err(failed)?;
-        let Some(row) = row else { return Ok(None) };
-        let client = client_of(&row).map_err(failed)?;
-        let found = user(&mut reader, client.user_id).await.map_err(failed)?;
-        Ok(found.map(|user| Found { client, user }))
+        let client = row.as_ref().map(client_of).transpose().map_err(failed)?;
+        // Of a client nobody has too, the user is asked for: a statement less would tell, by the time it
+        // takes, that there is no such client.
+        let owner = client.as_ref().map(|client| client.user_id).unwrap_or_default();
+        let user = user(&mut reader, owner).await.map_err(failed)?;
+        Ok(client.zip(user).map(|(client, user)| Found { client, user }))
     }
 
     async fn revoke_client(

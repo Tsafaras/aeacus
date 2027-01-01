@@ -110,3 +110,18 @@ async fn no_answer_is_an_error_by_what_kept_it_away() {
     assert_eq!(span.field("otel.status_code"), Some("ERROR"));
     assert_eq!(span.field("error.type"), Some("timeout"));
 }
+
+#[cfg(any(feature = "clients", feature = "oidc"))]
+#[tokio::test]
+async fn an_answer_is_read_up_to_a_mebibyte() {
+    for (length, taken) in [(1 << 20, true), ((1 << 20) + 1, false)] {
+        // With no length said, so that only what comes tells.
+        let answer = format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{}", "a".repeat(length));
+        let port = server(Some(answer.leak())).await;
+        let answer = Client::new().get(format!("http://127.0.0.1:{port}/")).send().await;
+        assert_eq!(
+            body(answer.unwrap()).await.map(|body| body.len()).ok(),
+            taken.then_some(length)
+        );
+    }
+}

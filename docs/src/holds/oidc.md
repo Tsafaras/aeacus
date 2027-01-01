@@ -35,8 +35,9 @@ code with PKCE `S256`, and nothing else.
 Every one of these secrets is 256 random bits, and only hashes are stored.
 
 - **The answer is checked before anything is kept**: a `state` the store has, for this provider and this
-  browser, not run out; then the code traded with the verifier; then the ID token's signature, `iss`, `aud`,
-  `exp` and `nonce` (OpenID Connect Core section 3.1.3.7).
+  browser, not run out; then the code traded with the verifier, for a token of the type `Bearer` (RFC 6749
+  section 7.1); then the ID token's signature, `iss`, `aud`, `exp` and `nonce` (OpenID Connect Core section
+  3.1.3.7).
 - **An ID token has a signature, never a MAC.** That section lets a client register for `HS256`, `HS384` or
   `HS512`, whose key is the client secret. None is taken, even from a provider that lists them: whoever can check a
   MAC can also make one. Register the client for `RS256` or another signature.
@@ -133,6 +134,7 @@ A flow started without `intent` is a new sign-in, whoever's cookie the browser s
   `https://` is refused (OpenID Connect Discovery 1.0 section 3).
   The client authenticates with `client_secret_basic`, unless the provider lists only `client_secret_post`; to
   GitHub, in the body.
+- **No more than 1 MiB of an answer is read**: a longer one is refused.
 - **Its document and keys are kept in memory** for its answer's `max-age`, held between five minutes and a day;
   an hour without one.
 - **Sign-ins at once share one fetch.** One that fails keeps what was there, and those that waited on it make

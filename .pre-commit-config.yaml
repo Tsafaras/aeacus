@@ -30,7 +30,7 @@ repos:
     hooks:
       - id: fmt
         name: cargo fmt
-        entry: cargo fmt --all --check
+        entry: bash -c 'cargo fmt --all --check -- tests/each/*.rs'
         language: system
         types: [rust]
         pass_filenames: false

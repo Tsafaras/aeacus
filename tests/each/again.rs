@@ -57,7 +57,8 @@ fn token(session: &Value) -> String {
 }
 
 async fn verify_again(h: &Harness, token: &str, email: &str, code: &str) -> Answer {
-    h.as_user(token, "POST", "/email-code/verify", h.typed(email, code)).await
+    h.as_user(token, "POST", "/email-code/verify", h.typed(email, code))
+        .await
 }
 
 /// The second step turned on: a way in added, which needs a fresh proof.
@@ -163,10 +164,7 @@ async fn a_bearer_that_is_no_good_is_no_bearer_and_the_interval_holds_in_silence
     h.advance(3601);
     h.ask_code(&user.email).await.ok();
     assert_eq!(h.emails_to(&user.email), 2);
-    assert_eq!(
-        h.ask_code_again(&expired_later, &user.email).await.ok(),
-        &code_terms()
-    );
+    assert_eq!(h.ask_code_again(&expired_later, &user.email).await.ok(), &code_terms());
     assert_eq!(h.emails_to(&user.email), 2);
 }
 

@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Duration, Utc};
-use oauth2::basic::BasicClient;
+use oauth2::basic::{BasicClient, BasicTokenType};
 use openidconnect::core::{
     CoreAuthDisplay, CoreClaimName, CoreClaimType, CoreClient, CoreClientAuthMethod, CoreGrantType, CoreJsonWebKey,
     CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm, CoreResponseMode, CoreResponseType,
@@ -28,8 +28,9 @@ use serde::{Deserialize, Serialize};
 
 use super::store::Account;
 use super::{Protocol, Provider};
+use crate::calls::client;
 use crate::core::secret::Secret;
-use crate::methods::fetch::{REFETCH_EVERY, Slot, client, kept_for, right_length};
+use crate::methods::fetch::{REFETCH_EVERY, Slot, kept_for, right_length};
 
 /// The `claims` parameter that asks for `auth_time` in the ID token as an Essential Claim (OpenID
 /// Connect Core section 5.5).
@@ -113,11 +114,7 @@ impl<'c> AsyncHttpClient<'c> for To {
             let mut answer = HttpResponse::new(Vec::new());
             *answer.status_mut() = response.status();
             *answer.headers_mut() = response.headers().clone();
-            *answer.body_mut() = response
-                .bytes()
-                .await
-                .map_err(|error| Failed(error.to_string()))?
-                .to_vec();
+            *answer.body_mut() = crate::calls::body(response).await.map_err(Failed)?;
             Ok(answer)
         })
     }
@@ -129,6 +126,15 @@ pub(super) type Why = &'static str;
 fn refused(why: Why, error: impl std::fmt::Display) -> Why {
     tracing::info!(why, %error, "a provider's answer was refused");
     why
+}
+
+/// RFC 6749 section 7.1: a client "MUST NOT use an access token if it does not understand the token
+/// type"; OpenID Connect Core section 3.1.3.3: it "MUST be Bearer", in any case.
+fn bearer(kind: &BasicTokenType) -> Result<(), Why> {
+    match kind {
+        BasicTokenType::Bearer => Ok(()),
+        other => Err(refused("token_refused", format!("the token type {}", other.as_ref()))),
+    }
 }
 
 /// What the provider is sent to start a sign-in: the browser's state, the nonce, and the PKCE
@@ -409,6 +415,7 @@ impl Http {
                     .request_async(&self.to(&token_url))
                     .await
                     .map_err(|error| refused("token_refused", error))?;
+                bearer(tokens.token_type())?;
                 let id_token = tokens
                     .id_token()
                     .ok_or_else(|| refused("no_id_token", "the provider answered no ID token"))?;
@@ -505,6 +512,7 @@ impl Http {
                     .request_async(&self.to(token_url.url()))
                     .await
                     .map_err(|error| refused("token_refused", error))?;
+                bearer(tokens.token_type())?;
                 let access = Secret::new(tokens.access_token().secret().clone());
                 let user: GitHubUser = self.github(&format!("{api}/user"), &access).await?;
                 let emails: Vec<GitHubEmail> = self.github(&format!("{api}/user/emails"), &access).await?;

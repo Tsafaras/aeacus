@@ -332,4 +332,6 @@ async fn a_back_end_over_https_is_sent_the_token_as_a_form_and_its_answer_is_rea
     for uri in ["http://back.example/logout", "https://back.example/logout#x", "back"] {
         assert!(HttpLogoutReceiver::new(uri, None).is_err(), "{uri}");
     }
+    // Certificates to trust that are none: every call would fail.
+    assert!(HttpLogoutReceiver::new("https://127.0.0.1:1/logout", Some("no certificate")).is_err());
 }

@@ -360,10 +360,21 @@ async fn every_refusal_of_the_callback_is_the_same_to_the_byte() {
         (Twist::Expired, "expired_token"),
         (Twist::OtherAudience, "wrong_audience"),
         (Twist::UserInfoOfAnother, "wrong_subject"),
+        (Twist::OtherTokenType, "token_refused"),
     ] {
         let (query, cookie) = twisted(twist).await;
         refuse(query, "good", &cookie, why).await;
     }
+    let started = start(&h, "github").await;
+    let code = at_provider(
+        &started,
+        "github",
+        "7",
+        &[(&user.email, true, true)],
+        Twist::OtherTokenType,
+    );
+    let query = format!("code={code}&state={}", started.asked["state"]);
+    refuse(query, "github", &started.cookie, "token_refused").await;
     // A mix-up: the answer says it is another issuer's (RFC 9207).
     let started = start(&h, "good").await;
     let code = at_provider(&started, "good", "someone", &[(&user.email, true, true)], Twist::None);
@@ -1466,7 +1477,10 @@ async fn the_gitlab_preset_proves_a_user_again_by_the_weaker_proof() {
         assert!(proved.ok()["auth_time"].is_number(), "{}", proved.text);
     }
     let entries = h.audit(&user.id).await;
-    let proofs: Vec<_> = entries.iter().filter(|entry| entry["action"] == "proved_again").collect();
+    let proofs: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["action"] == "proved_again")
+        .collect();
     assert_eq!(proofs.len(), 2);
     assert!(proofs.iter().all(|entry| entry["weak"] == json!(true)), "{proofs:?}");
     let renewed = h.refresh(&session.body["refresh_token"]).await;

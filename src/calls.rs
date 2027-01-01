@@ -1,13 +1,14 @@
-//! A call out of the process over HTTP, as a span: to a provider, an issuer's keys, a back end of the
-//! host's that is told of a sign-out. The fields are those of OpenTelemetry's semantic conventions for
-//! an HTTP client ("HTTP client span"), and the `otel.` ones are those the `tracing-opentelemetry`
-//! crate reads ("Special Fields").
+//! A call out of the process over HTTP: to a provider, an issuer's keys, a back end of the host's that is
+//! told of a sign-out. Each is made by a client with the same limits, and is a span. The span's fields are
+//! those of OpenTelemetry's semantic conventions for an HTTP client ("HTTP client span"), and the `otel.`
+//! ones are those the `tracing-opentelemetry` crate reads ("Special Fields").
 //!
 //! `url.full` is the URL without its credentials, query and fragment: the conventions have what is
 //! sensitive in a URL scrubbed where it can be told, and a query of a host's may hold a secret this
 //! crate cannot tell from the rest. Nothing of a request's or an answer's headers or body is recorded.
 
 use std::fmt;
+use std::time::Duration;
 
 use reqwest::{Client, Request, Response, Url};
 use tracing::Instrument;
@@ -27,6 +28,31 @@ impl fmt::Display for Scrubbed<'_> {
             &url[Position::BeforeHost..Position::AfterPath]
         )
     }
+}
+
+/// The HTTP client for the servers named `whose` (`providers'`): HTTPS only; no redirect (openidconnect's
+/// documentation: following one "opens the client up to SSRF"); the timeout; and `roots`, the root certificates
+/// (PEM) to trust in place of the system's, if given.
+pub(crate) fn client(timeout: Duration, roots: Option<&str>, whose: &str) -> Result<Client, String> {
+    let builder = Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .connect_timeout(timeout);
+    let builder = match roots {
+        Some(pem) => {
+            let roots = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
+                .map_err(|_| format!("the {whose} root certificates are not PEM"))?;
+            if roots.is_empty() {
+                return Err(format!("the {whose} root certificates are none"));
+            }
+            builder.tls_certs_only(roots)
+        }
+        None => builder,
+    };
+    builder
+        .build()
+        .map_err(|error| format!("the {whose} HTTP client: {error}"))
 }
 
 /// Sends a request, in a span of its own that lasts until the answer's status and headers are there.
@@ -79,6 +105,21 @@ pub(crate) async fn execute(client: &Client, request: Request) -> Result<Respons
 pub(crate) async fn send(request: reqwest::RequestBuilder) -> Result<Response, reqwest::Error> {
     let (client, request) = request.build_split();
     execute(&client, request?).await
+}
+
+/// An answer's body, or why it is not taken. What is asked for is some kilobytes: an answer with no end would
+/// fill the memory before the timeout.
+#[cfg(any(feature = "clients", feature = "oidc"))]
+pub(crate) async fn body(mut answer: Response) -> Result<Vec<u8>, String> {
+    const LONGEST: usize = 1 << 20;
+    let mut body = Vec::new();
+    while let Some(part) = answer.chunk().await.map_err(|error| error.to_string())? {
+        if body.len() + part.len() > LONGEST {
+            return Err(format!("an answer of more than {LONGEST} bytes"));
+        }
+        body.extend_from_slice(&part);
+    }
+    Ok(body)
 }
 
 #[cfg(test)]

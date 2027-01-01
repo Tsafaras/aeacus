@@ -8,6 +8,7 @@ use reqwest::StatusCode;
 use reqwest::header::CONTENT_TYPE;
 use url::Url;
 
+use crate::calls::client;
 use crate::core::ports::{LogoutReceiver, Undelivered};
 use crate::core::secret::Secret;
 
@@ -32,23 +33,9 @@ impl HttpLogoutReceiver {
         if url.fragment().is_some() {
             return Err("the logout receiver's URL must have no fragment".to_owned());
         }
-        // As a call to a provider is made: HTTPS only, no redirect followed, and a timeout.
-        let mut builder = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(TIMEOUT)
-            .connect_timeout(TIMEOUT);
-        if let Some(pem) = roots {
-            let roots = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
-                .map_err(|_| "the logout receiver's root certificates are not PEM".to_owned())?;
-            builder = builder.tls_certs_only(roots);
-        }
-        let client = builder
-            .build()
-            .map_err(|error| format!("the HTTP client for the logout receiver: {error}"))?;
         Ok(Self {
             uri: uri.to_owned(),
-            client,
+            client: client(TIMEOUT, roots, "logout receiver's")?,
         })
     }
 }
