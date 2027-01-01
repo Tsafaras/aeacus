@@ -103,7 +103,7 @@ async fn provider_link(State((method, core)): Of, headers: HeaderMap, body: Byte
         let identity = core
             .add_identity(from, &caller, method.as_ref(), &vouch.subject)
             .await?;
-        Ok(serde_json::to_value(identity).unwrap())
+        Ok(identity.to_json(core.provider_of(&identity)))
     };
     match added.await {
         Ok(identity) => respond(Ok(identity)),
@@ -471,7 +471,7 @@ async fn a_change_to_the_ways_in_needs_a_proof_made_while_signed_in_and_the_last
     assert_eq!(h.audited(&user.email).await, ["sign_in_request_refused:no_user"]);
     assert_eq!(
         notices(&h, &user.email),
-        [format!("{PROVIDER} added"), "email removed".to_owned()]
+        [format!("{PROVIDER} added"), "E-mail removed".to_owned()]
     );
 }
 

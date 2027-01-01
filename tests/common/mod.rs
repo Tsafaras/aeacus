@@ -913,10 +913,10 @@ pub const SECOND_STEP_ONLY: &str = "tests.second_step_only";
 pub const CODE_SUBJECT: &str = "Your code";
 pub const LINK_SUBJECT: &str = "Sign in";
 pub const CONFIRMATION_SUBJECT: &str = "Confirm your address";
-/// The notice of a way in added or removed: its kind and the change, as `passkey added`.
+/// The notice of a way in added or removed: its kind and the change, as `Passkey added`.
 pub const NOTICE_SUBJECT: &str = "Your ways in";
 
-/// The notice of a suspicious attempt: its event and the method, as `after_away email_code`.
+/// The notice of a suspicious attempt: what happened and the method.
 pub const ATTEMPT_SUBJECT: &str = "A sign-in attempt";
 
 pub fn notice(mailer: Arc<dyn Mailer>) -> Notice {

@@ -64,7 +64,7 @@ pub trait Landing: Send + Sync {
 
     /// Answers the browser of a link started with `intent=link`: the account added to the user signed
     /// in as a way in, or why not. By default a 303 to `redirect_to` for an account added, and
-    /// [`Landing::landed`]'s answer for a refusal.
+    /// [`Landing::landed`]'s answer for a refusal. [`Core::provider_of`] names the account's provider.
     async fn linked(
         &self,
         core: &Core,
@@ -203,7 +203,7 @@ async fn finish_link(State((method, core)): Of, headers: HeaderMap, body: Bytes)
         method.finish_link(&core, from, parse(&body)?, bearer.as_ref()).await
     };
     no_store(match added.await {
-        Ok(identity) => respond(Ok(serde_json::to_value(identity).unwrap_or_default())),
+        Ok(identity) => respond(Ok(identity.to_json(core.provider_of(&identity)))),
         Err(error) => refuse_stale(&core.config, error),
     })
 }

@@ -48,7 +48,7 @@ use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::model::{Factor, SignedIn, Ticket, User};
 use crate::core::secret::{Secret, sha256_hex};
-use crate::core::service::Core;
+use crate::core::service::{Core, Suspicion};
 use crate::store::Grant;
 
 #[cfg(feature = "axum")]
@@ -59,6 +59,8 @@ use store::{Attempt, Code, Confirm, Sealed, TotpStore, Use};
 
 /// Its name: in a session's steps, the audit log and `GET /settings`.
 pub const NAME: &str = "totp";
+/// What the user's e-mails call it.
+const TITLE: &str = "Authenticator app";
 /// What the authenticator apps make: RFC 4226 section 5.3's six digits, the least it allows.
 pub const DIGITS: u32 = 6;
 /// The time step X of RFC 6238 section 4.1, in seconds: its default, and the apps'.
@@ -516,7 +518,7 @@ impl Totp {
                 if let Some(user) = user.filter(|_| confirmed && attempts == 1)
                     && core.config.notify_second_step_failed
                 {
-                    core.notify_attempt(user, "second_step_failed", NAME);
+                    core.notify_attempt(user, Suspicion::SecondStepFailed, TITLE);
                 }
                 return Err(trail.refuse(why, refused()));
             }
@@ -590,7 +592,7 @@ impl Totp {
         };
         let signed_in = core.sign_in(origin, self, proof, None, bearer, trail).await?;
         if let (Some(_), Some(user)) = (&recovery_codes, user) {
-            core.notify(user, "added", NAME);
+            core.notify(user, "added", TITLE);
         }
         Ok(Verified {
             signed_in,
@@ -630,7 +632,7 @@ impl Totp {
         core.refused(origin, "second_step_remove_refused", trail, &removed)
             .await;
         if removed.is_ok() {
-            core.notify(&user, "removed", NAME);
+            core.notify(&user, "removed", TITLE);
         }
         removed
     }
@@ -709,7 +711,7 @@ impl Totp {
         core.refused(origin, "second_step_remove_refused", trail, &removed)
             .await;
         if removed.is_ok() {
-            core.notify(&user, "removed", NAME);
+            core.notify(&user, "removed", TITLE);
         }
         removed
     }
@@ -751,6 +753,10 @@ impl Proof for TotpProof {
 impl SignInMethod for Totp {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn title_of(&self, _: &str) -> &str {
+        TITLE
     }
 
     /// `otp`: RFC 8176 section 2 names it for RFC 4226 and RFC 6238 by name. A recovery code is one

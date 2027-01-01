@@ -229,6 +229,14 @@ async fn side_by_side<S: Store + MagicLinkStore>(store: &S) {
         panic!("a confirmation's link made no session")
     };
     assert_eq!(confirmed.confirmed_at, Some(at(5)));
+    // Signed in with, it ends the address's interval; one only opened does not, until its code is traded.
+    assert_eq!(confirmed.email_sent_at, None, "an e-mail used held the next one back");
+    let (_, code) = opened(store, &user, 10).await;
+    let stamped = store.user_by_id(user.id).await.unwrap().unwrap().email_sent_at;
+    assert!(stamped.is_some(), "a link only opened ended the interval");
+    let traded = store.redeem_auth_code(&code, Grant::Session(new_session(user.id)), at(12));
+    let traded = traded.await.unwrap().expect("the code was good");
+    assert_eq!(traded.email_sent_at, None, "an e-mail used held the next one back");
 }
 
 async fn not_used<S: Store + MagicLinkStore>(store: &S) {

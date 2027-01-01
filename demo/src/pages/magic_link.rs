@@ -54,6 +54,7 @@ pub fn Page() -> impl IntoView {
         <p role="alert">{refused(request)} {error}</p>
         <Show when=move || !email().is_empty()>
             <p role="status">"If " {email} " may sign in, a link is on its way."</p>
+            <super::Wait />
         </Show>
         <p>
             "Open the link where it was asked for: its code is traded with a verifier kept there. "

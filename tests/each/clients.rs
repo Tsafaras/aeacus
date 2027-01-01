@@ -89,7 +89,7 @@ async fn a_client_s_key_gets_a_token_that_is_its_user_s_and_no_session_s() {
     let notice = h.last_to(&user.email);
     assert_eq!(
         (notice.subject.as_str(), notice.html.expose().as_str()),
-        (NOTICE_SUBJECT, "clients added")
+        (NOTICE_SUBJECT, "API client added")
     );
 
     let issued = by_key(&h, &signed(STRANGER_JWKS, &claims(&h, &id), None)).await;
@@ -417,7 +417,7 @@ async fn a_client_is_listed_and_revoked_by_its_user_or_an_admin_and_stops_at_onc
     // Revoked by its user, without a fresh proof: at once, for a token and for a host that asks.
     let revoked = h.as_user(token, "DELETE", &format!("/clients/{id}"), json!({})).await;
     assert_eq!(revoked.status.as_u16(), 204);
-    assert_eq!(h.last_to(&user.email).html.expose(), "clients removed");
+    assert_eq!(h.last_to(&user.email).html.expose(), "API client removed");
     refused_token(
         &by_key(&h, &signed(STRANGER_JWKS, &claims(&h, &id), None)).await,
         "invalid_client",

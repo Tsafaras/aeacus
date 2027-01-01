@@ -491,6 +491,10 @@ impl SignInMethod for EmailCode {
         NAME
     }
 
+    fn title_of(&self, _: &str) -> &str {
+        "E-mailed code"
+    }
+
     /// `otp`: a code used once is a one-time password as RFC 4949 defines it ("each password is used
     /// only once as authentication information"), which RFC 8176 section 2 names `otp`.
     fn amr(&self) -> &'static str {

@@ -205,7 +205,10 @@ async fn replaced<S: Store + EmailCodeStore>(store: &S) {
     let (request, code) = saved(store, &user, None, 0).await;
     let session = Grant::Session(new_session(user.id));
     let confirmed = store.redeem_code(&request, &code, true, session, at(5)).await.unwrap();
-    assert_eq!(confirmed.ok().and_then(|user| user.confirmed_at), Some(at(5)));
+    let confirmed = confirmed.expect("the code was good");
+    assert_eq!(confirmed.confirmed_at, Some(at(5)));
+    // Signed in with, it ends the address's interval.
+    assert_eq!(confirmed.email_sent_at, None, "an e-mail used held the next one back");
 }
 
 async fn not_used<S: Store + EmailCodeStore>(store: &S) {
@@ -284,7 +287,8 @@ async fn again<S: Store + EmailCodeStore>(store: &S) {
         entry: entry(),
     };
     let used = store.redeem_code(&request, &third, false, steps, at(5001)).await;
-    assert!(used.unwrap().is_ok());
+    // A proof made again leaves the address's interval.
+    assert_eq!(used.unwrap().expect("the code was good").email_sent_at, Some(at(0)));
     for request in [&request, &plain] {
         let left = tried(store, request, Some(session), 5002).await;
         assert!(matches!(left, Tried::NoCode), "a code outlived one used: {left:?}");

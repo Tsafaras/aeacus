@@ -157,6 +157,15 @@ pub enum Grant {
 }
 
 impl Grant {
+    /// Whether it signs the user in: a session, or the ticket for one. Not steps added to a session that
+    /// exists, nor the ticket for them: a proof made again.
+    pub fn signs_in(&self) -> bool {
+        match self {
+            Self::Session(_) => true,
+            Self::Ticket(ticket) => ticket.session_id.is_none(),
+            Self::Steps { .. } => false,
+        }
+    }
     /// The user it is made for.
     pub fn user_id(&self) -> Uuid {
         match self {

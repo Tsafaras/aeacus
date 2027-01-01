@@ -21,7 +21,9 @@ A handler checks what was sent and hands the proof, or the refusal, to `Core::si
 there is one. The ban check, the second step, the claims hook, the tokens and the audit entry are the core's.
 
 **A method with its own kind of way in** (a passkey) finds it with `Identities::user_by_identity` and adds it with
-`Core::add_identity`, or `Core::add_identity_with` when its store keeps a record of its own in the same step.
+`Core::add_identity`, or `Core::add_identity_with` when its store keeps a record of its own in the same step. One whose ways in are accounts
+at providers says which (`SignInMethod::provider_of`), and any may say what the user's e-mail calls it
+(`SignInMethod::title_of`).
 
 **A method that vouches for an address** (a provider) signs in with `Core::sign_in_vouched` and a `Vouched`, or
 `Core::sign_in_vouched_with` when it uses up a proof of its own in the same step. It never matches addresses itself.

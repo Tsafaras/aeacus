@@ -48,6 +48,7 @@ pub struct Core {
     pub email_limiter: Arc<EmailLimiter>,
     /// There when sign-up is by invitation, and then alone.
     invitations: Option<Arc<dyn Invitations>>,
+    methods: Vec<Arc<dyn SignInMethod>>,
     second_step: Option<Arc<dyn SecondStep>>,
     background: Arc<dyn Background>,
     notice: Notice,
@@ -211,6 +212,7 @@ impl AuthServiceBuilder {
             logout: Arc::new(logout),
             email_limiter: Arc::new(EmailLimiter::new(config.emails_per_hour)),
             invitations,
+            methods,
             second_step,
             config,
             store,
@@ -220,10 +222,7 @@ impl AuthServiceBuilder {
             background,
             notice,
         };
-        Ok(AuthService {
-            core: Arc::new(core),
-            methods,
-        })
+        Ok(AuthService { core: Arc::new(core) })
     }
 }
 
@@ -240,13 +239,53 @@ pub struct Notice {
     pub attempt: EmailTemplate,
 }
 
-/// The variables the notice's template may use: `change` is `added` or `removed`, `kind` the way in's
-/// ([`Identity::kind`]).
+/// The variables the notice's template may use: `change` is `added` or `removed`, `kind` what people
+/// call the way in ([`SignInMethod::title_of`]): `E-mail`, `Passkey`, `Google`.
 pub const NOTICE_VARIABLES: &[&str] = &["email", "site_url", "kind", "change"];
 
-/// The variables the template of a suspicious attempt's notice may use: `event` is `after_failed_tries`,
-/// `after_away`, `second_step_failed`, `new_device` or `new_address`, `method` the name of the method the attempt was made with.
+/// The variables the template of a suspicious attempt's notice may use: `event` is a sentence that says what
+/// happened ([`Suspicion::sentence`]), `method` what people call the method it was made with
+/// ([`SignInMethod::title_of`]).
 pub const ATTEMPT_VARIABLES: &[&str] = &["email", "site_url", "event", "method"];
+
+/// What makes a sign-in attempt one its user is told of ([`Core::notify_attempt`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suspicion {
+    /// An e-mailed code was right after wrong tries at it.
+    AfterFailedTries,
+    /// A session was made long after the last sign-in.
+    AfterAway,
+    /// A second step was wrong.
+    SecondStepFailed,
+    /// A session was made on a device none of the user's others is on.
+    NewDevice,
+    /// A session was made from an address none of the user's others was used from.
+    NewAddress,
+}
+
+impl Suspicion {
+    /// Its name, for the logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AfterFailedTries => "after_failed_tries",
+            Self::AfterAway => "after_away",
+            Self::SecondStepFailed => "second_step_failed",
+            Self::NewDevice => "new_device",
+            Self::NewAddress => "new_address",
+        }
+    }
+
+    /// What the user's e-mail says of it.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::AfterFailedTries => "The right code was entered after one or more wrong ones.",
+            Self::AfterAway => "It was the first sign-in in a long time.",
+            Self::SecondStepFailed => "The second step was tried with a wrong code.",
+            Self::NewDevice => "The sign-in was on a new browser or device.",
+            Self::NewAddress => "The sign-in was from a new network address.",
+        }
+    }
+}
 
 /// What a method that vouches for an address (an account at a provider) has checked and used up, for
 /// [`Core::sign_in_vouched`].
@@ -588,9 +627,9 @@ impl Core {
         match redeemed.map_err(store_failed("Database error granting user"))? {
             Some(user) => {
                 tracing::info!(user_id = %user.id, method = method.name(), "proved");
-                self.opened(&user, method.name(), away, opened);
+                self.opened(&user, method.title_of(""), away, opened);
                 if self.config.notify_after_failed_tries && proof.failed_tries() > 0 {
-                    self.notify_attempt(&user, "after_failed_tries", method.name());
+                    self.notify_attempt(&user, Suspicion::AfterFailedTries, method.title_of(""));
                 }
                 Ok(signed_in.of(user))
             }
@@ -856,10 +895,10 @@ impl Core {
             // A user just made was given its ways in, not a change to them: no notice.
             if !linked.signed_up {
                 for identity in &linked.removed {
-                    self.notify(&linked.user, "removed", &identity.kind);
+                    self.notify_changed(&linked.user, "removed", identity);
                 }
                 if let Some(identity) = &linked.added {
-                    self.notify(&linked.user, "added", &identity.kind);
+                    self.notify_changed(&linked.user, "added", identity);
                 }
             }
             signed_in
@@ -956,7 +995,7 @@ impl Core {
                 return Err(trail.refuse("unknown_or_used", no_user()));
             };
             tracing::info!(user_id = %linked.user.id, method = kind, signed_up = linked.signed_up, "proved");
-            self.opened(&linked.user, kind, away, opened);
+            self.opened(&linked.user, method.title_of(&vouched.subject), away, opened);
             return Ok((signed_in.of(linked.user.clone()), linked));
         }
     }
@@ -1075,7 +1114,7 @@ impl Core {
         let added = added.await;
         self.refused(origin, "identity_add_refused", trail, &added).await;
         if let Ok(identity) = &added {
-            self.notify(&caller.user, "added", &identity.kind);
+            self.notify_changed(&caller.user, "added", identity);
         }
         added
     }
@@ -1102,7 +1141,26 @@ impl Core {
         };
         let removed = removed.await;
         self.refused(origin, "identity_remove_refused", trail, &removed).await;
-        removed.map(|(identity, user)| self.notify(&user, "removed", &identity.kind))
+        removed.map(|(identity, user)| self.notify_changed(&user, "removed", &identity))
+    }
+
+    /// The name of the provider a way in is an account at, as the host named it. None for any other way in,
+    /// and for a provider the host no longer names.
+    pub fn provider_of(&self, identity: &Identity) -> Option<&str> {
+        let method = self.methods.iter().find(|method| method.name() == identity.kind)?;
+        method.provider_of(&identity.subject)
+    }
+
+    /// The notice of a way in added or removed, by what people call it.
+    fn notify_changed(&self, user: &User, change: &'static str, identity: &Identity) {
+        let method = self.methods.iter().find(|method| method.name() == identity.kind);
+        let title = match method {
+            Some(method) => method.title_of(&identity.subject),
+            None if identity.kind == EMAIL => "E-mail",
+            // Of a method the host no longer names.
+            None => &identity.kind,
+        };
+        self.notify(user, change, title);
     }
 
     /// E-mails the user's address that a way in, or its second step, was added or removed, once the
@@ -1130,11 +1188,11 @@ impl Core {
 
     /// E-mails the user's address that a sign-in attempt looks suspicious, once the request is answered:
     /// OWASP ASVS 5.0, 6.3.5 ("users are notified of suspicious authentication attempts (successful or
-    /// unsuccessful)"), which is guidance. `event` is one of [`ATTEMPT_VARIABLES`]'s. Called only after
+    /// unsuccessful)"), which is guidance. `method` is what people call the one it was made with. Called only after
     /// a proof of the user's, so nobody else sets one off; each takes one of the hour's allowance of
     /// e-mails, and is dropped when none is left. Not held to the address's interval, which the e-mail
     /// of the code just tried has claimed.
-    pub fn notify_attempt(&self, user: &User, event: &'static str, method: &str) {
+    pub fn notify_attempt(&self, user: &User, event: Suspicion, method: &str) {
         let send = self.attempt(user, event, method);
         self.after_answer(send());
     }
@@ -1143,14 +1201,14 @@ impl Core {
     fn attempt(
         &self,
         user: &User,
-        event: &'static str,
+        event: Suspicion,
         method: &str,
     ) -> impl FnOnce() -> BoxFuture + Send + 'static + use<> {
         let template = &self.notice.attempt;
         let html = template.render(&[
             ("email", &user.email),
             ("site_url", &self.config.site_url),
-            ("event", event),
+            ("event", event.sentence()),
             ("method", method),
         ]);
         let email = Email {
@@ -1159,7 +1217,7 @@ impl Core {
             html: Secret::new(html),
         };
         let (mailer, limiter) = (self.notice.mailer.clone(), self.email_limiter.clone());
-        let (user_id, now) = (user.id, self.clock.now());
+        let (user_id, now, event) = (user.id, self.clock.now(), event.name());
         move || {
             Box::pin(async move {
                 if !limiter.allow(now) {
@@ -1176,7 +1234,7 @@ impl Core {
     /// request is answered; a user with none that kept a name, or an address, is told nothing of it.
     fn opened(&self, user: &User, method: &str, away: bool, opened: Option<(Uuid, Seen)>) {
         if away {
-            self.notify_attempt(user, "after_away", method);
+            self.notify_attempt(user, Suspicion::AfterAway, method);
         }
         let config = &self.config;
         let Some((session_id, seen)) = opened else { return };
@@ -1185,8 +1243,8 @@ impl Core {
         if device.is_none() && address.is_none() {
             return;
         }
-        let new_device = self.attempt(user, "new_device", method);
-        let new_address = self.attempt(user, "new_address", method);
+        let new_device = self.attempt(user, Suspicion::NewDevice, method);
+        let new_address = self.attempt(user, Suspicion::NewAddress, method);
         let (store, user_id) = (self.store.clone(), user.id);
         let outlived = config.outlived(self.clock.now());
         self.after_answer(async move {
@@ -1625,7 +1683,6 @@ fn token_invalid(why: &str) -> AuthError {
 /// method's own, behind the HTTP API or called directly.
 pub struct AuthService {
     core: Arc<Core>,
-    methods: Vec<Arc<dyn SignInMethod>>,
 }
 
 // --- what clients send. A field that is absent or `null` is not set; one the server doesn't know is
@@ -1679,7 +1736,7 @@ impl AuthService {
 
     /// The methods the host named.
     pub fn methods(&self) -> &[Arc<dyn SignInMethod>] {
-        &self.methods
+        &self.core.methods
     }
 
     // --- a session ---------------------------------------------------------------------------------
@@ -1935,8 +1992,11 @@ impl AuthService {
     /// `GET /me/identities`, `GET /admin/users/{id}/identities`: a user's ways in, oldest first.
     #[tracing::instrument(skip_all)]
     pub async fn identities(&self, user_id: Uuid) -> Result<Value, AuthError> {
-        let all = self.core.store.identities(user_id).await;
-        Ok(json!({ "identities": all.map_err(store_failed("Database error finding ways in"))? }))
+        let core = &self.core;
+        let all = core.store.identities(user_id).await;
+        let all = all.map_err(store_failed("Database error finding ways in"))?;
+        let shown = all.iter().map(|identity| identity.to_json(core.provider_of(identity)));
+        Ok(json!({ "identities": shown.collect::<Vec<_>>() }))
     }
 
     /// `DELETE /me/identities/{id}`: one of the caller's ways in removed, after a fresh proof
@@ -1980,7 +2040,7 @@ impl AuthService {
             .second_step
             .iter()
             .map(|second| second.as_ref() as &dyn SignInMethod);
-        for method in self.methods.iter().map(AsRef::as_ref).chain(second) {
+        for method in self.core.methods.iter().map(AsRef::as_ref).chain(second) {
             let gone = method.delete_expired(now, config.expired_retention).await?;
             if gone > 0 {
                 deleted.methods.insert(method.name(), gone);
@@ -2002,6 +2062,7 @@ impl AuthService {
     /// `GET /settings`: the ways to sign in that are on, each with its terms, and who may sign up.
     pub fn settings(&self) -> Value {
         let methods: Json = self
+            .core
             .methods
             .iter()
             .map(|method| (method.name().to_owned(), method.settings(&self.core.config)))

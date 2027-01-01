@@ -40,3 +40,12 @@ where
         error.map(refusal)
     }
 }
+
+/// Said to everyone who asked for an e-mail, whoever the address is: why none may come. The API answers
+/// one held back as one sent. The minute is `AuthConfig::email_interval`'s default.
+#[component]
+pub fn Wait() -> impl IntoView {
+    view! {
+        <p>"Nothing came? An address gets one e-mail a minute, until one is used: wait a minute, then ask again."</p>
+    }
+}

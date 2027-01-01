@@ -106,7 +106,8 @@ pub trait MagicLinkStore: Send + Sync {
     ) -> Result<Option<LinkToken>, StoreError>;
     /// Uses the token up, once, with the user's other links: None when it is no longer there. `confirm`
     /// confirms the address too. Nothing is used up if the user no longer has its address as a way in
-    /// (`WayInRemoved`), decided under the user's lock.
+    /// (`WayInRemoved`), decided under the user's lock. A grant that signs in ([`Grant::signs_in`]) also clears
+    /// the user's `email_sent_at`: the address's interval is over.
     async fn redeem_link_token(
         &self,
         confirmation: bool,
@@ -129,7 +130,7 @@ pub trait MagicLinkStore: Send + Sync {
     /// Uses the code up, once, and makes what is granted (a session, mostly): `Gone` when the code is no longer there or was
     /// used, and then the session it made is ended, as [`MagicLinkStore::try_auth_code`] ends it;
     /// `WayInRemoved`, using nothing up, when the user no longer has its address as a way in, decided under
-    /// the user's lock.
+    /// the user's lock. A grant that signs in clears `email_sent_at`, as a link's does.
     async fn redeem_auth_code(
         &self,
         auth_code_hash: &Secret<String>,

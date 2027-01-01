@@ -10,5 +10,6 @@ This book is the specification of what the crate does and holds to. Where to sta
 - **You are writing the app that calls it**: [The API](api.md) and [Writing a client](writing-a-client.md).
 - **You want to know if it is safe**: [What it holds to](holds.md).
 - **You are changing the crate**: [Shape](shape.md) and [Working on it](working-on-it.md).
+- **A word is new to you**: [the glossary](glossary.md).
 
 Each item's own words are in [the reference](reference.md), built from the code.

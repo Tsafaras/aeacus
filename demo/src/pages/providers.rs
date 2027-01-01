@@ -6,16 +6,26 @@
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
 
+/// A provider's name as people know it; one the demo does not know, as the API has it.
+pub fn title(name: &str) -> &str {
+    match name {
+        "google" => "Google",
+        "gitlab" => "GitLab",
+        "github" => "GitHub",
+        other => other,
+    }
+}
+
 #[component]
 pub fn Page() -> impl IntoView {
     let query = use_query_map();
     let refused = move || query.read().get("error");
     // Full page loads (`rel="external"`): the links are the API's routes, not pages of the router's.
-    let links = |name: &'static str, title: &'static str| {
+    let links = |name: &'static str| {
         let start = format!("/auth/v1/oidc/{name}/start");
         view! {
             <li>
-                <a href=start.clone() rel="external">"Continue with " {title}</a>
+                <a href=start.clone() rel="external">"Continue with " {title(name)}</a>
                 ", or once signed in: "
                 <a href=format!("{start}?intent=again") rel="external">"prove yourself again"</a>
                 ", "
@@ -27,9 +37,9 @@ pub fn Page() -> impl IntoView {
     view! {
         <h1>"Sign in with a provider"</h1>
         <ul>
-            {links("google", "Google")}
-            {links("gitlab", "GitLab")}
-            {links("github", "GitHub")}
+            {links("google")}
+            {links("gitlab")}
+            {links("github")}
         </ul>
         <p role="alert">{refused}</p>
         <p>

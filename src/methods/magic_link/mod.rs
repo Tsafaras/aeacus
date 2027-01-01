@@ -725,6 +725,10 @@ impl SignInMethod for MagicLink {
         NAME
     }
 
+    fn title_of(&self, _: &str) -> &str {
+        "E-mailed link"
+    }
+
     /// `otp`: no value of RFC 8176's registry names a secret e-mailed and opened. The link's token is
     /// a secret good once, like a code; only it is carried in a URL, not typed (the book, deviations).
     fn amr(&self) -> &'static str {

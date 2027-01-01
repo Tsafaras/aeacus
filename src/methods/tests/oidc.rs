@@ -172,3 +172,29 @@ fn each_provider_has_its_own_redirection_uri_and_the_cookie_covers_them() {
     );
     assert_eq!(Oidc::cookie_path(&config), "/auth/v1/oidc");
 }
+
+#[test]
+fn an_account_is_told_by_its_provider() {
+    let presets = vec![
+        Provider::google("id", secret()),
+        Provider::gitlab("id", secret()),
+        Provider::github("id", secret()),
+    ];
+    let oidc = made(presets).unwrap();
+    for (subject, provider, title) in [
+        ("https://accounts.google.com 1", Some("google"), "Google"),
+        // A `sub` may hold spaces.
+        ("https://gitlab.com a b", Some("gitlab"), "GitLab"),
+        ("https://github.com 1", Some("github"), "GitHub"),
+        // A provider the host named once, and an issuer that only starts as one does.
+        ("https://idp.example.test 1", None, "Provider account"),
+        ("https://gitlab.com.example.test 1", None, "Provider account"),
+        ("", None, "Provider account"),
+    ] {
+        assert_eq!(
+            (oidc.provider_of(subject), oidc.title_of(subject)),
+            (provider, title),
+            "{subject}"
+        );
+    }
+}

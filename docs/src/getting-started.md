@@ -44,8 +44,8 @@ let required = Required {
     // The e-mails about a user's account. `LogMailer` sends nothing, and logs that it did not.
     notice: Notice {
         mailer: Arc::new(LogMailer),
-        template: EmailTemplate::new("Your ways in", "{{ kind }} {{ change }}", NOTICE_VARIABLES)?,
-        attempt: EmailTemplate::new("A sign-in attempt", "{{ event }} {{ method }}", ATTEMPT_VARIABLES)?,
+        template: EmailTemplate::new("Your ways in", "{{ kind }} was {{ change }}.", NOTICE_VARIABLES)?,
+        attempt: EmailTemplate::new("A sign-in attempt", "{{ event }} Method: {{ method }}.", ATTEMPT_VARIABLES)?,
     },
 };
 let service = Arc::new(

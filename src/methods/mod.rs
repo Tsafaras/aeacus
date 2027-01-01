@@ -85,6 +85,17 @@ pub trait SignInMethod: Send + Sync {
     /// What `GET /settings` says of it: its terms, the same for everyone. Null leaves it out, for a
     /// method users can't use themselves.
     fn settings(&self, config: &AuthConfig) -> Value;
+    /// The name of the provider that a way in of its kind is an account at, by the way in's `subject`: None
+    /// for a method without providers, and for a provider the host no longer names.
+    fn provider_of(&self, _subject: &str) -> Option<&str> {
+        None
+    }
+    /// What people call it, for the e-mails that tell a user of a way in changed or of a sign-in attempt: by
+    /// the way in's `subject` where its ways in are called differently (an account, by its provider), which
+    /// is empty where none is known. Its name, unless the method has a better one.
+    fn title_of(&self, _subject: &str) -> &str {
+        self.name()
+    }
     /// Deletes what it keeps that has run out by `now`, once kept `kept` more, in its own tables and a
     /// batch at a time ([`crate::core::expiry::in_batches`]): how many rows. A method that keeps nothing
     /// deletes nothing.

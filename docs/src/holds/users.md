@@ -5,7 +5,9 @@
   banned user, asks the claims hook, signs the token, then has the store use the proof up, make the session
   and write the audit entry in one step. A proof is its method's own type, taken only by its own routes.
 - **A user has one or more ways in, its identities**: its address (kind `email`), and those a method owns
-  (kind the method's name). A user is made with its address as the first. The user and an admin can each
+  (kind the method's name). An account at a provider is listed with the provider's name (`provider`), found by the
+  issuer in its `subject`; it is null once the host no longer names that provider. A user is made with its address as
+  the first. The user and an admin can each
   list and remove them (ASVS 6.5.6), but **never the last**, counted by the store under the user's lock.
 
 ## Signing up
@@ -87,7 +89,7 @@ store, under the user's lock, so of two sign-ins at once the second finds what t
   section 3's: a 401 `insufficient_user_authentication`, with `max_age` in `WWW-Authenticate`. The admin
   key needs none.
 - **An e-mail to prove oneself again is sent at once.** The address's interval is there to keep strangers
-  from an inbox, so it neither holds this request nor is moved by it. The hour's allowance does hold it
+  from an inbox, so it neither holds this request nor is moved by it, nor ended by the proof it makes. The hour's allowance does hold it
   ([limits](limits.md#e-mail)).
 - **The code or link is taken only with the session that asked for it** ([codes](email-code.md#proving-oneself-again)).
 
@@ -108,13 +110,13 @@ sends nothing and logs that it did not, without the body or the address.
 **A suspicious sign-in attempt** is an e-mail of its own template (`Notice::attempt`; ASVS 6.3.5). Each
 event has a setting:
 
-| `event` | Sent when | Setting |
-|---|---|---|
-| `after_failed_tries` | an e-mailed code is right after wrong tries at the same code | `notify_after_failed_tries`: on |
-| `after_away` | a session is made, and the last sign-in is older than the setting | `notify_after_away`: 90 days; none, never |
-| `second_step_failed` | whoever passed the first step gets the second wrong; the first time in a run | `notify_second_step_failed`: on |
-| `new_device` | a session is made on a browser and system none of the user's live sessions is on | `notify_new_device`: on, but silent while `session_device_name` is off |
-| `new_address` | a session is made from an address none of them was last used from | `notify_new_address`: off; needs `session_address` |
+| `event` in the e-mail | In the logs | Sent when | Setting |
+|---|---|---|---|
+| The right code was entered after one or more wrong ones. | `after_failed_tries` | an e-mailed code is right after wrong tries at the same code | `notify_after_failed_tries`: on |
+| It was the first sign-in in a long time. | `after_away` | a session is made, and the last sign-in is older than the setting | `notify_after_away`: 90 days; none, never |
+| The second step was tried with a wrong code. | `second_step_failed` | whoever passed the first step gets the second wrong; the first time in a run | `notify_second_step_failed`: on |
+| The sign-in was on a new browser or device. | `new_device` | a session is made on a browser and system none of the user's live sessions is on | `notify_new_device`: on, but silent while `session_device_name` is off |
+| The sign-in was from a new network address. | `new_address` | a session is made from an address none of them was last used from | `notify_new_address`: off; needs `session_address` |
 
 - ASVS gives no figures: one failed try and ninety days are the crate's own choice.
 - Each follows a proof that was checked, so a stranger who knows only an address causes none.

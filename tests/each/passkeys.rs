@@ -605,7 +605,7 @@ async fn a_passkey_is_added_after_a_proof_made_again_and_signs_in_naming_nobody(
             URL_SAFE_NO_PAD.encode(&device.id).as_str()
         )
     );
-    assert_eq!(notices(&h, &user.email), ["passkeys added"]);
+    assert_eq!(notices(&h, &user.email), ["Passkey added"]);
     assert_eq!(sign_count(&h, &device).await, 0);
 
     // A sign-in names nobody: the challenge is anyone's, and the answer says whose.
@@ -818,7 +818,7 @@ async fn a_passkey_is_named_and_removed_as_a_way_in_never_the_last() {
     second.sign_in(&h, 0, right).await.ok();
     assert_eq!(
         notices(&h, &user.email),
-        ["passkeys added", "email removed", "passkeys added", "passkeys removed"]
+        ["Passkey added", "E-mail removed", "Passkey added", "Passkey removed"]
     );
     let told = h.told(&user.id).await;
     for said in [
