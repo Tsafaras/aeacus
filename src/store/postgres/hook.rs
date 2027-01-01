@@ -11,7 +11,7 @@ use sqlx::types::Json as SqlJson;
 use sqlx::{AssertSqlSafe, PgPool};
 
 use crate::core::error::{AuthError, HOOK_REFUSED, OWN_CODES, StoreError};
-use crate::core::model::{Json, format_time};
+use crate::core::model::Json;
 use crate::core::ports::{ClaimsHook, HookInput};
 use crate::store::trace;
 
@@ -100,7 +100,7 @@ impl PgFunctionHook {
 impl ClaimsHook for PgFunctionHook {
     async fn customize(&self, input: HookInput) -> Result<Json, AuthError> {
         let event = json!({
-            "at": format_time(&input.at),
+            "at": input.at.to_string(),
             "user_id": input.user_id,
             "claims": input.claims,
             "authentication_method": input.authentication_method,

@@ -42,11 +42,12 @@
 //! A link's flow is of its own kind in the store: its code is never a sign-in's, nor the other way round.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -341,9 +342,9 @@ impl OidcSettings {
     pub fn new(providers: Vec<Provider>) -> Self {
         Self {
             providers,
-            lifetime: Duration::seconds(600),
-            code_lifetime: Duration::seconds(300),
-            timeout: Duration::seconds(10),
+            lifetime: Duration::from_secs(600),
+            code_lifetime: Duration::from_secs(300),
+            timeout: Duration::from_secs(10),
             roots: None,
         }
     }
@@ -484,8 +485,7 @@ impl Oidc {
                 return Err(format!("two providers are named {}", provider.name));
             }
         }
-        let timeout = settings.timeout.to_std().map_err(|_| "the timeout".to_owned())?;
-        let http = Http::new(timeout, settings.roots.as_deref())?;
+        let http = Http::new(settings.timeout, settings.roots.as_deref())?;
         Ok(Self {
             store,
             settings,
@@ -827,7 +827,7 @@ impl Oidc {
             // An answer at another provider's redirection URI: a mix-up (RFC 9700 section 4.4).
             return Err(trail.refuse("wrong_provider", refused()));
         }
-        if now > flow.created_at + self.settings.lifetime {
+        if flow.created_at < now - self.settings.lifetime {
             return Err(trail.refuse("expired", refused()));
         }
         let key = key.unwrap_or_else(|| Secret::new(String::new()));
@@ -1021,7 +1021,7 @@ impl Oidc {
         if !bool::from(challenge.as_bytes().ct_eq(answered.code_challenge.expose().as_bytes())) {
             return Err(trail.refuse("wrong_verifier", invalid_grant()));
         }
-        if core.clock.now() > answered.code_issued_at + self.settings.code_lifetime {
+        if answered.code_issued_at < core.clock.now() - self.settings.code_lifetime {
             return Err(trail.refuse("flow_expired", invalid_grant()));
         }
         Ok(())
@@ -1066,7 +1066,7 @@ impl Oidc {
         let mut url = Url::parse(&format!("{}/oidc/{}/link", core.config.issuer, provider.name))
             .map_err(|_| AuthError::internal("The issuer is not a URL"))?;
         url.query_pairs_mut().append_pair("start", start.expose());
-        Ok(json!({"url": url.as_str(), "expires_in": self.settings.lifetime.num_seconds()}))
+        Ok(json!({"url": url.as_str(), "expires_in": self.settings.lifetime.as_secs()}))
     }
 
     /// A link's flow kept for a caller who has just proved itself again, bound to it and to its
@@ -1273,11 +1273,11 @@ impl SignInMethod for Oidc {
             .iter()
             .map(|provider| provider.name.as_str())
             .collect();
-        json!({"providers": providers, "lifetime": self.settings.lifetime.num_seconds()})
+        json!({"providers": providers, "lifetime": self.settings.lifetime.as_secs()})
     }
 
     /// A flow goes `kept` after it ran out, answered, traded or not.
-    async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
+    async fn delete_expired(&self, now: Timestamp, kept: Duration) -> Result<u64, StoreError> {
         let unanswered_before = now - self.settings.lifetime - kept;
         let issued_before = now - self.settings.code_lifetime - kept;
         in_batches(|limit| self.store.delete_expired_flows(unanswered_before, issued_before, limit)).await

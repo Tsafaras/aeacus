@@ -20,9 +20,10 @@
 //!   nothing: not whether the address has a user, nor whether a code is waiting, nor how close it was.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
 use rand::TryRng;
 use rand::rngs::SysRng;
 use serde::Deserialize;
@@ -99,9 +100,9 @@ impl EmailCodeSettings {
 impl Default for EmailCodeSettings {
     fn default() -> Self {
         Self {
-            lifetime: Duration::seconds(600),
+            lifetime: Duration::from_secs(600),
             attempts: 5,
-            again_quiet: Duration::seconds(300),
+            again_quiet: Duration::from_secs(300),
         }
     }
 }
@@ -318,7 +319,7 @@ impl EmailCode {
             )
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending email code"))?;
-        let minutes = self.settings.lifetime.num_minutes().to_string();
+        let minutes = (self.settings.lifetime.as_secs() / 60).to_string();
         let html = self.template.render(&[
             ("code", code.expose()),
             ("email", &to.user.email),
@@ -419,7 +420,7 @@ impl EmailCode {
         {
             return Err(trail.refuse("too_many_attempts_again", refused()));
         }
-        if now > attempt.saved_at + self.settings.lifetime {
+        if attempt.saved_at < now - self.settings.lifetime {
             return Err(trail.refuse("expired", refused()));
         }
         if !right {
@@ -467,7 +468,7 @@ impl Proof for CodeProof {
         self.failed
     }
 
-    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError> {
         let redeemed = self
             .store
             .redeem_code(&self.request_hash, &self.code_hash, self.confirms, grant, now)
@@ -500,14 +501,14 @@ impl SignInMethod for EmailCode {
     /// the terms whoever asks for one is answered, the same for every address.
     fn settings(&self, config: &AuthConfig) -> Value {
         json!({
-            "lifetime": self.settings.lifetime.num_seconds(),
+            "lifetime": self.settings.lifetime.as_secs(),
             "max_attempts": self.settings.attempts,
-            "interval": config.email_interval.num_seconds(),
+            "interval": config.email_interval.as_secs(),
         })
     }
 
     /// A code goes `kept` after it ran out; a used one went as it was used.
-    async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
+    async fn delete_expired(&self, now: Timestamp, kept: Duration) -> Result<u64, StoreError> {
         let saved_before = now - self.settings.lifetime - kept;
         // A user's tries at codes to prove it again count from one after a quiet spell anyway.
         let tried_before = now - self.settings.again_quiet - kept;

@@ -25,7 +25,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{MethodRouter, post};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -99,7 +99,7 @@ impl Proof for FakeProof {
         &self.user
     }
 
-    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<Account>, StoreError> {
+    async fn redeem(&self, grant: Grant, now: Timestamp) -> Result<Option<Account>, StoreError> {
         let then = AfterLink::Session(grant);
         let redeemed = self
             .store

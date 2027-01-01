@@ -1,7 +1,8 @@
 //! What only the second step by an authenticator app keeps: `totp_secrets`, `totp_recovery_codes`.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
@@ -35,7 +36,7 @@ async fn add_recovery_codes(
 /// Uses a right try up, the user's row locked: false when it is no longer good. A secret sealed again
 /// under the newest key replaces the one checked in the same statement, so it is never readable by
 /// neither key.
-async fn use_code(connection: &mut PgConnection, used: &Use, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+async fn use_code(connection: &mut PgConnection, used: &Use, now: Timestamp) -> Result<bool, sqlx::Error> {
     let (resealed, key_id) = match &used.reseal {
         Some(sealed) => (Some(&sealed.secret), Some(&sealed.key_id)),
         None => (None, None),
@@ -52,7 +53,7 @@ async fn use_code(connection: &mut PgConnection, used: &Use, now: DateTime<Utc>)
             .bind(used.user_id)
             .bind(&used.sealed)
             .bind(i64::try_from(*step).unwrap_or(i64::MAX))
-            .bind(now)
+            .bind(now.to_sqlx())
             .bind(used.confirm.is_some())
             .bind(resealed)
             .bind(key_id)
@@ -109,7 +110,7 @@ impl TotpStore for PgStore {
         Ok(left.map(|left| u32::try_from(left).unwrap_or(u32::MAX)))
     }
 
-    async fn save_secret(&self, user_id: Uuid, sealed: &Sealed, now: DateTime<Utc>) -> Result<bool, StoreError> {
+    async fn save_secret(&self, user_id: Uuid, sealed: &Sealed, now: Timestamp) -> Result<bool, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (`lock_user`): a user deleted meanwhile has no secret saved.
         if !lock_user(&mut tx, user_id).await.map_err(failed)? {
@@ -124,7 +125,7 @@ impl TotpStore for PgStore {
         .bind(user_id)
         .bind(&sealed.secret)
         .bind(&sealed.key_id)
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -136,8 +137,8 @@ impl TotpStore for PgStore {
         &self,
         user_id: Uuid,
         recovery_hash: Option<&Secret<String>>,
-        now: DateTime<Utc>,
-        quiet_before: DateTime<Utc>,
+        now: Timestamp,
+        quiet_before: Timestamp,
     ) -> Result<Option<Attempt>, StoreError> {
         // One statement: the try is counted as the secret is read, and two at once are counted as two.
         let row = trace::query(
@@ -147,8 +148,8 @@ impl TotpStore for PgStore {
              EXISTS (SELECT 1 FROM totp_recovery_codes WHERE user_id = $1 AND code_hash = $4) AS recovery",
         )
         .bind(user_id)
-        .bind(now)
-        .bind(quiet_before)
+        .bind(now.to_sqlx())
+        .bind(quiet_before.to_sqlx())
         .bind(recovery_hash.map(|hash| hash.expose().as_str()))
         .fetch_optional(&self.pool)
         .await
@@ -168,7 +169,7 @@ impl TotpStore for PgStore {
         }))
     }
 
-    async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // One lock order: the user's row, then what is the user's (its secret, its ticket), then a session.
         // Whatever is found gone below, the transaction is dropped, and nothing is used up.
@@ -207,7 +208,7 @@ impl TotpStore for PgStore {
         &self,
         used: Use,
         hashes: Vec<Secret<String>>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<bool, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -234,7 +235,7 @@ impl TotpStore for PgStore {
         &self,
         user_id: Uuid,
         used: Option<Use>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<bool, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -260,12 +261,12 @@ impl TotpStore for PgStore {
         Ok(true)
     }
 
-    async fn delete_unconfirmed(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+    async fn delete_unconfirmed(&self, made_before: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let deleted = trace::query(
             "DELETE FROM totp_secrets WHERE user_id IN (SELECT user_id FROM totp_secrets \
              WHERE confirmed_at IS NULL AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
-        .bind(made_before)
+        .bind(made_before.to_sqlx())
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await;

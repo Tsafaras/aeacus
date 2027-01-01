@@ -504,11 +504,18 @@ async fn flows_that_ran_out_are_deleted() {
     let state_hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     let count = || h.db.count("oidc_flows", "state_hash", &state_hash);
     assert_eq!(count().await, 1);
-    h.service.delete_expired(chrono::Duration::hours(1)).await.unwrap();
+    h.service
+        .delete_expired(std::time::Duration::from_hours(1))
+        .await
+        .unwrap();
     assert_eq!(count().await, 1);
     // Aged rather than the clock moved: the tests share a database.
     h.db.age("oidc_flows", "state_hash", &state_hash, 2 * 86_400).await;
-    let deleted = h.service.delete_expired(chrono::Duration::hours(1)).await.unwrap();
+    let deleted = h
+        .service
+        .delete_expired(std::time::Duration::from_hours(1))
+        .await
+        .unwrap();
     assert!(deleted.methods["oidc"] >= 1, "{deleted:?}");
     assert_eq!(count().await, 0);
 }
@@ -1037,7 +1044,7 @@ fn token_of(cookie: &str) -> &str {
 
 /// The server's time, which a test moves.
 fn now(h: &Harness) -> i64 {
-    h.clock.0.lock().unwrap().timestamp()
+    h.clock.0.lock().unwrap().as_second()
 }
 
 const AGAIN: &str = "/oidc/good/start?intent=again&redirect_to=http://localhost:8080/auth/callback";
@@ -1283,9 +1290,9 @@ async fn an_app_s_proof_again_is_held_to_the_provider_s_auth_time_and_to_its_use
     let h = harness!(|_| {}, None, PROVIDERS);
     let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
     let (mine, theirs) = (token(&h.sign_in(&user).await), token(&h.sign_in(&other).await));
-    // A session still open at the provider, or a provider that does not say: the callback's one
-    // refusal.
-    for at in [Some(now(&h) - 3600), None] {
+    // A session still open at the provider, a provider that does not say, or one that says no time there
+    // is (milliseconds): the callback's one refusal.
+    for at in [Some(now(&h) - 3600), None, Some(now(&h) * 1000)] {
         let started = start_for(&h, "good", APP_AGAIN).await;
         let sub = Uuid::new_v4().to_string();
         let code = at_provider(&started, "good", &sub, &[(&user.email, true, true)], Twist::None);
@@ -1295,7 +1302,7 @@ async fn an_app_s_proof_again_is_held_to_the_provider_s_auth_time_and_to_its_use
     }
     let reasons = h.reasons(|entry| entry["action"] == "sign_in_refused").await;
     let stale = reasons.iter().filter(|reason| *reason == "not_authenticated_again");
-    assert!(stale.count() >= 2, "{reasons:?}");
+    assert!(stale.count() >= 3, "{reasons:?}");
 
     // The account that authenticated is another user's: refused, and not used up.
     let (code, verifier) = app_again(&h, &Uuid::new_v4().to_string(), &other.email).await;
@@ -1589,7 +1596,7 @@ async fn a_hosted_user_links_an_account_through_start_and_landing_once_it_proved
 /// with no token code of the host's: the routes take the cookies, and say who is signed in.
 #[tokio::test]
 async fn a_host_with_the_crate_s_cookies_signs_in_proves_again_and_links_with_no_token_code() {
-    let short = |config: &mut aeacus::AuthConfig| config.access_token_lifetime = chrono::Duration::seconds(30);
+    let short = |config: &mut aeacus::AuthConfig| config.access_token_lifetime = std::time::Duration::from_secs(30);
     let mut h = harness!(short, None, COOKIE_HOSTED);
     h.app = aeacus::cookies::SessionCookies::new(h.service.config()).api(h.service.clone());
     let user = h.user(json!({})).await;
@@ -1933,7 +1940,7 @@ async fn attempt(h: &Harness, tenant: &str, play: impl FnOnce(&Started)) -> Opti
 
 /// What a good ID token of a tenant's says for a sign-in started.
 fn said(h: &Harness, tenant: &str, started: &Started) -> Value {
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     json!({"iss": issuer(tenant), "sub": "an-account", "aud": CLIENT_ID, "iat": now, "exp": now + 600,
         "auth_time": now, "nonce": started.asked["nonce"], "email": "maria@example.test", "email_verified": true})
 }
@@ -1973,7 +1980,7 @@ async fn an_id_token_is_held_to_what_it_says() {
     };
     let h = harness!(|_| {}, None, methods);
     let at = tenant("said");
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     let headers = [
         // RFC 7515 section 4.1.9: a type that says it is a JWT, or none; never another kind of one's (RFC
         // 8725 section 3.11).

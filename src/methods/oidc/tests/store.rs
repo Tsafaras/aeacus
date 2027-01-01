@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use super::{Account, NewFlow, NewLink, OidcStore};
@@ -19,12 +19,12 @@ use crate::store::testing::{
 use crate::store::{Grant, Link, Store};
 
 /// A sign-in's flow, its browser sent to the provider: its state's hash.
-async fn sent<S: OidcStore>(store: &S, now: DateTime<Utc>) -> (NewFlow, Secret<String>) {
+async fn sent<S: OidcStore>(store: &S, now: Timestamp) -> (NewFlow, Secret<String>) {
     sent_for(store, now, false).await
 }
 
 /// The same, started to prove a user again or not.
-async fn sent_for<S: OidcStore>(store: &S, now: DateTime<Utc>, again: bool) -> (NewFlow, Secret<String>) {
+async fn sent_for<S: OidcStore>(store: &S, now: Timestamp, again: bool) -> (NewFlow, Secret<String>) {
     let new = NewFlow {
         id: Uuid::new_v4(),
         state_hash: hash(),
@@ -59,7 +59,7 @@ fn link(account: &Account) -> Link {
 }
 
 /// A sign-in's flow answered for a user: its code's hash.
-async fn answered<S: OidcStore>(store: &S, user: &User, now: DateTime<Utc>) -> Secret<String> {
+async fn answered<S: OidcStore>(store: &S, user: &User, now: Timestamp) -> Secret<String> {
     let ((_, state), code) = (sent(store, now).await, hash());
     let account = account(user);
     let issued = store.issue_code(&state, &code, &account, now, entry());

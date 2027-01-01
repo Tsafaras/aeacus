@@ -13,6 +13,66 @@ fn key() -> Value {
 }
 
 #[test]
+fn a_time_is_read_as_rfc_3339_writes_it_and_no_other_way() {
+    let noon = 1_798_200_000_000_000;
+    for (text, micros) in [
+        ("2026-12-25T12:00:00Z", noon),
+        ("2026-12-25t12:00:00z", noon),
+        ("2026-12-25 12:00:00Z", noon),
+        ("2026-12-25T14:00:00+02:00", noon),
+        ("2026-12-24T12:01:00-23:59", noon),
+        ("2026-12-25T12:00:00-00:00", noon),
+        ("2026-12-25T12:00:00.5Z", noon + 500_000),
+        ("2026-12-25T12:00:00.123456Z", noon + 123_456),
+        // Any number of digits: those past the ninth are dropped.
+        ("2026-12-25T12:00:00.1234569999999+00:00", noon + 123_456),
+        ("2028-02-29T00:00:00Z", 1_835_395_200_000_000),
+        // A leap second is the one before it.
+        ("2026-12-25T11:59:60Z", noon - 1_000_000),
+        ("9999-12-30T22:00:00.999999999Z", Timestamp::MAX.as_microsecond()),
+    ] {
+        assert_eq!(rfc3339(text).map(Timestamp::as_microsecond), Some(micros), "{text:?}");
+    }
+    for text in [
+        "",
+        "tomorrow",
+        "1798200000",
+        "2026-12-25",
+        "2026-12-25T12:00:00",
+        // What `jiff` takes besides: forms of ISO 8601, and of others.
+        "20261225T120000Z",
+        "2026-12-25T120000Z",
+        "2026-12-25T12:00Z",
+        "2026-12-25T12Z",
+        "+002026-12-25T12:00:00Z",
+        "2026-12-25T12:00:00,5Z",
+        "2026-12-25T12:00:00+0200",
+        "2026-12-25T12:00:00+02",
+        "2026-12-25T12:00:00+02:00:30",
+        "2026-12-25T12:00:00+24:00",
+        "2026-12-25T12:00:00Z[UTC]",
+        // A minus is a hyphen, not U+2212.
+        "2026-12-25T12:00:00\u{2212}02:00",
+        "2026-12-25T12:00:00.Z",
+        "2026-12-25T12:00:00 Z",
+        " 2026-12-25T12:00:00Z",
+        "2026-12-25T12:00:00Z ",
+        "2026-12-25T12:00:0\u{662}Z",
+        "2026-02-29T12:00:00Z",
+        "2026-13-01T12:00:00Z",
+        "2026-12-25T24:00:00Z",
+        "2026-12-25T12:60:00Z",
+        "2026-12-25T12:00:61Z",
+        "2026-12-25T12:00:00+02:60",
+        // Past the last time there is.
+        "9999-12-30T22:00:01Z",
+        "9999-12-31T23:59:59Z",
+    ] {
+        assert_eq!(rfc3339(text), None, "{text:?}");
+    }
+}
+
+#[test]
 fn a_client_s_key_is_a_public_p256_key_and_kept_as_its_four_members() {
     let mut sent = key();
     sent["kid"] = json!("2026-12");
@@ -85,7 +145,7 @@ fn unsafe_settings_are_refused() {
         &|settings| settings.issuers = vec!["http://gitlab.com".to_owned()],
         &|settings| settings.issuers = vec!["https://gitlab.com?a".to_owned()],
         &|settings| settings.issuers = vec!["https://a.test".to_owned(), "https://a.test".to_owned()],
-        &|settings| settings.timeout = Duration::seconds(0),
+        &|settings| settings.timeout = Duration::from_secs(0),
         &|settings| settings.most = 0,
     ] {
         assert!(with(change).is_err());

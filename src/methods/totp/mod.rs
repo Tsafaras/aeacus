@@ -26,12 +26,13 @@
 //! code up (OWASP ASVS 5.0 requirement 11.2.2: "possible to replace keys ... and re-encrypt data").
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, Mac};
+use jiff::Timestamp;
 use rand::TryRng;
 use rand::rngs::SysRng;
 use serde::Deserialize;
@@ -71,7 +72,7 @@ pub const RECOVERY_CODES: usize = 10;
 /// plain hash to be enough for a lookup secret.
 const RECOVERY_BYTES: usize = 15;
 /// A secret never confirmed is deleted this long after it was made, and the retention.
-const UNCONFIRMED: Duration = Duration::hours(1);
+const UNCONFIRMED: Duration = Duration::from_hours(1);
 
 /// Who it is asked of, and the tries it allows.
 ///
@@ -198,8 +199,8 @@ fn hotp(key: &[u8], counter: u64, digits: u32) -> Option<u32> {
 
 /// RFC 6238 section 4.2: T, the number of time steps since the epoch (T0 = 0), "where the default floor
 /// function is used"; a 64-bit number, as it asks for the years past 2038.
-fn time_step(at: DateTime<Utc>) -> u64 {
-    u64::try_from(at.timestamp().div_euclid(PERIOD)).unwrap_or(0)
+fn time_step(at: Timestamp) -> u64 {
+    u64::try_from(at.as_second().div_euclid(PERIOD)).unwrap_or(0)
 }
 
 /// The time step a code is of: the server's, the one before (RFC 6238 section 5.2: "at most one time
@@ -207,7 +208,7 @@ fn time_step(at: DateTime<Utc>) -> u64 {
 /// one after `last`, the last step accepted (section 5.2: the verifier "MUST NOT accept the second
 /// attempt of the OTP after the successful validation"). All three are compared, each in constant time,
 /// whatever the code. Else why not, for the audit log.
-fn step_of(key: &[u8], code: &str, now: DateTime<Utc>, last: u64) -> Result<u64, &'static str> {
+fn step_of(key: &[u8], code: &str, now: Timestamp, last: u64) -> Result<u64, &'static str> {
     let current = time_step(now);
     let (mut fresh, mut used) = (None, false);
     for step in [current.saturating_sub(1), current, current.saturating_add(1)] {
@@ -446,7 +447,7 @@ impl Totp {
         user: Option<&User>,
         ticket: Option<&Secret<String>>,
         given: &Given,
-        now: DateTime<Utc>,
+        now: Timestamp,
         trail: &mut Trail,
     ) -> Result<Checked, AuthError> {
         let quiet = core.config.second_step_lifetime;
@@ -726,7 +727,7 @@ impl Proof for TotpProof {
         self.ticket.as_ref()
     }
 
-    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError> {
         self.store.redeem(self.used.clone(), grant, now).await
     }
 
@@ -755,12 +756,12 @@ impl SignInMethod for Totp {
             "digits": DIGITS,
             "period": PERIOD,
             "max_attempts": self.settings.attempts,
-            "ticket_lifetime": config.second_step_lifetime.num_seconds(),
+            "ticket_lifetime": config.second_step_lifetime.as_secs(),
         })
     }
 
     /// A secret never confirmed goes an hour after it was made, and `kept` more; one turned on never.
-    async fn delete_expired(&self, now: DateTime<Utc>, kept: Duration) -> Result<u64, StoreError> {
+    async fn delete_expired(&self, now: Timestamp, kept: Duration) -> Result<u64, StoreError> {
         let made_before = now - UNCONFIRMED - kept;
         in_batches(|limit| self.store.delete_unconfirmed(made_before, limit)).await
     }

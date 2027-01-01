@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -22,7 +22,7 @@ use crate::store::{Store, UserChange};
 const MOST: u32 = 20;
 
 /// A client to add: a key's, or an issuer's, running out at `expires_at` if given.
-fn new_client(keyed: bool, expires_at: Option<DateTime<Utc>>) -> NewClient {
+fn new_client(keyed: bool, expires_at: Option<Timestamp>) -> NewClient {
     let credential = if keyed {
         Credential::Key(json!({"kty": "EC", "crv": "P-256", "x": "x", "y": "y"}))
     } else {
@@ -41,7 +41,7 @@ fn new_client(keyed: bool, expires_at: Option<DateTime<Utc>>) -> NewClient {
 }
 
 /// A client added to a user at `now`.
-async fn client<S: ClientStore>(store: &S, user: &User, keyed: bool, now: DateTime<Utc>) -> Client {
+async fn client<S: ClientStore>(store: &S, user: &User, keyed: bool, now: Timestamp) -> Client {
     let new = new_client(keyed, None);
     store
         .add_client(user.id, &new, MOST, now, entry())
@@ -52,7 +52,7 @@ async fn client<S: ClientStore>(store: &S, user: &User, keyed: bool, now: DateTi
 }
 
 /// An assertion nobody used, good until `expires_at`.
-fn assertion(expires_at: DateTime<Utc>) -> Assertion {
+fn assertion(expires_at: Timestamp) -> Assertion {
     Assertion {
         jti_hash: hash(),
         expires_at,
@@ -60,7 +60,7 @@ fn assertion(expires_at: DateTime<Utc>) -> Assertion {
 }
 
 /// Uses a client at `now`: whether it got a token.
-async fn used<S: ClientStore>(store: &S, id: Uuid, assertion: Option<&Assertion>, now: DateTime<Utc>) -> bool {
+async fn used<S: ClientStore>(store: &S, id: Uuid, assertion: Option<&Assertion>, now: Timestamp) -> bool {
     let user = store.use_client(id, assertion, now, now, entry()).await;
     user.unwrap().is_some()
 }

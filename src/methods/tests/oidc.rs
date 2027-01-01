@@ -9,7 +9,7 @@ struct Nowhere;
 
 #[async_trait]
 impl OidcStore for Nowhere {
-    async fn save_flow(&self, _: &NewFlow, _: DateTime<Utc>) -> Result<(), StoreError> {
+    async fn save_flow(&self, _: &NewFlow, _: Timestamp) -> Result<(), StoreError> {
         Ok(())
     }
     async fn flow(&self, _: &Secret<String>) -> Result<Option<Flow>, StoreError> {
@@ -20,7 +20,7 @@ impl OidcStore for Nowhere {
         _: &Secret<String>,
         _: &Secret<String>,
         _: &Account,
-        _: DateTime<Utc>,
+        _: Timestamp,
         _: AuditEntry,
     ) -> Result<bool, StoreError> {
         Ok(false)
@@ -28,19 +28,13 @@ impl OidcStore for Nowhere {
     async fn answered(&self, _: &Secret<String>) -> Result<Option<Answered>, StoreError> {
         Ok(None)
     }
-    async fn redeem(
-        &self,
-        _: &Secret<String>,
-        _: Link,
-        _: Grant,
-        _: DateTime<Utc>,
-    ) -> Result<Option<Linked>, StoreError> {
+    async fn redeem(&self, _: &Secret<String>, _: Link, _: Grant, _: Timestamp) -> Result<Option<Linked>, StoreError> {
         Ok(None)
     }
-    async fn end_reused(&self, _: &Secret<String>, _: DateTime<Utc>) -> Result<u64, StoreError> {
+    async fn end_reused(&self, _: &Secret<String>, _: Timestamp) -> Result<u64, StoreError> {
         Ok(0)
     }
-    async fn save_link(&self, _: &NewLink, _: DateTime<Utc>) -> Result<(), StoreError> {
+    async fn save_link(&self, _: &NewLink, _: Timestamp) -> Result<(), StoreError> {
         Ok(())
     }
     async fn start_link(
@@ -49,7 +43,7 @@ impl OidcStore for Nowhere {
         _: &str,
         _: &Secret<String>,
         _: &Secret<String>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) -> Result<Option<Uuid>, StoreError> {
         Ok(None)
     }
@@ -62,12 +56,12 @@ impl OidcStore for Nowhere {
         _: Uuid,
         _: Uuid,
         _: &str,
-        _: DateTime<Utc>,
+        _: Timestamp,
         _: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         Ok(None)
     }
-    async fn delete_expired_flows(&self, _: DateTime<Utc>, _: DateTime<Utc>, _: u32) -> Result<u64, StoreError> {
+    async fn delete_expired_flows(&self, _: Timestamp, _: Timestamp, _: u32) -> Result<u64, StoreError> {
         Ok(0)
     }
 }
@@ -148,7 +142,7 @@ fn unsafe_settings_are_refused() {
         assert!(refused.is_err());
     }
     let mut settings = OidcSettings::new(vec![Provider::google("id", secret())]);
-    settings.lifetime = Duration::seconds(3600);
+    settings.lifetime = Duration::from_secs(3600);
     assert!(Oidc::new(Arc::new(Nowhere), settings).is_err());
     let mut settings = OidcSettings::new(vec![Provider::google("id", secret())]);
     settings.roots = Some("no certificate".to_owned());

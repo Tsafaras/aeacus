@@ -4,7 +4,9 @@
 //! following no redirect (`calls`). The document, the keys and the signatures checked by them are
 //! `methods::issuers`'s.
 
-use chrono::{DateTime, Duration, Utc};
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
 use reqwest::RequestBuilder;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, USER_AGENT};
 use serde::de::{DeserializeOwned, Error, IgnoredAny};
@@ -125,10 +127,10 @@ pub(super) struct Start<'a> {
     pub nonce: &'a str,
     pub verifier: &'a Secret<String>,
     pub callback: &'a str,
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
     /// For a flow that proves a user again, when it was started: the provider is asked to
     /// authenticate the user, and its answer taken only if it says it did since.
-    pub again: Option<DateTime<Utc>>,
+    pub again: Option<Timestamp>,
 }
 
 /// The HTTP client every provider is called with, and what is kept of each issuer.
@@ -138,7 +140,7 @@ pub(super) struct Http {
 }
 
 impl Http {
-    pub(super) fn new(timeout: std::time::Duration, roots: Option<&str>) -> Result<Self, String> {
+    pub(super) fn new(timeout: Duration, roots: Option<&str>) -> Result<Self, String> {
         let client = client(timeout, roots, "providers'")?;
         Ok(Self {
             issuers: Issuers::new(client.clone()),
@@ -269,7 +271,7 @@ impl Http {
             why => why,
         })?;
         // Step 9.
-        if said.exp <= start.now.timestamp() as f64 {
+        if said.exp <= start.now.as_second() as f64 {
             return Err(refused("expired_token", "the ID token has run out"));
         }
         // Step 11.
@@ -319,8 +321,8 @@ impl Http {
                 let authenticated_at = match start.again.filter(|_| provider.held_to_auth_time()) {
                     None => None,
                     Some(since) => {
-                        let at = said.auth_time.and_then(|at| DateTime::from_timestamp(at as i64, 0));
-                        let at = at.filter(|at| *at >= since - Duration::seconds(CLOCKS_APART));
+                        let at = said.auth_time.and_then(|at| Timestamp::from_second(at as i64).ok());
+                        let at = at.filter(|at| since - *at <= SignedDuration::from_secs(CLOCKS_APART));
                         let stale = "no auth_time since the flow was started, though max_age was sent";
                         Some(at.ok_or_else(|| refused("not_authenticated_again", stale))?)
                     }

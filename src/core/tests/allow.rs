@@ -1,4 +1,4 @@
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -12,7 +12,7 @@ fn input(email: &str, verified: bool) -> HookInput {
         claims,
         authentication_method: "oidc".to_owned(),
         account_role: None,
-        at: Utc::now(),
+        at: Timestamp::now(),
     }
 }
 

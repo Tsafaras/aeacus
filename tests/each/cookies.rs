@@ -570,7 +570,7 @@ async fn a_request_that_could_not_be_checked_is_refused_and_keeps_its_cookies() 
             response.headers().contains_key("set-cookie"),
         )
     };
-    let exp = chrono::Utc::now().timestamp() + 600;
+    let exp = jiff::Timestamp::now().as_second() + 600;
     let claims = json!({"iss": ISSUER, "aud": AUDIENCE, "sub": Uuid::new_v4(), "sid": Uuid::new_v4(), "exp": exp});
     let token = keys.sign(claims.as_object().unwrap()).unwrap();
     let good = browser(Some(token.expose()), Some("abc"));

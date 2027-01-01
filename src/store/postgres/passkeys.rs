@@ -2,7 +2,8 @@
 //! ceremonies' challenges in `passkey_challenges`, which no other method's store reads.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -10,7 +11,7 @@ use super::audit::record;
 use super::identities::insert;
 use super::sessions::grant as make;
 use super::users::{lock_user, user};
-use super::{PgStore, failed};
+use super::{PgStore, at, failed};
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{Identity, User};
@@ -22,7 +23,7 @@ use crate::store::trace;
 fn challenge_of(row: &sqlx::postgres::PgRow) -> Result<Challenge, sqlx::Error> {
     Ok(Challenge {
         state: row.try_get("state")?,
-        created_at: row.try_get("created_at")?,
+        created_at: at(row, "created_at")?,
     })
 }
 
@@ -33,13 +34,13 @@ impl PasskeyStore for PgStore {
         id: Uuid,
         user_id: Option<Uuid>,
         state: &serde_json::Value,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), StoreError> {
         trace::query("INSERT INTO passkey_challenges (id, user_id, state, created_at) VALUES ($1, $2, $3, $4)")
             .bind(id)
             .bind(user_id)
             .bind(state)
-            .bind(now)
+            .bind(now.to_sqlx())
             .execute(&self.pool)
             .await
             .map_err(failed)?;
@@ -108,7 +109,7 @@ impl PasskeyStore for PgStore {
                 id: row.try_get("id")?,
                 credential_id: row.try_get("subject")?,
                 name: row.try_get("name")?,
-                created_at: row.try_get("created_at")?,
+                created_at: at(row, "created_at")?,
             })
         };
         rows.iter()
@@ -121,7 +122,7 @@ impl PasskeyStore for PgStore {
         &self,
         user_id: Uuid,
         new: &NewPasskey,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -141,7 +142,7 @@ impl PasskeyStore for PgStore {
         .bind(&new.credential)
         .bind(i64::from(new.sign_count))
         .bind(&new.name)
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -170,7 +171,7 @@ impl PasskeyStore for PgStore {
         Ok(true)
     }
 
-    async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // One lock order: the user's row, then what is the user's (its passkey), then a session. Whatever
         // is found gone below, the transaction is dropped, and nothing is used up.
@@ -209,12 +210,12 @@ impl PasskeyStore for PgStore {
         Ok(signed_in)
     }
 
-    async fn delete_expired_challenges(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+    async fn delete_expired_challenges(&self, made_before: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let deleted = trace::query(
             "DELETE FROM passkey_challenges WHERE id IN (SELECT id FROM passkey_challenges \
              WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
-        .bind(made_before)
+        .bind(made_before.to_sqlx())
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await;

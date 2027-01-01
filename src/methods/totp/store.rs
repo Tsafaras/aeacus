@@ -3,7 +3,7 @@
 //! tries, and the hashes of its recovery codes.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::core::audit::AuditEntry;
@@ -85,7 +85,7 @@ pub trait TotpStore: Send + Sync {
     async fn recovery_codes_left(&self, user_id: Uuid) -> Result<Option<u32>, StoreError>;
     /// Saves a secret not yet confirmed, in place of one never confirmed: false when the user has one
     /// confirmed, which is kept, or is gone.
-    async fn save_secret(&self, user_id: Uuid, sealed: &Sealed, now: DateTime<Utc>) -> Result<bool, StoreError>;
+    async fn save_secret(&self, user_id: Uuid, sealed: &Sealed, now: Timestamp) -> Result<bool, StoreError>;
     /// Counts one try at the user's second step, in the same step as it reads the secret, so that tries
     /// made at once are each counted, whatever ticket or session they come with (RFC 4226 section 7.3:
     /// "across login sessions"). The count starts over when the last try was at or before `quiet_before`.
@@ -94,20 +94,20 @@ pub trait TotpStore: Send + Sync {
         &self,
         user_id: Uuid,
         recovery_hash: Option<&Secret<String>>,
-        now: DateTime<Utc>,
-        quiet_before: DateTime<Utc>,
+        now: Timestamp,
+        quiet_before: Timestamp,
     ) -> Result<Option<Attempt>, StoreError>;
     /// Uses a right try up, once, with its ticket, and makes what is granted in the same step, under the
     /// user's lock: None when the code's time step is no longer after the last accepted, the recovery
     /// code or the ticket is gone, the secret is no longer the one checked, or nothing could be made.
-    async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+    async fn redeem(&self, used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError>;
     /// Uses a right try up and puts these recovery codes, as their hashes, in place of all the user's,
     /// in one step under the user's lock: false when the try is no longer good, and nothing changed.
     async fn replace_recovery_codes(
         &self,
         used: Use,
         hashes: Vec<Secret<String>>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<bool, StoreError>;
     /// Removes the user's second step, its secret and its recovery codes: with `used`, only if that try
@@ -117,12 +117,12 @@ pub trait TotpStore: Send + Sync {
         &self,
         user_id: Uuid,
         used: Option<Use>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<bool, StoreError>;
     /// Deletes secrets never confirmed made before `made_before`, `limit` at most, in one short step
     /// that waits for no row another request holds: how many it deleted.
-    async fn delete_unconfirmed(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+    async fn delete_unconfirmed(&self, made_before: Timestamp, limit: u32) -> Result<u64, StoreError>;
     /// How many secrets, confirmed or not, are under each key id. A key is no longer needed once none
     /// is under it.
     async fn count_by_key(&self) -> Result<Vec<(String, u64)>, StoreError>;

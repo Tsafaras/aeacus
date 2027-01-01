@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::Utc;
+use jiff::Timestamp;
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use p256::pkcs8::EncodePrivateKey;
@@ -455,7 +455,7 @@ pub async fn token(State(server): Provided, Path(tenant): Path<String>, headers:
     let Some(grant) = redeemed(server, &form, client_ok).filter(|grant| grant.tenant == tenant) else {
         return bad_grant();
     };
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let (email, verified) = grant
         .emails
         .first()
@@ -846,7 +846,7 @@ pub fn at_provider(started: &Started, tenant: &str, sub: &str, emails: &[(&str, 
         auth_time: started
             .asked
             .contains_key("max_age")
-            .then(|| Utc::now().timestamp() + 1),
+            .then(|| Timestamp::now().as_second() + 1),
     };
     server().codes.lock().unwrap().insert(code.clone(), grant);
     code

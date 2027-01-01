@@ -2,7 +2,8 @@
 //! `magic_link_flows`, which no other method's store reads.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -10,7 +11,7 @@ use super::audit::record;
 use super::identities::has_identity;
 use super::sessions::grant as make;
 use super::users::{confirm, lock_user, stamp_email, user};
-use super::{PgStore, failed};
+use super::{PgStore, at, at_or_never, failed};
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{EMAIL, User};
@@ -29,7 +30,7 @@ async fn end_session(
     connection: &mut sqlx::PgConnection,
     user_id: Uuid,
     session_id: Option<Uuid>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(), sqlx::Error> {
     let Some(session_id) = session_id else { return Ok(()) };
     let ended = trace::query("DELETE FROM sessions WHERE id = $1")
@@ -52,7 +53,7 @@ impl MagicLinkStore for PgStore {
         token_hash: &Secret<String>,
         flow: Option<NewFlow>,
         again: Option<Uuid>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: Option<AuditEntry>,
     ) -> Result<(), StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -67,7 +68,7 @@ impl MagicLinkStore for PgStore {
             .bind(flow.id)
             .bind(user.id)
             .bind(flow.code_challenge.expose())
-            .bind(now)
+            .bind(now.to_sqlx())
             .bind(again)
             .execute(&mut *tx)
             .await
@@ -82,7 +83,7 @@ impl MagicLinkStore for PgStore {
         .bind(user.id)
         .bind(confirmation)
         .bind(flow_id)
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -111,7 +112,7 @@ impl MagicLinkStore for PgStore {
         .await
         .map_err(failed)?;
         let Some(row) = row else { return Ok(None) };
-        let saved_at: DateTime<Utc> = row.try_get("created_at").map_err(failed)?;
+        let saved_at = at(&row, "created_at").map_err(failed)?;
         let found = user(&mut connection, row.try_get("user_id").map_err(failed)?).await;
         Ok(found.map_err(failed)?.map(|user| LinkToken { user, saved_at }))
     }
@@ -122,7 +123,7 @@ impl MagicLinkStore for PgStore {
         token_hash: &Secret<String>,
         confirm_address: bool,
         then: AfterLink,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<Redeemed>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // Whose it is, unlocked, then the user's row locked first (`lock_user`).
@@ -157,7 +158,7 @@ impl MagicLinkStore for PgStore {
             let issued =
                 trace::query("UPDATE magic_link_flows SET code_issued_at = $2, auth_code_hash = $3 WHERE id = $1")
                     .bind(flow_id)
-                    .bind(now)
+                    .bind(now.to_sqlx())
                     .bind(code_hash.expose())
                     .execute(&mut *tx)
                     .await
@@ -200,7 +201,7 @@ impl MagicLinkStore for PgStore {
         &self,
         auth_code_hash: &Secret<String>,
         verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<CodeTry>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // Whose it is, unlocked; the user's row locked first (`lock_user`), then the flow's.
@@ -224,8 +225,8 @@ impl MagicLinkStore for PgStore {
         .map_err(failed)?;
         let Some(row) = row else { return Ok(None) };
         let flow_id: Uuid = row.try_get("id").map_err(failed)?;
-        let code_issued_at: Option<DateTime<Utc>> = row.try_get("code_issued_at").map_err(failed)?;
-        let used_at: Option<DateTime<Utc>> = row.try_get("code_used_at").map_err(failed)?;
+        let code_issued_at = at_or_never(&row, "code_issued_at").map_err(failed)?;
+        let used_at = at_or_never(&row, "code_used_at").map_err(failed)?;
         let session_id: Option<Uuid> = row.try_get("session_id").map_err(failed)?;
         let asked_by: Option<Uuid> = row.try_get("asked_by").map_err(failed)?;
         let challenge = Secret::new(row.try_get("code_challenge").map_err(failed)?);
@@ -238,7 +239,7 @@ impl MagicLinkStore for PgStore {
             // One guess at the verifier: whoever intercepted the code gets no second.
             trace::query("UPDATE magic_link_flows SET code_used_at = $2 WHERE id = $1")
                 .bind(flow_id)
-                .bind(now)
+                .bind(now.to_sqlx())
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
@@ -260,7 +261,7 @@ impl MagicLinkStore for PgStore {
         &self,
         auth_code_hash: &Secret<String>,
         grant: Grant,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Result<User, NotUsed>, StoreError> {
         let user_id = grant.user_id();
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -282,7 +283,7 @@ impl MagicLinkStore for PgStore {
         .map_err(failed)?;
         let Some(row) = row else { return Ok(Err(NotUsed::Gone)) };
         let flow_id: Uuid = row.try_get("id").map_err(failed)?;
-        let used_at: Option<DateTime<Utc>> = row.try_get("code_used_at").map_err(failed)?;
+        let used_at = at_or_never(&row, "code_used_at").map_err(failed)?;
         // The single use: of two requests with one code, the second finds it used, and the session the
         // first made is ended, as for any second use.
         if used_at.is_some() {
@@ -294,7 +295,7 @@ impl MagicLinkStore for PgStore {
         // The row stays, marked with the session it made if it made one, until the code would have run out.
         trace::query("UPDATE magic_link_flows SET code_used_at = $2, session_id = $3 WHERE id = $1")
             .bind(flow_id)
-            .bind(now)
+            .bind(now.to_sqlx())
             .bind(grant.new_session())
             .execute(&mut *tx)
             .await
@@ -307,12 +308,12 @@ impl MagicLinkStore for PgStore {
         Ok(signed_in.ok_or(NotUsed::Gone))
     }
 
-    async fn delete_expired_links(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+    async fn delete_expired_links(&self, saved_before: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let deleted = trace::query(
             "DELETE FROM magic_link_tokens WHERE token_hash IN (SELECT token_hash FROM \
              magic_link_tokens WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
-        .bind(saved_before)
+        .bind(saved_before.to_sqlx())
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await;
@@ -321,16 +322,16 @@ impl MagicLinkStore for PgStore {
 
     async fn delete_expired_flows(
         &self,
-        unopened_before: DateTime<Utc>,
-        code_issued_before: DateTime<Utc>,
+        unopened_before: Timestamp,
+        code_issued_before: Timestamp,
         limit: u32,
     ) -> Result<u64, StoreError> {
         let deleted = trace::query(
             "DELETE FROM magic_link_flows WHERE id IN (SELECT id FROM magic_link_flows WHERE \
              (code_issued_at IS NULL AND created_at < $1) OR code_issued_at < $2 LIMIT $3 FOR UPDATE SKIP LOCKED)",
         )
-        .bind(unopened_before)
-        .bind(code_issued_before)
+        .bind(unopened_before.to_sqlx())
+        .bind(code_issued_before.to_sqlx())
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await;

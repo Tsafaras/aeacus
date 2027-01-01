@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 
@@ -78,20 +78,20 @@ fn failed(error: sqlx::Error) -> StoreError {
 }
 
 /// A time as it is kept: the microseconds since the epoch, in UTC.
-fn micros(at: DateTime<Utc>) -> i64 {
-    at.timestamp_micros()
+fn micros(at: Timestamp) -> i64 {
+    at.as_microsecond()
 }
 
 /// A time kept, read back.
-fn time(micros: i64) -> Result<DateTime<Utc>, sqlx::Error> {
-    DateTime::from_timestamp_micros(micros).ok_or_else(|| sqlx::Error::Decode(format!("{micros} is no time").into()))
+fn time(micros: i64) -> Result<Timestamp, sqlx::Error> {
+    Timestamp::from_microsecond(micros).map_err(|_| sqlx::Error::Decode(format!("{micros} is no time").into()))
 }
 
-fn at(row: &SqliteRow, column: &str) -> Result<DateTime<Utc>, sqlx::Error> {
+fn at(row: &SqliteRow, column: &str) -> Result<Timestamp, sqlx::Error> {
     time(row.try_get(column)?)
 }
 
-fn at_or_never(row: &SqliteRow, column: &str) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+fn at_or_never(row: &SqliteRow, column: &str) -> Result<Option<Timestamp>, sqlx::Error> {
     row.try_get::<Option<i64>, _>(column)?.map(time).transpose()
 }
 
@@ -115,7 +115,10 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<SqlitePool, sqlx
 /// The core's tables: always applied.
 pub const CORE: Migrations = Migrations {
     owner: "core",
-    steps: &[include_str!("../../../migrations/sqlite/core/0001_core.sql")],
+    steps: &[
+        include_str!("../../../migrations/sqlite/core/0001_core.sql"),
+        include_str!("../../../migrations/sqlite/core/0002_last_time.sql"),
+    ],
 };
 
 /// The tables of e-mailed codes ([`crate::methods::email_code`]).
@@ -154,7 +157,10 @@ pub const PASSKEYS: Migrations = Migrations {
 #[cfg(feature = "clients")]
 pub const CLIENTS: Migrations = Migrations {
     owner: crate::methods::clients::NAME,
-    steps: &[include_str!("../../../migrations/sqlite/clients/0001_clients.sql")],
+    steps: &[
+        include_str!("../../../migrations/sqlite/clients/0001_clients.sql"),
+        include_str!("../../../migrations/sqlite/clients/0002_last_time.sql"),
+    ],
 };
 
 /// The table of signing in with a provider ([`crate::methods::oidc`]).
@@ -197,7 +203,7 @@ pub async fn migrate(pool: &SqlitePool, methods: &[Migrations]) -> Result<usize,
             trace::query("INSERT INTO auth_migrations (owner, step, applied_at) VALUES ($1, $2, $3)")
                 .bind(set.owner)
                 .bind(i64::try_from(number + 1).unwrap_or(i64::MAX))
-                .bind(micros(Utc::now()))
+                .bind(micros(Timestamp::now()))
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;

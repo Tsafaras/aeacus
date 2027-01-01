@@ -3,7 +3,8 @@
 //! by the other's.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use super::audit::record;
 use super::identities::{insert, linked};
 use super::users::lock_user;
-use super::{PgStore, failed};
+use super::{PgStore, at, at_or_never, failed};
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::Identity;
@@ -26,15 +27,15 @@ fn answered_of(row: &PgRow) -> Result<Answered, sqlx::Error> {
     Ok(Answered {
         provider: row.try_get("provider")?,
         code_challenge: Secret::new(row.try_get("code_challenge")?),
-        code_issued_at: row.try_get("code_issued_at")?,
-        used: row.try_get::<Option<DateTime<Utc>>, _>("code_used_at")?.is_some(),
+        code_issued_at: at(row, "code_issued_at")?,
+        used: at_or_never(row, "code_used_at")?.is_some(),
         again: row.try_get("again")?,
         account: Account {
             // Forgotten once the code is traded.
             subject: row.try_get::<Option<String>, _>("subject")?.unwrap_or_default(),
             email: row.try_get("email")?,
             email_verified: row.try_get("email_verified")?,
-            authenticated_at: row.try_get("authenticated_at")?,
+            authenticated_at: at_or_never(row, "authenticated_at")?,
         },
     })
 }
@@ -47,7 +48,7 @@ macro_rules! answered_columns {
 
 #[async_trait]
 impl OidcStore for PgStore {
-    async fn save_flow(&self, new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError> {
+    async fn save_flow(&self, new: &NewFlow, now: Timestamp) -> Result<(), StoreError> {
         trace::query(
             "INSERT INTO oidc_flows (id, state_hash, browser_hash, provider, code_challenge, redirect_to, again, \
              created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -59,7 +60,7 @@ impl OidcStore for PgStore {
         .bind(new.code_challenge.expose())
         .bind(&new.redirect_to)
         .bind(new.again)
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&self.pool)
         .await
         .map_err(failed)?;
@@ -81,7 +82,7 @@ impl OidcStore for PgStore {
                 provider: row.try_get("provider")?,
                 browser_hash: Secret::new(row.try_get("browser_hash")?),
                 redirect_to: row.try_get("redirect_to")?,
-                created_at: row.try_get("created_at")?,
+                created_at: at(&row, "created_at")?,
                 link: row.try_get("user_id")?,
                 again: row.try_get("again")?,
             })
@@ -94,7 +95,7 @@ impl OidcStore for PgStore {
         state_hash: &Secret<String>,
         code_hash: &Secret<String>,
         account: &Account,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<bool, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -105,11 +106,11 @@ impl OidcStore for PgStore {
         )
         .bind(state_hash.expose())
         .bind(code_hash.expose())
-        .bind(now)
+        .bind(now.to_sqlx())
         .bind(&account.subject)
         .bind(&account.email)
         .bind(account.email_verified)
-        .bind(account.authenticated_at)
+        .bind(account.authenticated_at.map(ToSqlx::to_sqlx))
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -139,7 +140,7 @@ impl OidcStore for PgStore {
         code_hash: &Secret<String>,
         link: Link,
         grant: Grant,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<Linked>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // The user's row first (the one lock order), then the flow: of two trades of one code at once, the
@@ -153,7 +154,7 @@ impl OidcStore for PgStore {
              email_verified = false, authenticated_at = NULL WHERE code_hash = $1 AND kind = 'sign_in' AND code_used_at IS NULL",
         )
         .bind(code_hash.expose())
-        .bind(now)
+        .bind(now.to_sqlx())
         .bind(grant.new_session())
         .execute(&mut *tx)
         .await
@@ -165,7 +166,7 @@ impl OidcStore for PgStore {
         Ok(Some(linked))
     }
 
-    async fn end_reused(&self, code_hash: &Secret<String>, now: DateTime<Utc>) -> Result<u64, StoreError> {
+    async fn end_reused(&self, code_hash: &Secret<String>, now: Timestamp) -> Result<u64, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
         // Its refresh tokens go with it (ON DELETE CASCADE), and the bearer check refuses its access tokens.
         let ended = trace::query(
@@ -185,7 +186,7 @@ impl OidcStore for PgStore {
         Ok(1)
     }
 
-    async fn save_link(&self, new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError> {
+    async fn save_link(&self, new: &NewLink, now: Timestamp) -> Result<(), StoreError> {
         trace::query(
             "INSERT INTO oidc_flows (id, kind, start_hash, user_id, link_session_id, provider, code_challenge, \
              redirect_to, created_at) VALUES ($1, 'link', $2, $3, $4, $5, $6, $7, $8)",
@@ -197,7 +198,7 @@ impl OidcStore for PgStore {
         .bind(&new.provider)
         .bind(new.code_challenge.expose())
         .bind(&new.redirect_to)
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&self.pool)
         .await
         .map_err(failed)?;
@@ -210,7 +211,7 @@ impl OidcStore for PgStore {
         provider: &str,
         state_hash: &Secret<String>,
         browser_hash: &Secret<String>,
-        made_after: DateTime<Utc>,
+        made_after: Timestamp,
     ) -> Result<Option<Uuid>, StoreError> {
         // The single use: of two browsers sent with one start, the second finds no row.
         trace::query_scalar(
@@ -221,7 +222,7 @@ impl OidcStore for PgStore {
         .bind(provider)
         .bind(state_hash.expose())
         .bind(browser_hash.expose())
-        .bind(made_after)
+        .bind(made_after.to_sqlx())
         .fetch_optional(&self.pool)
         .await
         .map_err(failed)
@@ -254,7 +255,7 @@ impl OidcStore for PgStore {
         user_id: Uuid,
         session_id: Uuid,
         subject: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -272,7 +273,7 @@ impl OidcStore for PgStore {
         .bind(code_hash.expose())
         .bind(user_id)
         .bind(session_id)
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -290,16 +291,16 @@ impl OidcStore for PgStore {
 
     async fn delete_expired_flows(
         &self,
-        unanswered_before: DateTime<Utc>,
-        issued_before: DateTime<Utc>,
+        unanswered_before: Timestamp,
+        issued_before: Timestamp,
         limit: u32,
     ) -> Result<u64, StoreError> {
         let deleted = trace::query(
             "DELETE FROM oidc_flows WHERE id IN (SELECT id FROM oidc_flows \
              WHERE (code_issued_at IS NULL AND created_at < $1) OR code_issued_at < $2 LIMIT $3 FOR UPDATE SKIP LOCKED)",
         )
-        .bind(unanswered_before)
-        .bind(issued_before)
+        .bind(unanswered_before.to_sqlx())
+        .bind(issued_before.to_sqlx())
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await;

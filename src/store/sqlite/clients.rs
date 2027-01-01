@@ -2,7 +2,7 @@
 //! used in `auth_client_assertions`, which no other method's store reads.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
@@ -57,7 +57,7 @@ impl ClientStore for SqliteStore {
         user_id: Uuid,
         new: &NewClient,
         most: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Added, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -99,7 +99,7 @@ impl ClientStore for SqliteStore {
         let client = client_of(&row).map_err(failed)?;
         record(&mut *tx, &entry).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
-        Ok(Added::Client(client))
+        Ok(Added::Client(Box::new(client)))
     }
 
     async fn clients(&self, user_id: Uuid) -> Result<Vec<Client>, StoreError> {
@@ -137,7 +137,7 @@ impl ClientStore for SqliteStore {
         &self,
         user_id: Uuid,
         id: Uuid,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Client>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -164,8 +164,8 @@ impl ClientStore for SqliteStore {
         &self,
         id: Uuid,
         assertion: Option<&Assertion>,
-        now: DateTime<Utc>,
-        stamp_before: DateTime<Utc>,
+        now: Timestamp,
+        stamp_before: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<User>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -214,7 +214,7 @@ impl ClientStore for SqliteStore {
         Ok(Some(used))
     }
 
-    async fn delete_expired_clients(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+    async fn delete_expired_clients(&self, before: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let turn = self.turn().await.map_err(failed)?;
         let deleted = trace::query(
             "DELETE FROM auth_clients WHERE id IN (SELECT id FROM auth_clients \
@@ -227,7 +227,7 @@ impl ClientStore for SqliteStore {
         Ok(deleted.map_err(failed)?.rows_affected())
     }
 
-    async fn delete_expired_assertions(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+    async fn delete_expired_assertions(&self, before: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let turn = self.turn().await.map_err(failed)?;
         let deleted = trace::query(
             "DELETE FROM auth_client_assertions WHERE rowid IN (SELECT rowid FROM auth_client_assertions \

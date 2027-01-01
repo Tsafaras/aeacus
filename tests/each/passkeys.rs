@@ -9,6 +9,7 @@ use crate::harness;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::common::leaks::{Part, Probe, Recording, Rule, Situation, check};
 use crate::common::*;
@@ -20,7 +21,7 @@ use aeacus::{PasskeySettings, Passkeys, Secret, SignInMethod, TotpKeys};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{Duration, Utc};
+use jiff::Timestamp;
 use rcgen::{KeyPair, PublicKeyData as _, SignatureAlgorithm, SigningKey as _};
 use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_RSA_SHA256};
 use serde::Serialize;
@@ -1247,12 +1248,12 @@ async fn a_challenge_that_ran_out_is_deleted() {
     let h = harness!(|_| {}, None, PASSKEYS);
     let (id, _) = ask(&h).await;
     let count = || h.db.count("passkey_challenges", "id", id.as_str().unwrap());
-    h.service.delete_expired(Duration::hours(1)).await.unwrap();
+    h.service.delete_expired(Duration::from_hours(1)).await.unwrap();
     assert_eq!(count().await, 1);
     // Aged rather than the clock moved: the tests share a database.
     h.db.age("passkey_challenges", "id", id.as_str().unwrap(), 2 * 86_400)
         .await;
-    let deleted = h.service.delete_expired(Duration::hours(1)).await.unwrap();
+    let deleted = h.service.delete_expired(Duration::from_hours(1)).await.unwrap();
     assert!(deleted.methods["passkeys"] >= 1, "{deleted:?}");
     assert_eq!(count().await, 0);
 }
@@ -1428,7 +1429,7 @@ impl Part for PasskeysPart {
     async fn prepare(&self, _: Situation, user: Option<&Account>, store: &TestStore) {
         // A sign-in's challenge, made as the route makes one, then given the probe's id.
         let method = Passkeys::new(Arc::new(store.clone()), settings()).unwrap();
-        let made = method.challenge(Utc::now()).await.unwrap();
+        let made = method.challenge(Timestamp::now()).await.unwrap();
         let made = made["challenge_id"].as_str().unwrap();
         let db = store.db();
         db.delete("passkey_challenges", "id", CHALLENGE).await;
@@ -1454,7 +1455,7 @@ impl Part for PasskeysPart {
             sign_count: 0,
             name: "Phone".to_owned(),
         };
-        let added = store.add_passkey(user.id, &new, Utc::now(), entry("identity_added"));
+        let added = store.add_passkey(user.id, &new, Timestamp::now(), entry("identity_added"));
         assert!(added.await.unwrap().is_some());
     }
 }

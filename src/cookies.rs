@@ -8,7 +8,9 @@
 //! (draft-ietf-httpbis-rfc6265bis-22, in the RFC Editor's queue), which browsers follow.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -16,7 +18,7 @@ use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
 use tokio::sync::OnceCell;
 
 use crate::core::audit::Origin;
@@ -34,11 +36,11 @@ const LARGEST: usize = 4096;
 /// How long the pair a refresh token was renewed for is handed to the requests that come with that
 /// same token: long enough for the requests one page makes at once to arrive, and no longer. The
 /// crate's own figure: no standard names one.
-const AT_ONCE: i64 = 2;
+const AT_ONCE: u64 = 2;
 
 /// One renewal, and when it was started: what every request that came with its refresh token is given.
 struct Renewal {
-    started: DateTime<Utc>,
+    started: Timestamp,
     renewed: OnceCell<Result<Session, AuthError>>,
 }
 
@@ -60,7 +62,7 @@ pub struct SessionCookies {
     access: String,
     refresh: String,
     secure: bool,
-    refresh_age: i64,
+    refresh_age: u64,
     refusal: Arc<dyn Fn(AuthError) -> Response + Send + Sync>,
     /// The renewals of the last moments, by the hash of the refresh token each came with.
     renewals: Arc<Mutex<HashMap<String, Arc<Renewal>>>>,
@@ -97,7 +99,7 @@ impl SessionCookies {
             access: name("aeacus_access"),
             refresh: name("aeacus_refresh"),
             secure,
-            refresh_age: config.session_inactivity.num_seconds(),
+            refresh_age: config.session_inactivity.as_secs(),
             refusal: Arc::new(refuse),
             renewals: Arc::default(),
         }
@@ -136,7 +138,7 @@ impl SessionCookies {
         self
     }
 
-    fn cookie(&self, name: &str, value: &str, max_age: i64) -> Option<HeaderValue> {
+    fn cookie(&self, name: &str, value: &str, max_age: impl Display) -> Option<HeaderValue> {
         if name.len() + value.len() > LARGEST {
             tracing::warn!(
                 name,
@@ -287,7 +289,7 @@ impl SessionCookies {
     async fn renew(&self, service: &AuthService, from: Origin, token: Secret<String>) -> Result<Session, AuthError> {
         let now = service.core().clock.now();
         let renewal = self.renewals.lock().ok().map(|mut renewals| {
-            renewals.retain(|_, renewal| now - renewal.started < Duration::seconds(AT_ONCE));
+            renewals.retain(|_, renewal| renewal.started > now - Duration::from_secs(AT_ONCE));
             let new = || Renewal {
                 started: now,
                 renewed: OnceCell::new(),

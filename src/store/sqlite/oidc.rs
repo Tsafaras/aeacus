@@ -3,7 +3,7 @@
 //! by the other's.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 use uuid::Uuid;
@@ -47,7 +47,7 @@ macro_rules! answered_columns {
 
 #[async_trait]
 impl OidcStore for SqliteStore {
-    async fn save_flow(&self, new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError> {
+    async fn save_flow(&self, new: &NewFlow, now: Timestamp) -> Result<(), StoreError> {
         let turn = self.turn().await.map_err(failed)?;
         trace::query(
             "INSERT INTO auth_oidc_flows (id, state_hash, browser_hash, provider, code_challenge, redirect_to, again, \
@@ -95,7 +95,7 @@ impl OidcStore for SqliteStore {
         state_hash: &Secret<String>,
         code_hash: &Secret<String>,
         account: &Account,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<bool, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -140,7 +140,7 @@ impl OidcStore for SqliteStore {
         code_hash: &Secret<String>,
         link: Link,
         grant: Grant,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<Linked>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock: of two trades of one code at once, the
@@ -166,7 +166,7 @@ impl OidcStore for SqliteStore {
         Ok(Some(linked))
     }
 
-    async fn end_reused(&self, code_hash: &Secret<String>, now: DateTime<Utc>) -> Result<u64, StoreError> {
+    async fn end_reused(&self, code_hash: &Secret<String>, now: Timestamp) -> Result<u64, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // Its refresh tokens go with it (ON DELETE CASCADE), and the bearer check refuses its access tokens.
         let ended = trace::query(
@@ -186,7 +186,7 @@ impl OidcStore for SqliteStore {
         Ok(1)
     }
 
-    async fn save_link(&self, new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError> {
+    async fn save_link(&self, new: &NewLink, now: Timestamp) -> Result<(), StoreError> {
         let turn = self.turn().await.map_err(failed)?;
         trace::query(
             "INSERT INTO auth_oidc_flows (id, kind, start_hash, user_id, link_session_id, provider, code_challenge, \
@@ -212,7 +212,7 @@ impl OidcStore for SqliteStore {
         provider: &str,
         state_hash: &Secret<String>,
         browser_hash: &Secret<String>,
-        made_after: DateTime<Utc>,
+        made_after: Timestamp,
     ) -> Result<Option<Uuid>, StoreError> {
         let turn = self.turn().await.map_err(failed)?;
         // The single use: of two browsers sent with one start, the second finds no row.
@@ -257,7 +257,7 @@ impl OidcStore for SqliteStore {
         user_id: Uuid,
         session_id: Uuid,
         subject: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -293,8 +293,8 @@ impl OidcStore for SqliteStore {
 
     async fn delete_expired_flows(
         &self,
-        unanswered_before: DateTime<Utc>,
-        issued_before: DateTime<Utc>,
+        unanswered_before: Timestamp,
+        issued_before: Timestamp,
         limit: u32,
     ) -> Result<u64, StoreError> {
         let turn = self.turn().await.map_err(failed)?;

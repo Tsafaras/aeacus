@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 const BACKEND: Backend = Backend::of(module_path!());
 
 const DAY: i64 = 86_400;
-const HOUR: chrono::Duration = chrono::Duration::hours(1);
+const HOUR: std::time::Duration = std::time::Duration::from_hours(1);
 /// The least wait between two tries to tell of a session.
 const WAIT: i64 = 60;
 

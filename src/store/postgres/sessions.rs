@@ -1,14 +1,17 @@
 //! Sessions, how each was authenticated, and their refresh tokens: `sessions`, `refresh_tokens`.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use sqlx::types::Json as SqlJson;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::audit::record;
 use super::users::{lock_user, user};
-use super::{PgStore, failed};
+use super::{PgStore, at, at_or_never, failed};
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{AmrEntry, Ticket};
@@ -22,11 +25,7 @@ use crate::store::{
 /// ticket for the second step, or steps of a session that exists; and its entry in the audit log. False
 /// when that session is no longer there, or not the user's: the caller then makes nothing, and its
 /// transaction is dropped.
-pub(super) async fn grant(
-    connection: &mut PgConnection,
-    grant: &Grant,
-    now: DateTime<Utc>,
-) -> Result<bool, sqlx::Error> {
+pub(super) async fn grant(connection: &mut PgConnection, grant: &Grant, now: Timestamp) -> Result<bool, sqlx::Error> {
     let made = make(connection, grant, now).await?;
     if made {
         record(&mut *connection, grant.entry()).await?;
@@ -35,11 +34,7 @@ pub(super) async fn grant(
 }
 
 /// The same without its entry, for the linking step, which writes its own around it.
-pub(super) async fn make(
-    connection: &mut PgConnection,
-    grant: &Grant,
-    now: DateTime<Utc>,
-) -> Result<bool, sqlx::Error> {
+pub(super) async fn make(connection: &mut PgConnection, grant: &Grant, now: Timestamp) -> Result<bool, sqlx::Error> {
     match grant {
         Grant::Session(new) => {
             // A user banned, or deleted, since the proof was checked gets no session, and nothing is
@@ -60,7 +55,7 @@ pub(super) async fn make(
             .bind(new.session_id)
             .bind(SqlJson(&new.step))
             .bind(&new.account_role)
-            .bind(now)
+            .bind(now.to_sqlx())
             .execute(&mut *connection)
             .await?;
             Ok(true)
@@ -90,11 +85,7 @@ pub(super) async fn make(
 }
 
 /// A session with its first refresh token and how it was authenticated.
-async fn create_session(
-    connection: &mut PgConnection,
-    new: &NewSession,
-    now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+async fn create_session(connection: &mut PgConnection, new: &NewSession, now: Timestamp) -> Result<(), sqlx::Error> {
     trace::query(
         "INSERT INTO sessions (id, user_id, amr, account_role, created_at, device_name, address) \
          VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -103,7 +94,7 @@ async fn create_session(
     .bind(new.user_id)
     .bind(SqlJson(&new.steps))
     .bind(&new.account_role)
-    .bind(now)
+    .bind(now.to_sqlx())
     .bind(&new.seen.device_name)
     .bind(address(&new.seen))
     .execute(&mut *connection)
@@ -111,12 +102,12 @@ async fn create_session(
     trace::query("INSERT INTO refresh_tokens (token_hash, session_id, created_at) VALUES ($1, $2, $3)")
         .bind(new.refresh_token_hash.expose())
         .bind(new.id)
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&mut *connection)
         .await?;
     trace::query("UPDATE users SET last_sign_in_at = $2, updated_at = $2 WHERE id = $1")
         .bind(new.user_id)
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&mut *connection)
         .await?;
     let Some(limit) = new.limit else { return Ok(()) };
@@ -150,8 +141,8 @@ fn kept(row: &sqlx::postgres::PgRow) -> Result<Kept, sqlx::Error> {
     Ok(Kept {
         id: row.try_get("id")?,
         steps: steps.0,
-        created_at: row.try_get("created_at")?,
-        refreshed_at: row.try_get("refreshed_at")?,
+        created_at: at(row, "created_at")?,
+        refreshed_at: at_or_never(row, "refreshed_at")?,
         seen: Seen {
             device_name: row.try_get("device_name")?,
             address: address.and_then(|address| address.parse().ok()),
@@ -208,7 +199,7 @@ impl Sessions for PgStore {
             session_id: row.try_get("session_id").map_err(failed)?,
             step: step.0,
             account_role: row.try_get("account_role").map_err(failed)?,
-            created_at: row.try_get("created_at").map_err(failed)?,
+            created_at: at(&row, "created_at").map_err(failed)?,
         }))
     }
 
@@ -258,7 +249,7 @@ impl Sessions for PgStore {
         seen: &Seen,
         reuse_interval: Duration,
         outlived: Outlived,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Rotation, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -281,8 +272,8 @@ impl Sessions for PgStore {
         let Some(locked) = locked else {
             return Ok(Rotation::NotFound);
         };
-        let created_at = locked.try_get("created_at").map_err(failed)?;
-        let refreshed_at = locked.try_get("refreshed_at").map_err(failed)?;
+        let created_at = at(&locked, "created_at").map_err(failed)?;
+        let refreshed_at = at_or_never(&locked, "refreshed_at").map_err(failed)?;
         // Whether a token was issued from it (it was used), and whether one of those was used in turn.
         let row = trace::query(
             "SELECT t.id, t.revoked_at, \
@@ -299,13 +290,13 @@ impl Sessions for PgStore {
         .map_err(failed)?;
         let Some(row) = row else { return Ok(Rotation::NotFound) };
         let id: i64 = row.try_get("id").map_err(failed)?;
-        let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at").map_err(failed)?;
+        let revoked_at = at_or_never(&row, "revoked_at").map_err(failed)?;
         let used: bool = row.try_get("used").map_err(failed)?;
         let child_used: bool = row.try_get("child_used").map_err(failed)?;
 
         // Reuse: a used token sent again that is neither racing nor an answer lost, or one revoked
         // without being used. Told before the session's age, so a reuse is always audited as one.
-        let reuse = revoked_at.is_some_and(|first_use| !(used && (now < first_use + reuse_interval || !child_used)));
+        let reuse = revoked_at.is_some_and(|first_use| !(used && (first_use > now - reuse_interval || !child_used)));
         let ended = outlived.which(created_at, refreshed_at);
         if reuse || ended.is_some() {
             trace::query("DELETE FROM sessions WHERE id = $1")
@@ -328,13 +319,13 @@ impl Sessions for PgStore {
             None => {
                 trace::query("UPDATE refresh_tokens SET revoked_at = $2 WHERE id = $1")
                     .bind(id)
-                    .bind(now)
+                    .bind(now.to_sqlx())
                     .execute(&mut *tx)
                     .await
                     .map_err(failed)?;
             }
             // Racing: a sibling, nothing revoked. A used token's `revoked_at` is its first use.
-            Some(first_use) if now < first_use + reuse_interval => {}
+            Some(first_use) if first_use > now - reuse_interval => {}
             // The answer lost: the unused tokens issued from it before give way to the new one.
             Some(_) => {
                 trace::query(
@@ -343,7 +334,7 @@ impl Sessions for PgStore {
                 )
                 .bind(session_id)
                 .bind(token_hash.expose())
-                .bind(now)
+                .bind(now.to_sqlx())
                 .execute(&mut *tx)
                 .await
                 .map_err(failed)?;
@@ -355,7 +346,7 @@ impl Sessions for PgStore {
         .bind(replacement_hash.expose())
         .bind(session_id)
         .bind(token_hash.expose())
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -364,7 +355,7 @@ impl Sessions for PgStore {
              device_name = $4, address = $5 WHERE id = $1",
         )
         .bind(session_id)
-        .bind(now)
+        .bind(now.to_sqlx())
         .bind(account_role)
         .bind(&seen.device_name)
         .bind(address(seen))
@@ -409,9 +400,9 @@ impl Sessions for PgStore {
         Ok(ended.rows_affected())
     }
 
-    async fn signed_in_users(&self, made_by: DateTime<Utc>, limit: u32) -> Result<Vec<Uuid>, StoreError> {
+    async fn signed_in_users(&self, made_by: Timestamp, limit: u32) -> Result<Vec<Uuid>, StoreError> {
         trace::query_scalar("SELECT DISTINCT user_id FROM sessions WHERE created_at <= $1 LIMIT $2")
-            .bind(made_by)
+            .bind(made_by.to_sqlx())
             .bind(i64::from(limit))
             .fetch_all(&self.pool)
             .await
@@ -420,8 +411,8 @@ impl Sessions for PgStore {
 
     async fn claim_ended(
         &self,
-        now: DateTime<Utc>,
-        claimed_before: DateTime<Utc>,
+        now: Timestamp,
+        claimed_before: Timestamp,
         limit: u32,
     ) -> Result<Vec<Ended>, StoreError> {
         // The rows it can lock at once: another server claiming just then takes others.
@@ -430,8 +421,8 @@ impl Sessions for PgStore {
              (SELECT session_id FROM ended_sessions WHERE claimed_at IS NULL OR claimed_at < $2 \
              ORDER BY claimed_at NULLS FIRST LIMIT $3 FOR UPDATE SKIP LOCKED) RETURNING session_id, user_id, tries",
         )
-        .bind(now)
-        .bind(claimed_before)
+        .bind(now.to_sqlx())
+        .bind(claimed_before.to_sqlx())
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await

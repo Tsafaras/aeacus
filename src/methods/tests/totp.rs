@@ -1,13 +1,11 @@
-use chrono::TimeZone;
-
 use super::*;
 use crate::core::audit::AuditEntry;
 
 /// The shared secret of both RFCs' test vectors.
 const KEY: &[u8] = b"12345678901234567890";
 
-fn at(seconds: i64) -> DateTime<Utc> {
-    Utc.timestamp_opt(seconds, 0).unwrap()
+fn at(seconds: i64) -> Timestamp {
+    Timestamp::from_second(seconds).unwrap()
 }
 
 /// A method on a store that is never asked.
@@ -21,34 +19,34 @@ impl TotpStore for NoStore {
     async fn recovery_codes_left(&self, _: Uuid) -> Result<Option<u32>, StoreError> {
         Ok(None)
     }
-    async fn save_secret(&self, _: Uuid, _: &Sealed, _: DateTime<Utc>) -> Result<bool, StoreError> {
+    async fn save_secret(&self, _: Uuid, _: &Sealed, _: Timestamp) -> Result<bool, StoreError> {
         Ok(false)
     }
     async fn attempt(
         &self,
         _: Uuid,
         _: Option<&Secret<String>>,
-        _: DateTime<Utc>,
-        _: DateTime<Utc>,
+        _: Timestamp,
+        _: Timestamp,
     ) -> Result<Option<Attempt>, StoreError> {
         Ok(None)
     }
-    async fn redeem(&self, _: Use, _: Grant, _: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, _: Use, _: Grant, _: Timestamp) -> Result<Option<User>, StoreError> {
         Ok(None)
     }
     async fn replace_recovery_codes(
         &self,
         _: Use,
         _: Vec<Secret<String>>,
-        _: DateTime<Utc>,
+        _: Timestamp,
         _: AuditEntry,
     ) -> Result<bool, StoreError> {
         Ok(false)
     }
-    async fn remove(&self, _: Uuid, _: Option<Use>, _: DateTime<Utc>, _: AuditEntry) -> Result<bool, StoreError> {
+    async fn remove(&self, _: Uuid, _: Option<Use>, _: Timestamp, _: AuditEntry) -> Result<bool, StoreError> {
         Ok(false)
     }
-    async fn delete_unconfirmed(&self, _: DateTime<Utc>, _: u32) -> Result<u64, StoreError> {
+    async fn delete_unconfirmed(&self, _: Timestamp, _: u32) -> Result<u64, StoreError> {
         Ok(0)
     }
     async fn count_by_key(&self) -> Result<Vec<(String, u64)>, StoreError> {

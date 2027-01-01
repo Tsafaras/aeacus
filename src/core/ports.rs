@@ -4,7 +4,7 @@
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::core::error::AuthError;
@@ -14,7 +14,7 @@ use crate::core::secret::Secret;
 /// What time it is. A test's clock is moved by hand.
 pub trait Clock: Send + Sync {
     /// The time now.
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> Timestamp;
 }
 
 /// The system's clock, to the microsecond: what PostgreSQL keeps, so a time answered is the time stored.
@@ -22,9 +22,9 @@ pub trait Clock: Send + Sync {
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        let now = Utc::now();
-        DateTime::from_timestamp_micros(now.timestamp_micros()).unwrap_or(now)
+    fn now(&self) -> Timestamp {
+        let now = Timestamp::now();
+        Timestamp::from_microsecond(now.as_microsecond()).unwrap_or(now)
     }
 }
 
@@ -77,7 +77,7 @@ pub struct HookInput {
     /// stands for, or to refuse.
     pub account_role: Option<String>,
     /// When the token is issued.
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 /// The host application's say over a token's claims, each time one is issued; and once more before a user

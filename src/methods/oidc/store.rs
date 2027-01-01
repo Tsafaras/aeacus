@@ -5,7 +5,7 @@
 //! kinds, and each statement reads one kind alone: a code made for one is never taken by the other.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::core::audit::AuditEntry;
@@ -63,7 +63,7 @@ pub struct Flow {
     /// Where the browser lands with the code.
     pub redirect_to: String,
     /// When the browser was sent to the provider.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// For a link's flow, the user it links to; None for a sign-in's.
     pub link: Option<Uuid>,
     /// Whether it was started to prove a user again ([`NewFlow::again`]).
@@ -81,7 +81,7 @@ pub struct Account {
     pub email_verified: bool,
     /// When the provider says the user authenticated (the ID token's `auth_time`), for a flow that
     /// proves a user again and was held to it: the time of the step it adds.
-    pub authenticated_at: Option<DateTime<Utc>>,
+    pub authenticated_at: Option<Timestamp>,
 }
 
 /// A flow whose provider answered: its code was issued.
@@ -92,7 +92,7 @@ pub struct Answered {
     /// The app's PKCE challenge, which the code is traded against.
     pub code_challenge: Secret<String>,
     /// When the code was issued.
-    pub code_issued_at: DateTime<Utc>,
+    pub code_issued_at: Timestamp,
     /// Whether the code was traded already.
     pub used: bool,
     /// Whether its flow was started to prove a user again ([`NewFlow::again`]).
@@ -117,7 +117,7 @@ pub struct LinkAnswered {
 #[async_trait]
 pub trait OidcStore: Send + Sync {
     /// Keeps a flow as its browser is sent to the provider.
-    async fn save_flow(&self, new: &NewFlow, now: DateTime<Utc>) -> Result<(), StoreError>;
+    async fn save_flow(&self, new: &NewFlow, now: Timestamp) -> Result<(), StoreError>;
     /// The flow of a state's hash, while the state is not used: left as it is.
     async fn flow(&self, state_hash: &Secret<String>) -> Result<Option<Flow>, StoreError>;
     /// Uses the state up, once, and keeps with its flow the code's hash and the account the provider vouched
@@ -127,7 +127,7 @@ pub trait OidcStore: Send + Sync {
         state_hash: &Secret<String>,
         code_hash: &Secret<String>,
         account: &Account,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<bool, StoreError>;
     /// The sign-in's flow of a code's hash, used or not, until it is deleted: left as it is.
@@ -140,15 +140,15 @@ pub trait OidcStore: Send + Sync {
         code_hash: &Secret<String>,
         link: Link,
         grant: Grant,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<Linked>, StoreError>;
     /// Ends the session a sign-in's code that was traded made, with its refresh tokens: how many (RFC
     /// 6749 section 4.1.2: a code used twice "SHOULD revoke (when possible) all tokens previously issued
     /// based on that authorization code"). The audit log is told in the same step
     /// ([`AuditEntry::session_ended`], [`crate::methods::CODE_REUSED`]).
-    async fn end_reused(&self, code_hash: &Secret<String>, now: DateTime<Utc>) -> Result<u64, StoreError>;
+    async fn end_reused(&self, code_hash: &Secret<String>, now: Timestamp) -> Result<u64, StoreError>;
     /// Keeps a link's flow as a user signed in starts it.
-    async fn save_link(&self, new: &NewLink, now: DateTime<Utc>) -> Result<(), StoreError>;
+    async fn save_link(&self, new: &NewLink, now: Timestamp) -> Result<(), StoreError>;
     /// Uses a link's start up, once, in one statement, if it is for this provider and was made after
     /// `made_after`, and keeps the state's and the browser's key's hashes in its place: the user it is
     /// for, or None.
@@ -158,7 +158,7 @@ pub trait OidcStore: Send + Sync {
         provider: &str,
         state_hash: &Secret<String>,
         browser_hash: &Secret<String>,
-        made_after: DateTime<Utc>,
+        made_after: Timestamp,
     ) -> Result<Option<Uuid>, StoreError>;
     /// The link's flow of a code's hash, used or not, until it is deleted: left as it is.
     async fn answered_link(&self, code_hash: &Secret<String>) -> Result<Option<LinkAnswered>, StoreError>;
@@ -172,7 +172,7 @@ pub trait OidcStore: Send + Sync {
         user_id: Uuid,
         session_id: Uuid,
         subject: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError>;
     /// Deletes flows never answered, made before `unanswered_before`, and flows whose code was issued
@@ -180,8 +180,8 @@ pub trait OidcStore: Send + Sync {
     /// holds: how many it deleted.
     async fn delete_expired_flows(
         &self,
-        unanswered_before: DateTime<Utc>,
-        issued_before: DateTime<Utc>,
+        unanswered_before: Timestamp,
+        issued_before: Timestamp,
         limit: u32,
     ) -> Result<u64, StoreError>;
 }

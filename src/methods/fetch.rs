@@ -2,18 +2,18 @@
 //! and one fetch of it at a time.
 
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
-use chrono::Duration;
 use reqwest::header::{CACHE_CONTROL, HeaderMap};
 use reqwest::{RequestBuilder, StatusCode};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
 /// The least, the most and, without a `max-age`, the time a discovery document or a key set is kept.
-const KEPT_LEAST: i64 = 300;
-const KEPT_MOST: i64 = 86_400;
-const KEPT_DEFAULT: i64 = 3_600;
+const KEPT_LEAST: u64 = 300;
+const KEPT_MOST: u64 = 86_400;
+const KEPT_DEFAULT: u64 = 3_600;
 /// The least time, in seconds, between two fetches of an issuer's keys for a `kid` they lack.
-pub(crate) const REFETCH_EVERY: i64 = 60;
+pub(crate) const REFETCH_EVERY: u64 = 60;
 
 /// Why a call or its answer was refused, for the audit log.
 pub(crate) type Why = &'static str;
@@ -96,16 +96,16 @@ pub(crate) fn kept_for(headers: &HeaderMap) -> Duration {
     let mut seconds = KEPT_DEFAULT;
     for directive in directives {
         if directive == "no-store" || directive == "no-cache" {
-            return Duration::seconds(KEPT_LEAST);
+            return Duration::from_secs(KEPT_LEAST);
         }
         if let Some(age) = directive
             .strip_prefix("max-age=")
             .and_then(|age| age.parse::<i64>().ok())
         {
-            seconds = age;
+            seconds = u64::try_from(age).unwrap_or(0);
         }
     }
-    Duration::seconds(seconds.clamp(KEPT_LEAST, KEPT_MOST))
+    Duration::from_secs(seconds.clamp(KEPT_LEAST, KEPT_MOST))
 }
 
 #[cfg(test)]

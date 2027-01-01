@@ -5,9 +5,10 @@
 //! token), the store decides it, under its own locks.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::core::audit::AuditEntry;
@@ -201,9 +202,9 @@ pub struct Kept {
     /// How it was authenticated, newest first.
     pub steps: Vec<AmrEntry>,
     /// When it was made.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// When it was last renewed, if ever.
-    pub refreshed_at: Option<DateTime<Utc>>,
+    pub refreshed_at: Option<Timestamp>,
     /// Where it was last used from: the renewal's, else the sign-in's.
     pub seen: Seen,
 }
@@ -226,14 +227,14 @@ pub struct Ended {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outlived {
     /// A session made before this time is too old.
-    pub made_before: DateTime<Utc>,
+    pub made_before: Timestamp,
     /// A session last used before this time went unused too long.
-    pub used_before: DateTime<Utc>,
+    pub used_before: Timestamp,
 }
 
 impl Outlived {
     /// Which limit a session is past, for the audit log: None while it is good.
-    pub fn which(&self, created_at: DateTime<Utc>, refreshed_at: Option<DateTime<Utc>>) -> Option<&'static str> {
+    pub fn which(&self, created_at: Timestamp, refreshed_at: Option<Timestamp>) -> Option<&'static str> {
         if created_at < self.made_before {
             Some("session_too_old")
         } else if refreshed_at.unwrap_or(created_at) < self.used_before {
@@ -280,7 +281,7 @@ pub struct UserChange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserAfter {
     /// When that user was made.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// That user's id, which orders users made at the same time.
     pub id: Uuid,
 }
@@ -315,7 +316,7 @@ pub enum Expired {
     /// Refresh tokens revoked before this time.
     RevokedRefreshTokens {
         /// Revoked before this.
-        revoked_before: DateTime<Utc>,
+        revoked_before: Timestamp,
     },
     /// Sessions that have no refresh token left.
     SessionsWithoutRefreshToken,
@@ -324,17 +325,17 @@ pub enum Expired {
     /// Audit entries written before this time.
     AuditEntries {
         /// Written before this.
-        written_before: DateTime<Utc>,
+        written_before: Timestamp,
     },
     /// Users made by signing up, never confirmed, last e-mailed before this time.
     UnconfirmedSignUps {
         /// Last e-mailed before this.
-        emailed_before: DateTime<Utc>,
+        emailed_before: Timestamp,
     },
     /// Tickets for a second step made before this time.
     Tickets {
         /// Made before this.
-        made_before: DateTime<Utc>,
+        made_before: Timestamp,
     },
 }
 
@@ -359,12 +360,7 @@ pub trait Users: Send + Sync {
     ) -> Result<(Vec<User>, u64), StoreError>;
     /// The user made, with its address as its first way in (an identity of kind
     /// [`crate::core::model::EMAIL`]), or None when the address is taken.
-    async fn create_user(
-        &self,
-        new: NewUser,
-        now: DateTime<Utc>,
-        entry: AuditEntry,
-    ) -> Result<Option<User>, StoreError>;
+    async fn create_user(&self, new: NewUser, now: Timestamp, entry: AuditEntry) -> Result<Option<User>, StoreError>;
     /// Changes the user, in one step under its lock. A change to its own metadata that would leave more
     /// than `most` bytes of it, the whole once merged, as compact JSON, saves no part of itself: of changes
     /// at once, none passes the limit with another. A change to anything else is not held to it, so that a
@@ -374,7 +370,7 @@ pub trait Users: Send + Sync {
         id: Uuid,
         change: UserChange,
         most: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Changed, StoreError>;
     /// Whether there was one to delete.
@@ -386,8 +382,8 @@ pub trait Users: Send + Sync {
     async fn claim_email(
         &self,
         id: Uuid,
-        now: DateTime<Utc>,
-        interval: chrono::Duration,
+        now: Timestamp,
+        interval: Duration,
         allowed: &(dyn Fn() -> bool + Sync),
     ) -> Result<EmailClaim, StoreError>;
 }
@@ -452,9 +448,9 @@ pub trait Sessions: Send + Sync {
         replacement_hash: &Secret<String>,
         account_role: Option<&str>,
         seen: &Seen,
-        reuse_interval: chrono::Duration,
+        reuse_interval: Duration,
         outlived: Outlived,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Rotation, StoreError>;
     /// Ends sessions of the user, with their refresh tokens: how many. What is written of it, made from
@@ -473,15 +469,15 @@ pub trait Sessions: Send + Sync {
     /// limit, given way, or gone with its user.
     async fn claim_ended(
         &self,
-        now: DateTime<Utc>,
-        claimed_before: DateTime<Utc>,
+        now: Timestamp,
+        claimed_before: Timestamp,
         limit: u32,
     ) -> Result<Vec<Ended>, StoreError>;
     /// Forgets sessions that ended: told of, or given up on.
     async fn forget_ended(&self, session_ids: &[Uuid]) -> Result<(), StoreError>;
     /// Users who have a session made at or before `made_by`, `limit` at most, in no order: whose
     /// sessions an admin ending everyone's ends, a user at a time, each under its own lock.
-    async fn signed_in_users(&self, made_by: DateTime<Utc>, limit: u32) -> Result<Vec<Uuid>, StoreError>;
+    async fn signed_in_users(&self, made_by: Timestamp, limit: u32) -> Result<Vec<Uuid>, StoreError>;
 }
 
 /// What became of a way in asked to be removed.
@@ -576,7 +572,7 @@ pub trait Identities: Send + Sync {
         user_id: Uuid,
         kind: &str,
         subject: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError>;
     /// Removes a way in of a user's, under the user's lock, never its last. `entry` is written about the
@@ -590,7 +586,7 @@ pub trait Identities: Send + Sync {
     /// and the account its second: of two at once, one makes the user. None, making nothing, when none
     /// of these holds any longer, or the account is another user's. What is written of it is
     /// [`Linked::entries`]'s to say.
-    async fn link_identity(&self, link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
+    async fn link_identity(&self, link: Link, grant: Grant, now: Timestamp) -> Result<Option<Linked>, StoreError>;
 }
 
 /// The audit log.

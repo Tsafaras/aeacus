@@ -4,11 +4,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fmt::Debug;
+use std::time::Duration;
 
 use aeacus::{
     AuthConfig, ClientSettings, EmailCodeSettings, MagicLinkSettings, OidcSettings, PasskeySettings, TotpSettings,
 };
-use chrono::Duration;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -62,7 +62,7 @@ fn the_core_settings_are_read_over_their_defaults() {
     same(&read::<AuthConfig>(named.clone()).unwrap(), &made);
     // Lengths of time are whole seconds; one that may be absent is named the same way.
     let config = with("session_lifetime", json!(86_400)).unwrap();
-    assert_eq!(config.session_lifetime, Some(Duration::days(1)));
+    assert_eq!(config.session_lifetime, Some(Duration::from_hours(24)));
     assert_eq!(config.client_id(), "https://example.com");
     assert_eq!(with("client_id", json!("app")).unwrap().client_id(), "app");
     let config = with("redirect_allow_list", json!(["https://*.example.com/**"])).unwrap();
@@ -96,6 +96,12 @@ fn the_core_settings_are_read_over_their_defaults() {
     );
     let unsafe_one = with("access_token_lifetime", json!(5)).unwrap();
     assert!(unsafe_one.validate().unwrap_err().contains("access token"));
+    // No length of time is negative, and none too long passes for a short one.
+    for name in ["expired_retention", "session_lifetime"] {
+        assert!(with(name, json!(-1)).unwrap_err().contains("`-1`"));
+        let endless = with(name, json!(i64::MAX)).unwrap().validate();
+        assert!(endless.unwrap_err().contains("seconds"));
+    }
 }
 
 #[test]
@@ -125,7 +131,7 @@ fn each_method_s_settings_are_read_over_their_defaults() {
         &MagicLinkSettings::default(),
     );
     let link = read::<MagicLinkSettings>(json!({ "code_lifetime": 60 })).unwrap();
-    assert_eq!(link.code_lifetime, Duration::seconds(60));
+    assert_eq!(link.code_lifetime, Duration::from_secs(60));
     assert_eq!(link.lifetime, MagicLinkSettings::default().lifetime);
     let long = read::<MagicLinkSettings>(json!({ "lifetime": 6000 })).unwrap();
     assert!(long.validate().unwrap_err().contains("lifetime"));
@@ -184,7 +190,7 @@ fn each_method_s_settings_are_read_over_their_defaults() {
     );
     assert_eq!(
         read::<OidcSettings>(json!({ "timeout": 5 })).unwrap().timeout,
-        Duration::seconds(5)
+        Duration::from_secs(5)
     );
     // A provider has a client secret: none is read.
     assert!(

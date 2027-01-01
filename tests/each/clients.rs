@@ -7,6 +7,7 @@
 use crate::harness;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::common::clients::*;
 use crate::common::leaks::{Part, Probe, Recording, Rule, Situation, check};
@@ -20,7 +21,7 @@ use aeacus::{Clients, Secret, SignInMethod};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::{Duration, Utc};
+use jiff::Timestamp;
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
@@ -216,7 +217,7 @@ async fn an_assertion_is_good_once_for_this_server_alone_and_not_for_long() {
     )
     .await
     .ok();
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     let refused = [
         // RFC 10070: the issuer identifier, as the sole audience; never the token endpoint.
         (
@@ -280,7 +281,7 @@ async fn every_refusal_of_a_client_s_key_is_the_same() {
         json!({}),
     )
     .await;
-    let body = json!({"name": "soon", "jwk": public(STRANGER_JWKS), "expires_at": (h.clock.now() + Duration::seconds(30)).to_rfc3339()});
+    let body = json!({"name": "soon", "jwk": public(STRANGER_JWKS), "expires_at": (h.clock.now() + Duration::from_secs(30)).to_string()});
     let ran_out = h
         .admin("POST", &format!("/admin/users/{}/clients", user.id), body)
         .await
@@ -483,6 +484,9 @@ async fn what_a_client_is_made_with_is_checked() {
         json!({"name": "", "jwk": key}),
         json!({"name": "a", "jwk": key, "expires_at": "2001-01-01T00:00:00Z"}),
         json!({"name": "a", "jwk": key, "expires_at": "tomorrow"}),
+        json!({"name": "a", "jwk": key, "expires_at": "29990101T000000Z"}),
+        // The last second there is ends a minute before.
+        json!({"name": "a", "jwk": key, "expires_at": "9999-12-30T22:01:00Z"}),
     ] {
         let refused = h.admin("POST", &path, body).await;
         refused.refused(400, "invalid_request");
@@ -492,6 +496,18 @@ async fn what_a_client_is_made_with_is_checked() {
     let said = h.db.audit_log().await.iter().map(Value::to_string).collect::<String>();
     assert!(!said.contains(private["d"].as_str().unwrap()));
     assert_eq!(h.admin("GET", &path, json!({})).await.ok()["clients"], json!([]));
+}
+
+#[tokio::test]
+async fn a_client_may_last_until_the_last_time_there_is() {
+    let h = harness!(|_| {}, None, CLIENTS);
+    let user = h.user(json!({})).await;
+    let path = format!("/admin/users/{}/clients", user.id);
+    let last = "9999-12-30T22:00:00.999999Z";
+    let body = json!({"name": "a", "jwk": public(STRANGER_JWKS), "expires_at": last});
+    assert_eq!(h.admin("POST", &path, body).await.ok()["expires_at"], last);
+    let kept = h.admin("GET", &path, json!({})).await;
+    assert_eq!(kept.ok()["clients"][0]["expires_at"], last);
 }
 
 #[tokio::test]
@@ -548,7 +564,7 @@ async fn a_client_revoked_or_run_out_is_deleted_after_a_while_and_an_assertion_a
         json!({}),
     )
     .await;
-    let body = json!({"name": "soon", "jwk": public(STRANGER_JWKS), "expires_at": (h.clock.now() + Duration::seconds(30)).to_rfc3339()});
+    let body = json!({"name": "soon", "jwk": public(STRANGER_JWKS), "expires_at": (h.clock.now() + Duration::from_secs(30)).to_string()});
     let ran_out = h
         .admin("POST", &format!("/admin/users/{}/clients", user.id), body)
         .await
@@ -562,14 +578,14 @@ async fn a_client_revoked_or_run_out_is_deleted_after_a_while_and_an_assertion_a
         let db = h.db.clone();
         async move { db.count(table, by, &id).await }
     };
-    h.service.delete_expired(Duration::hours(1)).await.unwrap();
+    h.service.delete_expired(Duration::from_hours(1)).await.unwrap();
     assert_eq!(count("clients", "user_id", user.id.clone()).await, 3);
     assert_eq!(count("client_assertions", "client_id", kept.clone()).await, 1);
     // Its assertion run out, it is forgotten; revoked or run out a day ago and more, a client goes.
     back(&h, "client_assertions", "expires_at", "client_id", &kept, 61).await;
     back(&h, "clients", "revoked_at", "id", &revoked, 86_400 + 60).await;
     back(&h, "clients", "expires_at", "id", &ran_out, 86_400 + 60).await;
-    let deleted = h.service.delete_expired(Duration::hours(1)).await.unwrap();
+    let deleted = h.service.delete_expired(Duration::from_hours(1)).await.unwrap();
     assert!(deleted.methods["clients"] >= 3, "{deleted:?}");
     assert_eq!(count("client_assertions", "client_id", kept.clone()).await, 0);
     for gone in [revoked, ran_out] {
@@ -589,7 +605,7 @@ fn job(h: &Harness, subject: &str) -> Value {
 /// The same of a job at an issuer.
 #[cfg(feature = "oidc")]
 fn job_at(h: &Harness, issuer: &str, subject: &str) -> Value {
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     json!({"iss": issuer, "sub": subject, "aud": ISSUER, "iat": now, "exp": now + 600, "jti": Uuid::new_v4()})
 }
 
@@ -649,7 +665,7 @@ async fn exchanges_at_once_share_one_fetch_of_an_issuer_that_is_down() {
     };
     let h = harness!(|_| {}, None, methods);
     // Signed by anyone, for a client nobody has: the issuer is asked for its keys all the same.
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     let said = json!({"iss": issuer(&tenant("down")), "sub": "a-job", "aud": ISSUER, "exp": now + 600});
     let (job_token, nobody) = (signed(STRANGER_JWKS, &said, None), Uuid::new_v4().to_string());
     let trade = || exchange(&h, &nobody, &job_token, &[]);
@@ -737,7 +753,7 @@ async fn every_refusal_of_a_ci_job_s_token_is_the_same() {
         signed(JWKS, &said, None)
     };
     let good = with(&|_| {});
-    let now = h.clock.now().timestamp();
+    let now = h.clock.now().as_second();
     let refused = [
         (
             id.clone(),
@@ -1054,7 +1070,7 @@ impl Part for ClientsPart {
     }
 
     fn probes(&self, _: &str) -> Vec<Probe> {
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let claims = json!({"iss": CLIENT, "sub": CLIENT, "aud": ISSUER, "exp": now + 600, "jti": "once"});
         // Signed by another key than the client's.
         let assertion = signed(JWKS, &claims, None);
@@ -1105,7 +1121,7 @@ impl Part for ClientsPart {
             credential: Credential::Key(public(STRANGER_JWKS)),
             expires_at: None,
         };
-        let added = store.add_client(user.id, &keyed, 20, Utc::now(), entry("client_added"));
+        let added = store.add_client(user.id, &keyed, 20, Timestamp::now(), entry("client_added"));
         let added = added.await;
         assert!(added.unwrap().client().is_some());
         #[cfg(feature = "oidc")]
@@ -1118,7 +1134,7 @@ impl Part for ClientsPart {
                 },
                 ..keyed
             };
-            let added = store.add_client(user.id, &job, 20, Utc::now(), entry("client_added"));
+            let added = store.add_client(user.id, &job, 20, Timestamp::now(), entry("client_added"));
             let added = added.await;
             assert!(added.unwrap().client().is_some());
         }

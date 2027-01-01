@@ -13,6 +13,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use aeacus::core::audit::AuditEntry;
 use aeacus::core::error::StoreError;
@@ -35,7 +36,7 @@ use aeacus::{
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{HeaderValue, Request};
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -206,18 +207,18 @@ recorded! {
         fn user_by_id(id: Uuid) -> Result<Option<Account>, StoreError>;
         fn user_by_email(email: &str) -> Result<Option<Account>, StoreError>;
         fn list_users(email: &str, after: Option<UserAfter>, limit: u64) -> Result<(Vec<Account>, u64), StoreError>;
-        fn create_user(new: NewUser, now: DateTime<Utc>, entry: AuditEntry) -> Result<Option<Account>, StoreError>;
+        fn create_user(new: NewUser, now: Timestamp, entry: AuditEntry) -> Result<Option<Account>, StoreError>;
         fn update_user(
             id: Uuid,
             change: UserChange,
             most: u32,
-            now: DateTime<Utc>,
+            now: Timestamp,
             entry: AuditEntry
         ) -> Result<Changed, StoreError>;
         fn delete_user(id: Uuid, entry: AuditEntry) -> Result<bool, StoreError>;
         fn claim_email(
             id: Uuid,
-            now: DateTime<Utc>,
+            now: Timestamp,
             interval: Duration,
             allowed: &(dyn Fn() -> bool + Sync)
         ) -> Result<EmailClaim, StoreError>;
@@ -229,11 +230,11 @@ recorded! {
             user_id: Uuid,
             kind: &str,
             subject: &str,
-            now: DateTime<Utc>,
+            now: Timestamp,
             entry: AuditEntry
         ) -> Result<Option<Identity>, StoreError>;
         fn remove_identity(user_id: Uuid, id: Uuid, entry: AuditEntry) -> Result<Removal, StoreError>;
-        fn link_identity(link: Link, grant: Grant, now: DateTime<Utc>) -> Result<Option<Linked>, StoreError>;
+        fn link_identity(link: Link, grant: Grant, now: Timestamp) -> Result<Option<Linked>, StoreError>;
     }
     Sessions {
         fn session(session_id: Uuid) -> Result<Option<Kept>, StoreError>;
@@ -247,7 +248,7 @@ recorded! {
             seen: &aeacus::store::Seen,
             reuse_interval: Duration,
             outlived: Outlived,
-            now: DateTime<Utc>,
+            now: Timestamp,
             entry: AuditEntry
         ) -> Result<Rotation, StoreError>;
         fn sign_out(
@@ -256,8 +257,8 @@ recorded! {
             scope: SignOutScope,
             entry: AuditEntry
         ) -> Result<u64, StoreError>;
-        fn signed_in_users(made_by: DateTime<Utc>, limit: u32) -> Result<Vec<Uuid>, StoreError>;
-        fn claim_ended(now: DateTime<Utc>, claimed_before: DateTime<Utc>, limit: u32) -> Result<Vec<Ended>, StoreError>;
+        fn signed_in_users(made_by: Timestamp, limit: u32) -> Result<Vec<Uuid>, StoreError>;
+        fn claim_ended(now: Timestamp, claimed_before: Timestamp, limit: u32) -> Result<Vec<Ended>, StoreError>;
         fn forget_ended(session_ids: &[Uuid]) -> Result<(), StoreError>;
     }
     AuditLog {
@@ -272,24 +273,24 @@ recorded! {
             user: &Account,
             code_hash: &Secret<String>,
             again: Option<Uuid>,
-            now: DateTime<Utc>
+            now: Timestamp
         ) -> Result<(), StoreError>;
         fn code_attempt(
             request_hash: &Secret<String>,
             session: Option<Uuid>,
-            now: DateTime<Utc>,
-            quiet_before: DateTime<Utc>
+            now: Timestamp,
+            quiet_before: Timestamp
         ) -> Result<Tried, StoreError>;
         fn redeem_code(
             request_hash: &Secret<String>,
             code_hash: &Secret<String>,
             confirm: bool,
             grant: Grant,
-            now: DateTime<Utc>
+            now: Timestamp
         ) -> Result<Result<Account, NotUsed>, StoreError>;
         fn delete_expired_codes(
-            saved_before: DateTime<Utc>,
-            tried_before: DateTime<Utc>,
+            saved_before: Timestamp,
+            tried_before: Timestamp,
             limit: u32
         ) -> Result<u64, StoreError>;
     }
@@ -300,7 +301,7 @@ recorded! {
             token_hash: &Secret<String>,
             flow: Option<NewFlow>,
             again: Option<Uuid>,
-            now: DateTime<Utc>,
+            now: Timestamp,
             entry: Option<AuditEntry>
         ) -> Result<(), StoreError>;
         fn link_token(confirmation: bool, token_hash: &Secret<String>) -> Result<Option<LinkToken>, StoreError>;
@@ -309,22 +310,22 @@ recorded! {
             token_hash: &Secret<String>,
             confirm: bool,
             then: AfterLink,
-            now: DateTime<Utc>
+            now: Timestamp
         ) -> Result<Option<Redeemed>, StoreError>;
         fn try_auth_code(
             auth_code_hash: &Secret<String>,
             verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
-            now: DateTime<Utc>
+            now: Timestamp
         ) -> Result<Option<CodeTry>, StoreError>;
         fn redeem_auth_code(
             auth_code_hash: &Secret<String>,
             grant: Grant,
-            now: DateTime<Utc>
+            now: Timestamp
         ) -> Result<Result<Account, NotUsed>, StoreError>;
-        fn delete_expired_links(saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+        fn delete_expired_links(saved_before: Timestamp, limit: u32) -> Result<u64, StoreError>;
         fn delete_expired_flows(
-            unopened_before: DateTime<Utc>,
-            code_issued_before: DateTime<Utc>,
+            unopened_before: Timestamp,
+            code_issued_before: Timestamp,
             limit: u32
         ) -> Result<u64, StoreError>;
     }
@@ -511,7 +512,7 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
     if let Some(before) = base.user_by_email(email).await.unwrap() {
         base.delete_user(before.id, entry("probed")).await.unwrap();
     }
-    let now = Utc::now();
+    let now = Timestamp::now();
     let user = match situation {
         Situation::NoUser => None,
         _ => {
@@ -522,7 +523,7 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
                 user_metadata: Json::new(),
                 app_metadata: Json::new(),
                 ban: match situation {
-                    Situation::Banned => Ban::Until(now + Duration::hours(1)),
+                    Situation::Banned => Ban::Until(now + Duration::from_hours(1)),
                     Situation::BannedNoEnd => Ban::NoEnd,
                     _ => Ban::None,
                 },
@@ -532,7 +533,7 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
         }
     };
     if let (Situation::InInterval, Some(user)) = (situation, &user) {
-        let claim = base.claim_email(user.id, now, Duration::seconds(60), &|| true).await;
+        let claim = base.claim_email(user.id, now, Duration::from_secs(60), &|| true).await;
         assert_eq!(claim.unwrap(), EmailClaim::Claimed);
     }
     for part in parts {
@@ -626,7 +627,7 @@ impl Part for EmailCodePart {
         let Some(user) = user else { return };
         let unsent = matches!(situation, Situation::InInterval | Situation::AllowanceSpent);
         let request = sha256_hex(&Secret::new(if unsent { "another's" } else { REQUEST }.to_owned()));
-        let now = Utc::now();
+        let now = Timestamp::now();
         let hash = Secret::new("0".repeat(64));
         store.save_code(&request, user, &hash, None, now).await.unwrap();
         if situation == Situation::OutOfTries {

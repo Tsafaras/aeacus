@@ -1,7 +1,9 @@
 //! The admin's calls: what the host does to its users, by its admin key or in its own process. No
 //! user is an admin: whom a host lets call these is the host's to check first.
 
-use chrono::{DateTime, Duration};
+use std::time::Duration;
+
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -57,7 +59,7 @@ fn parse_duration(text: &str) -> Option<Duration> {
         total += number * seconds;
         rest = &rest[unit..];
     }
-    Duration::try_milliseconds((total * 1000.0) as i64)
+    Some(Duration::from_millis((total * 1000.0) as u64))
 }
 
 /// The trail of what an admin did to a user.
@@ -82,9 +84,9 @@ impl AuthService {
             (Some(true), Some(duration)) => match parse_duration(duration) {
                 Some(length) if length.is_zero() => Ok(Some(Ban::NoEnd)),
                 // Checked: a length past the calendar's end is refused, not a panic.
-                Some(length) => match self.core().clock.now().checked_add_signed(length) {
-                    Some(until) => Ok(Some(Ban::Until(until))),
-                    None => Err(AuthError::validation(format!("ban_duration {duration:?} is too long"))),
+                Some(length) => match self.core().clock.now().checked_add(length) {
+                    Ok(until) => Ok(Some(Ban::Until(until))),
+                    Err(_) => Err(AuthError::validation(format!("ban_duration {duration:?} is too long"))),
                 },
                 None => Err(AuthError::validation(format!(
                     "ban_duration {duration:?} is not a duration such as 1h30m"
@@ -332,7 +334,7 @@ impl AuthService {
         if users.len() as u64 > per_page {
             users.truncate(per_page as usize);
             if let Some(last) = users.last() {
-                answer["next"] = format!("{}.{}", last.created_at.timestamp_micros(), last.id.simple()).into();
+                answer["next"] = format!("{}.{}", last.created_at.as_microsecond(), last.id.simple()).into();
             }
         }
         let now = self.core().clock.now();
@@ -346,7 +348,7 @@ impl AuthService {
 fn cursor(text: &str) -> Result<UserAfter, AuthError> {
     let after = text.split_once('.').and_then(|(micros, id)| {
         Some(UserAfter {
-            created_at: DateTime::from_timestamp_micros(micros.parse().ok()?)?,
+            created_at: Timestamp::from_microsecond(micros.parse().ok()?).ok()?,
             id: id.parse().ok()?,
         })
     });

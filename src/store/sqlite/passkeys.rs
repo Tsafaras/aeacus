@@ -2,7 +2,7 @@
 //! the ceremonies' challenges in `auth_passkey_challenges`, which no other method's store reads.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 use sqlx::types::Json as SqlJson;
@@ -35,7 +35,7 @@ impl PasskeyStore for SqliteStore {
         id: Uuid,
         user_id: Option<Uuid>,
         state: &serde_json::Value,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), StoreError> {
         let turn = self.turn().await.map_err(failed)?;
         trace::query("INSERT INTO auth_passkey_challenges (id, user_id, state, created_at) VALUES ($1, $2, $3, $4)")
@@ -127,7 +127,7 @@ impl PasskeyStore for SqliteStore {
         &self,
         user_id: Uuid,
         new: &NewPasskey,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Identity>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
@@ -176,7 +176,7 @@ impl PasskeyStore for SqliteStore {
         Ok(true)
     }
 
-    async fn redeem(&self, used: Use, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // Under the write lock. Whatever
         // is found gone below, the transaction is dropped, and nothing is used up.
@@ -215,7 +215,7 @@ impl PasskeyStore for SqliteStore {
         Ok(signed_in)
     }
 
-    async fn delete_expired_challenges(&self, made_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+    async fn delete_expired_challenges(&self, made_before: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let turn = self.turn().await.map_err(failed)?;
         let deleted = trace::query(
             "DELETE FROM auth_passkey_challenges WHERE id IN (SELECT id FROM auth_passkey_challenges \

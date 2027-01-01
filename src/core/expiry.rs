@@ -3,15 +3,16 @@
 //! all, and a host calls that on a schedule (the library starts no task of its own).
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
 
 use crate::core::config::AuthConfig;
 use crate::core::error::StoreError;
 use crate::store::Expired;
 
 /// The longest an e-mailed code or link is good for, by either method's settings.
-const LONGEST_EMAILED_PROOF: Duration = Duration::seconds(600);
+const LONGEST_EMAILED_PROOF: Duration = Duration::from_secs(600);
 
 /// How many rows one step deletes: few enough that it is over in milliseconds.
 pub const BATCH: u32 = 1000;
@@ -77,16 +78,14 @@ where
 ///
 /// What ran out is kept for `expired_retention` so that a client late with it is still told it has
 /// expired, not that it never was.
-pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> Vec<Expired> {
+pub fn rules(config: &AuthConfig, now: Timestamp, next_run_in: Duration) -> Vec<Expired> {
     // The invariant: just before any run, no audit entry is older than `audit_retention`. An entry
     // written at or after `now + next_run_in - audit_retention` is at most `audit_retention` old when
     // the next run starts, which deletes it then if it must; any entry written before that would be
     // older than allowed by then, with no run in between to delete it, so it goes now. Deleting those
     // older than `now - audit_retention` instead would leave entries up to `audit_retention +
     // next_run_in` old.
-    let next_run = now
-        .checked_add_signed(next_run_in.max(Duration::zero()))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    let next_run = now.checked_add(next_run_in).unwrap_or(Timestamp::MAX);
     let written_before = next_run - config.audit_retention;
     vec![
         Expired::RevokedRefreshTokens {
@@ -103,3 +102,7 @@ pub fn rules(config: &AuthConfig, now: DateTime<Utc>, next_run_in: Duration) -> 
         },
     ]
 }
+
+#[cfg(test)]
+#[path = "tests/expiry.rs"]
+mod tests;

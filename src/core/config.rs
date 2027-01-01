@@ -1,7 +1,8 @@
 //! The service's settings, checked before anything is served.
 
-use chrono::{DateTime, Duration, Utc};
-use serde::de::Error;
+use std::time::Duration;
+
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer};
 use url::Url;
 
@@ -119,11 +120,11 @@ pub struct AuthConfig {
     pub notify_new_address: bool,
 }
 
-pub(crate) const DAY: i64 = 86_400;
+pub(crate) const DAY: u64 = 86_400;
 
 /// A length of time held to its range, or why not: for a setting of the core's or of a method's.
-pub(crate) fn within(name: &str, value: Duration, least: i64, most: i64) -> Result<(), String> {
-    if (least..=most).contains(&value.num_seconds()) {
+pub(crate) fn within(name: &str, value: Duration, least: u64, most: u64) -> Result<(), String> {
+    if (least..=most).contains(&value.as_secs()) {
         Ok(())
     } else {
         Err(format!("the {name} must be between {least} and {most} seconds"))
@@ -132,12 +133,11 @@ pub(crate) fn within(name: &str, value: Duration, least: i64, most: i64) -> Resu
 
 /// A length of time as a host's configuration has it: whole seconds, as `GET /settings` shows them.
 pub(crate) fn seconds<'de, D: Deserializer<'de>>(from: D) -> Result<Duration, D::Error> {
-    Duration::try_seconds(i64::deserialize(from)?).ok_or_else(|| D::Error::custom("too many seconds"))
+    u64::deserialize(from).map(Duration::from_secs)
 }
 
 fn seconds_or_none<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Duration>, D::Error> {
-    let whole = |seconds| Duration::try_seconds(seconds).ok_or_else(|| D::Error::custom("too many seconds"));
-    Option::<i64>::deserialize(from)?.map(whole).transpose()
+    Ok(Option::<u64>::deserialize(from)?.map(Duration::from_secs))
 }
 
 impl AuthConfig {
@@ -156,26 +156,26 @@ impl AuthConfig {
             audience: audience.to_owned(),
             client_id: None,
             sign_up: true,
-            access_token_lifetime: Duration::seconds(3600),
+            access_token_lifetime: Duration::from_secs(3600),
             // "The expiration time is at the discretion of the authorization server" (RFC 9700 section
             // 4.14.2): a week, the figure of OAuth 2.1's own example (draft 17, section 1.3.2).
-            session_inactivity: Duration::days(7),
+            session_inactivity: Duration::from_secs(7 * DAY),
             session_lifetime: None,
             max_sessions: None,
             max_user_metadata: 2048,
-            email_interval: Duration::seconds(60),
-            refresh_reuse_interval: Duration::zero(),
-            fresh_proof: Duration::seconds(300),
-            second_step_lifetime: Duration::seconds(300),
+            email_interval: Duration::from_secs(60),
+            refresh_reuse_interval: Duration::ZERO,
+            fresh_proof: Duration::from_secs(300),
+            second_step_lifetime: Duration::from_secs(300),
             emails_per_hour: 30,
-            revoked_refresh_token_retention: Duration::days(365),
-            expired_retention: Duration::days(1),
-            audit_retention: Duration::days(90),
+            revoked_refresh_token_retention: Duration::from_secs(365 * DAY),
+            expired_retention: Duration::from_secs(DAY),
+            audit_retention: Duration::from_secs(90 * DAY),
             client_address_header: None,
             session_device_name: false,
             session_address: false,
             notify_after_failed_tries: true,
-            notify_after_away: Some(Duration::days(90)),
+            notify_after_away: Some(Duration::from_secs(90 * DAY)),
             notify_second_step_failed: true,
             notify_new_device: true,
             notify_new_address: false,
@@ -188,12 +188,12 @@ impl AuthConfig {
     }
 
     /// The limits of a session's age at `now`, as the times a store compares with.
-    pub fn outlived(&self, now: DateTime<Utc>) -> Outlived {
+    pub fn outlived(&self, now: Timestamp) -> Outlived {
         Outlived {
             // With no lifetime, the epoch: no session was made before it.
             made_before: self
                 .session_lifetime
-                .map_or(DateTime::UNIX_EPOCH, |lifetime| now - lifetime),
+                .map_or(Timestamp::UNIX_EPOCH, |lifetime| now - lifetime),
             used_before: now - self.session_inactivity,
         }
     }
@@ -236,7 +236,7 @@ impl AuthConfig {
             within(
                 "session lifetime",
                 lifetime,
-                self.session_inactivity.num_seconds(),
+                self.session_inactivity.as_secs(),
                 3650 * DAY,
             )?;
         }

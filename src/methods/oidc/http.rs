@@ -90,7 +90,7 @@ pub(super) fn routes(method: Arc<Oidc>, core: Arc<Core>) -> Vec<(&'static str, M
 /// The 303 to the provider, with the cookie that holds the browser's key.
 fn to_provider(method: &Oidc, core: &Core, started: Started) -> Response {
     let mut response = see_other(started.location.expose());
-    let max_age = method.settings.lifetime.num_seconds();
+    let max_age = method.settings.lifetime.as_secs();
     if let Some(cookie) = cookie(core, NAME, started.key.expose(), max_age) {
         response.headers_mut().append(SET_COOKIE, cookie);
     }
@@ -100,7 +100,7 @@ fn to_provider(method: &Oidc, core: &Core, started: Started) -> Response {
 /// A cookie of a flow's (the key that ties it to the browser, or the verifier kept for it): sent back
 /// only to the providers' routes, only over HTTPS, never to a script, and with a navigation from another
 /// site (`Lax`), as the provider's redirect is.
-fn cookie(core: &Core, name: &str, value: &str, max_age: i64) -> Option<HeaderValue> {
+fn cookie(core: &Core, name: &str, value: &str, max_age: u64) -> Option<HeaderValue> {
     let path = Oidc::cookie_path(&core.config);
     let cookie = format!("{name}={value}; Path={path}; Max-Age={max_age}; Secure; HttpOnly; SameSite=Lax");
     HeaderValue::from_str(&cookie).ok()
@@ -255,7 +255,7 @@ async fn start(
     no_store(match started {
         Ok((started, verifier)) => {
             let mut response = to_provider(&method, &core, started);
-            let max_age = method.settings.lifetime.num_seconds();
+            let max_age = method.settings.lifetime.as_secs();
             if let Some(cookie) = cookie(&core, VERIFIER_COOKIE, verifier.expose(), max_age) {
                 response.headers_mut().append(SET_COOKIE, cookie);
             }

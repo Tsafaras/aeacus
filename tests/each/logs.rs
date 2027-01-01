@@ -239,7 +239,7 @@ async fn second_step(secrets: &mut Vec<String>) {
     let enrolled = h.as_user(&token, "POST", "/totp/enroll", json!({})).await.ok().clone();
     let text = enrolled["secret"].as_str().unwrap().to_owned();
     let secret = unbase32(&text);
-    let code = || code_at(&secret, h.clock.now().timestamp());
+    let code = || code_at(&secret, h.clock.now().as_second());
     let first = code();
     let on = h.as_user(&token, "POST", "/totp/verify", json!({"code": first})).await;
     let mut recovery = strings(&on.ok()["recovery_codes"]);
@@ -457,7 +457,7 @@ async fn clients(secrets: &mut Vec<String>) {
             .as_str()
             .unwrap()
             .to_owned();
-        let now = h.clock.now().timestamp();
+        let now = h.clock.now().as_second();
         let said = json!({"iss": ci(), "sub": "the-job", "aud": ISSUER, "exp": now + 600});
         let (good, other) = (signed(JWKS, &said, None), signed(STRANGER_JWKS, &said, None));
         for (subject_token, code) in [(&good, None), (&other, Some("invalid_request"))] {

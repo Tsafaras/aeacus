@@ -3,7 +3,7 @@
 //! links wait side by side until one is used.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::core::audit::AuditEntry;
@@ -28,7 +28,7 @@ pub struct CodeTry {
     /// The user whose flow it is.
     pub user: User,
     /// When its link was opened: None while it is not.
-    pub code_issued_at: Option<DateTime<Utc>>,
+    pub code_issued_at: Option<Timestamp>,
     /// For a link asked for to prove the user again, the session that asked: the only one it is traded with.
     pub asked_by: Option<Uuid>,
     /// What the try found.
@@ -52,7 +52,7 @@ pub struct LinkToken {
     /// The user whose link it is.
     pub user: User,
     /// When the token was saved.
-    pub saved_at: DateTime<Utc>,
+    pub saved_at: Timestamp,
 }
 
 /// What follows a link's token being used up, in the same transaction.
@@ -95,7 +95,7 @@ pub trait MagicLinkStore: Send + Sync {
         token_hash: &Secret<String>,
         flow: Option<NewFlow>,
         again: Option<Uuid>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: Option<AuditEntry>,
     ) -> Result<(), StoreError>;
     /// The token of this hash and kind, with its user, if it is there.
@@ -113,7 +113,7 @@ pub trait MagicLinkStore: Send + Sync {
         token_hash: &Secret<String>,
         confirm: bool,
         then: AfterLink,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<Redeemed>, StoreError>;
     /// A try at a link's code, decided under the flow's lock before anything else: `verifies` says whether
     /// the challenge kept is the verifier's, and a code tried with a wrong one is used up, so a code allows
@@ -124,7 +124,7 @@ pub trait MagicLinkStore: Send + Sync {
         &self,
         auth_code_hash: &Secret<String>,
         verifies: &(dyn Fn(Secret<String>) -> bool + Sync),
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<CodeTry>, StoreError>;
     /// Uses the code up, once, and makes what is granted (a session, mostly): `Gone` when the code is no longer there or was
     /// used, and then the session it made is ended, as [`MagicLinkStore::try_auth_code`] ends it;
@@ -134,17 +134,17 @@ pub trait MagicLinkStore: Send + Sync {
         &self,
         auth_code_hash: &Secret<String>,
         grant: Grant,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Result<User, NotUsed>, StoreError>;
     /// Deletes link tokens saved before `saved_before`, `limit` at most, in one short step that waits
     /// for no row another request holds: how many it deleted.
-    async fn delete_expired_links(&self, saved_before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError>;
+    async fn delete_expired_links(&self, saved_before: Timestamp, limit: u32) -> Result<u64, StoreError>;
     /// The same, for flows whose link was never opened, made before `unopened_before`, and flows whose
     /// code was issued before `code_issued_before`, traded or not.
     async fn delete_expired_flows(
         &self,
-        unopened_before: DateTime<Utc>,
-        code_issued_before: DateTime<Utc>,
+        unopened_before: Timestamp,
+        code_issued_before: Timestamp,
         limit: u32,
     ) -> Result<u64, StoreError>;
 }

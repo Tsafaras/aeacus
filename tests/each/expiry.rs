@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::time::Duration;
+
 use crate::harness;
 
 use crate::common::*;
@@ -15,7 +17,7 @@ const BACKEND: Backend = Backend::of(module_path!());
 
 const DAY: i64 = 86_400;
 /// The schedule's interval, as a host says it.
-const HOUR: chrono::Duration = chrono::Duration::hours(1);
+const HOUR: Duration = Duration::from_hours(1);
 /// A revoked refresh token is kept a month here ([`long_lived`]), what has run out a day, the default.
 const REVOKED_KEPT: i64 = 30 * DAY;
 const EXPIRED_KEPT: i64 = DAY;
@@ -57,8 +59,8 @@ async fn renewed_twice(h: &Harness, user: &User) -> [Value; 3] {
 /// A session that outlasts its revoked tokens, which otherwise go with it: one that may go a year
 /// unrenewed, its revoked tokens kept a month.
 fn long_lived(config: &mut aeacus::AuthConfig) {
-    config.session_inactivity = chrono::Duration::days(365);
-    config.revoked_refresh_token_retention = chrono::Duration::days(30);
+    config.session_inactivity = Duration::from_hours(365 * 24);
+    config.revoked_refresh_token_retention = Duration::from_hours(30 * 24);
 }
 
 #[tokio::test]
@@ -141,13 +143,13 @@ async fn the_loop_deletes_at_once_and_stops_when_aborted() {
     let orphan = h.sign_in(&user).await;
     let hash = sha256_hex(orphan["refresh_token"].as_str().unwrap());
     h.db.delete("refresh_tokens", "token_hash", &hash).await;
-    let every = std::time::Duration::from_secs(3600);
+    let every = Duration::from_secs(3600);
     let running = tokio::spawn(aeacus::runtime::delete_expired_every(h.service.clone(), every));
     for _ in 0..500 {
         if sessions(&h, &user).await == 0 {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(sessions(&h, &user).await, 0);
     running.abort();
@@ -211,7 +213,7 @@ async fn a_session_unrenewed_for_a_week_ends_and_one_renewed_goes_on() {
 async fn a_session_past_the_lifetime_a_host_set_ends_however_lately_it_was_renewed() {
     let _one = ONE_AT_A_TIME.lock().await;
     let h = harness!(
-        |config| config.session_lifetime = Some(chrono::Duration::days(30)),
+        |config| config.session_lifetime = Some(Duration::from_hours(30 * 24)),
         None
     );
     let (user, other) = (h.user(json!({})).await, h.user(json!({})).await);
@@ -376,15 +378,15 @@ async fn a_link_s_token_never_used_goes_a_day_after_the_link_ran_out() {
     h.verify_link(&generated["token"]).await.ok();
 }
 
-async fn audit_entries_older_than(h: &Harness, age: chrono::Duration) -> i64 {
+async fn audit_entries_older_than(h: &Harness, age: Duration) -> i64 {
     use aeacus::core::ports::Clock;
-    let before = (h.clock.now() - age).timestamp_micros();
+    let before = (h.clock.now() - age).as_microsecond();
     let written = h.db.audit_times().await;
     written.into_iter().filter(|at| *at < before).count() as i64
 }
 
 /// An entry written `age` ago by the test's clock, marked so that it can be found again.
-async fn audit_entry_aged(h: &Harness, mark: &str, age: chrono::Duration) {
+async fn audit_entry_aged(h: &Harness, mark: &str, age: Duration) {
     use aeacus::core::audit::{AuditEntry, Who};
     use aeacus::core::ports::Clock;
     use aeacus::store::AuditLog;
@@ -405,17 +407,17 @@ async fn audit_entry_aged(h: &Harness, mark: &str, age: chrono::Duration) {
 #[tokio::test]
 async fn no_audit_entry_is_ever_older_than_ninety_days_nor_deleted_long_before() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let retention = chrono::Duration::days(90);
-    for interval in [chrono::Duration::hours(1), chrono::Duration::days(1)] {
+    let retention = Duration::from_hours(90 * 24);
+    for interval in [Duration::from_hours(1), Duration::from_hours(24)] {
         let h = harness!();
-        let second = chrono::Duration::seconds(1);
+        let second = Duration::from_secs(1);
         // Entries of every age around the two edges, a few minutes apart, and the server's own as it works.
         let step = interval / 12;
-        for k in -30..=30 {
-            audit_entry_aged(&h, "spread", retention - interval + step * k).await;
+        for k in 0..=60 {
+            audit_entry_aged(&h, "spread", retention - interval - step * 30 + step * k).await;
         }
-        let young = format!("young-{}", interval.num_seconds());
-        let old = format!("old-{}", interval.num_seconds());
+        let young = format!("young-{}", interval.as_secs());
+        let old = format!("old-{}", interval.as_secs());
         // A second younger than the earliest age an entry goes at (90 days less the interval): it stays
         // this run. A second older: it would be over 90 days old before the next run, so it goes now.
         audit_entry_aged(&h, &young, retention - interval - second).await;
@@ -430,7 +432,7 @@ async fn no_audit_entry_is_ever_older_than_ninety_days_nor_deleted_long_before()
 
         for _ in 0..40 {
             // Until just before the next run: nothing is older than 90 days, to the second.
-            h.advance(interval.num_seconds() - 1);
+            h.advance(interval.as_secs() as i64 - 1);
             h.sign_in(&user).await;
             assert_eq!(audit_entries_older_than(&h, retention).await, 0);
             h.advance(1);
@@ -459,7 +461,7 @@ async fn more_than_a_batch_is_deleted_a_batch_at_a_time_and_nothing_twice() {
     h.service.delete_expired(HOUR).await.unwrap();
     let user = h.user(json!({})).await;
     let many = i64::from(BATCH) * 2 + 500;
-    let made = (chrono::Utc::now() - chrono::Duration::days(30)).timestamp();
+    let made = (jiff::Timestamp::now() - Duration::from_hours(30 * 24)).as_second();
     let postgres = format!(
         "INSERT INTO magic_link_flows (id, user_id, code_challenge, created_at) \
          SELECT gen_random_uuid(), $1::uuid, 'challenge', to_timestamp({made}) FROM generate_series(1, {many})"

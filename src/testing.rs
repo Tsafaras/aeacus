@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -112,7 +112,7 @@ impl Proof for Vouched {
 
     /// Makes the grant in the store's linking step, by a way in that is the user's already, its
     /// address: nothing is linked, and nothing if the user no longer has it.
-    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError> {
+    async fn redeem(&self, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError> {
         let link = Link {
             kind: EMAIL.to_owned(),
             subject: self.user.email.clone(),

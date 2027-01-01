@@ -42,8 +42,10 @@
 //! and the rule it is held to, in its part of the harness (`tests/common/leaks.rs`); a route without
 //! one fails it.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::core::audit::{Origin, Trail, Who};
@@ -86,7 +88,7 @@ pub trait SignInMethod: Send + Sync {
     /// Deletes what it keeps that has run out by `now`, once kept `kept` more, in its own tables and a
     /// batch at a time ([`crate::core::expiry::in_batches`]): how many rows. A method that keeps nothing
     /// deletes nothing.
-    async fn delete_expired(&self, _now: DateTime<Utc>, _kept: Duration) -> Result<u64, StoreError> {
+    async fn delete_expired(&self, _now: Timestamp, _kept: Duration) -> Result<u64, StoreError> {
         Ok(0)
     }
     /// Its routes, each a path and what answers there, relative to wherever the host puts the API.
@@ -125,7 +127,7 @@ pub trait Proof: Send + Sync {
     /// Uses it up and makes what the core grants (a session, a ticket for the second step, a step of
     /// a session that exists), in one step of the method's store: None when another request used it up
     /// first, or nothing could be made.
-    async fn redeem(&self, grant: Grant, now: DateTime<Utc>) -> Result<Option<User>, StoreError>;
+    async fn redeem(&self, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError>;
     /// How the method refuses a proof that is used up: the same as any other refusal of it.
     fn used_up(&self) -> AuthError;
     /// Why [`Proof::redeem`] answered None, for the audit log only.
@@ -185,7 +187,7 @@ pub const CODE_REUSED: &str = "code_reused";
 /// Who an e-mail asked for goes to.
 pub(crate) struct Recipient {
     pub user: User,
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
     /// Asked for by the user signed in, to prove itself again: the session that asked, the only one
     /// the proof is taken with. Sent without the address's interval, which it neither claims nor stamps.
     pub again: Option<Uuid>,
@@ -244,7 +246,7 @@ pub(crate) fn again(core: &Core, (user, session): (User, Uuid), trail: &mut Trai
         Err(wait) => {
             tracing::warn!("the hourly e-mail limit is reached");
             // Whole seconds, rounded up, and one at least: a client that waits that long finds room.
-            let seconds = u64::try_from((wait.num_milliseconds() + 999) / 1000).map_or(1, |seconds| seconds.max(1));
+            let seconds = u64::try_from(wait.as_millis().div_ceil(1000)).map_or(1, |seconds| seconds.max(1));
             let refusal =
                 AuthError::too_many_requests("too_many_emails", "Too many e-mails were sent: try later", seconds);
             Err(trail.refuse("hourly_limit", refusal))
@@ -321,7 +323,7 @@ async fn sign_up_user(
     core: &Core,
     origin: Origin,
     email: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     trail: &Trail,
 ) -> Result<Option<User>, AuthError> {
     let new = NewUser {
@@ -348,7 +350,7 @@ async fn sign_up_user(
 async fn claimed(
     core: &Core,
     user: User,
-    now: DateTime<Utc>,
+    now: Timestamp,
     allowed: &(dyn Fn() -> bool + Sync),
     trail: &mut Trail,
 ) -> Result<Option<Recipient>, AuthError> {

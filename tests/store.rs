@@ -12,7 +12,7 @@ use aeacus::core::error::StoreError;
 use aeacus::core::model::{Ban, Json, User};
 use aeacus::methods::email_code::store::EmailCodeStore;
 use aeacus::store::{Grant, NewSession, NewUser, Seen, SignOutScope, Store, Users};
-use chrono::Utc;
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::common::entry;
@@ -33,7 +33,7 @@ fn new_user(email: &str) -> NewUser {
 /// The user made.
 async fn make(store: &impl Users, email: &str) -> Result<Option<User>, StoreError> {
     store
-        .create_user(new_user(email), Utc::now(), entry("user_created"))
+        .create_user(new_user(email), Timestamp::now(), entry("user_created"))
         .await
 }
 
@@ -65,7 +65,7 @@ async fn nothing_is_done_without_its_entry<S>(
 ) where
     S: Store + EmailCodeStore,
 {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let user = store.create_user(new_user("user@example.test"), now, entry("user_created"));
     let user = user.await.unwrap().unwrap();
     let sign_in = async |(request, code): (&Secret<String>, &Secret<String>)| {
@@ -114,7 +114,7 @@ where
     use aeacus::methods::totp::store::Sealed;
     use aeacus::store::Link;
 
-    let (now, before) = (Utc::now(), Utc::now() - chrono::Duration::hours(1));
+    let (now, before) = (Timestamp::now(), Timestamp::now() - std::time::Duration::from_hours(1));
     let user = store.create_user(new_user("user@example.test"), now, entry("user_created"));
     let user = user.await.unwrap().unwrap();
     let session = new_session(user.id);

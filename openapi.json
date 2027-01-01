@@ -555,7 +555,7 @@
           },
           "ban_duration": {
             "type": "string",
-            "description": "With `banned: true` only, how long the ban lasts, as `1h30m`; without it, or `0s`, the ban has no end."
+            "description": "With `banned: true` only, how long the ban lasts, as `1h30m`; without it, or `0s`, the ban has no end. It ends by 9999-12-30T22:00:00Z."
           }
         }
       },
@@ -1208,7 +1208,7 @@
           "expires_at": {
             "type": "string",
             "format": "date-time",
-            "description": "When it runs out, if it does."
+            "description": "When it runs out, if it does: an RFC 3339 time up to 9999-12-30T22:00:00Z."
           }
         }
       },

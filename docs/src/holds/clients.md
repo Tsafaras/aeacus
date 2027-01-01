@@ -6,7 +6,7 @@ section 4.4.3). No shared secret is made.
 
 - **A client is made by its user, after a [fresh proof](users.md#proving-oneself-again)**, or by an admin.
   The user is e-mailed. It has a name, a scope (words of `ClientSettings::scopes`), what it proves itself by,
-  and when it runs out, if it does.
+  and when it runs out, if it does: `expires_at`, an RFC 3339 time up to 9999-12-30T22:00:00Z.
 - **A user has `ClientSettings::most` at most** (twenty), counted in the step that adds one; past it, a 409
   `too_many_clients`.
 - **Revoking one takes effect at once** and needs no fresh proof, since a leaked key must stop now.

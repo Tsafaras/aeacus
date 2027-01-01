@@ -2,7 +2,8 @@
 //! `client_assertions`, which no other method's store reads.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use serde_json::Value;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -10,7 +11,7 @@ use uuid::Uuid;
 
 use super::audit::record;
 use super::users::{lock_user, user};
-use super::{PgStore, failed};
+use super::{PgStore, at, at_or_never, failed};
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::User;
@@ -42,10 +43,10 @@ fn client_of(row: &PgRow) -> Result<Client, sqlx::Error> {
             .map(str::to_owned)
             .collect(),
         credential,
-        created_at: row.try_get("created_at")?,
-        expires_at: row.try_get("expires_at")?,
-        revoked_at: row.try_get("revoked_at")?,
-        used_at: row.try_get("used_at")?,
+        created_at: at(row, "created_at")?,
+        expires_at: at_or_never(row, "expires_at")?,
+        revoked_at: at_or_never(row, "revoked_at")?,
+        used_at: at_or_never(row, "used_at")?,
     })
 }
 
@@ -56,7 +57,7 @@ impl ClientStore for PgStore {
         user_id: Uuid,
         new: &NewClient,
         most: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Added, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -89,15 +90,15 @@ impl ClientStore for PgStore {
         .bind(public_key)
         .bind(issuer)
         .bind(subject)
-        .bind(now)
-        .bind(new.expires_at)
+        .bind(now.to_sqlx())
+        .bind(new.expires_at.map(ToSqlx::to_sqlx))
         .fetch_one(&mut *tx)
         .await
         .map_err(failed)?;
         let client = client_of(&row).map_err(failed)?;
         record(&mut *tx, &entry).await.map_err(failed)?;
         trace::commit(tx).await.map_err(failed)?;
-        Ok(Added::Client(client))
+        Ok(Added::Client(Box::new(client)))
     }
 
     async fn clients(&self, user_id: Uuid) -> Result<Vec<Client>, StoreError> {
@@ -135,7 +136,7 @@ impl ClientStore for PgStore {
         &self,
         user_id: Uuid,
         id: Uuid,
-        now: DateTime<Utc>,
+        now: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<Client>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -147,7 +148,7 @@ impl ClientStore for PgStore {
         ))
         .bind(user_id)
         .bind(id)
-        .bind(now)
+        .bind(now.to_sqlx())
         .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
@@ -162,8 +163,8 @@ impl ClientStore for PgStore {
         &self,
         id: Uuid,
         assertion: Option<&Assertion>,
-        now: DateTime<Utc>,
-        stamp_before: DateTime<Utc>,
+        now: Timestamp,
+        stamp_before: Timestamp,
         entry: AuditEntry,
     ) -> Result<Option<User>, StoreError> {
         let mut tx = trace::begin(&self.pool).await.map_err(failed)?;
@@ -174,7 +175,7 @@ impl ClientStore for PgStore {
              AND (expires_at IS NULL OR expires_at > $2) FOR NO KEY UPDATE",
         )
         .bind(id)
-        .bind(now)
+        .bind(now.to_sqlx())
         .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
@@ -187,7 +188,7 @@ impl ClientStore for PgStore {
             )
             .bind(id)
             .bind(assertion.jti_hash.expose())
-            .bind(assertion.expires_at)
+            .bind(assertion.expires_at.to_sqlx())
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
@@ -197,8 +198,8 @@ impl ClientStore for PgStore {
         }
         trace::query("UPDATE clients SET used_at = $2 WHERE id = $1 AND (used_at IS NULL OR used_at < $3)")
             .bind(id)
-            .bind(now)
-            .bind(stamp_before)
+            .bind(now.to_sqlx())
+            .bind(stamp_before.to_sqlx())
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
@@ -212,24 +213,24 @@ impl ClientStore for PgStore {
         Ok(Some(used))
     }
 
-    async fn delete_expired_clients(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+    async fn delete_expired_clients(&self, before: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let deleted = trace::query(
             "DELETE FROM clients WHERE id IN (SELECT id FROM clients \
              WHERE revoked_at < $1 OR expires_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
-        .bind(before)
+        .bind(before.to_sqlx())
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await;
         Ok(deleted.map_err(failed)?.rows_affected())
     }
 
-    async fn delete_expired_assertions(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, StoreError> {
+    async fn delete_expired_assertions(&self, before: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let deleted = trace::query(
             "DELETE FROM client_assertions WHERE (client_id, jti_hash) IN (SELECT client_id, jti_hash \
              FROM client_assertions WHERE expires_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
-        .bind(before)
+        .bind(before.to_sqlx())
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await;
