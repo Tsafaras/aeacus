@@ -19,6 +19,8 @@ A JWT as RFC 9068 profiles it, signed with ES256 and typed `at+jwt`, under the s
 
 - **`acr` claims no registered level.** An e-mailed proof may be the first step, and ASVS 6.3.6 does not count
   e-mail as a factor, so `amr` never says `mfa` either.
+- **`amr` can say `otp` twice**: it names the kind of each step, not the method, and RFC 8176 section 2 has the one
+  value for both a link and an authenticator app. Check `acr` for a second step or a passkey, don't count `amr`.
 - **A step added later** is in the next token, not in one already signed.
 - **`roles`, `groups` and `entitlements`** are only there if [the host's hook](holds/tokens.md) writes them.
 

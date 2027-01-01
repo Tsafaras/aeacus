@@ -40,4 +40,5 @@
 
 # Reference
 
+- [Glossary](glossary.md)
 - [The reference](reference.md)
