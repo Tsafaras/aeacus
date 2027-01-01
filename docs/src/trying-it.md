@@ -16,6 +16,7 @@ It needs Docker, `cargo install cargo-leptos` and `rustup target add wasm32-unkn
 
 - **Codes and links**: sign in with any made-up address (`demo@example.test`). A link is traded in the browser that asked
   for it; in the desktop app, paste it into the magic link page.
+- **Who you are**: the session page says who is signed in, and by which ways. Linking a provider's account ends there.
 - **Sessions**: sign in from a second browser to have two; again in the same one, and the new session takes the old
   one's place. Ending one asks for a fresh proof first, which then holds for five minutes. Devices' names and addresses
   are kept, so a new browser e-mails the user a notice.

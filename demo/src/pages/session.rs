@@ -1,9 +1,9 @@
-//! The session kept in the cookies: its access token's claims, and signing out, which ends it as
-//! `POST /session/revoke` does (RFC 7009) and clears the cookies (`SessionCookies::sign_out`). And the
-//! user's sessions (`GET /session`): one ended (`DELETE /session/{id}`), or all the others
-//! (`DELETE /session?scope=others`), after a fresh proof. Where the API wants one (RFC 9470 section 3,
-//! `insufficient_user_authentication`) the page e-mails a code, asks for it, and with it ends what was
-//! asked: the user presses a button, types a code, and it is done.
+//! The session kept in the cookies: whose it is and by which ways they sign in (`GET /me/identities`), its
+//! access token's claims, and signing out, which ends it as `POST /session/revoke` does (RFC 7009) and
+//! clears the cookies (`SessionCookies::sign_out`). And the user's sessions (`GET /session`): one ended
+//! (`DELETE /session/{id}`), or all the others (`DELETE /session?scope=others`), after a fresh proof. Where
+//! the API wants one (RFC 9470 section 3, `insufficient_user_authentication`) the page e-mails a code, asks
+//! for it, and with it ends what was asked: the user presses a button, types a code, and it is done.
 
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
@@ -35,6 +35,8 @@ pub struct State {
     /// The access token's claims, pretty.
     claims: String,
     email: String,
+    /// Each way in the user has and since when, the oldest first, or why the API would not list them.
+    ways: Result<Vec<String>, String>,
     /// The user's sessions, the newest first, or why the API would not list them.
     sessions: Result<Vec<Session>, String>,
 }
@@ -60,7 +62,14 @@ pub async fn session_state() -> Result<Option<State>, ServerFnError> {
             .unwrap_or_default(),
         current: session["current"].as_bool().unwrap_or_default(),
     };
-    let listed = server::api()?.as_user("GET", "/session", &Value::Null).await;
+    let api = server::api()?;
+    let way = |way: &Value| {
+        let of = |name| way[name].as_str().unwrap_or_default();
+        format!("{}, since {}", of("kind"), of("created_at"))
+    };
+    let ways = api.as_user("GET", "/me/identities", &Value::Null).await;
+    let ways = ways.map(|ways| ways["identities"].as_array().into_iter().flatten().map(way).collect());
+    let listed = api.as_user("GET", "/session", &Value::Null).await;
     let sessions = listed.map(|listed| {
         let sessions = listed["sessions"].as_array();
         sessions
@@ -70,6 +79,7 @@ pub async fn session_state() -> Result<Option<State>, ServerFnError> {
     Ok(Some(State {
         claims: serde_json::to_string_pretty(&claims).unwrap_or_default(),
         email: text(&claims, "email").unwrap_or_default(),
+        ways,
         sessions,
     }))
 }
@@ -154,6 +164,8 @@ pub fn Page() -> impl IntoView {
     let versions = move || [sign_out.version(), end.version(), others.version(), confirm.version()].map(|v| v.get());
     let state = Resource::new(versions, |_| session_state());
     let query = use_query_map();
+    // The provider whose account was just linked (`Landing::linked`, in `server.rs`).
+    let linked = move || query.read().get("linked");
     // What a button asked that waits for a fresh proof.
     let asked = move || query.read().get("confirm");
     // Proved by a passkey: what was asked is asked again, and now done.
@@ -208,8 +220,18 @@ pub fn Page() -> impl IntoView {
             }
             Err(refusal) => view! { <p role="alert">{refusal}</p> }.into_any(),
         };
+        let ways = match state.ways {
+            Ok(ways) => {
+                let ways = ways.into_iter().map(|way| view! { <li>{way}</li> });
+                view! { <ul>{ways.collect_view()}</ul> }.into_any()
+            }
+            Err(refusal) => view! { <p role="alert">{refusal}</p> }.into_any(),
+        };
         let email = StoredValue::new(state.email);
         view! {
+            <p>"Signed in as " <strong>{move || email.get_value()}</strong> "."</p>
+            <h2>"Your ways in"</h2>
+            {ways}
             <h2>"Access token claims"</h2>
             <pre>{state.claims}</pre>
             <ActionForm action=sign_out>
@@ -240,6 +262,9 @@ pub fn Page() -> impl IntoView {
 
     view! {
         <h1>"Session"</h1>
+        <p role="status">
+            {move || linked().map(|provider| format!("Linked: your {provider} account signs you in from now on."))}
+        </p>
         <Suspense fallback=|| "Loading…">
             {move || Suspend::new(async move {
                 match state.await {
