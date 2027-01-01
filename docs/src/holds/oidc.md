@@ -134,6 +134,7 @@ A flow started without `intent` is a new sign-in, whoever's cookie the browser s
   `https://` is refused (OpenID Connect Discovery 1.0 section 3).
   The client authenticates with `client_secret_basic`, unless the provider lists only `client_secret_post`; to
   GitHub, in the body.
+- **No more than 1 MiB of an answer is read**: a longer one is refused.
 - **Its document and keys are kept in memory** for its answer's `max-age`, held between five minutes and a day;
   an hour without one.
 - **Sign-ins at once share one fetch.** One that fails keeps what was there, and those that waited on it make

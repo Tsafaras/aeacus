@@ -107,6 +107,21 @@ pub(crate) async fn send(request: reqwest::RequestBuilder) -> Result<Response, r
     execute(&client, request?).await
 }
 
+/// An answer's body, or why it is not taken. What is asked for is some kilobytes: an answer with no end would
+/// fill the memory before the timeout.
+#[cfg(any(feature = "clients", feature = "oidc"))]
+pub(crate) async fn body(mut answer: Response) -> Result<Vec<u8>, String> {
+    const LONGEST: usize = 1 << 20;
+    let mut body = Vec::new();
+    while let Some(part) = answer.chunk().await.map_err(|error| error.to_string())? {
+        if body.len() + part.len() > LONGEST {
+            return Err(format!("an answer of more than {LONGEST} bytes"));
+        }
+        body.extend_from_slice(&part);
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 #[path = "tests/calls.rs"]
 mod tests;

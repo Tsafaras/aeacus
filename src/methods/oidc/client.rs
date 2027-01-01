@@ -114,11 +114,7 @@ impl<'c> AsyncHttpClient<'c> for To {
             let mut answer = HttpResponse::new(Vec::new());
             *answer.status_mut() = response.status();
             *answer.headers_mut() = response.headers().clone();
-            *answer.body_mut() = response
-                .bytes()
-                .await
-                .map_err(|error| Failed(error.to_string()))?
-                .to_vec();
+            *answer.body_mut() = crate::calls::body(response).await.map_err(Failed)?;
             Ok(answer)
         })
     }

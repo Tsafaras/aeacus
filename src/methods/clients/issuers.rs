@@ -119,8 +119,10 @@ impl Issuers {
             return Err(refused(why, response.status()));
         }
         let headers = response.headers().clone();
-        let body = response.bytes().await.map_err(|error| refused(why, error))?;
-        Ok((body.to_vec(), headers))
+        let body = crate::calls::body(response)
+            .await
+            .map_err(|error| refused(why, error))?;
+        Ok((body, headers))
     }
 
     /// Where the issuer's keys are, from its discovery document, and until when that is kept.
