@@ -12,7 +12,7 @@ use sqlx::postgres::{PgConnectOptions, PgDatabaseError, PgPoolOptions, PgRow};
 use sqlx::{AssertSqlSafe, PgPool, Row};
 
 use crate::core::error::{DatabaseError, StoreError};
-use crate::store::{Migrations, trace, unanswered};
+use crate::store::{Migrations, missing, trace, unanswered};
 
 mod audit;
 #[cfg(feature = "clients")]
@@ -174,20 +174,8 @@ pub async fn migrate(pool: &PgPool, methods: &[Migrations]) -> Result<usize, Sto
 }
 
 async fn apply(connection: &mut sqlx::PgConnection, methods: &[Migrations]) -> Result<usize, StoreError> {
-    let sets: Vec<&Migrations> = std::iter::once(&CORE).chain(methods).collect();
-    let recorded = recorded(connection).await?;
     // Every refusal before the first change.
-    for set in &sets {
-        let done = recorded.get(set.owner).copied().unwrap_or(0);
-        if done > set.steps.len() {
-            return Err(StoreError::Other(format!(
-                "the {SCHEMA} schema has step {done} of {} recorded, and this build knows {}: it was migrated by a \
-                 newer one",
-                set.owner,
-                set.steps.len()
-            )));
-        }
-    }
+    let steps = missing(&CORE, methods, &recorded(connection).await?)?;
     // Made only when missing: IF NOT EXISTS still needs CREATE on the database, which the schema's owner
     // may not have.
     let schema: Option<i32> = trace::query_scalar("SELECT 1 FROM pg_namespace WHERE nspname = $1")
@@ -200,41 +188,42 @@ async fn apply(connection: &mut sqlx::PgConnection, methods: &[Migrations]) -> R
             .await
             .map_err(failed)?;
     }
-    let mut applied = 0;
-    for set in sets {
-        let done = recorded.get(set.owner).copied().unwrap_or(0);
-        for (number, step) in set.steps.iter().enumerate().skip(done) {
-            // The step and its record commit together, or neither does.
-            let mut tx = trace::begin_on(&mut *connection).await.map_err(failed)?;
-            trace::script(*step, &mut *tx).await.map_err(failed)?;
-            trace::query("INSERT INTO auth.migrations (owner, step) VALUES ($1, $2)")
-                .bind(set.owner)
-                .bind(i32::try_from(number + 1).unwrap_or(i32::MAX))
-                .execute(&mut *tx)
-                .await
-                .map_err(failed)?;
-            trace::commit(tx).await.map_err(failed)?;
-            tracing::info!(owner = set.owner, step = number + 1, "migration applied");
-            applied += 1;
-        }
+    for (owner, number, step) in &steps {
+        // The step and its record commit together, or neither does.
+        let mut tx = trace::begin_on(&mut *connection).await.map_err(failed)?;
+        trace::script(*step, &mut *tx).await.map_err(failed)?;
+        trace::query("INSERT INTO auth.migrations (owner, step) VALUES ($1, $2)")
+            .bind(*owner)
+            .bind(i32::try_from(*number).unwrap_or(i32::MAX))
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        trace::commit(tx).await.map_err(failed)?;
+        tracing::info!(owner, step = number, "migration applied");
     }
-    Ok(applied)
+    Ok(steps.len())
+}
+
+/// How many steps [`migrate`] would apply now to the same sets; what it would refuse is refused. It only
+/// reads, and waits for no other server's `migrate`: for a host that copies its database before a `migrate`
+/// that changes it.
+#[tracing::instrument(skip_all)]
+pub async fn pending(pool: &PgPool, methods: &[Migrations]) -> Result<usize, StoreError> {
+    let mut connection = trace::acquire(pool).await.map_err(failed)?;
+    Ok(missing(&CORE, methods, &recorded(&mut connection).await?)?.len())
 }
 
 /// The last step recorded of each owner; none when the schema has no tables yet.
 async fn recorded(connection: &mut sqlx::PgConnection) -> Result<HashMap<String, usize>, StoreError> {
-    let record: Option<String> = trace::query_scalar("SELECT to_regclass($1)::text")
-        .bind("auth.migrations")
-        .fetch_one(&mut *connection)
+    // One statement: between two, another server's first step could make the tables, and its schema be taken
+    // for one that is not this crate's ([`pending`] holds no lock).
+    let tables: Vec<String> = trace::query_scalar("SELECT tablename::text FROM pg_tables WHERE schemaname = $1")
+        .bind(SCHEMA)
+        .fetch_all(&mut *connection)
         .await
         .map_err(failed)?;
-    if record.is_none() {
-        let tables: i64 = trace::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname = $1")
-            .bind(SCHEMA)
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(failed)?;
-        if tables > 0 {
+    if !tables.iter().any(|table| table == "migrations") {
+        if !tables.is_empty() {
             return Err(StoreError::Other(format!(
                 "the {SCHEMA} schema has tables but no record of migrations: it is not this crate's, and \
                  is left as it is"

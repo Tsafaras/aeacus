@@ -63,8 +63,8 @@ The core has no feature. The rest is optional:
 
 | Feature | Adds |
 |---|---|
-| `postgres` | `store::postgres`: `connect`, `PgStore` on the `auth` schema, `migrate`, and `PgFunctionHook`, a claims hook written as a database function |
-| `sqlite` | `store::sqlite`: `connect`, `SqliteStore` on tables named `auth_`, in a file, and `migrate`. SQLite is built in |
+| `postgres` | `store::postgres`: `connect`, `PgStore` on the `auth` schema, `migrate` and `pending`, and `PgFunctionHook`, a claims hook written as a database function |
+| `sqlite` | `store::sqlite`: `connect`, `SqliteStore` on tables named `auth_`, in a file, `migrate` and `pending`. SQLite is built in |
 | `axum` | `http::router`: the API as a `Router`; `cookies::SessionCookies`: a session kept in cookies |
 | `smtp` | `SmtpMailer`: sends each e-mail as HTML |
 | `totp` | `Totp`: a second step by an authenticator app |

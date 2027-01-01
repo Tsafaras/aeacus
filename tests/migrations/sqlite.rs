@@ -7,7 +7,7 @@ use aeacus::store::Migrations;
 use aeacus::store::sqlite::CLIENTS;
 #[cfg(feature = "passkeys")]
 use aeacus::store::sqlite::PASSKEYS;
-use aeacus::store::sqlite::{EMAIL_CODE, MAGIC_LINK, migrate};
+use aeacus::store::sqlite::{EMAIL_CODE, MAGIC_LINK, migrate, pending};
 use sqlx::SqlitePool;
 
 use crate::common::{sqlite_file, sqlite_pool};
@@ -72,6 +72,26 @@ async fn an_empty_database_gets_the_core_and_the_methods_named_and_a_second_run_
     // Again: nothing to do, nothing done.
     assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 0);
     assert_eq!(recorded(&pool).await, all);
+}
+
+/// What `migrate` would apply is counted and nothing is made, the record's own table least of all; and a writer
+/// at work keeps nobody waiting for it.
+#[tokio::test]
+async fn what_is_pending_is_told_and_nothing_changes() {
+    let pool = empty().await;
+    assert_eq!(pending(&pool, &BOTH).await.unwrap(), 6);
+    let made: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(made, 0);
+    assert_eq!(migrate(&pool, &[EMAIL_CODE]).await.unwrap(), 4);
+    let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    assert_eq!(pending(&pool, &[EMAIL_CODE]).await.unwrap(), 0);
+    assert_eq!(pending(&pool, &BOTH).await.unwrap(), 2);
+    writer.rollback().await.unwrap();
+    assert_eq!(migrate(&pool, &BOTH).await.unwrap(), 2);
+    assert_eq!(pending(&pool, &BOTH).await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -226,6 +246,7 @@ async fn a_step_newer_than_the_build_knows_is_refused_and_nothing_changes() {
     sqlx::raw_sql(newer).execute(&pool).await.unwrap();
     let refused = migrate(&pool, &BOTH).await.unwrap_err().to_string();
     assert!(refused.contains("newer") && refused.contains("email_code"), "{refused}");
+    assert_eq!(pending(&pool, &BOTH).await.unwrap_err().to_string(), refused);
     assert!(!tables(&pool).await.contains(&"auth_magic_link_tokens".to_owned()));
 }
 

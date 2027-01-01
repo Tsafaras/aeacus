@@ -4,6 +4,8 @@
 //! Each method of a store is one atomic step: where single use matters (a link, a code, a refresh
 //! token), the store decides it, under its own locks.
 
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -46,6 +48,36 @@ pub struct Migrations {
     pub owner: &'static str,
     /// Each step's SQL, in order.
     pub steps: &'static [&'static str],
+}
+
+/// A step a database has yet to take: whose it is, its number, and its SQL.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+type Step = (&'static str, usize, &'static str);
+
+/// The steps that are not recorded, the core's first, each set's in order: what `migrate` applies and
+/// `pending` counts. `recorded` is the last step recorded of each owner. Refused, for a database migrated by
+/// a newer build, when that is a step this build does not know.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+fn missing(
+    core: &Migrations,
+    methods: &[Migrations],
+    recorded: &HashMap<String, usize>,
+) -> Result<Vec<Step>, StoreError> {
+    let mut missing = Vec::new();
+    for set in std::iter::once(core).chain(methods) {
+        let done = recorded.get(set.owner).copied().unwrap_or(0);
+        if done > set.steps.len() {
+            return Err(StoreError::Other(format!(
+                "the database has step {done} of {} recorded, and this build knows {}: it was migrated by a newer \
+                 one",
+                set.owner,
+                set.steps.len()
+            )));
+        }
+        let steps = set.steps.iter().enumerate().skip(done);
+        missing.extend(steps.map(|(index, step)| (set.owner, index + 1, *step)));
+    }
+    Ok(missing)
 }
 
 /// A session to make: its ids are chosen before it is stored, because its token is signed first.
