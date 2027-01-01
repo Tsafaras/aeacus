@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use aeacus::cookies::SessionCookies;
 use aeacus::core::audit::Origin;
-use aeacus::core::model::SignedIn;
+use aeacus::core::model::{Identity, SignedIn};
 use aeacus::core::ports::Mailer;
 use aeacus::core::service::{ATTEMPT_VARIABLES, Core, NOTICE_VARIABLES, Notice, Required};
 use aeacus::core::template::EmailTemplate;
@@ -255,6 +255,20 @@ impl Landing for Landed {
                 response
             }
             Err(error) => see_other(&format!("/providers?error={}", encode(&said(error))), &[]),
+        }
+    }
+
+    async fn linked(
+        &self,
+        core: &Core,
+        headers: &HeaderMap,
+        outcome: Result<Identity, AuthError>,
+        redirect_to: &str,
+    ) -> Response {
+        match outcome {
+            // The session's page says so, above the user's ways in.
+            Ok(added) => see_other(&format!("/session?linked={}", encode(&added.kind)), &[]),
+            Err(error) => self.landed(core, headers, Err(error), redirect_to).await,
         }
     }
 }
