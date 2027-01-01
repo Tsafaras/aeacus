@@ -1,6 +1,6 @@
-//! Signing keys from JWKs: private ES256 keys, the one whose
-//! `key_ops` has `sign` signing, all of them published and accepted. No shared secret: whoever
-//! verifies a token could sign one.
+//! Signing keys from JWKs: ES256 keys, the one whose `key_ops` has `sign` signing, all of them published and
+//! accepted, a retired one by its public half alone. No shared secret: whoever verifies a token could sign
+//! one.
 //!
 //! Two kinds of token, told apart as RFC 8725 section 3.12 asks, by their type and their keys: an
 //! access token (RFC 9068), under a published key's `kid`, typed `at+jwt`, its `iss` and `aud` ours;
@@ -54,7 +54,9 @@ pub const LOGOUT_TOKEN_TYPE: &str = "logout+jwt";
 pub const ADMIN_KEY_TYPE: &str = "admin+jwt";
 
 impl JwkKeys {
-    /// `jwks` is a JSON list of private EC P-256 JWKs. `admin_keys`, if any, is a JWK Set (RFC 7517
+    /// `jwks` is a JSON list of EC P-256 JWKs. The first whose `key_ops` has `sign` signs, by its private part
+    /// (`d`); every one is published and accepted. One with no `d` is a retired key's public half, as
+    /// [`Keys::jwks`] publishes it: it never signs. `admin_keys`, if any, is a JWK Set (RFC 7517
     /// section 5, as [`Keys::jwks`] gives one) of the public EC P-256 keys an admin key is verified by:
     /// the host's own, whose private halves the server never sees. Without it there is no admin key,
     /// and `/admin/*` refuse everyone. The error names what is wrong and holds no key material.
@@ -76,26 +78,42 @@ impl JwkKeys {
                     "signing key {kid} is not an EC P-256 key: user tokens are signed with ES256 only"
                 ));
             }
-            let private = URL_SAFE_NO_PAD.decode(field("d")).ok();
-            let private = private.and_then(|d| SigningKey::from_slice(&d).ok());
-            let private = private.ok_or_else(|| format!("signing key {kid} has no valid private part (d)"))?;
-            let verified_by = *private.verifying_key();
-            if es256(&field("x"), &field("y")) != Some(verified_by) {
-                return Err(format!("signing key {kid}: x and y are not the public half of d"));
-            }
-            let signs = key
-                .get("key_ops")
-                .and_then(Value::as_array)
-                .is_some_and(|ops| ops.iter().any(|op| op == "sign"));
-            if signs && signing.is_none() {
-                signing = Some((kid.clone(), private));
-            }
+            let ops = key.get("key_ops").and_then(Value::as_array);
+            let is_to = |op: &str| ops.is_some_and(|ops| ops.iter().any(|named| named == op));
+            let public_half = es256(&field("x"), &field("y"));
+            // RFC 7518 section 6.2.2: what has a `d` is a private key.
+            let verified_by = if key.contains_key("d") {
+                let private = URL_SAFE_NO_PAD.decode(field("d")).ok();
+                let private = private.and_then(|d| SigningKey::from_slice(&d).ok());
+                let private = private.ok_or_else(|| format!("signing key {kid} has no valid private part (d)"))?;
+                let verified_by = *private.verifying_key();
+                if public_half != Some(verified_by) {
+                    return Err(format!("signing key {kid}: x and y are not the public half of d"));
+                }
+                if is_to("sign") && signing.is_none() {
+                    signing = Some((kid.clone(), private));
+                }
+                verified_by
+            } else {
+                if is_to("sign") {
+                    return Err(format!(
+                        "signing key {kid} is to sign (key_ops) and has no private part (d)"
+                    ));
+                }
+                // RFC 7517 sections 4.2 and 4.3: what it is for, said in one of two ways.
+                let verifies = key.get("use").is_none_or(|used| used == "sig") && (ops.is_none() || is_to("verify"));
+                if !verifies {
+                    return Err(format!("signing key {kid} is not for signatures (use, key_ops)"));
+                }
+                public_half.ok_or_else(|| format!("signing key {kid} has no valid public part (x and y)"))?
+            };
             if verifying.insert(kid.clone(), verified_by).is_some() {
                 return Err(format!("two signing keys are named {kid}"));
             }
             public.push(public_jwk(key));
         }
-        let (signing_kid, signing) = signing.ok_or("no signing key: one key's key_ops must include \"sign\"")?;
+        let (signing_kid, signing) =
+            signing.ok_or("no signing key: one key with its private part (d) must have \"sign\" in its key_ops")?;
         let admin = admin_keys.map(admin_keys_of).transpose()?.unwrap_or_default();
         Ok(Self {
             signing_kid,

@@ -110,6 +110,46 @@ fn publishes_public_halves_only() {
     );
 }
 
+/// A retired key kept as its public half, as the JWKS published it, beside the key that signs now: what it
+/// signed is still good, it is still published, and it signs nothing, first in the list or not.
+#[test]
+fn a_retired_key_s_public_half_still_verifies_and_never_signs() {
+    let old = test_keys();
+    let token = old.sign(&claims()).unwrap();
+    let retired = old.jwks()["keys"][0].clone();
+    let new = JwkKeys::generate().unwrap();
+    let new: Vec<Value> = serde_json::from_str(new.expose()).unwrap();
+    let load = |keys: &[&Value]| JwkKeys::from_json(&Secret::new(serde_json::json!(keys).to_string()), None);
+    for list in [[&new[0], &retired], [&retired, &new[0]]] {
+        let keys = load(&list).unwrap();
+        assert_eq!(keys.verify(&token, ISS, AUD).unwrap().claims, claims());
+        let header = jsonwebtoken::decode_header(keys.sign(&claims()).unwrap().expose()).unwrap();
+        assert_eq!(header.kid.as_deref(), new[0]["kid"].as_str());
+        let published = keys.jwks()["keys"].clone();
+        assert_eq!(published.as_array().unwrap().len(), 2);
+        assert!(published.as_array().unwrap().contains(&retired));
+    }
+    let with = |name: &str, value: Value| {
+        let mut key = retired.clone();
+        key[name] = value;
+        load(&[&new[0], &key])
+    };
+    assert!(with("key_ops", serde_json::json!(["verify"])).is_ok());
+    // Meant to sign, and not able to; alone, so that nothing signs; for another use; and no key at all.
+    let refused = with("key_ops", serde_json::json!(["sign", "verify"])).unwrap_err();
+    assert!(refused.contains("test-key is to sign") && refused.contains("no private part (d)"));
+    let refused = load(&[&retired]).unwrap_err();
+    assert!(refused.contains("no signing key") && refused.contains("private part (d)"));
+    assert!(with("use", "enc".into()).unwrap_err().contains("not for signatures"));
+    let agrees = serde_json::json!(["deriveBits"]);
+    assert!(with("key_ops", agrees).unwrap_err().contains("not for signatures"));
+    assert!(with("x", "!".into()).unwrap_err().contains("no valid public part"));
+    // A private part that is there is one, however empty.
+    for d in ["".into(), Value::Null] {
+        assert!(with("d", d).unwrap_err().contains("no valid private part"));
+    }
+}
+
 /// RFC 8725 sections 3.9, 3.11 and 3.12: an admin key has a type of its own, is made for this server
 /// alone, and is signed by the host's key and no other.
 #[test]
