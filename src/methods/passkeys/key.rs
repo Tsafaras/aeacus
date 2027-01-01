@@ -16,8 +16,8 @@ const RS256: i64 = -257;
 /// range of authenticators SHOULD offer, in its order.
 pub(super) const OFFERED: [i64; 3] = [ED_DSA, ES256, RS256];
 
-/// The exponent of every RSA key a device makes, 65537, and the only one read: a signature by another takes
-/// another time to check, which would tell that the passkey is someone's ([`verified`]).
+/// 65537, the exponent RSA keys have in practice, and the only one read: a signature by another takes another
+/// time to check, which would tell that the passkey is someone's ([`verified`]).
 const EXPONENT: &[u8] = &[1, 0, 1];
 
 /// Nobody's keys, for [`verified`].

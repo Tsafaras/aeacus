@@ -1,14 +1,12 @@
-//! Signing in with a passkey: WebAuthn Level 3 (W3C Recommendation, 25 August 2026), its ceremonies
-//! those of the webauthn-rs crate. A key pair made on the user's device and bound to the site: nothing
-//! typed, nothing to phish, and nothing secret on the server. Its routes: `POST /passkeys/challenge`
-//! and `POST /passkeys/verify` (signing in, with no address), `POST /passkeys/register` and
-//! `POST /passkeys` (one added, signed in, after a fresh proof), `GET /passkeys` and
-//! `PATCH /passkeys/{id}`. A passkey is a way in, removed as any is (`DELETE /me/identities/{id}`).
+//! Signing in with a passkey: WebAuthn Level 3 (W3C Recommendation, 25 August 2026). A key pair made on the
+//! user's device and bound to the site: nothing typed, nothing to phish, and nothing secret on the server. Its
+//! routes: `POST /passkeys/challenge` and `POST /passkeys/verify` (signing in, with no address),
+//! `POST /passkeys/register` and `POST /passkeys` (one added, signed in, after a fresh proof), `GET /passkeys`
+//! and `PATCH /passkeys/{id}`. A passkey is a way in, removed as any is (`DELETE /me/identities/{id}`).
 //!
 //! What holds:
 //! - a challenge is 32 random bytes, made by the server (section 13.4.3), good once and for
-//!   [`PasskeySettings::lifetime`], its state kept by the store and used up in the step that makes
-//!   the session;
+//!   [`PasskeySettings::lifetime`], kept by the store and used up in the step that makes the session;
 //! - the user is verified by the device, not only present: a passkey is two factors by itself
 //!   ([`Factor::Both`]), and one that did not verify its user is refused;
 //! - an answer for another origin or another site's id is refused (sections 13.4.9 and 7.2 step 15), and one
@@ -26,14 +24,12 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::Timestamp;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
-use webauthn_rs::prelude::{
-    COSEKeyType, DiscoverableAuthentication, Passkey, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, Webauthn, WebauthnBuilder, WebauthnError,
-};
 
 use super::{Proof, SignInMethod};
 use crate::core::audit::{Origin, Trail, Who};
@@ -46,23 +42,21 @@ use crate::core::secret::Secret;
 use crate::core::service::{Authenticated, Core};
 use crate::store::Grant;
 
-// What a device says, read by our own code: for the tests alone until the ceremonies are ours too.
-#[cfg(test)]
 mod cbor;
-#[cfg(test)]
+mod ceremonies;
 mod data;
 #[cfg(feature = "axum")]
 mod http;
-#[cfg(test)]
 mod key;
 pub mod store;
 
+use ceremonies::Site;
+pub use ceremonies::{Assertion, Attestation, Base64Url, Credential};
+use data::BACKED_UP;
 use store::{Listed, NewPasskey, PasskeyStore, Use};
 
 /// Its name: in a session's steps, the audit log, `GET /settings`, and the kind of its ways in.
 pub const NAME: &str = "passkeys";
-/// Section 7.1 step 25: "Credential IDs larger than this many bytes SHOULD cause the RP to fail".
-const LONGEST_ID: usize = 1023;
 /// What a passkey's name may be, in characters.
 const LONGEST_NAME: usize = 64;
 
@@ -126,44 +120,49 @@ impl PasskeySettings {
         }
     }
 
-    /// What does the ceremonies, made from the settings, or why they aren't safe.
-    fn webauthn(&self) -> Result<Webauthn, String> {
+    /// The site the ceremonies are for, or why its settings aren't safe.
+    fn site(&self) -> Result<Site, String> {
         within("passkey challenge's lifetime", self.lifetime, 300, 600)?;
+        // As a browser writes an origin (RFC 6454 section 6.2), to be compared as it is.
+        let written = |url: &Url| url.origin().ascii_serialization();
         let mut origins = Vec::new();
         for origin in &self.origins {
             let url = origin_of(origin)?;
-            // Section 5.1.3: the RP ID is the origin's effective domain or a suffix of it.
-            if WebauthnBuilder::new(&self.rp_id, &url).is_err() {
+            // Section 5.1.3: the RP ID is the origin's effective domain or a suffix of it, by whole labels.
+            let above = url.domain().and_then(|domain| domain.strip_suffix(&self.rp_id));
+            if self.rp_id.is_empty() || !above.is_some_and(|above| above.is_empty() || above.ends_with('.')) {
                 return Err(format!(
                     "the passkey site's id {:?} is not {origin:?}'s domain or a suffix of it",
                     self.rp_id
                 ));
             }
-            origins.push(url);
+            origins.push(written(&url));
         }
-        let Some((first, others)) = origins.split_first() else {
+        if origins.is_empty() {
             return Err("name at least one origin passkeys are used at".to_owned());
-        };
-        let name = self.rp_name.as_deref().unwrap_or(&self.rp_id);
+        }
+        let name = self.rp_name.as_ref().unwrap_or(&self.rp_id).clone();
         if name.trim().is_empty() {
             return Err("the name a device shows the site as must be set".to_owned());
         }
-        let builder = WebauthnBuilder::new(&self.rp_id, first).map_err(|_| "the passkey site's id".to_owned())?;
-        let builder = others
+        let framed_by = self
+            .framed_by
             .iter()
-            .fold(builder, |builder, origin| builder.append_allowed_origin(origin));
-        builder
-            .rp_name(name)
-            .timeout(self.lifetime)
-            .build()
-            .map_err(|error| format!("the passkey settings: {error}"))
+            .map(|page| origin_of(page).map(|url| written(&url)));
+        Ok(Site {
+            rp_id: self.rp_id.clone(),
+            name,
+            origins,
+            framed_by: framed_by.collect::<Result<_, _>>()?,
+            timeout: self.lifetime.as_millis(),
+        })
     }
 }
 
 /// Passkeys: their store, the ceremonies, and the settings.
 pub struct Passkeys {
     store: Arc<dyn PasskeyStore>,
-    webauthn: Webauthn,
+    site: Site,
     settings: PasskeySettings,
 }
 
@@ -174,7 +173,7 @@ pub struct VerifyRequest {
     /// The challenge answered.
     pub challenge_id: Option<Uuid>,
     /// What `navigator.credentials.get()` gave, as `PublicKeyCredential.toJSON()` makes it.
-    pub credential: Option<PublicKeyCredential>,
+    pub credential: Option<Credential<Assertion>>,
     /// The role the session is for.
     pub account_role: Option<String>,
 }
@@ -186,7 +185,7 @@ pub struct AddRequest {
     /// The challenge answered.
     pub challenge_id: Option<Uuid>,
     /// What `navigator.credentials.create()` gave, as `PublicKeyCredential.toJSON()` makes it.
-    pub credential: Option<RegisterPublicKeyCredential>,
+    pub credential: Option<Credential<Attestation>>,
     /// The name the user gives the passkey.
     pub name: Option<String>,
 }
@@ -208,38 +207,6 @@ fn store_failed(error: StoreError) -> AuthError {
     AuthError::from_store(error, "Database error with a passkey")
 }
 
-fn unreadable(_: serde_json::Error) -> AuthError {
-    AuthError::internal("A passkey's record or challenge could not be read or written")
-}
-
-/// Why the library refused an answer, for the audit log.
-fn why(error: &WebauthnError) -> &'static str {
-    match error {
-        WebauthnError::InvalidRPOrigin | WebauthnError::CredentialCrossOrigin => "wrong_origin",
-        WebauthnError::InvalidRPIDHash => "wrong_rp_id",
-        WebauthnError::MismatchedChallenge => "wrong_challenge",
-        WebauthnError::InvalidClientDataType => "wrong_ceremony",
-        WebauthnError::UserNotPresent => "user_not_present",
-        WebauthnError::UserNotVerified => "user_not_verified",
-        WebauthnError::CredentialPossibleCompromise => "counter_backwards",
-        WebauthnError::AuthenticationFailure => "bad_signature",
-        _ => "invalid_answer",
-    }
-}
-
-/// Whether an answer was made on a page where it may be: in no frame of another origin, or in one whose
-/// outermost page is of an origin named (section 7.2 steps 13 and 14, section 7.1 steps 10 and 11). A
-/// browser that says it is in such a frame, and not whose, can't be held to the names: that is a no.
-fn page_allowed(client_data: &[u8], named: &[String]) -> bool {
-    let Ok(client) = serde_json::from_slice::<Value>(client_data) else {
-        return false;
-    };
-    match client.get("topOrigin") {
-        Some(page) => named.iter().any(|named| page == named.as_str()),
-        None => client.get("crossOrigin") != Some(&Value::Bool(true)),
-    }
-}
-
 /// A passkey's name as its user gave it: trimmed, one to 64 characters, none a control.
 fn name_of(name: Option<String>) -> Result<String, AuthError> {
     let name = text(name).trim().to_owned();
@@ -252,75 +219,6 @@ fn name_of(name: Option<String>) -> Result<String, AuthError> {
     Ok(name)
 }
 
-/// Where a record says whether its passkey may be backed up.
-const ELIGIBLE: &str = "/cred/backup_eligible";
-
-/// Records of nobody's, one of each algorithm the library offers at a registration: their public keys are
-/// ones whose private keys nobody here holds.
-fn nobody(credential_id: &str) -> Vec<Value> {
-    let keys = [
-        json!({"type_": "ES256", "key": {"EC_EC2": {"curve": "SECP256R1",
-            "x": "wn5_bfwXgxX8Bt9jLP6MG-YRXgWFHGgpkEWrlaEayPM",
-            "y": "j3u3nBiyFfh1n6JFqzS8_Bo7Bi9nXBM6dWf5ANsIX8Q"}}}),
-        json!({"type_": "ES384", "key": {"EC_EC2": {"curve": "SECP384R1",
-            "x": "0OvldoEnbcfeQNhEQXuQRxJAmuAVqA-kw0P0WbOpc406gQQN9mT1_GyGg-zVpLFJ",
-            "y": "74Ke8Ij4DlCO9n9R4ezlcs2N4-1h8h7kLmdYqB9XlnZJxYL75_d6DtPMVa7OapA6"}}}),
-        json!({"type_": "RS256", "key": {"RSA": {"e": [1, 0, 1], "n": concat!(
-            "0OG5QSH53oz6bnNn6wIaeCJyLBKhvdHhO9QI2Gd8Vc-ZU-h52lSuOiGdFZF8Jez7CqKsw6uTF4CAdo9J92YXRIBRY6",
-            "4B13gf8QlF5jnoPS_xDMHZ54zj5Xp4jA41S-cFgpdkQlJabyZ2GAtvjB_e55Ikqk_YfcD46_xAz2DukrhNjdUMSoWq",
-            "6ZTq3RP9A3r7Vyhgtu5cH6kAo4ZYnTkG2PrBHiuNqdv8Nog6FafJ1hNXIlTO8Bs_KD5RkgTjbGGZa7_N-8QfdR2iyB",
-            "pkRKCIEvZoCqqz8nwkzjXS2qYMoAvP3Zs8Beaok_wFvTLhAUpI1J2vJ69WoTQkvmr9lRFCuQ"
-        )}}}),
-    ];
-    let record = |key| {
-        json!({"cred": {
-            "cred_id": credential_id, "cred": key,
-            "counter": 0, "transports": null, "user_verified": true, "backup_eligible": false, "backup_state": false,
-            "registration_policy": "required", "extensions": {},
-            "attestation": {"data": "None", "metadata": "None"}, "attestation_format": "none"
-        }})
-    };
-    keys.into_iter().map(record).collect()
-}
-
-/// What a sign-in's answer is checked against, one after the other: the record stored for its credential
-/// first, if there is one, and nobody's of every other algorithm, since a signature of each takes its own
-/// time. All say of the backup what the answer says (the BE flag, section 6.1), which the library compares
-/// before the signature: the stored one is held to it after ([`Passkeys::check`]). So an answer costs the
-/// same whatever is stored for its credential, and if nothing is.
-fn records(answer: &PublicKeyCredential, credential_id: &str, stored: Option<&Value>) -> Vec<Value> {
-    let algorithm = |record: &Value| record.pointer("/cred/cred/type_").cloned();
-    let mut records = nobody(credential_id);
-    if let Some(stored) = stored {
-        records.retain(|record| algorithm(record) != algorithm(stored));
-        records.insert(0, stored.clone());
-    }
-    // The flags are the byte after the site's id's hash, of 32.
-    let flags = answer.response.authenticator_data.get(32);
-    let eligible = flags.is_some_and(|flags| flags & 0b1000 != 0);
-    for record in &mut records {
-        if let Some(kept) = record.pointer_mut(ELIGIBLE) {
-            *kept = eligible.into();
-        }
-    }
-    records
-}
-
-/// The answer as it is checked against a passkey. An RSA signature no less than the key's modulus is refused
-/// before any arithmetic (RFC 8017 section 5.2.2 step 1), so by one key and not by another: zero, which is
-/// no key's signature, is checked in its place, and is refused as late as any.
-fn for_key(answer: &PublicKeyCredential, passkey: &Passkey) -> PublicKeyCredential {
-    let mut answer = answer.clone();
-    let signature = &mut answer.response.signature;
-    if let COSEKeyType::RSA(key) = &passkey.get_public_key().key
-        && signature.len() == key.n.len()
-        && *signature >= key.n
-    {
-        signature.fill(0);
-    }
-    answer
-}
-
 /// What a client is shown of a passkey.
 fn shown(passkey: &Listed) -> Value {
     json!({"id": passkey.id, "name": passkey.name, "created_at": passkey.created_at.to_string()})
@@ -328,25 +226,23 @@ fn shown(passkey: &Listed) -> Value {
 
 impl Passkeys {
     /// The method, with its store and its settings, which are refused if they aren't safe.
-    pub fn new(store: Arc<dyn PasskeyStore>, mut settings: PasskeySettings) -> Result<Self, String> {
-        let webauthn = settings.webauthn()?;
-        // As a browser writes an origin (RFC 6454 section 6.2), to be compared as it is.
-        for page in &mut settings.framed_by {
-            *page = origin_of(page)?.origin().ascii_serialization();
-        }
+    pub fn new(store: Arc<dyn PasskeyStore>, settings: PasskeySettings) -> Result<Self, String> {
         Ok(Self {
             store,
-            webauthn,
+            site: settings.site()?,
             settings,
         })
     }
 
-    /// Keeps a ceremony's state, for its user or for a sign-in: its challenge's id.
-    async fn keep(&self, user_id: Option<Uuid>, state: Value, now: Timestamp) -> Result<Uuid, AuthError> {
-        let id = Uuid::new_v4();
-        let kept = self.store.save_challenge(id, user_id, &state, now).await;
+    /// Makes a ceremony's challenge and keeps it, for its user or for a sign-in: its id, and its 32 random bytes
+    /// (section 13.4.3: "at least 16 bytes long").
+    async fn ask(&self, user_id: Option<Uuid>, now: Timestamp) -> Result<(Uuid, [u8; 32]), AuthError> {
+        let (id, mut challenge) = (Uuid::new_v4(), [0; 32]);
+        let filled = SysRng.try_fill_bytes(&mut challenge);
+        filled.map_err(|_| AuthError::internal("Error making a challenge"))?;
+        let kept = self.store.save_challenge(id, user_id, &challenge, now).await;
         kept.map_err(store_failed)?;
-        Ok(id)
+        Ok((id, challenge))
     }
 
     /// `POST /passkeys/challenge`: a sign-in's challenge, for anyone, naming nobody and asking for a
@@ -354,14 +250,8 @@ impl Passkeys {
     /// random values; the store is asked only to keep the challenge.
     #[tracing::instrument(skip_all)]
     pub async fn challenge(&self, now: Timestamp) -> Result<Value, AuthError> {
-        let started = self.webauthn.start_discoverable_authentication();
-        let (mut options, state) = started.map_err(|_| AuthError::internal("Error making a challenge"))?;
-        // The library asks for conditional mediation (autofill); the client chooses how it asks.
-        options.mediation = None;
-        let id = self
-            .keep(None, serde_json::to_value(&state).map_err(unreadable)?, now)
-            .await?;
-        Ok(json!({"challenge_id": id, "options": options}))
+        let (id, challenge) = self.ask(None, now).await?;
+        Ok(json!({"challenge_id": id, "options": self.site.request(&challenge)}))
     }
 
     /// `POST /passkeys/verify`: a session for the answer to a sign-in's challenge. With `bearer`, the
@@ -389,15 +279,15 @@ impl Passkeys {
     }
 
     /// Checks a sign-in's answer without using its challenge up: [`Core::sign_in`] does that as the
-    /// session is made. Section 7.2, by the library, and what it leaves to the server around it.
+    /// session is made.
     async fn check(
         &self,
         core: &Core,
         challenge_id: Uuid,
-        credential: &PublicKeyCredential,
+        credential: &Credential<Assertion>,
         trail: &mut Trail,
     ) -> Result<PasskeyProof, AuthError> {
-        let credential_id = URL_SAFE_NO_PAD.encode(&credential.raw_id);
+        let credential_id = URL_SAFE_NO_PAD.encode(&credential.id);
         // Both are asked, whatever the cause of a refusal.
         let challenge = self.store.challenge(challenge_id).await.map_err(store_failed)?;
         let found = self.store.passkey(&credential_id).await.map_err(store_failed)?;
@@ -410,60 +300,25 @@ impl Passkeys {
         if challenge.created_at < core.clock.now() - self.settings.lifetime {
             return Err(trail.refuse("expired", refused()));
         }
-        let state: DiscoverableAuthentication = serde_json::from_value(challenge.state).map_err(unreadable)?;
-        // Section 14.6.2: "indistinguishable whether verification failed because the signature is invalid
-        // or because no such user or credential is registered".
-        let stored = found.as_ref().map(|found| &found.credential);
-        let mut first = None;
-        for record in records(credential, &credential_id, stored) {
-            let passkey: Passkey = serde_json::from_value(record).map_err(unreadable)?;
-            let answer = for_key(credential, &passkey);
-            let checked = self
-                .webauthn
-                .finish_discoverable_authentication_v2(&answer, state.clone(), &passkey);
-            first.get_or_insert((passkey, checked));
-        }
-        // The first is the stored one's. What nobody's records said is let go.
-        let (Some(found), Some((mut passkey, checked))) = (found, first) else {
+        // An answer for a credential nobody has is checked all the same, and is that, whatever else is wrong
+        // with it.
+        let checked = self.site.signed_in(credential, &challenge.challenge, found.as_ref());
+        let Some(found) = found else {
             return Err(trail.refuse("unknown_credential", refused()));
         };
-        let result = match checked {
-            Ok(result) => result,
-            Err(error) => {
-                let why = why(&error);
-                if why == "counter_backwards" {
-                    // Section 6.1.1: "a cloned authenticator may exist".
-                    tracing::warn!(user_id = %found.user.id, "a passkey's counter went backwards: it may be copied");
-                }
-                return Err(trail.refuse(why, refused()));
+        let said = checked.map_err(|why| {
+            if why == "counter_backwards" {
+                // Section 6.1.1: "a cloned authenticator may exist".
+                tracing::warn!(user_id = %found.user.id, "a passkey's counter went backwards: it may be copied");
             }
-        };
-        // Steps 13 and 14, which the library leaves to us.
-        if !page_allowed(&credential.response.client_data_json, &self.settings.framed_by) {
-            return Err(trail.refuse("wrong_origin", refused()));
-        }
-        // Step 19: whether a passkey may be backed up never changes. Not before the signature, as the library
-        // and the section have it: who can't sign would learn what is kept, by an answer that comes sooner.
-        let eligible = found.credential.pointer(ELIGIBLE).and_then(Value::as_bool);
-        if eligible != Some(result.backup_eligible()) {
-            return Err(trail.refuse("invalid_answer", refused()));
-        }
-        // Section 7.2 step 6: with no user named before, the answer's user handle must be the owner's.
-        if credential.get_user_unique_id() != Some(found.user.id.as_bytes().as_slice()) {
-            return Err(trail.refuse("other_user_handle", refused()));
-        }
-        // Step 17, which the library holds to as well: only a user the device verified is two factors.
-        if !result.user_verified() {
-            return Err(trail.refuse("user_not_verified", refused()));
-        }
-        // Step 24: the counter and the backup state as the answer leaves them.
-        passkey.update_credential(&result);
+            trail.refuse(why, refused())
+        })?;
         let used = Use {
             challenge_id,
             user_id: found.user.id,
             credential_id,
-            credential: serde_json::to_value(&passkey).map_err(unreadable)?,
-            sign_count: result.counter(),
+            sign_count: said.sign_count,
+            backup_state: said.has(BACKED_UP),
         };
         Ok(PasskeyProof {
             store: self.store.clone(),
@@ -494,28 +349,8 @@ impl Passkeys {
         core.require_fresh_proof(caller)?;
         let user = &caller.user;
         let held = self.store.passkeys(user.id).await.map_err(store_failed)?;
-        let exclude = held
-            .iter()
-            .filter_map(|passkey| URL_SAFE_NO_PAD.decode(&passkey.credential_id).ok())
-            .collect();
-        // The user handle is the user's id: 16 random bytes, nothing personal (section 14.6.1).
-        let started = self
-            .webauthn
-            .start_passkey_registration(user.id, &user.email, &user.email, Some(exclude));
-        let (options, state) = started.map_err(|_| AuthError::internal("Error making a challenge"))?;
-        let mut options = serde_json::to_value(options).map_err(unreadable)?;
-        // Section 5.4.6: "required", "the client MUST return an error if a client-side discoverable
-        // credential cannot be created": a sign-in names nobody, so only one the device keeps will do.
-        if let Some(selection) = options
-            .pointer_mut("/publicKey/authenticatorSelection")
-            .and_then(Value::as_object_mut)
-        {
-            selection.insert("residentKey".to_owned(), "required".into());
-            selection.insert("requireResidentKey".to_owned(), true.into());
-        }
-        let state = serde_json::to_value(&state).map_err(unreadable)?;
-        let id = self.keep(Some(user.id), state, core.clock.now()).await?;
-        Ok(json!({"challenge_id": id, "options": options}))
+        let (id, challenge) = self.ask(Some(user.id), core.clock.now()).await?;
+        Ok(json!({"challenge_id": id, "options": self.site.creation(user, &held, &challenge)}))
     }
 
     /// `POST /passkeys`: the passkey a registration's answer made, added to the caller as a way in with
@@ -552,8 +387,7 @@ impl Passkeys {
         }))
     }
 
-    /// The passkey a registration's answer made: section 7.1, by the library, and what it leaves to the
-    /// server around it.
+    /// The passkey a registration's answer made.
     async fn made(
         &self,
         core: &Core,
@@ -574,31 +408,10 @@ impl Passkeys {
         if challenge.created_at < core.clock.now() - self.settings.lifetime {
             return Err(trail.refuse("expired", refused()));
         }
-        let state: PasskeyRegistration = serde_json::from_value(challenge.state).map_err(unreadable)?;
-        let finished = self.webauthn.finish_passkey_registration(&credential, &state);
-        let passkey = finished.map_err(|error| trail.refuse(why(&error), refused()))?;
-        // Section 7.1 steps 10 and 11. The library refuses any frame it is told of by `crossOrigin`, with no
-        // way to name one.
-        if !page_allowed(&credential.response.client_data_json, &[]) {
-            return Err(trail.refuse("wrong_origin", refused()));
-        }
-        if passkey.cred_id().len() > LONGEST_ID {
-            return Err(trail.refuse("credential_id_too_long", refused()));
-        }
-        // An id is 16 bytes or more (section 4), and by none no passkey is found again.
-        if passkey.cred_id().is_empty() {
-            return Err(trail.refuse("invalid_answer", refused()));
-        }
-        let record = serde_json::to_value(&passkey).map_err(unreadable)?;
-        // Section 7.1 step 27: the record's signCount is the authenticator data's.
-        let counter = record.pointer("/cred/counter").and_then(Value::as_u64);
-        let sign_count = counter
-            .and_then(|counter| u32::try_from(counter).ok())
-            .ok_or_else(|| AuthError::internal("A passkey's record has no counter"))?;
+        let made = self.site.registered(&credential, &challenge.challenge);
         Ok(NewPasskey {
-            credential_id: URL_SAFE_NO_PAD.encode(passkey.cred_id()),
-            credential: record,
-            sign_count,
+            credential_id: URL_SAFE_NO_PAD.encode(&credential.id),
+            record: made.map_err(|why| trail.refuse(why, refused()))?,
             name,
         })
     }

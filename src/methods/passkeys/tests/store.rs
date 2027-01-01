@@ -6,22 +6,30 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{NewPasskey, PasskeyStore, Use};
+use super::{NewPasskey, PasskeyStore, Record, Use};
 use crate::core::model::User;
 use crate::store::testing::{
     alive, at, at_once, entry, forget_entries, hash, long_ago, new_session, step, user, wrote,
 };
 use crate::store::{Grant, Removal, Store};
 
+/// The record of a passkey that may be backed up, and is not yet.
+fn record(sign_count: u32) -> Record {
+    Record {
+        public_key: vec![0xa0, sign_count as u8],
+        sign_count,
+        backup_eligible: true,
+        backup_state: false,
+    }
+}
+
 /// A passkey added to a user, its counter at `sign_count`: its credential's id.
 async fn passkey<S: PasskeyStore>(store: &S, user: &User, sign_count: u32) -> String {
     let new = NewPasskey {
         credential_id: hash().into_inner(),
-        credential: json!({"counter": sign_count}),
-        sign_count,
+        record: record(sign_count),
         name: "a key".to_owned(),
     };
     let added = store.add_passkey(user.id, &new, at(0), entry()).await.unwrap();
@@ -32,19 +40,18 @@ async fn passkey<S: PasskeyStore>(store: &S, user: &User, sign_count: u32) -> St
 /// A sign-in's challenge, kept.
 async fn challenge<S: PasskeyStore>(store: &S) -> Uuid {
     let id = Uuid::new_v4();
-    let state = json!({"challenge": id});
-    store.save_challenge(id, None, &state, at(0)).await.unwrap();
+    store.save_challenge(id, None, id.as_bytes(), at(0)).await.unwrap();
     id
 }
 
-/// A sign-in's answer, to use up: its challenge, and the passkey's record with this counter.
+/// A sign-in's answer, to use up: its challenge, and this counter, the passkey backed up by now.
 fn answer(user: &User, challenge_id: Uuid, credential_id: &str, sign_count: u32) -> Use {
     Use {
         challenge_id,
         user_id: user.id,
         credential_id: credential_id.to_owned(),
-        credential: json!({"counter": sign_count}),
         sign_count,
+        backup_state: true,
     }
 }
 
@@ -70,7 +77,7 @@ async fn used_once<S: Store + PasskeyStore + 'static>(store: &Arc<S>) {
     let credential = passkey(&**store, &user, 5).await;
     let asked = challenge(&**store).await;
     let kept = store.challenge(asked).await.unwrap().expect("a challenge kept");
-    assert_eq!((kept.state, kept.created_at), (json!({"challenge": asked}), at(0)));
+    assert_eq!((&kept.challenge[..], kept.created_at), (&asked.as_bytes()[..], at(0)));
     let uses = at_once(|_| {
         let (store, used, new) = (
             store.clone(),
@@ -89,9 +96,14 @@ async fn used_once<S: Store + PasskeyStore + 'static>(store: &Arc<S>) {
         assert_eq!(alive(&**store, session).await, used, "a session without its challenge");
     }
     assert!(store.challenge(asked).await.unwrap().is_none());
-    // The record is as the answer left it.
+    // The record is as the answer left it: its counter, and that it is backed up.
     let found = store.passkey(&credential).await.unwrap().expect("the passkey");
-    assert_eq!((found.user.id, found.credential), (user.id, json!({"counter": 6})));
+    let left = Record {
+        sign_count: 6,
+        backup_state: true,
+        ..record(5)
+    };
+    assert_eq!((found.user.id, found.record), (user.id, left));
 
     // What makes nothing uses nothing up: a counter not past the one kept (WebAuthn section 6.1.1),
     // another user's passkey, a session that has ended.
@@ -147,8 +159,9 @@ async fn counted_once<S: Store + PasskeyStore + 'static>(store: &Arc<S>) {
 async fn challenge_taken_once<S: Store + PasskeyStore + 'static>(store: &Arc<S>) {
     // A registration's challenge is its user's, and read once.
     let (user, stranger) = (user(&**store).await, user(&**store).await);
-    let (id, state) = (Uuid::new_v4(), json!({"registration": true}));
-    store.save_challenge(id, Some(user.id), &state, at(0)).await.unwrap();
+    let id = Uuid::new_v4();
+    let saved = store.save_challenge(id, Some(user.id), id.as_bytes(), at(0));
+    saved.await.unwrap();
     assert!(
         store.challenge(id).await.unwrap().is_none(),
         "a registration's challenge signed in"
@@ -162,7 +175,7 @@ async fn challenge_taken_once<S: Store + PasskeyStore + 'static>(store: &Arc<S>)
     let times = taken.iter().flatten().count();
     assert_eq!(times, 1, "a challenge was taken {times} times at once");
     let taken = taken.into_iter().flatten().next().unwrap();
-    assert_eq!((taken.state, taken.created_at), (state, at(0)));
+    assert_eq!((&taken.challenge[..], taken.created_at), (&id.as_bytes()[..], at(0)));
     // A sign-in's is nobody's to take.
     let asked = challenge(&**store).await;
     assert!(store.take_challenge(asked, user.id).await.unwrap().is_none());
@@ -173,8 +186,7 @@ async fn one_users<S: Store + PasskeyStore + 'static>(store: &Arc<S>) {
     let (one, other) = (user(&**store).await, user(&**store).await);
     let new = NewPasskey {
         credential_id: hash().into_inner(),
-        credential: Value::Null,
-        sign_count: 0,
+        record: record(0),
         name: "first".to_owned(),
     };
     let added = at_once(|task| {
@@ -229,8 +241,7 @@ async fn entries<S: Store + PasskeyStore>(store: &S) {
     forget_entries(store).await;
     let new = NewPasskey {
         credential_id: hash().into_inner(),
-        credential: Value::Null,
-        sign_count: 5,
+        record: record(5),
         name: "first".to_owned(),
     };
     let add = || store.add_passkey(user.id, &new, at(0), entry());
@@ -253,10 +264,9 @@ async fn entries<S: Store + PasskeyStore>(store: &S) {
 
 async fn expiry<S: Store + PasskeyStore>(store: &S) {
     let user = user(store).await;
-    let state = json!({});
     let (sign_in, registration) = (Uuid::new_v4(), Uuid::new_v4());
-    store.save_challenge(sign_in, None, &state, long_ago(0)).await.unwrap();
-    let saved = store.save_challenge(registration, Some(user.id), &state, long_ago(0));
+    store.save_challenge(sign_in, None, &[7], long_ago(0)).await.unwrap();
+    let saved = store.save_challenge(registration, Some(user.id), &[7], long_ago(0));
     saved.await.unwrap();
     let deleted = |made| async move { store.delete_expired_challenges(long_ago(made), 1).await.unwrap() };
     assert_eq!(deleted(0).await, 0, "a challenge was deleted before its time");

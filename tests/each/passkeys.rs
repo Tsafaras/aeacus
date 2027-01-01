@@ -15,7 +15,7 @@ use crate::common::leaks::{Part, Probe, Recording, Rule, Situation, check};
 use crate::common::*;
 use aeacus::core::model::User as Account;
 use aeacus::core::ports::Mailer;
-use aeacus::methods::passkeys::store::{NewPasskey, PasskeyStore};
+use aeacus::methods::passkeys::store::{NewPasskey, PasskeyStore, Record};
 use aeacus::methods::totp::{Totp, TotpSettings};
 use aeacus::{PasskeySettings, Passkeys, Secret, SignInMethod, TotpKeys};
 use async_trait::async_trait;
@@ -23,7 +23,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::Timestamp;
 use rcgen::{KeyPair, PublicKeyData as _, SignatureAlgorithm, SigningKey as _};
-use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_RSA_SHA256};
+use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519, PKCS_RSA_SHA256, RsaKeySize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
@@ -105,12 +105,16 @@ struct ByHand {
     /// What its browser says of the page it is on (section 5.8.1), or in place of the right `type`,
     /// `challenge` or `origin`.
     page: Value,
+    /// How its browser writes that down: as JSON, or otherwise than it should.
+    writes: fn(Value) -> Vec<u8>,
     /// The site's id, as the device was told it.
     site: &'static str,
     id: Vec<u8>,
     user: Uuid,
     flags: u8,
     count: u32,
+    /// Whether it attests a passkey it makes, by the passkey itself (section 6.5.3).
+    attests: bool,
     /// What follows in the authenticator data: the extensions, where the flags say there are some.
     rest: Vec<u8>,
 }
@@ -132,11 +136,13 @@ impl ByHand {
         Self {
             key: Self::key(algorithm),
             page: json!({"crossOrigin": false}),
+            writes: |client| client.to_string().into_bytes(),
             site: "localhost",
             id: Uuid::new_v4().as_bytes().to_vec(),
             user: user.id.parse().unwrap(),
             flags: PRESENT | VERIFIED,
             count: 0,
+            attests: false,
             rest: Vec::new(),
         }
     }
@@ -145,7 +151,7 @@ impl ByHand {
         Arc::new(KeyPair::generate_for(algorithm).unwrap())
     }
 
-    /// The public key as a COSE key (RFC 9053 section 7.1.1, RFC 8230 section 4).
+    /// The public key as a COSE key (RFC 9053 sections 7.1.1 and 7.2, RFC 8230 section 4).
     fn public_key(&self) -> Vec<u8> {
         let key = self.key.der_bytes();
         // An uncompressed point: a byte that says so, x and y.
@@ -154,12 +160,14 @@ impl ByHand {
             [head, &[0x21, 0x58, half], x, &[0x22, 0x58, half], y].concat()
         };
         match key.len() {
+            32 => [b"\xa4\x01\x01\x03\x27\x20\x06\x21\x58\x20", key].concat(),
             65 => point(&[0xa5, 1, 2, 3, 0x26, 0x20, 1], 32),
             97 => point(&[0xa5, 1, 2, 3, 0x38, 34, 0x20, 2], 48),
             // An RSAPublicKey (RFC 8017 appendix A.1.1): the modulus after nine bytes, then 65537.
             _ => {
-                let head = [0xa4, 1, 3, 3, 0x39, 1, 0, 0x20, 0x59, 1, 0];
-                [&head[..], &key[9..265], &[0x21, 0x43, 1, 0, 1]].concat()
+                let modulus = &key[9..key.len() - 5];
+                let head = b"\xa4\x01\x03\x03\x39\x01\x00\x20\x59";
+                [head, &length(modulus)[..], modulus, &[0x21, 0x43, 1, 0, 1]].concat()
             }
         }
     }
@@ -177,24 +185,35 @@ impl ByHand {
             .as_object_mut()
             .unwrap()
             .extend(self.page.as_object().unwrap().clone());
-        let client = client.to_string();
-        let mut response = said(client.as_bytes());
+        let client = (self.writes)(client);
+        let mut response = said(&client);
         response["clientDataJSON"] = URL_SAFE_NO_PAD.encode(client).into();
         let id = URL_SAFE_NO_PAD.encode(&self.id);
         json!({"id": id, "rawId": id, "type": "public-key", "response": response})
     }
 
-    /// A registration's answer, with no attestation.
+    /// A registration's answer.
     fn made(&self, options: &Value, backup: u8) -> Value {
-        let length = |bytes: &[u8]| u16::try_from(bytes.len()).unwrap().to_be_bytes();
-        let credential = [&[0; 16][..], &length(&self.id), &self.id, &self.public_key()].concat();
+        let key = self.public_key();
+        let credential = [&[0; 16][..], &length(&self.id), &self.id, &key].concat();
         let data = self.data(CREATED | backup, &credential);
-        let object = [UNATTESTED, b"\x68authData\x59", &length(&data), &data].concat();
-        self.says(
-            "webauthn.create",
-            options,
-            |_| json!({"attestationObject": URL_SAFE_NO_PAD.encode(object)}),
-        )
+        self.says("webauthn.create", options, |client| {
+            let attested = || {
+                // `alg` as the key has it, after its type: an integer of one byte, or of three.
+                let algorithm = if key[4] == 0x39 { &key[4..7] } else { &key[4..5] };
+                let signature = self.sign(&data, client);
+                let head = b"\xa3\x63fmt\x66packed\x67attStmt\xa2\x63alg";
+                [head, algorithm, b"\x63sig", &string(&signature)].concat()
+            };
+            let head = if self.attests { attested() } else { UNATTESTED.to_vec() };
+            let object = [&head, &b"\x68authData"[..], &string(&data)].concat();
+            json!({"attestationObject": URL_SAFE_NO_PAD.encode(object)})
+        })
+    }
+
+    /// Its signature of what it says and what its browser does.
+    fn sign(&self, data: &[u8], client: &[u8]) -> Vec<u8> {
+        self.key.sign(&[data, &Sha256::digest(client)].concat()).unwrap()
     }
 
     /// A sign-in's answer.
@@ -202,9 +221,8 @@ impl ByHand {
         self.count = self.count.wrapping_add(1);
         let data = self.data(backup, &[]);
         self.says("webauthn.get", options, |client| {
-            let signed = [&data[..], &Sha256::digest(client)].concat();
             json!({"authenticatorData": URL_SAFE_NO_PAD.encode(&data), "userHandle": URL_SAFE_NO_PAD.encode(self.user),
-                "signature": URL_SAFE_NO_PAD.encode(self.key.sign(&signed).unwrap())})
+                "signature": URL_SAFE_NO_PAD.encode(self.sign(&data, client))})
         })
     }
 
@@ -231,6 +249,21 @@ impl ByHand {
     }
 }
 
+/// A length, in two bytes.
+fn length(bytes: &[u8]) -> [u8; 2] {
+    u16::try_from(bytes.len()).unwrap().to_be_bytes()
+}
+
+/// A byte string in CBOR, its length in as few bytes as may be.
+fn string(bytes: &[u8]) -> Vec<u8> {
+    let head = match (bytes.len(), length(bytes)) {
+        (..=23, [_, length]) => vec![0x40 | length],
+        (..=255, [_, length]) => vec![0x58, length],
+        (_, [high, low]) => vec![0x59, high, low],
+    };
+    [&head, bytes].concat()
+}
+
 /// A field of an answer changed, its signature made already.
 fn change(answer: &mut Value, field: &str, change: impl FnOnce(&mut Vec<u8>)) {
     let field = &mut answer["response"][field];
@@ -248,31 +281,46 @@ fn forge(answer: &mut Value) {
 type Said = fn(&mut ByHand);
 type Sent = fn(&mut Value);
 
+/// Client data with the site's origin after another.
+fn twice(client: Value) -> Vec<u8> {
+    let client = client.to_string();
+    format!(r#"{{"origin":"https://example.test",{}"#, &client[1..]).into()
+}
+
 /// Nothing: the device says what it should, or its answer is sent as it is.
 fn right<T>(_: &mut T) {}
 
-// --- what the library keeps ------------------------------------------------------------------------------
-// The only part of these tests that knows how webauthn-rs keeps a ceremony and a passkey: with another
-// library, it alone changes.
+// --- what is kept ----------------------------------------------------------------------------------------
 
-/// Has a ceremony wait for another challenge than the one it gave, for an answer made before the test: the
-/// state it keeps has the challenge in it as its client is given it.
+/// Has a ceremony wait for another challenge than the one it gave, for an answer made before the test.
 async fn wait_for(h: &Harness, asked: &Value, challenge: &str) {
-    let given = asked["options"]["publicKey"]["challenge"].as_str().unwrap();
-    let postgres = "UPDATE passkey_challenges SET state = replace(state::text, $2, $3)::jsonb WHERE id = $1::uuid";
-    let sqlite = "UPDATE auth_passkey_challenges SET state = replace(state, $2, $3) \
-                  WHERE id = unhex(replace($1, '-', ''))";
-    let texts = [asked["challenge_id"].as_str().unwrap(), given, challenge];
+    let postgres = "UPDATE passkey_challenges SET challenge = decode($2, 'hex') WHERE id = $1::uuid";
+    let sqlite = "UPDATE auth_passkey_challenges SET challenge = unhex($2) WHERE id = unhex(replace($1, '-', ''))";
+    let texts = [asked["challenge_id"].as_str().unwrap(), challenge];
     assert_eq!(h.db.execute(postgres, sqlite, &texts).await, 1);
 }
 
+/// What is kept of the passkey of a credential's id.
+async fn kept(h: &Harness, column: &str, id: &[u8]) -> Value {
+    let way =
+        h.db.the_cell("identities", "id", "subject", &URL_SAFE_NO_PAD.encode(id))
+            .await;
+    h.db.the_cell("passkeys", column, "identity_id", way.as_str().unwrap())
+        .await
+}
+
+async fn sign_count(h: &Harness, device: &ByHand) -> i64 {
+    kept(h, "sign_count", &device.id).await.as_i64().unwrap()
+}
+
 /// What a passkey's record says: whether it may be backed up, whether it is, and its counter.
-fn state(record: &Value) -> (bool, bool, u64) {
-    let flag = |name: &str| record["cred"][name].as_bool().unwrap();
+async fn state(h: &Harness, device: &ByHand) -> (bool, bool, i64) {
+    // SQLite has a boolean as a number.
+    let flag = async |column| [json!(true), json!(1)].contains(&kept(h, column, &device.id).await);
     (
-        flag("backup_eligible"),
-        flag("backup_state"),
-        record["cred"]["counter"].as_u64().unwrap(),
+        flag("backup_eligible").await,
+        flag("backup_state").await,
+        sign_count(h, device).await,
     )
 }
 
@@ -321,19 +369,6 @@ async fn reason(h: &Harness, user: &User, action: &str, answer: &Answer) -> Opti
     Some(reason.to_owned())
 }
 
-/// What is kept of the passkey of a credential's id.
-async fn kept(h: &Harness, column: &str, id: &[u8]) -> Value {
-    let way =
-        h.db.the_cell("identities", "id", "subject", &URL_SAFE_NO_PAD.encode(id))
-            .await;
-    h.db.the_cell("passkeys", column, "identity_id", way.as_str().unwrap())
-        .await
-}
-
-async fn sign_count(h: &Harness, device: &ByHand) -> i64 {
-    kept(h, "sign_count", &device.id).await.as_i64().unwrap()
-}
-
 fn notices(h: &Harness, email: &str) -> Vec<String> {
     let sent = h.outbox.sent.lock().unwrap();
     let notices = sent
@@ -363,8 +398,8 @@ async fn a_passkey_is_added_after_a_proof_made_again_and_signs_in_naming_nobody(
     assert!(stale.headers.contains_key("www-authenticate"));
     again(&h, &user, &token).await;
 
-    // A credential the device keeps, its user verified, and no attestation; three algorithms are offered:
-    // ES384, RS256 and ES256.
+    // A credential the device keeps, its user verified, and no attestation; three algorithms are offered, in the
+    // order of section 5.4: EdDSA, ES256 and RS256.
     let asked = h.as_user(&token, "POST", "/passkeys/register", json!({})).await;
     assert!(asked.not_stored());
     let asked = asked.ok().clone();
@@ -374,7 +409,7 @@ async fn a_passkey_is_added_after_a_proof_made_again_and_signs_in_naming_nobody(
     assert_eq!(options["attestation"], "none");
     let offered = options["pubKeyCredParams"].as_array().unwrap();
     let offered: Vec<&Value> = offered.iter().map(|offered| &offered["alg"]).collect();
-    assert_eq!(offered, [-35, -257, -7]);
+    assert_eq!(offered, [-8, -7, -257]);
 
     let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
     let made = device.made(&asked["options"], 0);
@@ -433,18 +468,29 @@ async fn a_passkey_is_added_after_a_proof_made_again_and_signs_in_naming_nobody(
     );
 }
 
-/// A passkey of each algorithm that is offered, synced or not. One whose answer says otherwise than its
-/// registration whether it may be backed up is refused (section 7.2 step 19), but not before its signature
-/// is checked: nothing kept is told to who can't sign.
+/// A passkey of each algorithm that is offered, synced or not, attested by itself or not at all. One whose answer
+/// says otherwise than its registration whether it may be backed up is refused (section 7.2 step 19), but not
+/// before its signature is checked: nothing kept is told to who can't sign.
 #[tokio::test]
 async fn a_passkey_of_each_algorithm_signs_in_and_its_eligibility_for_backup_never_changes() {
     let h = harness!(|_| {}, None, PASSKEYS);
     const SYNCED: u8 = ELIGIBLE | BACKED_UP;
-    for algorithm in [&PKCS_ECDSA_P256_SHA256, &PKCS_ECDSA_P384_SHA384, &PKCS_RSA_SHA256] {
+    // LastPass makes RSA keys of 3072 bits.
+    let larger = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_3072).unwrap();
+    for key in [
+        ByHand::key(&PKCS_ED25519),
+        ByHand::key(&PKCS_ECDSA_P256_SHA256),
+        ByHand::key(&PKCS_RSA_SHA256),
+        Arc::new(larger),
+    ] {
         for (backup, changed) in [(0, SYNCED), (SYNCED, 0)] {
             let user = h.user(json!({})).await;
             let token = fresh(&h, &user).await;
-            let mut device = ByHand::new(algorithm, &user);
+            let mut device = ByHand {
+                key: key.clone(),
+                attests: backup == SYNCED,
+                ..ByHand::new(&PKCS_ED25519, &user)
+            };
             device.add(&h, &token, backup, |_| {}).await.ok();
             device.sign_in(&h, backup, |_| {}).await.ok();
 
@@ -456,15 +502,15 @@ async fn a_passkey_of_each_algorithm_signs_in_and_its_eligibility_for_backup_nev
             assert_eq!(
                 reasons,
                 ["bad_signature", "bad_signature", "invalid_answer"],
-                "{algorithm:?} {backup}"
+                "{key:?} {backup}"
             );
 
             // It still signs in, and what is kept is what its answers said: backed up no more, if it was.
             device.sign_in(&h, backup, |_| {}).await.ok();
             let synced = backup == SYNCED;
-            assert_eq!(state(&kept(&h, "credential", &device.id).await), (synced, synced, 5));
+            assert_eq!(state(&h, &device).await, (synced, synced, 5));
             device.sign_in(&h, backup & ELIGIBLE, |_| {}).await.ok();
-            assert_eq!(state(&kept(&h, "credential", &device.id).await), (synced, false, 6));
+            assert_eq!(state(&h, &device).await, (synced, false, 6));
         }
     }
 }
@@ -704,9 +750,23 @@ async fn a_sign_in_s_answer_is_refused_for_each_thing_wrong_with_it() {
         ("invalid_answer", "a byte after the client data", right, |a| {
             change(a, "clientDataJSON", |c| c.push(b'}'))
         }),
+        (
+            "invalid_answer",
+            "an array",
+            |d| {
+                d.writes = |c| {
+                    json!([c["type"], c["challenge"], c["origin"], null, null])
+                        .to_string()
+                        .into()
+                }
+            },
+            right,
+        ),
+        ("invalid_answer", "two origins", |d| d.writes = twice, right),
         ("invalid_answer", "the data a byte short", right, |a| {
             change(a, "authenticatorData", |d| d.truncate(36))
         }),
+        ("invalid_answer", "a byte after the data", |d| d.rest = vec![0], right),
         // Steps 10 to 12, 15 to 18.
         (
             "wrong_ceremony",
@@ -726,6 +786,18 @@ async fn a_sign_in_s_answer_is_refused_for_each_thing_wrong_with_it() {
             |d| d.page["origin"] = "http://app.localhost:8080".into(),
             right,
         ),
+        (
+            "wrong_origin",
+            "a slash after it",
+            |d| d.page["origin"] = format!("{SITE}/").into(),
+            right,
+        ),
+        (
+            "wrong_origin",
+            "in capitals",
+            |d| d.page["origin"] = SITE.to_uppercase().into(),
+            right,
+        ),
         ("wrong_rp_id", "another site", |d| d.site = "example.test", right),
         ("user_not_present", "nobody present", |d| d.flags ^= PRESENT, right),
         ("user_not_verified", "nobody verified", |d| d.flags ^= VERIFIED, right),
@@ -737,6 +809,12 @@ async fn a_sign_in_s_answer_is_refused_for_each_thing_wrong_with_it() {
         ),
         // Section 6.1: what a flag says is there, and is not.
         ("invalid_answer", "no credential", |d| d.flags ^= CREATED, right),
+        (
+            "invalid_answer",
+            "a credential",
+            |d| (d.flags, d.rest) = (d.flags ^ CREATED, [&[0; 16][..], &[0, 1, 7, 0xa0]].concat()),
+            right,
+        ),
         ("invalid_answer", "no extensions", |d| d.flags ^= EXTENDED, right),
         (
             "invalid_answer",
@@ -766,13 +844,13 @@ async fn a_sign_in_s_answer_is_refused_for_each_thing_wrong_with_it() {
             |d| d.key = ByHand::key(&PKCS_ECDSA_P256_SHA256),
             right,
         ),
-        ("invalid_answer", "a signature cut short", right, |a| {
+        ("bad_signature", "a signature cut short", right, |a| {
             change(a, "signature", |s| s.truncate(8))
         }),
-        ("invalid_answer", "a byte after the signature", right, |a| {
+        ("bad_signature", "a byte after the signature", right, |a| {
             change(a, "signature", |s| s.push(0))
         }),
-        ("invalid_answer", "no signature", right, |a| {
+        ("bad_signature", "no signature", right, |a| {
             change(a, "signature", Vec::clear)
         }),
         // Step 22: the last one's number, one before it, and none any more.
@@ -840,6 +918,14 @@ async fn a_registration_s_answer_is_refused_for_each_thing_wrong_with_it() {
         ("invalid_answer", "a byte after the object", right, |a| {
             change(a, "attestationObject", |o| o.push(0))
         }),
+        ("invalid_answer", "a byte after the data", |d| d.rest = vec![0], right),
+        // Section 2.4: a map whose keys are not in the canonical order.
+        ("invalid_answer", "its members in another order", right, |a| {
+            change(a, "attestationObject", |o| {
+                let format = o.drain(1..10).collect::<Vec<_>>();
+                o.extend(format);
+            })
+        }),
         ("invalid_answer", "no credential", |d| d.flags ^= CREATED, right),
         ("invalid_answer", "no extensions", |d| d.flags ^= EXTENDED, right),
         (
@@ -849,6 +935,18 @@ async fn a_registration_s_answer_is_refused_for_each_thing_wrong_with_it() {
             right,
         ),
         // Steps 14 to 17.
+        (
+            "wrong_origin",
+            "a slash after it",
+            |d| d.page["origin"] = format!("{SITE}/").into(),
+            right,
+        ),
+        (
+            "wrong_origin",
+            "in capitals",
+            |d| d.page["origin"] = SITE.to_uppercase().into(),
+            right,
+        ),
         ("wrong_rp_id", "another site", |d| d.site = "example.test", right),
         ("user_not_present", "nobody present", |d| d.flags ^= PRESENT, right),
         ("user_not_verified", "nobody verified", |d| d.flags ^= VERIFIED, right),
@@ -858,16 +956,47 @@ async fn a_registration_s_answer_is_refused_for_each_thing_wrong_with_it() {
             |d| d.flags ^= BACKED_UP,
             right,
         ),
+        // Step 20: an algorithm that was not offered, and one on another curve than its own (section 5.8.5).
+        (
+            "invalid_answer",
+            "a key of ES384's",
+            |d| d.key = ByHand::key(&PKCS_ECDSA_P384_SHA384),
+            right,
+        ),
+        ("invalid_answer", "ES256 on another curve", right, |a| {
+            change(a, "attestationObject", |o| {
+                let curve = o.len() - 71;
+                assert_eq!(o[curve - 1..=curve], [0x20, 1]);
+                o[curve] = 2;
+            });
+        }),
         // The key's last byte: a point that is not on its curve (section 5.8.5).
         ("invalid_answer", "a point off its curve", right, |a| {
             change(a, "attestationObject", |o| *o.last_mut().unwrap() ^= 1);
         }),
-        // Steps 21 and 22: a format of no name known, and a packed attestation that signs nothing.
+        // Steps 21 and 22: a format of no name known, "none" with a statement, a packed attestation that signs
+        // nothing, and one that signs another thing (section 8.2).
         ("invalid_answer", "an unknown format", right, |a| {
             change(a, "attestationObject", |o| o[6] = b'N')
         }),
         ("invalid_answer", "an empty attestation", right, |a| {
             change(a, "attestationObject", |o| drop(o.splice(5..10, *b"\x66packed")));
+        }),
+        ("invalid_answer", "a statement of no attestation", right, |a| {
+            change(a, "attestationObject", |o| {
+                assert_eq!(o[18], 0xa0);
+                drop(o.splice(18..19, *b"\xa1\x00\x00"));
+            });
+        }),
+        (
+            "invalid_answer",
+            "an attestation of another answer",
+            |d| d.attests = true,
+            |a| change(a, "clientDataJSON", |c| rename_a_member(c)),
+        ),
+        // The answer's id and the one the device says it made.
+        ("invalid_answer", "another id", right, |a| {
+            (a["id"], a["rawId"]) = ("BwcHBwcHBwcHBwcHBwcHBw".into(), "BwcHBwcHBwcHBwcHBwcHBw".into());
         }),
         // Step 25. The longest let in is a test vector's.
         (
@@ -908,12 +1037,15 @@ async fn an_answer_that_says_more_than_it_was_asked_is_let_in() {
         ),
         // Section 6.1: a device sets them to zero, and no step has a server look.
         ("the flags kept for later", |d| d.flags ^= 0b0010_0010, right),
-        // Section 6.1's layout has no place for it, and no step refuses it.
-        ("a byte after the authenticator data", |d| d.rest = vec![0], right),
-        // Section 3 leaves the padding out.
-        ("base64url with its padding", right, |a| {
-            a["rawId"] = format!("{}==", a["rawId"].as_str().unwrap()).into()
-        }),
+        // Sections 7.1 step 5 and 7.2 step 8: "any leading byte order mark (BOM) must be stripped".
+        (
+            "a byte order mark",
+            |d| d.writes = |client| [b"\xef\xbb\xbf", client.to_string().as_bytes()].concat(),
+            right,
+        ),
+        // Section 5.8.1: "be tolerant of unknown keys".
+        ("more of the page", |d| d.page["later"] = json!({"a": [1]}), right),
+        ("a passkey that attests itself", |d| d.attests = true, right),
     ];
     for (what, said, sent) in cases {
         let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
@@ -933,8 +1065,8 @@ async fn an_answer_that_is_not_base64url_is_refused_as_a_request() {
     let user = h.user(json!({})).await;
     let token = fresh(&h, &user).await;
     let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
-    // No letter of it, the other alphabet's, white space, a length nothing has, and bits left over.
-    let malformed = ["*", "+/+/", "AA AA", "AAAA\n", "A", "AB"];
+    // No letter of it, the other alphabet's, white space, a length nothing has, bits left over, and padding.
+    let malformed = ["*", "+/+/", "AA AA", "AAAA\n", "A", "AB", "AA=="];
 
     let asked = h
         .as_user(&token, "POST", "/passkeys/register", json!({}))
@@ -946,25 +1078,38 @@ async fn an_answer_that_is_not_base64url_is_refused_as_a_request() {
         let body = json!({"challenge_id": asked["challenge_id"], "credential": made, "name": "By hand"});
         h.as_user(&token, "POST", "/passkeys", body).await
     };
-    for field in ["/rawId", "/response/clientDataJSON", "/response/attestationObject"] {
+    for field in [
+        "/id",
+        "/rawId",
+        "/type",
+        "/response/clientDataJSON",
+        "/response/attestationObject",
+    ] {
         for malformed in malformed {
             let mut wrong = made.clone();
             *wrong.pointer_mut(field).unwrap() = malformed.into();
             add(&wrong).await.refused(400, "invalid_json");
         }
     }
+    // Nor is a credential of two ids one.
+    let mut two = made.clone();
+    two["id"] = "AAAA".into();
+    add(&two).await.refused(400, "invalid_json");
     add(&made).await.ok();
 
     let (id, options) = ask(&h).await;
     let made = device.answer(&options, 0);
     let fields = ["authenticatorData", "clientDataJSON", "signature", "userHandle"].map(|f| format!("/response/{f}"));
-    for field in fields.iter().map(String::as_str).chain(["/rawId"]) {
+    for field in fields.iter().map(String::as_str).chain(["/id", "/rawId", "/type"]) {
         for malformed in malformed {
             let mut wrong = made.clone();
             *wrong.pointer_mut(field).unwrap() = malformed.into();
             verify(&h, &id, &wrong).await.refused(400, "invalid_json");
         }
     }
+    let mut two = made.clone();
+    two["id"] = "AAAA".into();
+    verify(&h, &id, &two).await.refused(400, "invalid_json");
     verify(&h, &id, &made).await.ok();
 }
 
@@ -978,19 +1123,18 @@ async fn a_credential_already_somebody_s_is_added_to_nobody() {
     let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &owner);
     device.add(&h, &token, 0, |_| {}).await.ok();
 
-    for (user, status, code, reason) in [
-        (&other, 409, "identity_taken", "identity_taken"),
-        // Its challenge named the credential as one not to use.
-        (&owner, 401, REFUSED, "invalid_answer"),
-    ] {
+    for user in [&other, &owner] {
         let token = fresh(&h, user).await;
         let mut copy = ByHand {
             id: device.id.clone(),
             ..ByHand::new(&PKCS_ECDSA_P256_SHA256, user)
         };
-        copy.add(&h, &token, 0, |_| {}).await.refused(status, code);
+        copy.add(&h, &token, 0, |_| {}).await.refused(409, "identity_taken");
         let told = h.told(&user.id).await;
-        assert!(told.contains(&format!("identity_add_refused:{reason}")), "{told:?}");
+        assert!(
+            told.contains(&"identity_add_refused:identity_taken".to_owned()),
+            "{told:?}"
+        );
         copy.sign_in(&h, 0, |_| {}).await.refused(401, REFUSED);
         // With an id of its own the same key is let in.
         copy.id = Uuid::new_v4().as_bytes().to_vec();
@@ -1063,14 +1207,15 @@ async fn a_sign_in_may_be_framed_by_a_page_named_and_a_registration_by_none() {
         device.page = page.clone();
         assert_eq!(device.sign_in(&h, 0, |_| {}).await.text, forged.text);
     }
-    // Nor does the signature wait for it: who can't sign learns nothing by a page.
+
+    // Such a page is refused before the signature is looked at, as its steps come first.
     device.sign_in(&h, 0, forge).await.refused(401, REFUSED);
 
     let told = framed.told(&user.id).await;
     let said = |entry: &str| told.iter().filter(|said| *said == entry).count();
     assert_eq!(said("identity_add_refused:wrong_origin"), 6);
-    assert_eq!(said("sign_in_refused:wrong_origin"), 9);
-    assert_eq!(said("sign_in_refused:bad_signature"), 2);
+    assert_eq!(said("sign_in_refused:wrong_origin"), 10);
+    assert_eq!(said("sign_in_refused:bad_signature"), 1);
 }
 
 /// Each origin that may frame a sign-in is held to the rules of the site's own, but is of any site.
@@ -1194,9 +1339,9 @@ fn rename_a_member(client: &mut [u8]) {
 }
 
 /// Answers by somebody else's code, so that a server and a device of one hand can't agree on a mistake. Some
-/// are refused, each for what it is: the user is not verified in many, which this method asks for; ES512, EdDSA
-/// and an RSA key of other than 2048 bits are not read; nor is this TPM's attestation; and none is made in a
-/// frame.
+/// are refused, each for what it is: the user is not verified in many, which this method asks for; ES384, ES512 and
+/// Ed448 are not offered; an attestation that wasn't asked for is let in only if it is the passkey's own; and none
+/// is made in a frame.
 #[tokio::test]
 async fn the_standard_s_test_vectors_are_let_in_or_refused_for_what_they_are() {
     let h = harness!(|_| {}, None, EXAMPLE);
@@ -1209,18 +1354,17 @@ async fn the_standard_s_test_vectors_are_let_in_or_refused_for_what_they_are() {
     let expected = [
         ("16.2", UNVERIFIED, None, UNVERIFIED),
         ("16.3", None, None, UNVERIFIED),
-        // Its sign-in is framed by a page it does not name. That is looked at once the signature is good.
         ("16.4", FRAMED, None, FRAMED),
         ("16.5", FRAMED, None, None),
         ("16.6", UNVERIFIED, None, None),
-        ("16.7", None, None, None),
-        ("16.8", UNVERIFIED, None, None),
+        ("16.7", INVALID, None, None),
+        ("16.8", UNVERIFIED, INVALID, NOBODY_S),
         ("16.9", INVALID, INVALID, NOBODY_S),
-        ("16.10", INVALID, INVALID, NOBODY_S),
-        ("16.11", UNVERIFIED, INVALID, NOBODY_S),
+        ("16.10", INVALID, None, UNVERIFIED),
+        ("16.11", UNVERIFIED, None, UNVERIFIED),
         ("16.12", UNVERIFIED, INVALID, NOBODY_S),
         ("16.13", INVALID, None, None),
-        ("16.14", None, None, UNVERIFIED),
+        ("16.14", INVALID, None, UNVERIFIED),
         ("16.15", UNVERIFIED, None, UNVERIFIED),
         ("16.16", UNVERIFIED, None, UNVERIFIED),
     ];
@@ -1245,7 +1389,7 @@ async fn the_standard_s_test_vectors_are_let_in_or_refused_for_what_they_are() {
                 .await
                 .ok()
                 .clone();
-            wait_for(&h, &asked, &challenge).await;
+            wait_for(&h, &asked, made["challenge"].as_str().unwrap()).await;
             let (client, object) = (URL_SAFE_NO_PAD.encode(client), URL_SAFE_NO_PAD.encode(object));
             let made = credential(json!({"clientDataJSON": client, "attestationObject": object}));
             let body = json!({"challenge_id": asked["challenge_id"], "credential": made, "name": section});
@@ -1257,8 +1401,8 @@ async fn the_standard_s_test_vectors_are_let_in_or_refused_for_what_they_are() {
         let at_id = find(&object, &id);
         let (flags, aaguid) = (at_id - 23, at_id - 18);
         if as_printed.is_none() {
-            // An attestation let in is checked, though none was asked for (sections 8.2 and 8.4): a byte of
-            // its signature, or of what it signs, and it is not.
+            // An attestation let in is checked, though none was asked for (section 8.2): a byte of its
+            // signature, or of what it signs, and it is not.
             let signature = find(&object, b"\x63sig\x58") + 6;
             for (what, at) in [("signature", signature + 8), ("AAGUID", aaguid)] {
                 let mut wrong = object.clone();
@@ -1292,7 +1436,7 @@ async fn the_standard_s_test_vectors_are_let_in_or_refused_for_what_they_are() {
         }
 
         let asked = h.call("POST", "/passkeys/challenge", json!({})).await.ok().clone();
-        wait_for(&h, &asked, &URL_SAFE_NO_PAD.encode(unhex(&got["challenge"]))).await;
+        wait_for(&h, &asked, got["challenge"].as_str().unwrap()).await;
         let field = |name: &str| URL_SAFE_NO_PAD.encode(unhex(&got[name]));
         let handle = URL_SAFE_NO_PAD.encode(user.id.parse::<Uuid>().unwrap());
         let made = credential(
@@ -1352,21 +1496,14 @@ impl Part for PasskeysPart {
                       WHERE id = unhex(replace($2, '-', ''))";
         db.execute(postgres, sqlite, &[CHALLENGE, made]).await;
         let Some(user) = user else { return };
-        let record = json!({"cred": {
-            "cred_id": CREDENTIAL,
-            "cred": {"type_": "ES256", "key": {"EC_EC2": {"curve": "SECP256R1",
-                "x": [194, 126, 127, 109, 252, 23, 131, 21, 252, 6, 223, 99, 44, 254, 140, 27, 230, 17, 94, 5, 133,
-                    28, 104, 41, 144, 69, 171, 149, 161, 26, 200, 243],
-                "y": [143, 123, 183, 156, 24, 178, 21, 248, 117, 159, 162, 69, 171, 52, 188, 252, 26, 59, 6, 47, 103,
-                    92, 19, 58, 117, 103, 249, 0, 219, 8, 95, 196]}}},
-            "counter": 0, "transports": null, "user_verified": true, "backup_eligible": false,
-            "backup_state": false, "registration_policy": "required", "extensions": {},
-            "attestation": {"data": "None", "metadata": "None"}, "attestation_format": "none"
-        }});
         let new = NewPasskey {
             credential_id: CREDENTIAL.to_owned(),
-            credential: record,
-            sign_count: 0,
+            record: Record {
+                public_key: ByHand::key(&PKCS_ECDSA_P256_SHA256).der_bytes().to_vec(),
+                sign_count: 0,
+                backup_eligible: false,
+                backup_state: false,
+            },
             name: "Phone".to_owned(),
         };
         let added = store.add_passkey(user.id, &new, Timestamp::now(), entry("identity_added"));

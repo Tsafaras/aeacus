@@ -16,14 +16,24 @@ use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
 use crate::core::model::{Identity, User};
 use crate::methods::passkeys::NAME;
-use crate::methods::passkeys::store::{Challenge, Found, Listed, NewPasskey, PasskeyStore, Use};
+use crate::methods::passkeys::store::{Challenge, Found, Listed, NewPasskey, PasskeyStore, Record, Use};
 use crate::store::Grant;
 use crate::store::trace;
 
 fn challenge_of(row: &sqlx::postgres::PgRow) -> Result<Challenge, sqlx::Error> {
     Ok(Challenge {
-        state: row.try_get("state")?,
+        challenge: row.try_get("challenge")?,
         created_at: at(row, "created_at")?,
+    })
+}
+
+fn record_of(row: &sqlx::postgres::PgRow) -> Result<Record, sqlx::Error> {
+    let sign_count: i64 = row.try_get("sign_count")?;
+    Ok(Record {
+        public_key: row.try_get("public_key")?,
+        sign_count: u32::try_from(sign_count).unwrap_or(u32::MAX),
+        backup_eligible: row.try_get("backup_eligible")?,
+        backup_state: row.try_get("backup_state")?,
     })
 }
 
@@ -33,13 +43,13 @@ impl PasskeyStore for PgStore {
         &self,
         id: Uuid,
         user_id: Option<Uuid>,
-        state: &serde_json::Value,
+        challenge: &[u8],
         now: Timestamp,
     ) -> Result<(), StoreError> {
-        trace::query("INSERT INTO passkey_challenges (id, user_id, state, created_at) VALUES ($1, $2, $3, $4)")
+        trace::query("INSERT INTO passkey_challenges (id, user_id, challenge, created_at) VALUES ($1, $2, $3, $4)")
             .bind(id)
             .bind(user_id)
-            .bind(state)
+            .bind(challenge)
             .bind(now.to_sqlx())
             .execute(&self.pool)
             .await
@@ -48,30 +58,33 @@ impl PasskeyStore for PgStore {
     }
 
     async fn challenge(&self, id: Uuid) -> Result<Option<Challenge>, StoreError> {
-        let row = trace::query("SELECT state, created_at FROM passkey_challenges WHERE id = $1 AND user_id IS NULL")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(failed)?;
-        row.as_ref().map(challenge_of).transpose().map_err(failed)
-    }
-
-    async fn take_challenge(&self, id: Uuid, user_id: Uuid) -> Result<Option<Challenge>, StoreError> {
-        // The single use: of two answers to one challenge, the second finds no row.
         let row =
-            trace::query("DELETE FROM passkey_challenges WHERE id = $1 AND user_id = $2 RETURNING state, created_at")
+            trace::query("SELECT challenge, created_at FROM passkey_challenges WHERE id = $1 AND user_id IS NULL")
                 .bind(id)
-                .bind(user_id)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(failed)?;
         row.as_ref().map(challenge_of).transpose().map_err(failed)
     }
 
+    async fn take_challenge(&self, id: Uuid, user_id: Uuid) -> Result<Option<Challenge>, StoreError> {
+        // The single use: of two answers to one challenge, the second finds no row.
+        let row = trace::query(
+            "DELETE FROM passkey_challenges WHERE id = $1 AND user_id = $2 RETURNING challenge, created_at",
+        )
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
+        row.as_ref().map(challenge_of).transpose().map_err(failed)
+    }
+
     async fn passkey(&self, credential_id: &str) -> Result<Option<Found>, StoreError> {
         let mut connection = trace::acquire(&self.pool).await.map_err(failed)?;
         let row = trace::query(
-            "SELECT identities.user_id, passkeys.credential FROM passkeys \
+            "SELECT identities.user_id, passkeys.public_key, passkeys.sign_count, passkeys.backup_eligible, \
+             passkeys.backup_state FROM passkeys \
              JOIN identities ON identities.id = passkeys.identity_id WHERE identities.kind = $1 AND identities.subject = $2",
         )
         .bind(NAME)
@@ -90,8 +103,8 @@ impl PasskeyStore for PgStore {
         let (Some(row), Some(user)) = (row, found) else {
             return Ok(None);
         };
-        let credential = row.try_get("credential").map_err(failed)?;
-        Ok(Some(Found { user, credential }))
+        let record = record_of(&row).map_err(failed)?;
+        Ok(Some(Found { user, record }))
     }
 
     async fn passkeys(&self, user_id: Uuid) -> Result<Vec<Listed>, StoreError> {
@@ -136,11 +149,14 @@ impl PasskeyStore for PgStore {
             return Ok(None);
         };
         trace::query(
-            "INSERT INTO passkeys (identity_id, credential, sign_count, name, created_at) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO passkeys (identity_id, public_key, sign_count, backup_eligible, backup_state, name, \
+             created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(identity.id)
-        .bind(&new.credential)
-        .bind(i64::from(new.sign_count))
+        .bind(&new.record.public_key)
+        .bind(i64::from(new.record.sign_count))
+        .bind(new.record.backup_eligible)
+        .bind(new.record.backup_state)
         .bind(&new.name)
         .bind(now.to_sqlx())
         .execute(&mut *tx)
@@ -190,13 +206,13 @@ impl PasskeyStore for PgStore {
         // WebAuthn section 7.2 step 22: a counter that is not zero, here or in the answer, must be
         // greater than the one kept; decided under the row's lock, so two answers at once count once.
         let counted = trace::query(
-            "UPDATE passkeys SET credential = $3, sign_count = $4 WHERE identity_id = \
+            "UPDATE passkeys SET sign_count = $4, backup_state = $3 WHERE identity_id = \
              (SELECT id FROM identities WHERE kind = $1 AND subject = $2 AND user_id = $5) \
              AND ($4 > sign_count OR ($4 = 0 AND sign_count = 0))",
         )
         .bind(NAME)
         .bind(&used.credential_id)
-        .bind(&used.credential)
+        .bind(used.backup_state)
         .bind(i64::from(used.sign_count))
         .bind(used.user_id)
         .execute(&mut *tx)
