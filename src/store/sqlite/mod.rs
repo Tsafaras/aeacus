@@ -150,7 +150,10 @@ pub const TOTP: Migrations = Migrations {
 #[cfg(feature = "passkeys")]
 pub const PASSKEYS: Migrations = Migrations {
     owner: crate::methods::passkeys::NAME,
-    steps: &[include_str!("../../../migrations/sqlite/passkeys/0001_passkeys.sql")],
+    steps: &[
+        include_str!("../../../migrations/sqlite/passkeys/0001_passkeys.sql"),
+        include_str!("../../../migrations/sqlite/passkeys/0002_own_records.sql"),
+    ],
 };
 
 /// The tables of users' clients ([`crate::methods::clients`]).

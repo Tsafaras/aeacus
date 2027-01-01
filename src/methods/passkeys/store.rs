@@ -1,10 +1,9 @@
 //! What only passkeys keep, in tables of their own: each passkey's credential record, beside the way
-//! in it is (an identity of kind `passkeys`, its credential's id), and the state of each ceremony
-//! between its challenge and its answer.
+//! in it is (an identity of kind `passkeys`, its credential's id), and each ceremony's challenge until
+//! its answer.
 
 use async_trait::async_trait;
 use jiff::Timestamp;
-use serde_json::Value;
 use uuid::Uuid;
 
 use crate::core::audit::AuditEntry;
@@ -12,13 +11,27 @@ use crate::core::error::StoreError;
 use crate::core::model::{Identity, User};
 use crate::store::Grant;
 
-/// A ceremony's state, as it was kept, and when its challenge was made.
+/// A ceremony's challenge, as it was kept.
 #[derive(Debug, Clone)]
 pub struct Challenge {
-    /// The ceremony's state (webauthn-rs's), as JSON.
-    pub state: Value,
-    /// When its challenge was made.
+    /// Its random bytes.
+    pub challenge: Vec<u8>,
+    /// When it was made.
     pub created_at: Timestamp,
+}
+
+/// What is kept of a passkey to check a sign-in with: a credential record (WebAuthn section 4), but for its
+/// id, which is the way in's subject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// Its public key, a COSE_Key, as the device wrote it.
+    pub public_key: Vec<u8>,
+    /// The device's signature counter, as its last answer left it (section 6.1.1).
+    pub sign_count: u32,
+    /// Whether it may be backed up, which never changes (section 6.1.3).
+    pub backup_eligible: bool,
+    /// Whether it was backed up, by its last answer.
+    pub backup_state: bool,
 }
 
 /// A passkey with its owner: what a sign-in's answer is checked against.
@@ -26,8 +39,8 @@ pub struct Challenge {
 pub struct Found {
     /// The passkey's owner.
     pub user: User,
-    /// The credential record (webauthn-rs's `Passkey`).
-    pub credential: Value,
+    /// Its record.
+    pub record: Record,
 }
 
 /// A passkey as its user is shown it: its id is its way in's.
@@ -43,20 +56,18 @@ pub struct Listed {
     pub created_at: Timestamp,
 }
 
-/// A passkey to add: its credential's id (base64url, the way in's subject), its record and counter.
+/// A passkey to add: its credential's id (base64url, the way in's subject), and its record.
 #[derive(Debug, Clone)]
 pub struct NewPasskey {
     /// The credential's id, base64url.
     pub credential_id: String,
-    /// The credential record (webauthn-rs's `Passkey`).
-    pub credential: Value,
-    /// The authenticator's signature counter, as registration left it.
-    pub sign_count: u32,
+    /// Its record, as registration left it.
+    pub record: Record,
     /// The name its user gives it.
     pub name: String,
 }
 
-/// What a sign-in uses up: its challenge, and the passkey's record as the answer leaves it.
+/// What a sign-in uses up: its challenge, and what the answer changes of the passkey's record.
 #[derive(Debug, Clone)]
 pub struct Use {
     /// The challenge answered.
@@ -65,22 +76,22 @@ pub struct Use {
     pub user_id: Uuid,
     /// The credential's id, base64url.
     pub credential_id: String,
-    /// The credential record, as the answer leaves it.
-    pub credential: Value,
     /// The signature counter, as the answer leaves it.
     pub sign_count: u32,
+    /// Whether the passkey is backed up, by the answer.
+    pub backup_state: bool,
 }
 
-/// What passkeys keep: ceremonies' states, and each passkey's record. Each backend implements it. A step
+/// What passkeys keep: ceremonies' challenges, and each passkey's record. Each backend implements it. A step
 /// given an `entry` writes it in the audit log if it is done, and not otherwise.
 #[async_trait]
 pub trait PasskeyStore: Send + Sync {
-    /// Keeps a ceremony's state until it is answered: a user's registration, or a sign-in's (None).
+    /// Keeps a ceremony's challenge until it is answered: a user's registration, or a sign-in's (None).
     async fn save_challenge(
         &self,
         id: Uuid,
         user_id: Option<Uuid>,
-        state: &Value,
+        challenge: &[u8],
         now: Timestamp,
     ) -> Result<(), StoreError>;
     /// A sign-in's challenge, left as it is: [`PasskeyStore::redeem`] uses it up.
@@ -104,8 +115,8 @@ pub trait PasskeyStore: Send + Sync {
     ) -> Result<Option<Identity>, StoreError>;
     /// Names a user's passkey: whether it has one of that id.
     async fn rename_passkey(&self, user_id: Uuid, id: Uuid, name: &str, entry: AuditEntry) -> Result<bool, StoreError>;
-    /// Uses the sign-in's challenge up, sets the passkey's record and counter, and makes what is granted,
-    /// in one step: None when the challenge is gone, the passkey is gone, or its counter moved past the
+    /// Uses the sign-in's challenge up, sets the passkey's counter and whether it is backed up, and makes what is
+    /// granted, in one step: None when the challenge is gone, the passkey is gone, or its counter moved past the
     /// answer's meanwhile (a counter that is not zero only goes up: WebAuthn section 6.1.1).
     async fn redeem(&self, used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError>;
     /// Deletes challenges made before `made_before`, `limit` at most, in one short step that waits for

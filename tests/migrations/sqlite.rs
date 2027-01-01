@@ -5,6 +5,8 @@
 use aeacus::store::Migrations;
 #[cfg(feature = "clients")]
 use aeacus::store::sqlite::CLIENTS;
+#[cfg(feature = "passkeys")]
+use aeacus::store::sqlite::PASSKEYS;
 use aeacus::store::sqlite::{EMAIL_CODE, MAGIC_LINK, migrate};
 use sqlx::SqlitePool;
 
@@ -171,6 +173,47 @@ async fn an_end_past_the_last_time_is_brought_to_it() {
     let held =
         "SELECT banned_until = 253402207200000000 AND expires_at = 253402207200000000 FROM auth_users, auth_clients";
     assert!(sqlx::query_scalar::<_, bool>(held).fetch_one(&pool).await.unwrap());
+}
+
+/// A database of a build that kept passkeys as webauthn-rs did: they go, with their ways in, and the
+/// ceremonies that wait. A user is left with one way in at least: the address, for whom had a passkey alone.
+#[cfg(feature = "passkeys")]
+#[tokio::test]
+async fn a_passkey_of_webauthn_rs_s_goes_and_its_user_still_has_a_way_in() {
+    let pool = empty().await;
+    let first = Migrations {
+        steps: &PASSKEYS.steps[..1],
+        ..PASSKEYS
+    };
+    assert_eq!(migrate(&pool, &[first]).await.unwrap(), 3);
+    sqlx::raw_sql(
+        "INSERT INTO auth_users (id, email, created_at, updated_at) \
+         VALUES (randomblob(16), 'a@b.c', 0, 0), (randomblob(16), 'd@e.f', 0, 0); \
+         INSERT INTO auth_identities (id, user_id, kind, subject, created_at) \
+         SELECT randomblob(16), id, 'passkeys', 'the passkey of ' || email, 0 FROM auth_users; \
+         INSERT INTO auth_identities (id, user_id, kind, subject, created_at) \
+         SELECT randomblob(16), id, 'email', email, 0 FROM auth_users WHERE email = 'a@b.c'; \
+         INSERT INTO auth_passkeys (identity_id, credential, sign_count, name, created_at) \
+         SELECT id, '{}', 0, 'Phone', 0 FROM auth_identities WHERE kind = 'passkeys'; \
+         INSERT INTO auth_passkey_challenges (id, state, created_at) VALUES (randomblob(16), '{}', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(migrate(&pool, &[PASSKEYS]).await.unwrap(), 1);
+    let left = "SELECT kind || ' ' || subject FROM auth_identities JOIN auth_users ON user_id = auth_users.id \
+                WHERE subject = email ORDER BY 1";
+    let left: Vec<String> = sqlx::query_scalar(left).fetch_all(&pool).await.unwrap();
+    assert_eq!(left, ["email a@b.c", "email d@e.f"]);
+    for table in [
+        "auth_passkeys",
+        "auth_passkey_challenges",
+        "auth_identities WHERE kind = 'passkeys'",
+    ] {
+        let rows = sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}"));
+        let rows: i64 = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
 }
 
 /// Tables a newer build migrated are not this build's to touch: refused, and nothing applied, not even

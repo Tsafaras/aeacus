@@ -46,8 +46,8 @@ smtp = ["dep:lettre"]
 axum = ["dep:axum", "dep:tokio"]
 # A second step: codes from an authenticator app (RFC 6238), its secrets encrypted under a host's key.
 totp = ["dep:chacha20poly1305", "dep:hmac", "dep:sha1"]
-# Signing in with a passkey (WebAuthn Level 3), its ceremonies those of the webauthn-rs crate.
-passkeys = ["dep:webauthn-rs"]
+# Signing in with a passkey (WebAuthn Level 3).
+passkeys = ["dep:aws-lc-rs"]
 # Signing in with a provider: OpenID Connect, and OAuth 2.0 alone for GitHub, over reqwest with rustls.
 oidc = ["dep:aws-lc-rs", "dep:reqwest", "dep:tokio"]
 # Clients of a user's, for scripts, services and CI: a key of the client's own (RFC 7523) or a token of an
@@ -65,10 +65,11 @@ testing = ["dep:tokio", "tokio/rt"]
 # floors` builds and tests them all at once. One that is higher than the code needs says why.
 [dependencies]
 async-trait = "0.1.89"
-# The signatures of a provider's and an issuer's tokens. Not one crate more: reqwest's TLS is on it. Below:
-# rcgen, which the tests use, doesn't take it.
+# The signatures of passkeys, and of a provider's and an issuer's tokens: by the library rustls uses for TLS, with
+# the features rustls asks of it. Below: rcgen, which the tests use, doesn't take it.
 aws-lc-rs = { version = "1.18.0", default-features = false, features = [
     "aws-lc-sys",
+    "prebuilt-nasm",
 ], optional = true }
 axum = { version = "0.8.3", default-features = false, features = [
     "http1",
@@ -129,11 +130,6 @@ tracing = "0.1.43"
 # Below: RUSTSEC-2026-0592.
 url = "2.5.9"
 uuid = { version = "1.19.0", features = ["serde", "v4"] }
-# Below: ten crates more, and another order of the algorithms a passkey may have.
-webauthn-rs = { version = "0.6.3", default-features = false, features = [
-    "conditional-ui",
-    "danger-allow-state-serialisation",
-], optional = true }
 
 # The newest, since no host builds them; tokio alone is as low as the library's.
 [dev-dependencies]
@@ -169,7 +165,11 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "fmt",
     "std",
 ] }
-webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
+# Passkeys' ceremonies are held to its. No host builds it.
+webauthn-rs = { version = "0.6.3", default-features = false, features = [
+    "conditional-ui",
+    "danger-allow-state-serialisation",
+] }
 
 [[test]]
 name = "main"

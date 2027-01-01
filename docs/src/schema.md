@@ -25,8 +25,8 @@ a `created_at`, unless its columns say otherwise.
 | `email_code` | `email_code_tries` | `user_id`, `attempts`, `attempted_at`: tries at codes to prove the user again |
 | `magic_link` | `magic_link_tokens` | `token_hash`, `user_id`, `confirmation`, `flow_id`, `created_at` |
 | `magic_link` | `magic_link_flows` | `id`, `user_id`, `code_challenge`, `created_at`, `auth_code_hash`, `code_issued_at`, `code_used_at`, `session_id` (that its code made), `asked_by` (the session that asked, to prove the user again) |
-| `passkeys` | `passkeys` | `identity_id`, `credential` (as webauthn-rs keeps it), `sign_count`, `name`, `created_at` |
-| `passkeys` | `passkey_challenges` | `id`, `user_id` (a registration's), `state`, `created_at` |
+| `passkeys` | `passkeys` | `identity_id`, `public_key` (a COSE_Key), `sign_count`, `backup_eligible`, `backup_state`, `name`, `created_at` |
+| `passkeys` | `passkey_challenges` | `id`, `user_id` (a registration's), `challenge`, `created_at` |
 | `oidc` | `oidc_flows` | `id`, `kind` (`sign_in`, `link`), `start_hash`, `state_hash`, `browser_hash`, `provider`, `code_challenge`, `redirect_to`, `again`, `created_at`, `code_hash`, `code_issued_at`, `subject`, `email`, `email_verified`, `authenticated_at`, `code_used_at`, `session_id` (that its code made), `user_id` and `link_session_id` (a link's) |
 | `totp` | `totp_secrets` | `user_id`, `secret` (encrypted), `key_id`, `confirmed_at`, `last_step`, `attempts`, `attempted_at`, `created_at` |
 | `totp` | `totp_recovery_codes` | `user_id`, `code_hash` |

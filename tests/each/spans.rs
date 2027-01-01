@@ -177,15 +177,19 @@ fn statements_of(name: &str, of: &str) -> Vec<String> {
 #[cfg(feature = "passkeys")]
 #[tokio::test]
 async fn a_credential_is_looked_up_by_the_same_statements_whoever_has_it() {
-    use aeacus::methods::passkeys::store::{NewPasskey, PasskeyStore};
+    use aeacus::methods::passkeys::store::{NewPasskey, PasskeyStore, Record};
 
     let h = harness!(|_| {}, None, Methods::CODE);
     let user = h.user(json!({})).await;
     let store = h.store();
     let new = NewPasskey {
         credential_id: Uuid::new_v4().to_string(),
-        credential: json!({}),
-        sign_count: 0,
+        record: Record {
+            public_key: Vec::new(),
+            sign_count: 0,
+            backup_eligible: false,
+            backup_state: false,
+        },
         name: "Phone".to_owned(),
     };
     let added = store.add_passkey(

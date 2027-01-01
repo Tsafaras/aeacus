@@ -133,11 +133,8 @@ where
     };
     assert!(store.save_secret(user.id, &secret, now).await.unwrap());
     let challenge = Uuid::new_v4();
-    let state = serde_json::json!({});
-    store
-        .save_challenge(challenge, Some(user.id), &state, now)
-        .await
-        .unwrap();
+    let saved = store.save_challenge(challenge, Some(user.id), &[7; 32], now);
+    saved.await.unwrap();
     let link = NewLink {
         id: Uuid::new_v4(),
         start_hash: hash(),

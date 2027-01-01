@@ -220,7 +220,7 @@ mod passkeys_stored {
 
     crate::recorded! {
         PasskeyStore {
-            fn save_challenge(id: Uuid, user_id: Option<Uuid>, state: &Value, now: Timestamp) -> Result<(), StoreError>;
+            fn save_challenge(id: Uuid, user_id: Option<Uuid>, challenge: &[u8], now: Timestamp) -> Result<(), StoreError>;
             fn challenge(id: Uuid) -> Result<Option<Challenge>, StoreError>;
             fn take_challenge(id: Uuid, user_id: Uuid) -> Result<Option<Challenge>, StoreError>;
             fn passkey(credential_id: &str) -> Result<Option<Found>, StoreError>;
