@@ -16,6 +16,11 @@ It needs Docker, `cargo install cargo-leptos` and `rustup target add wasm32-unkn
 
 - **Codes and links**: sign in with any made-up address (`demo@example.test`). A link is traded in the browser that asked
   for it; in the desktop app, paste it into the magic link page.
+- **What the e-mails say**: `demo/aeacus.toml` has the site's settings, and the e-mails with an example of each
+  [size of change](emails.md#three-sizes-of-change), to take the `#` off. Saved, the site starts again by itself. A file
+  of your own that it names is read at the next start.
+- **Their language**: that of your browser at the first sign-in, and then yours to pick on the session page. To see
+  Greek, put it first in the browser's languages and sign in with a new address.
 - **By invitation**: name who may sign up in `INVITED`, in `demo/.env`, and start the site again. Anyone else is told the
   same and gets no e-mail. The list is read at each request, so an address is invited, or no more, as you save it.
 - **Who you are**: the session page says who is signed in, and by which ways. Linking a provider's account ends there.

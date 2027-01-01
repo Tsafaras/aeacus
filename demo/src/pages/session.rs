@@ -1,8 +1,9 @@
 //! The session kept in the cookies: whose it is and by which ways they sign in (`GET /me/identities`, a
 //! passkey by its name of `GET /passkeys`), whether they have a second step (`GET /totp`), its access token's
 //! claims, and signing out, which ends it as `POST /session/revoke` does (RFC 7009) and clears the cookies
-//! (`SessionCookies::sign_out`). And the user's sessions (`GET /session`): one ended (`DELETE
-//! /session/{id}`), or all the others (`DELETE /session?scope=others`), after a fresh proof. Where the API
+//! (`SessionCookies::sign_out`). The language of the user's e-mails (`PATCH /me`). And the user's sessions
+//! (`GET /session`): one ended (`DELETE /session/{id}`), or all the others (`DELETE
+//! /session?scope=others`), after a fresh proof. Where the API
 //! wants one (RFC 9470 section 3, `insufficient_user_authentication`) the page e-mails a code, asks for it,
 //! and with it ends what was asked: the user presses a button, types a code, and it is done.
 
@@ -36,6 +37,9 @@ pub struct State {
     /// The access token's claims, pretty.
     claims: String,
     email: String,
+    /// The language of the user's e-mails, if one is known, and those there are.
+    language: Option<String>,
+    languages: Vec<String>,
     /// Each way in the user has and since when, the oldest first, or why the API would not list them.
     ways: Result<Vec<String>, String>,
     /// Whether the authenticator app is on, or why the API would not say.
@@ -95,13 +99,36 @@ pub async fn session_state() -> Result<Option<State>, ServerFnError> {
             .map(|sessions| sessions.iter().map(shown).collect())
             .unwrap_or_default()
     });
+    let token = server::access_token().map(aeacus::Secret::new);
+    let caller = api.service.authenticate(token.as_ref()).await;
     Ok(Some(State {
+        language: caller.ok().and_then(|caller| Some(caller.user.language?.to_string())),
+        languages: api.service.core().languages().iter().map(ToString::to_string).collect(),
         claims: serde_json::to_string_pretty(&claims).unwrap_or_default(),
         email: text(&claims, "email").unwrap_or_default(),
         ways,
         second_step,
         sessions,
     }))
+}
+
+/// Chooses the language of the user's e-mails, or, with nothing, leaves it to the next sign-in.
+#[server]
+pub async fn choose_language(language: String) -> Result<(), ServerFnError> {
+    let language = Some(language).filter(|language| !language.is_empty());
+    let change = serde_json::json!({ "language": language });
+    let changed = crate::server::api()?.as_user("PATCH", "/me", &change).await;
+    changed.map(|_| ()).map_err(ServerFnError::new)
+}
+
+/// What a language calls itself, for those aeacus has; any other, by its tag.
+fn language_name(tag: &str) -> String {
+    match tag {
+        "en" => "English",
+        "el" => "Ελληνικά",
+        other => other,
+    }
+    .to_owned()
 }
 
 #[server]
@@ -180,8 +207,18 @@ pub fn Page() -> impl IntoView {
     let end = ServerAction::<EndSession>::new();
     let others = ServerAction::<EndOthers>::new();
     let confirm = ServerAction::<Confirm>::new();
+    let language = ServerAction::<ChooseLanguage>::new();
     // Read again after each action.
-    let versions = move || [sign_out.version(), end.version(), others.version(), confirm.version()].map(|v| v.get());
+    let versions = move || {
+        let actions = [
+            sign_out.version(),
+            end.version(),
+            others.version(),
+            confirm.version(),
+            language.version(),
+        ];
+        actions.map(|version| version.get())
+    };
     let state = Resource::new(versions, |_| session_state());
     let query = use_query_map();
     // The provider whose account was just linked (`Landing::linked`, in `server.rs`).
@@ -254,6 +291,12 @@ pub fn Page() -> impl IntoView {
             Ok(false) => view! { <p>"Authenticator app: off."</p> }.into_any(),
             Err(refusal) => view! { <p role="alert">{refusal}</p> }.into_any(),
         };
+        let chosen = state.language;
+        let choices = state.languages.into_iter().map(|tag| {
+            let selected = chosen.as_ref() == Some(&tag);
+            view! { <option value=tag.clone() lang=tag.clone() selected=selected>{language_name(&tag)}</option> }
+        });
+        let choices = choices.collect_view();
         let email = StoredValue::new(state.email);
         view! {
             <p>"Signed in as " <strong>{move || email.get_value()}</strong> "."</p>
@@ -261,6 +304,15 @@ pub fn Page() -> impl IntoView {
             {ways}
             <h2>"Your second step"</h2>
             {second_step}
+            <h2>"The language of your e-mails"</h2>
+            <ActionForm action=language>
+                <select name="language" aria-label="Language">
+                    <option value="">"My browser's, at my next sign-in"</option>
+                    {choices}
+                </select>
+                <button>"Save"</button>
+            </ActionForm>
+            <p role="alert">{refused(language)}</p>
             <h2>"Access token claims"</h2>
             <pre>{state.claims}</pre>
             <ActionForm action=sign_out>
