@@ -4,18 +4,37 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::core::ports::{Background, Work};
 use crate::core::service::AuthService;
 
-/// The work left after an answer, spawned on the tokio runtime the host runs.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Spawn;
+/// The work left after an answer, spawned on the tokio runtime the host runs. A clone is the same one: the
+/// service has one, and the host keeps another to wait for the work with ([`Spawn::finish`]).
+#[derive(Debug, Clone, Default)]
+pub struct Spawn {
+    /// Nothing is sent on it: each work running has a receiver, and nothing is kept of one that ended.
+    running: watch::Sender<()>,
+}
+
+impl Spawn {
+    /// Waits until none of the work is running: for a host that stops, once it answers no more requests, or
+    /// an e-mail an answer spoke of may never go. How long to wait at most is the host's to say, by
+    /// [`tokio::time::timeout`]; what is left then goes on for as long as the runtime does.
+    pub async fn finish(&self) {
+        self.running.closed().await;
+    }
+}
 
 impl Background for Spawn {
     fn run(&self, work: Work) {
-        tokio::spawn(work);
+        let running = self.running.subscribe();
+        tokio::spawn(async move {
+            // Dropped as the work ends, or panics.
+            let _running = running;
+            work.await;
+        });
     }
 }
 

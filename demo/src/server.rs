@@ -429,7 +429,7 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<AuthServic
         // run is refused (its refresh token still renews).
         keys: Arc::new(JwkKeys::from_json(&JwkKeys::generate()?, None)?),
         // The work a request leaves once answered, on the server's runtime.
-        background: Arc::new(Spawn),
+        background: Arc::new(Spawn::default()),
         notice: Notice {
             mailer: mailer.clone(),
             template: EmailTemplate::new("Your ways in", NOTICE_EMAIL, NOTICE_VARIABLES)?,

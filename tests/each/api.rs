@@ -642,6 +642,42 @@ async fn requests_at_once_for_one_address_send_one_e_mail() {
     assert_eq!(told, expected);
 }
 
+/// The `tokio` feature's `Spawn`: a host that stops waits, for as long as it says, until the e-mail it answered
+/// for is sent; with no work, or with work that panicked, there is nothing to wait for.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn a_host_that_stops_waits_for_the_work_its_answers_left() {
+    use std::time::Duration;
+
+    use aeacus::core::ports::Background;
+
+    let h = harness!();
+    let user = h.user(json!({})).await;
+    h.later.held.store(true, Ordering::SeqCst);
+    h.ask_code(&user.email).await.ok();
+    let left = std::mem::take(&mut *h.later.work.lock().unwrap());
+
+    let spawn = aeacus::runtime::Spawn::default();
+    spawn.finish().await;
+    // The service's own.
+    let service_s = spawn.clone();
+    let (open, gate) = tokio::sync::oneshot::channel::<()>();
+    service_s.run(Box::pin(async move {
+        gate.await.unwrap();
+        for work in left {
+            work.await;
+        }
+    }));
+    service_s.run(Box::pin(async { panic!("the test's own: work that fails") }));
+    let waited = tokio::time::timeout(Duration::from_millis(50), spawn.finish()).await;
+    assert!(waited.is_err());
+    assert_eq!(h.emails_to(&user.email), 0);
+    open.send(()).unwrap();
+    let waited = tokio::time::timeout(Duration::from_secs(20), spawn.finish()).await;
+    assert!(waited.is_ok());
+    assert_eq!(h.emails_to(&user.email), 1);
+}
+
 #[tokio::test]
 async fn a_confirmation_is_resent_only_to_a_user_waiting_for_one() {
     let h = harness!();

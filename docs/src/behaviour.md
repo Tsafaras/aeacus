@@ -42,6 +42,7 @@ byte. A host's own store is not supported. A host sees these differences:
   `/magic-link/verify` alone. Opened as a link it lands refused (`link_without_flow`), and is not used up.
 - **If sending fails**, the address waits out its interval, and the audit log says `send_failed`.
 - **A host that stops should let `Background`'s work end first**, or an e-mail it answered for is lost.
+  `runtime::Spawn::finish` waits for it, and the host says [how long at most](getting-started.md#the-smallest-server).
 - **A user who removed its address as a way in** is as an address with no user, and what was e-mailed before stops
   working at once (ASVS 6.5.6).
 
