@@ -32,10 +32,20 @@ pub trait Landing: Send + Sync {
     /// ([`SignedIn::SecondStep`]); for a refusal, the host's own page. A refusal of the provider's answer
     /// is one error and a refusal of the code another, each the same whatever the cause.
     ///
+    /// `core` and the request's `headers` are for [`crate::cookies::SessionCookies::keep`], which keeps a
+    /// session or a ticket. A host with cookies of its own ends the session they hold, which the new one
+    /// takes the place of, with [`Core::revoke`].
+    ///
     /// `redirect_to` is the page the sign-in was started for, held to the allow list: the site when none
     /// was allowed, or when the provider's answer was refused before its flow was known. The answer is
     /// never cached, and the verifier's cookie is cleared with it.
-    async fn landed(&self, outcome: Result<SignedIn, AuthError>, redirect_to: &str) -> Response;
+    async fn landed(
+        &self,
+        core: &Core,
+        headers: &HeaderMap,
+        outcome: Result<SignedIn, AuthError>,
+        redirect_to: &str,
+    ) -> Response;
 
     /// The access token of the user signed in on this browser, if any, read from the request as the
     /// host keeps it. By default the request's bearer: nobody for a browser's navigation, and then
@@ -55,10 +65,16 @@ pub trait Landing: Send + Sync {
     /// Answers the browser of a link started with `intent=link`: the account added to the user signed
     /// in as a way in, or why not. By default a 303 to `redirect_to` for an account added, and
     /// [`Landing::landed`]'s answer for a refusal.
-    async fn linked(&self, outcome: Result<Identity, AuthError>, redirect_to: &str) -> Response {
+    async fn linked(
+        &self,
+        core: &Core,
+        headers: &HeaderMap,
+        outcome: Result<Identity, AuthError>,
+        redirect_to: &str,
+    ) -> Response {
         match outcome {
             Ok(_) => see_other(redirect_to),
-            Err(refused) => self.landed(Err(refused), redirect_to).await,
+            Err(refused) => self.landed(core, headers, Err(refused), redirect_to).await,
         }
     }
 }
@@ -220,7 +236,7 @@ async fn callback(
     let response = match (landed.await, &method.landing) {
         // The host's page, and no verifier left behind.
         (Err(_), Some(landing)) if !by_app => {
-            let response = landing.landed(Err(provider_refused()), &core.config.site_url);
+            let response = landing.landed(&core, &headers, Err(provider_refused()), &core.config.site_url);
             without(&core, VERIFIER_COOKIE, response.await)
         }
         (Ok(location) | Err(location), _) => see_other(location.expose()),
@@ -269,8 +285,8 @@ async fn start(
         Err(error) => {
             let page = core.landing_page(redirect_to.as_deref(), None);
             match linking {
-                true => landing.linked(Err(error), &page).await,
-                false => landing.landed(Err(error), &page).await,
+                true => landing.linked(&core, &headers, Err(error), &page).await,
+                false => landing.landed(&core, &headers, Err(error), &page).await,
             }
         }
     })
@@ -296,10 +312,10 @@ async fn land(
     let page = core.landing_page(parameter(&query, "redirect_to").as_deref(), None);
     let response = if parameter(&query, "intent").as_deref() == Some("link") {
         let added = method.land_link(&core, from, code, verifier, signed_in).await;
-        landing.linked(added, &page).await
+        landing.linked(&core, &headers, added, &page).await
     } else {
         let outcome = method.land(&core, from, &provider, code, verifier, role, signed_in);
-        landing.landed(outcome.await, &page).await
+        landing.landed(&core, &headers, outcome.await, &page).await
     };
     no_store(without(&core, VERIFIER_COOKIE, response))
 }

@@ -163,12 +163,14 @@ serves no `/admin/*`.
 
 The session can live in cookies, so that no script holds a token and the host writes no token code. The
 host names the cookies, says where a browser goes after a provider (`Landing`), and puts its own routes
-behind the guard. The rules are under [Sessions in cookies](holds/sessions.md#sessions-in-cookies).
+behind the guard. A route of its own for any other way in calls the method (`EmailCode::verify`, say) and hands
+what it answers to `keep`, as `Landed` does here. The rules are under
+[Sessions in cookies](holds/sessions.md#sessions-in-cookies).
 
 ```rust
 use aeacus::cookies::SessionCookies;
 use aeacus::core::model::SignedIn;
-use aeacus::core::service::Authenticated;
+use aeacus::core::service::{Authenticated, Core};
 use aeacus::http::see_other;
 use aeacus::methods::oidc::Landing;
 use axum::extract::{Extension, State};
@@ -180,18 +182,24 @@ struct Landed(SessionCookies);
 
 #[async_trait::async_trait]
 impl Landing for Landed {
-    async fn landed(&self, outcome: Result<SignedIn, aeacus::AuthError>, redirect_to: &str) -> Response {
-        match outcome {
-            Ok(SignedIn::Session(session)) => {
-                let mut response = see_other(redirect_to);
-                self.0.set(response.headers_mut(), &session);
-                response
-            }
-            // Proved again (`start?intent=again`): the session is the one the cookies hold.
-            Ok(SignedIn::Step { .. }) => see_other(redirect_to),
-            // A ticket, for a host with a second step; and a refusal: the host's own page.
-            Ok(SignedIn::SecondStep { .. }) | Err(_) => see_other("/sign-in?refused"),
-        }
+    async fn landed(
+        &self,
+        core: &Core,
+        headers: &HeaderMap,
+        outcome: Result<SignedIn, aeacus::AuthError>,
+        redirect_to: &str,
+    ) -> Response {
+        let Ok(signed_in) = outcome else {
+            return see_other("/sign-in?refused");
+        };
+        let mut response = see_other(match signed_in {
+            // For a host with a second step: its page that asks for the code, and sends it with `ticket`.
+            SignedIn::SecondStep { .. } => "/second-step",
+            SignedIn::Session(_) | SignedIn::Step { .. } => redirect_to,
+        });
+        // The session's cookies, or the ticket's: what the sign-in got.
+        self.0.keep(core, headers, &signed_in, response.headers_mut()).await;
+        response
     }
 }
 

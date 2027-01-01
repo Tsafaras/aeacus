@@ -650,6 +650,8 @@ impl aeacus::methods::oidc::Landing for Host {
 
     async fn landed(
         &self,
+        _: &aeacus::core::service::Core,
+        _: &HeaderMap,
         outcome: Result<aeacus::core::model::SignedIn, aeacus::AuthError>,
         redirect_to: &str,
     ) -> Response {
@@ -754,15 +756,14 @@ pub struct CookieHost(pub aeacus::cookies::SessionCookies);
 impl aeacus::methods::oidc::Landing for CookieHost {
     async fn landed(
         &self,
+        core: &aeacus::core::service::Core,
+        headers: &HeaderMap,
         outcome: Result<aeacus::core::model::SignedIn, aeacus::AuthError>,
         redirect_to: &str,
     ) -> Response {
-        use aeacus::core::model::SignedIn;
         let mut response = aeacus::http::see_other(redirect_to);
         match outcome {
-            Ok(SignedIn::Session(session)) => self.0.set(response.headers_mut(), &session),
-            Ok(SignedIn::Step { .. }) => {}
-            Ok(SignedIn::SecondStep { .. }) => return StatusCode::NOT_IMPLEMENTED.into_response(),
+            Ok(signed_in) => self.0.keep(core, headers, &signed_in, response.headers_mut()).await,
             Err(error) => return aeacus::http::refuse(error),
         }
         response

@@ -131,17 +131,11 @@ pub async fn end_others() -> Result<(), ServerFnError> {
 #[server]
 pub async fn confirm(code: String, asked: String) -> Result<(), ServerFnError> {
     use crate::server;
+    use aeacus::core::model::SignedIn;
     let api = server::api()?;
-    let body = server::Api::typed_code(&code).map_err(ServerFnError::new)?;
-    let answer = api
-        .as_user("POST", "/email-code/verify", &body)
-        .await
-        .map_err(ServerFnError::new)?;
-    if answer["ticket"].is_string() {
-        let (cookies, next) = api.after_first_step(&answer);
-        for cookie in cookies {
-            server::set_cookie(&cookie);
-        }
+    let proved = api.typed_code(&code, true).await.map_err(ServerFnError::new)?;
+    let next = api.keep(&proved).await;
+    if let SignedIn::SecondStep { .. } = proved {
         leptos_axum::redirect(next);
         return Ok(());
     }

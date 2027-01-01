@@ -24,16 +24,8 @@ pub async fn request_code(email: String) -> Result<(), ServerFnError> {
 pub async fn verify_code(code: String) -> Result<(), ServerFnError> {
     use crate::server;
     let api = server::api()?;
-    let body = server::Api::typed_code(&code).map_err(ServerFnError::new)?;
-    let answer = api
-        .post_json("/email-code/verify", &body)
-        .await
-        .map_err(ServerFnError::new)?;
-    let (cookies, next) = api.after_first_step(&answer);
-    for cookie in cookies {
-        server::set_cookie(&cookie);
-    }
-    leptos_axum::redirect(next);
+    let signed_in = api.typed_code(&code, false).await.map_err(ServerFnError::new)?;
+    leptos_axum::redirect(api.keep(&signed_in).await);
     Ok(())
 }
 

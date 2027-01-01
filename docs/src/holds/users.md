@@ -69,8 +69,9 @@ store, under the user's lock, so of two sign-ins at once the second finds what t
 
 When the host names one and the user has it, a first step makes no session. It leaves a ticket: 256 random
 bits, of which the hash is stored, good for `AuthConfig::second_step_lifetime` (five minutes; one to ten),
-and only to be traded with the second step. That a user has a second step is told only to whoever passed the
-first. A way in that is two factors by itself (a passkey) is asked none.
+and only to be traded with the second step. A host that keeps the session in cookies keeps the ticket
+[in one too](sessions.md#sessions-in-cookies), where no script reads it. That a user has a second step is told
+only to whoever passed the first. A way in that is two factors by itself (a passkey) is asked none.
 
 ## What the user is told
 

@@ -41,7 +41,7 @@ each!(
 );
 each!(codes, "codes.rs");
 each!(
-    #[cfg(feature = "testing")]
+    #[cfg(all(feature = "testing", feature = "totp"))]
     cookies,
     "cookies.rs"
 );

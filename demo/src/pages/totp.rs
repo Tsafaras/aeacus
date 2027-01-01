@@ -37,7 +37,7 @@ pub async fn totp_state() -> Result<State, ServerFnError> {
     use base64::Engine;
     let api = server::api()?;
     let mut state = State {
-        ticket: server::request_cookie(server::TICKET_COOKIE).is_some_and(|ticket| !ticket.is_empty()),
+        ticket: api.cookies.ticket(&server::headers()).is_some(),
         email: signed_in_email(),
         ..State::default()
     };
@@ -135,18 +135,12 @@ pub async fn send_code(back: Option<String>) -> Result<(), ServerFnError> {
 #[server]
 pub async fn prove_again(code: String, back: Option<String>) -> Result<(), ServerFnError> {
     use crate::server;
+    use aeacus::core::model::SignedIn;
     let api = server::api()?;
-    let body = server::Api::typed_code(&code).map_err(ServerFnError::new)?;
-    let answer = api
-        .as_user("POST", "/email-code/verify", &body)
-        .await
-        .map_err(ServerFnError::new)?;
-    if answer["ticket"].is_string() {
-        let (cookies, _) = api.after_first_step(&answer);
-        for cookie in cookies {
-            server::set_cookie(&cookie);
-        }
-        leptos_axum::redirect("/totp");
+    let proved = api.typed_code(&code, true).await.map_err(ServerFnError::new)?;
+    let next = api.keep(&proved).await;
+    if let SignedIn::SecondStep { .. } = proved {
+        leptos_axum::redirect(next);
     } else {
         leptos_axum::redirect(back_to(back.as_deref().unwrap_or_default()));
     }
@@ -192,18 +186,21 @@ pub async fn confirm(code: String) -> Result<(), ServerFnError> {
 #[server]
 pub async fn second_step(code: String) -> Result<(), ServerFnError> {
     use crate::server;
+    use aeacus::core::model::SignedIn;
+    use aeacus::methods::totp::CodeRequest;
     let api = server::api()?;
-    let ticket = server::request_cookie(server::TICKET_COOKIE).unwrap_or_default();
-    let mut body = code_body(&code);
-    body["ticket"] = ticket.into();
-    let answer = api.post_json("/totp/verify", &body).await.map_err(ServerFnError::new)?;
-    server::set_cookie(&api.cookie(server::TICKET_COOKIE, "", 0));
-    if answer["access_token"].is_string() {
-        server::keep_session(&api, &answer);
-        leptos_axum::redirect("/session");
-    } else {
-        leptos_axum::redirect("/totp");
-    }
+    let refused = |error| ServerFnError::new(server::said(error));
+    let typed = code_body(&code).to_string();
+    let mut request: CodeRequest = aeacus::http::parse(&typed.into()).map_err(refused)?;
+    request.ticket = api.cookies.ticket(&server::headers());
+    let verified = api.methods.totp.verify(api.service.core(), api.origin(), request, None);
+    let signed_in = verified.await.map_err(refused)?.signed_in;
+    let next = api.keep(&signed_in).await;
+    // A step added to the session there is: back to what it was asked for.
+    leptos_axum::redirect(match signed_in {
+        SignedIn::Step { .. } => "/totp",
+        _ => next,
+    });
     Ok(())
 }
 

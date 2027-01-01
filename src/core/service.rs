@@ -1509,6 +1509,56 @@ impl Core {
         allowed
     }
 
+    /// RFC 7009's revocation: a refresh token or an access token ends its session, and with it the
+    /// session's refresh tokens and, for the bearer check, its access tokens (section 2.1). Whoever holds a
+    /// token may revoke it: the clients are public, with no credentials to check. Anything else ends nothing
+    /// and is answered the same (section 2.2).
+    ///
+    /// `replaced_by` is the session that a sign-in made in its place, if one did: OWASP ASVS 5.0, 7.2.4, as
+    /// guidance, has a sign-in terminate "the current session token". The session ends the same; the audit
+    /// log then says that it gave way to the other, and not that its user signed out.
+    #[tracing::instrument(skip_all)]
+    pub async fn revoke(
+        &self,
+        origin: Origin,
+        token: &Secret<String>,
+        replaced_by: Option<&Session>,
+    ) -> Result<(), AuthError> {
+        // The type is told by the token itself, so a hint is not needed (section 2.1 lets it be ignored).
+        let (kind, owner) = match self.access_token_session(token) {
+            Some(owner) => ("access_token", Some(owner)),
+            None => {
+                // Any other text is looked for by its hash: one not of our making is a token nobody has.
+                let found = self.store.refresh_token_owner(&sha256_hex(token)).await;
+                let found = found.map_err(store_failed("Database error finding refresh token"))?;
+                ("refresh_token", found.map(|owner| (owner.user.id, owner.session_id)))
+            }
+        };
+        let Some((user_id, session_id)) = owner else {
+            return Ok(());
+        };
+        let mut trail = Trail::of(user_id).with("session_id", session_id.to_string());
+        let action = if let Some(session) = replaced_by {
+            trail.reason = Some("replaced");
+            if let Some((_, id)) = self.access_token_session(&session.access_token) {
+                trail.set("for_session", id.to_string());
+            }
+            "session_ended"
+        } else {
+            trail.set("revoked", kind);
+            "signed_out"
+        };
+        let entry = self.entry(origin, action, trail);
+        let ended = self
+            .store
+            .sign_out(user_id, session_id, SignOutScope::Local, entry)
+            .await;
+        if ended.map_err(store_failed("Error signing out user"))? > 0 {
+            self.tell_ended();
+        }
+        Ok(())
+    }
+
     /// The user and session of an access token of ours, checked as the bearer check checks one: its
     /// signature, type, issuer, audience and an `exp` not passed; never an admin key. None for any other.
     fn access_token_session(&self, token: &Secret<String>) -> Option<(Uuid, Uuid)> {
@@ -1684,38 +1734,9 @@ impl AuthService {
         self.core.authenticate(bearer).await
     }
 
-    /// `POST /session/revoke`: RFC 7009's revocation, the way to sign out. A refresh token or an access
-    /// token ends its session, and with it the session's refresh tokens and, for the bearer check, its
-    /// access tokens (section 2.1). Whoever holds a token may revoke it: the clients are public, with
-    /// no credentials to check. Anything else ends nothing and is answered the same (section 2.2).
-    #[tracing::instrument(skip_all)]
+    /// `POST /session/revoke`: RFC 7009's revocation, the way to sign out ([`Core::revoke`]).
     pub async fn revoke(&self, origin: Origin, token: &Secret<String>) -> Result<(), AuthError> {
-        let core = &self.core;
-        // The type is told by the token itself, so a hint is not needed (section 2.1 lets it be ignored).
-        let (kind, owner) = match core.access_token_session(token) {
-            Some(owner) => ("access_token", Some(owner)),
-            None => {
-                // Any other text is looked for by its hash: one not of our making is a token nobody has.
-                let found = core.store.refresh_token_owner(&sha256_hex(token)).await;
-                let found = found.map_err(store_failed("Database error finding refresh token"))?;
-                ("refresh_token", found.map(|owner| (owner.user.id, owner.session_id)))
-            }
-        };
-        let Some((user_id, session_id)) = owner else {
-            return Ok(());
-        };
-        let trail = Trail::of(user_id)
-            .with("session_id", session_id.to_string())
-            .with("revoked", kind);
-        let entry = core.entry(origin, "signed_out", trail);
-        let ended = core
-            .store
-            .sign_out(user_id, session_id, SignOutScope::Local, entry)
-            .await;
-        if ended.map_err(store_failed("Error signing out user"))? > 0 {
-            core.tell_ended();
-        }
-        Ok(())
+        self.core.revoke(origin, token, None).await
     }
 
     /// `DELETE /session`: ends all the caller's other sessions (`others`), or all the user's (`all`, the

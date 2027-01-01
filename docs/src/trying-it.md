@@ -16,8 +16,9 @@ It needs Docker, `cargo install cargo-leptos` and `rustup target add wasm32-unkn
 
 - **Codes and links**: sign in with any made-up address (`demo@example.test`). A link is traded in the browser that asked
   for it; in the desktop app, paste it into the magic link page.
-- **Sessions**: sign in from a second browser to have two. Ending one asks for a fresh proof first, which then holds for
-  five minutes. Devices' names and addresses are kept, so a new browser e-mails the user a notice.
+- **Sessions**: sign in from a second browser to have two; again in the same one, and the new session takes the old
+  one's place. Ending one asks for a fresh proof first, which then holds for five minutes. Devices' names and addresses
+  are kept, so a new browser e-mails the user a notice.
 - **The second step**: turn it on from the authenticator app page. Its secrets' key is kept in `demo/target/totp.key`, so
   they outlive a restart. The signing key does not: an access token of an earlier run is refused.
 - **Passkeys**: open the site as `localhost`, not `127.0.0.1`. They need JavaScript (Chrome 129, Firefox 119, Safari

@@ -40,7 +40,7 @@ A refusal's `reason` is one named here, or else the [error code](api.md#refusals
 | `token_refreshed` | a session was renewed | `session_id`, `account_role` |
 | `token_refresh_refused` | a refresh token got nothing | `banned`, `session_unused`, `session_too_old`; `session_id`, `account_role` |
 | `refresh_token_reuse_detected` | a used one was sent again, and the session ended | `refresh_token_reused`; `session_id`, `account_role` |
-| `session_ended` | the store ended one, with no sign-out | `session_id`; `too_many_sessions` with `for_session`, `code_reused` |
+| `session_ended` | one ended with no sign-out | `session_id`; `too_many_sessions` and `replaced` ([by a sign-in](holds/sessions.md#signing-in-again)) with `for_session`; `code_reused` |
 | `signed_out` | one ended by its user or an admin | `session_id`; `revoked` (`refresh_token`, `access_token`); `scope`, `sessions_ended`; `by_session`; `by: admin` |
 | `sign_out_refused` | none ended | `insufficient_user_authentication`, `session_not_found` |
 | `all_signed_out` | an admin ended everyone's, after each user's `signed_out` | `by: admin`, `users`, `sessions_ended` |
