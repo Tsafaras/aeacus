@@ -415,6 +415,61 @@ async fn an_address_is_found_as_the_crate_normalised_it() {
     assert!(index.ends_with("(email)"), "{index}");
 }
 
+/// A host that adds people itself asks for the user of an address, made if there is none: one who was there is
+/// left as it is, in the audit log too.
+#[tokio::test]
+async fn a_host_has_the_user_of_an_address_made_only_if_there_is_none() {
+    let h = harness!();
+    let email = format!("Added-{}@Example.Test", Uuid::new_v4().simple());
+    let ask = async |request: Value| {
+        let request = serde_json::from_value(request).unwrap();
+        let origin = aeacus::core::audit::Origin::default();
+        h.service.admin_find_or_create_user(origin, request).await
+    };
+    let first = json!({"email": email, "confirmed": true, "app_metadata": {"plan": "one"}});
+    let (made, new) = ask(first).await.unwrap();
+    assert_eq!((made.email.as_str(), new), (email.to_lowercase().as_str(), true));
+    assert!(made.confirmed_at.is_some());
+    assert_eq!(made.app_metadata["plan"], "one");
+
+    h.advance(1);
+    let other = json!({"email": email.to_uppercase(), "app_metadata": {"plan": "two"}, "banned": true});
+    let (found, new) = ask(other).await.unwrap();
+    assert!(!new);
+    assert_eq!(format!("{found:?}"), format!("{made:?}"));
+    assert_eq!(h.audited(&made.id.to_string()).await, ["user_created"]);
+
+    // Refused as an admin's request for a user is, whether or not the address has one.
+    for bad in [
+        json!({}),
+        json!({"email": "no address"}),
+        json!({"email": email, "ban_duration": "1h"}),
+    ] {
+        assert_eq!(ask(bad).await.unwrap_err().code, Some("invalid_request"));
+    }
+}
+
+/// Many calls at once for one address: one makes the user, and every one answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn calls_at_once_for_one_address_make_one_user_and_all_have_it() {
+    let h = harness!();
+    let email = format!("added-{}@example.test", Uuid::new_v4().simple());
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (service, request) = (h.service.clone(), json!({"email": email}));
+        calls.spawn(async move {
+            let request = serde_json::from_value(request).unwrap();
+            let origin = aeacus::core::audit::Origin::default();
+            service.admin_find_or_create_user(origin, request).await.unwrap()
+        });
+    }
+    let answers = calls.join_all().await;
+    assert_eq!(answers.iter().filter(|(_, made)| *made).count(), 1);
+    let id = answers[0].0.id;
+    assert!(answers.iter().all(|(user, _)| user.id == id));
+    assert_eq!(h.audited(&id.to_string()).await, ["user_created"]);
+}
+
 #[tokio::test]
 async fn e_mail_is_limited_by_address_and_by_the_hour() {
     let h = harness!(|config| config.emails_per_hour = 3, Some("public.token_hook"));

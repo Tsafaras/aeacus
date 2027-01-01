@@ -124,6 +124,30 @@ impl AuthService {
         Ok(user)
     }
 
+    /// The user of an address, made as [`AuthService::admin_create_user`] makes one if there is none, and
+    /// whether it was made now: for a host that adds people itself, and may have made one before it failed.
+    /// One who was there is left as it is, whatever else the request asks for. Of calls at once for one
+    /// address, one makes the user and all answer it. `user_not_found` is for one deleted at that moment.
+    #[tracing::instrument(skip_all)]
+    pub async fn admin_find_or_create_user(
+        &self,
+        origin: Origin,
+        request: AdminUserRequest,
+    ) -> Result<(User, bool), AuthError> {
+        let email = text(request.email.clone());
+        // Made first, and looked for only if the store says the address is taken: looked for first, it could
+        // be taken in between.
+        match self.admin_create_user(origin, request).await {
+            Ok(user) => Ok((user, true)),
+            Err(refused) if refused.code == Some("email_taken") => {
+                let found = self.core().store.user_by_email(&input::email(&email)?).await;
+                let found = found.map_err(store_failed("Database error loading user"))?;
+                found.map(|user| (user, false)).ok_or_else(Self::no_user)
+            }
+            Err(refused) => Err(refused),
+        }
+    }
+
     fn user_id(id: &str) -> Result<Uuid, AuthError> {
         id.parse()
             .map_err(|_| AuthError::not_found("invalid_request", "A user's id is a UUID"))

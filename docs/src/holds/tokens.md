@@ -29,6 +29,9 @@
   audit log keeps it.
 - **A host that calls the service in its own process need not serve `/admin/*`**: `http::routes` gives
   each route with its path, to leave those out.
+- **A host that adds people itself** calls `AuthService::admin_find_or_create_user`. It answers the user of an address,
+  made if there is none, and whether it was made now. One who was there is left as it is, and nothing is written in the
+  audit log. Of two calls at once, one makes the user and both answer it.
 - **The host signs admin keys with a key of its own.** It keeps the private half, and gives the server the
   public half as `JwkKeys::from_json`'s `admin_keys`. A server given none takes none.
   `JwkKeys::admin_key` makes one, a JWT signed with ES256 under that key's `kid`:

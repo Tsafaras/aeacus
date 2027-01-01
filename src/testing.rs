@@ -6,54 +6,28 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jiff::Timestamp;
 use serde_json::Value;
-use uuid::Uuid;
 
+use crate::core::admin::AdminUserRequest;
 use crate::core::audit::{Origin, Trail};
 use crate::core::config::AuthConfig;
 use crate::core::error::{AuthError, StoreError};
-use crate::core::input;
-use crate::core::model::{Ban, EMAIL, Json, Session, SignedIn, User};
+use crate::core::model::{EMAIL, Session, SignedIn, User};
 use crate::core::service::AuthService;
 use crate::methods::{Proof, SignInMethod};
-use crate::store::{Grant, Link, NewUser, Store};
+use crate::store::{Grant, Link, Store};
 
 /// A session for `email`, made as any sign-in's is ([`crate::core::service::Core::sign_in`]: the ban
 /// check, the claims hook, the tokens, the audit entry), by a method named `testing`. The address's user
 /// is made first if it has none, confirmed, as an admin makes one. Refused for a user banned, and for one
 /// with a second step, which a test signs in through its routes.
 pub async fn sign_in(service: &AuthService, email: &str) -> Result<Session, AuthError> {
-    let email = input::email(email)?;
     let core = service.core();
-    let failed = |error: StoreError| AuthError::from_store(error, "Database error finding the test's user");
-    let found = core.store.user_by_email(&email).await.map_err(failed)?;
-    let user = match found {
-        Some(user) => user,
-        None => {
-            let new = NewUser {
-                id: Uuid::new_v4(),
-                email: email.clone(),
-                confirmed: true,
-                user_metadata: Json::new(),
-                app_metadata: Json::new(),
-                ban: Ban::None,
-                signed_up: false,
-            };
-            let trail = Trail::of(new.id).with("by", "testing");
-            let entry = core.entry(Origin::default(), "user_created", trail);
-            let made = core.store.create_user(new, core.clock.now(), entry).await;
-            let made = made.map_err(failed)?;
-            // Made by another test at the same moment: that one.
-            match made {
-                Some(user) => user,
-                None => core
-                    .store
-                    .user_by_email(&email)
-                    .await
-                    .map_err(failed)?
-                    .ok_or_else(gone)?,
-            }
-        }
+    let request = AdminUserRequest {
+        email: Some(email.to_owned()),
+        confirmed: Some(true),
+        ..AdminUserRequest::default()
     };
+    let (user, _) = service.admin_find_or_create_user(Origin::default(), request).await?;
     let trail = Trail::of(user.id);
     let proof = Ok(Vouched {
         user,
