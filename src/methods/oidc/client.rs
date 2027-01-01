@@ -345,17 +345,13 @@ impl Http {
                     _ => (None, false),
                 };
                 Ok(Account {
-                    subject: format!("{issuer} {}", said.sub),
+                    subject: format!("{} {}", provider.issuer(), said.sub),
                     email,
                     email_verified,
                     authenticated_at,
                 })
             }
-            Protocol::GitHub {
-                authorization,
-                token,
-                api,
-            } => {
+            Protocol::GitHub { token, api, .. } => {
                 // GitHub takes the client's credentials in the body.
                 let tokens = self.tokens(provider, token, true, code, &start).await?;
                 // As its documentation asks: a `User-Agent`, its media type and an API version.
@@ -373,10 +369,8 @@ impl Http {
                     [one] => (Some(one.email.clone()), one.verified),
                     _ => (None, false),
                 };
-                // Its accounts are named under the origin of its authorization endpoint, as under an issuer.
-                let issuer = Url::parse(authorization).map(|url| url.origin().ascii_serialization());
                 Ok(Account {
-                    subject: format!("{} {}", issuer.unwrap_or_default(), user.id),
+                    subject: format!("{} {}", provider.issuer(), user.id),
                     email,
                     email_verified,
                     authenticated_at: None,

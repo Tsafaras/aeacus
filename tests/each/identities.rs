@@ -103,7 +103,7 @@ async fn provider_link(State((method, core)): Of, headers: HeaderMap, body: Byte
         let identity = core
             .add_identity(from, &caller, method.as_ref(), &vouch.subject)
             .await?;
-        Ok(serde_json::to_value(identity).unwrap())
+        Ok(identity.to_json(core.provider_of(&identity)))
     };
     match added.await {
         Ok(identity) => respond(Ok(identity)),

@@ -593,6 +593,7 @@
         "required": [
           "id",
           "kind",
+          "provider",
           "subject",
           "created_at"
         ],
@@ -605,6 +606,13 @@
           "kind": {
             "type": "string",
             "description": "`email` for the user's own address, which the e-mail methods sign in by; otherwise the name of the method that owns it."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an account at a provider, the provider's name, as in `GET /settings`. Null for any other way in, and for a provider the server no longer has."
           },
           "subject": {
             "type": "string",

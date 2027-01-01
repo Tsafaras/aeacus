@@ -1,7 +1,7 @@
 //! A user and its session, as the store keeps them and as the API shows them.
 
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -141,16 +141,17 @@ pub struct Identity {
     pub created_at: Timestamp,
 }
 
-impl Serialize for Identity {
-    /// What the user and the admin are shown of it.
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Identity {
+    /// What the user and the admin are shown of it, with the provider it is an account at
+    /// ([`crate::core::service::Core::provider_of`]).
+    pub fn to_json(&self, provider: Option<&str>) -> Value {
         serde_json::json!({
             "id": self.id,
             "kind": self.kind,
+            "provider": provider,
             "subject": self.subject,
             "created_at": self.created_at.to_string(),
         })
-        .serialize(serializer)
     }
 }
 

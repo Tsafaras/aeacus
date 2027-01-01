@@ -48,6 +48,7 @@ pub struct Core {
     pub email_limiter: Arc<EmailLimiter>,
     /// There when sign-up is by invitation, and then alone.
     invitations: Option<Arc<dyn Invitations>>,
+    methods: Vec<Arc<dyn SignInMethod>>,
     second_step: Option<Arc<dyn SecondStep>>,
     background: Arc<dyn Background>,
     notice: Notice,
@@ -211,6 +212,7 @@ impl AuthServiceBuilder {
             logout: Arc::new(logout),
             email_limiter: Arc::new(EmailLimiter::new(config.emails_per_hour)),
             invitations,
+            methods,
             second_step,
             config,
             store,
@@ -220,10 +222,7 @@ impl AuthServiceBuilder {
             background,
             notice,
         };
-        Ok(AuthService {
-            core: Arc::new(core),
-            methods,
-        })
+        Ok(AuthService { core: Arc::new(core) })
     }
 }
 
@@ -241,7 +240,7 @@ pub struct Notice {
 }
 
 /// The variables the notice's template may use: `change` is `added` or `removed`, `kind` the way in's
-/// ([`Identity::kind`]).
+/// ([`Identity::kind`]), or the provider's name for an account at one ([`Core::provider_of`]).
 pub const NOTICE_VARIABLES: &[&str] = &["email", "site_url", "kind", "change"];
 
 /// The variables the template of a suspicious attempt's notice may use: `event` is `after_failed_tries`,
@@ -856,10 +855,10 @@ impl Core {
             // A user just made was given its ways in, not a change to them: no notice.
             if !linked.signed_up {
                 for identity in &linked.removed {
-                    self.notify(&linked.user, "removed", &identity.kind);
+                    self.notify_changed(&linked.user, "removed", identity);
                 }
                 if let Some(identity) = &linked.added {
-                    self.notify(&linked.user, "added", &identity.kind);
+                    self.notify_changed(&linked.user, "added", identity);
                 }
             }
             signed_in
@@ -1075,7 +1074,7 @@ impl Core {
         let added = added.await;
         self.refused(origin, "identity_add_refused", trail, &added).await;
         if let Ok(identity) = &added {
-            self.notify(&caller.user, "added", &identity.kind);
+            self.notify_changed(&caller.user, "added", identity);
         }
         added
     }
@@ -1102,7 +1101,19 @@ impl Core {
         };
         let removed = removed.await;
         self.refused(origin, "identity_remove_refused", trail, &removed).await;
-        removed.map(|(identity, user)| self.notify(&user, "removed", &identity.kind))
+        removed.map(|(identity, user)| self.notify_changed(&user, "removed", &identity))
+    }
+
+    /// The name of the provider a way in is an account at, as the host named it. None for any other way in,
+    /// and for a provider the host no longer names.
+    pub fn provider_of(&self, identity: &Identity) -> Option<&str> {
+        let method = self.methods.iter().find(|method| method.name() == identity.kind)?;
+        method.provider_of(&identity.subject)
+    }
+
+    /// The notice of a way in added or removed, which names an account's provider.
+    fn notify_changed(&self, user: &User, change: &'static str, identity: &Identity) {
+        self.notify(user, change, self.provider_of(identity).unwrap_or(&identity.kind));
     }
 
     /// E-mails the user's address that a way in, or its second step, was added or removed, once the
@@ -1625,7 +1636,6 @@ fn token_invalid(why: &str) -> AuthError {
 /// method's own, behind the HTTP API or called directly.
 pub struct AuthService {
     core: Arc<Core>,
-    methods: Vec<Arc<dyn SignInMethod>>,
 }
 
 // --- what clients send. A field that is absent or `null` is not set; one the server doesn't know is
@@ -1679,7 +1689,7 @@ impl AuthService {
 
     /// The methods the host named.
     pub fn methods(&self) -> &[Arc<dyn SignInMethod>] {
-        &self.methods
+        &self.core.methods
     }
 
     // --- a session ---------------------------------------------------------------------------------
@@ -1935,8 +1945,11 @@ impl AuthService {
     /// `GET /me/identities`, `GET /admin/users/{id}/identities`: a user's ways in, oldest first.
     #[tracing::instrument(skip_all)]
     pub async fn identities(&self, user_id: Uuid) -> Result<Value, AuthError> {
-        let all = self.core.store.identities(user_id).await;
-        Ok(json!({ "identities": all.map_err(store_failed("Database error finding ways in"))? }))
+        let core = &self.core;
+        let all = core.store.identities(user_id).await;
+        let all = all.map_err(store_failed("Database error finding ways in"))?;
+        let shown = all.iter().map(|identity| identity.to_json(core.provider_of(identity)));
+        Ok(json!({ "identities": shown.collect::<Vec<_>>() }))
     }
 
     /// `DELETE /me/identities/{id}`: one of the caller's ways in removed, after a fresh proof
@@ -1980,7 +1993,7 @@ impl AuthService {
             .second_step
             .iter()
             .map(|second| second.as_ref() as &dyn SignInMethod);
-        for method in self.methods.iter().map(AsRef::as_ref).chain(second) {
+        for method in self.core.methods.iter().map(AsRef::as_ref).chain(second) {
             let gone = method.delete_expired(now, config.expired_retention).await?;
             if gone > 0 {
                 deleted.methods.insert(method.name(), gone);
@@ -2002,6 +2015,7 @@ impl AuthService {
     /// `GET /settings`: the ways to sign in that are on, each with its terms, and who may sign up.
     pub fn settings(&self) -> Value {
         let methods: Json = self
+            .core
             .methods
             .iter()
             .map(|method| (method.name().to_owned(), method.settings(&self.core.config)))

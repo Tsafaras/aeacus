@@ -258,6 +258,17 @@ impl Provider {
         }
     }
 
+    /// What its accounts are named under, before the account's own id: the issuer, or for GitHub the origin
+    /// of its authorization endpoint.
+    pub(super) fn issuer(&self) -> String {
+        match &self.protocol {
+            Protocol::OpenIdConnect { issuer } => issuer.clone(),
+            Protocol::GitHub { authorization, .. } => Url::parse(authorization)
+                .map(|url| url.origin().ascii_serialization())
+                .unwrap_or_default(),
+        }
+    }
+
     /// Whether a flow that proves a user again is held to the ID token's `auth_time`: unless the host
     /// takes the weaker proof from the provider, or it has no ID token.
     pub(super) fn held_to_auth_time(&self) -> bool {
@@ -1293,6 +1304,16 @@ impl SignInMethod for Oidc {
             .map(|provider| provider.name.as_str())
             .collect();
         json!({"providers": providers, "lifetime": self.settings.lifetime.as_secs()})
+    }
+
+    /// By the issuer, which no space is part of. Of two providers at one issuer, whose accounts are the same,
+    /// the first named.
+    fn provider_of(&self, subject: &str) -> Option<&str> {
+        let (issuer, _) = subject.split_once(' ')?;
+        let mut providers = self.settings.providers.iter();
+        providers
+            .find(|provider| provider.issuer() == issuer)
+            .map(|provider| provider.name.as_str())
     }
 
     /// A flow goes `kept` after it ran out, answered, traded or not.

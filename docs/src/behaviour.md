@@ -54,7 +54,7 @@ A template that uses a variable its e-mail does not have is refused when it is m
 |---|---|
 | `email_code::VARIABLES` | `code`, `email`, `site_url`, `lifetime_minutes` |
 | `magic_link::VARIABLES` | `link`, `email`, `site_url`, `redirect_to`, `lifetime_minutes` |
-| `NOTICE_VARIABLES` | `email`, `site_url`, `kind` (`email`, or the method's name), `change` (`added`, `removed`) |
+| `NOTICE_VARIABLES` | `email`, `site_url`, `kind` (`email`, the provider's name for an account at one, or the method's name), `change` (`added`, `removed`) |
 | `ATTEMPT_VARIABLES` | `email`, `site_url`, `method`, `event` ([the events](holds/users.md#what-the-user-is-told)) |
 
 The first notice is held by no limit. The second takes one of the hour's allowance, and is dropped, with a warning

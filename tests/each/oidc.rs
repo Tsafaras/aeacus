@@ -202,7 +202,7 @@ async fn a_verified_address_no_user_has_signs_a_user_up() {
     let other = sign_in(&h, &Uuid::new_v4().to_string(), &email, true).await;
     assert_eq!(other.ok()["user"]["id"], id.as_str());
     assert_eq!(h.db.count("users", "email", &email).await, 1);
-    assert_eq!(notices(&h, &email), ["oidc added"]);
+    assert_eq!(notices(&h, &email), ["good added"]);
 }
 
 /// Restricting who signs up: the crate's allow list is asked before the user is made, so an address
@@ -635,7 +635,7 @@ async fn ways_in(h: &Harness, token: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// The subjects of the notices e-mailed to an address: `oidc added`, as the test template has it.
+/// The subjects of the notices e-mailed to an address: `good added`, as the test template has it.
 fn notices(h: &Harness, email: &str) -> Vec<String> {
     let sent = h.outbox.sent.lock().unwrap();
     let notices = sent.iter().filter(|e| e.to == email && e.subject == NOTICE_SUBJECT);
@@ -656,6 +656,11 @@ async fn a_user_links_an_account_of_another_address_signs_in_by_it_and_unlinks_i
         (&added["kind"], &added["subject"]),
         (&json!("oidc"), &json!(account(&sub)))
     );
+    assert_eq!(added["provider"], "good");
+    let listed = h.as_user(&token, "GET", "/me/identities", json!(null)).await;
+    let listed = listed.ok()["identities"].as_array().unwrap().clone();
+    let providers: Vec<&Value> = listed.iter().map(|way| &way["provider"]).collect();
+    assert_eq!(providers, [&Value::Null, &json!("good")]);
     let ways = ways_in(&h, &token).await;
     assert_eq!(
         ways.iter()
@@ -669,7 +674,7 @@ async fn a_user_links_an_account_of_another_address_signs_in_by_it_and_unlinks_i
     assert_eq!(entry["identity_id"], added["id"]);
     // The provider's answer names the user it links to.
     assert!(entries.iter().any(|e| e["action"] == "provider_answered"));
-    assert_eq!(notices(&h, &user.email), ["oidc added"]);
+    assert_eq!(notices(&h, &user.email), ["good added"]);
     // Nothing of the account is kept once its code is used.
     let left = h.db.count("oidc_flows", "subject", &account(&sub)).await;
     assert_eq!(left, 0);
@@ -687,7 +692,7 @@ async fn a_user_links_an_account_of_another_address_signs_in_by_it_and_unlinks_i
     sign_in(&h, &sub, "elsewhere@example.test", false)
         .await
         .refused(403, "no_user");
-    assert_eq!(notices(&h, &user.email), ["oidc added", "oidc removed"]);
+    assert_eq!(notices(&h, &user.email), ["good added", "good removed"]);
 
     // Linked again, the address removed: the account is the last way in, and is kept.
     link(&h, &token, &sub, "elsewhere@example.test").await.ok();
@@ -779,7 +784,7 @@ async fn an_account_linked_to_another_user_is_refused_and_one_of_the_user_s_is_t
             .contains(&"identity_add_refused:identity_linked".to_owned())
     );
     assert_eq!(ways_in(&h, &token).await.len(), 2);
-    assert_eq!(notices(&h, &user.email), ["oidc added"]);
+    assert_eq!(notices(&h, &user.email), ["good added"]);
 }
 
 #[tokio::test]

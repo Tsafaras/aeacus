@@ -5,7 +5,9 @@
   banned user, asks the claims hook, signs the token, then has the store use the proof up, make the session
   and write the audit entry in one step. A proof is its method's own type, taken only by its own routes.
 - **A user has one or more ways in, its identities**: its address (kind `email`), and those a method owns
-  (kind the method's name). A user is made with its address as the first. The user and an admin can each
+  (kind the method's name). An account at a provider is listed with the provider's name (`provider`), found by the
+  issuer in its `subject`; it is null once the host no longer names that provider. A user is made with its address as
+  the first. The user and an admin can each
   list and remove them (ASVS 6.5.6), but **never the last**, counted by the store under the user's lock.
 
 ## Signing up
