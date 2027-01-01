@@ -352,7 +352,7 @@ pub struct OidcSettings {
 }
 
 impl OidcSettings {
-    fn unnamed() -> Self {
+    pub(crate) fn unnamed() -> Self {
         Self::new(Vec::new())
     }
 

@@ -114,7 +114,7 @@ pub struct ClientSettings {
 }
 
 impl ClientSettings {
-    fn unnamed() -> Self {
+    pub(crate) fn unnamed() -> Self {
         Self::new(&[])
     }
 

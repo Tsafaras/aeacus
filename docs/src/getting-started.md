@@ -1,7 +1,8 @@
 # Getting started
 
 The host builds an `AuthService` from the pieces it wants, and serves it as an `axum` router. The crate
-starts no task, reads no file and no environment variable by itself: every piece is named in code.
+starts no task, reads no file and no environment variable by itself: every piece is named in code, and the settings may be
+read [from a file](#settings-from-a-file).
 
 ## The smallest server
 
@@ -228,37 +229,49 @@ let app = Router::new()
 
 ## Settings from a file
 
-`AuthConfig` and each method's settings implement `serde::Deserialize`, so a host can read them with
-whatever it already uses:
+`Settings::load()` reads every setting from `aeacus.toml`, in the folder the server runs in, and `Settings::read(path)`
+from any other file:
 
 ```toml
-[auth]
+[auth]                    # `AuthConfig`
 issuer = "https://example.com/auth/v1"
 site_url = "https://example.com"
 audience = "https://api.example.com"
 access_token_lifetime = 600
 
-[email_code]
+[emails]                  # `Emails`: see "The e-mails"
+app_name = "Acme"
+
+[email_code]              # `EmailCodeSettings`
 attempts = 3
+
+[totp]                    # `TotpSettings`
+issuer = "Acme"
 ```
 
 ```rust
-#[derive(serde::Deserialize)]
-struct Settings {
-    auth: AuthConfig,
-    #[serde(default)]
-    email_code: EmailCodeSettings,
-}
-let settings: Settings = toml::from_str(&std::fs::read_to_string("server.toml")?)?;
+let settings = aeacus::Settings::load()?;
+let required = Required { emails: settings.emails, /* ... the rest as above */ };
+let service = AuthService::builder(settings.auth, required)
+    .method(Arc::new(EmailCode::new(store.clone(), settings.email_code)?))
 ```
 
-- A field has its Rust name, and an unknown field is an error.
+The sections are `auth`, `emails`, `email_code`, `magic_link`, and with their features `passkeys`, `totp`, `oidc` and
+`clients`.
+
+- **A section turns nothing on.** The host names its methods in code, and gives each its settings. `[auth]` must be there.
+  `passkeys` and `totp`, in which the host names something, are `None` without their section.
+- A field has its Rust name. An unknown field is an error, and so is an unknown section, or one of a feature that is off.
 - A length of time is in whole seconds.
 - A field left out has the default of the type's `new` or `default`. What `new` takes is refused if missing,
   but for `ClientSettings`' scopes: without them there are none.
 - What is read is checked as what is built in code is, when the service or the method is made.
 - Nothing secret is read. A file that names `OidcSettings::providers`, which hold client secrets, is
-  refused: add them in code (`OidcSettings { providers, ..read }`).
+  refused: add them in code (`OidcSettings { providers, ..settings.oidc }`).
+
+**In a file of the host's own**, whatever its format, each type is nested as it is: `AuthConfig`, `Emails` and each
+method's settings implement `serde::Deserialize`. A relative path in `Emails` then starts where the server runs, or at the
+`folder` the host sets.
 
 ## In the host's tests
 

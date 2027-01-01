@@ -7,7 +7,7 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use aeacus::{
-    AuthConfig, ClientSettings, EmailCodeSettings, MagicLinkSettings, OidcSettings, PasskeySettings, SignUp,
+    AuthConfig, ClientSettings, EmailCodeSettings, MagicLinkSettings, OidcSettings, PasskeySettings, Settings, SignUp,
     TotpSettings,
 };
 use serde::de::DeserializeOwned;
@@ -214,4 +214,109 @@ fn each_method_s_settings_are_read_over_their_defaults() {
             .unwrap_err()
             .contains("unknown field")
     );
+}
+
+/// A file of the test's own, in a folder of its own, with what else is in it.
+fn file(text: &str, others: &[(&str, &str)]) -> std::path::PathBuf {
+    let folder = std::env::temp_dir().join(format!("aeacus-settings-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    for (name, text) in others.iter().chain(&[("aeacus.toml", text)]) {
+        std::fs::write(folder.join(name), text).unwrap();
+    }
+    folder.join("aeacus.toml")
+}
+
+const AUTH: &str = r#"
+[auth]
+issuer = "https://example.com/auth/v1"
+site_url = "https://example.com"
+audience = "https://api.example.com"
+"#;
+
+#[test]
+fn one_file_has_every_setting() {
+    let least = Settings::read(file(AUTH, &[])).unwrap();
+    same(
+        &least.auth,
+        &AuthConfig::new(
+            "https://example.com/auth/v1",
+            "https://example.com",
+            "https://api.example.com",
+        ),
+    );
+    same(&least.email_code, &EmailCodeSettings::default());
+    same(&least.magic_link, &MagicLinkSettings::default());
+    same(&least.oidc, &OidcSettings::new(Vec::new()));
+    same(&least.clients, &ClientSettings::new(&[]));
+    assert!(least.passkeys.is_none() && least.totp.is_none());
+
+    let whole = format!(
+        r#"{AUTH}
+        [emails]
+        app_name = "Acme"
+        language = "EL"
+        [emails.en.words]
+        passkeys = "Security key"
+        [emails.pt-BR.code]
+        intro = "O seu código:"
+        [emails.layout]
+        file = "layout.html"
+        [email_code]
+        attempts = 3
+        [magic_link]
+        lifetime = 300
+        [passkeys]
+        rp_id = "example.com"
+        origins = ["https://example.com"]
+        [totp]
+        issuer = "Acme"
+        [oidc]
+        timeout = 5
+        [clients]
+        scopes = ["read"]
+        "#
+    );
+    let path = file(&whole, &[]);
+    let all = Settings::read(&path).unwrap();
+    assert_eq!(all.emails.app_name.as_deref(), Some("Acme"));
+    assert_eq!(all.emails.language.unwrap().as_str(), "el");
+    assert_eq!(all.emails.texts["en"]["words"]["passkeys"], "Security key");
+    assert_eq!(all.emails.texts["pt-BR"]["code"]["intro"], "O seu código:");
+    // A relative path starts at the file's folder, wherever the process runs.
+    assert_eq!(all.emails.folder, path.parent().unwrap());
+    assert_eq!(all.email_code.attempts, 3);
+    assert_eq!(all.magic_link.lifetime, Duration::from_mins(5));
+    assert_eq!(all.passkeys.unwrap().rp_id, "example.com");
+    assert_eq!(all.totp.unwrap().issuer, "Acme");
+    assert_eq!(all.oidc.timeout, Duration::from_secs(5));
+    same(&all.clients, &ClientSettings::new(&["read"]));
+}
+
+/// The place is told, and never the line as it is written: a client's secret may be on it by mistake.
+#[test]
+fn a_file_that_can_t_be_read_says_where() {
+    for (added, line, said) in [
+        ("[email_codes]\nattempts = 3", 6, "unknown field `email_codes`"),
+        ("[email_code]\nattemps = 3", 7, "unknown field `attemps`"),
+        ("[totp]\nrequired = true", 6, "missing field `issuer`"),
+        ("[emails]\napp_nme = \"Acme\"", 6, "emails.app_nme: invalid type"),
+        ("[emails]\nlanguage = \"English!\"", 7, "not a language tag"),
+        ("[emails.layout]\nhtm = \"x\"", 7, "unknown field `htm`"),
+        ("[emails.en]\ncode = \"x\"", 6, "emails.en: invalid type"),
+        (
+            "[oidc]\nproviders = [{ name = \"corp\", client_secret = \"hunter2\" }]",
+            7,
+            "unknown field `providers`",
+        ),
+    ] {
+        let path = file(&format!("{AUTH}{added}\n"), &[]);
+        let refused = Settings::read(&path).unwrap_err();
+        let place = format!("{}:{line}: ", path.display());
+        assert!(refused.starts_with(&place) && refused.contains(said), "{refused}");
+        assert!(!refused.contains("hunter2"), "{refused}");
+    }
+    let refused = Settings::read(file("[emails]\n", &[])).unwrap_err();
+    assert!(refused.contains("missing field `auth`"), "{refused}");
+    let refused = Settings::read("nowhere/aeacus.toml").unwrap_err();
+    assert!(refused.starts_with("nowhere/aeacus.toml: "), "{refused}");
 }
