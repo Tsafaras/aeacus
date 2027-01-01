@@ -1,5 +1,5 @@
 //! The ways to sign in. Each is one unit a host builds and hands to the service
-//! ([`crate::AuthService::builder`]): its name, its settings, its store trait, its e-mail, its routes, and
+//! ([`crate::AuthService::builder`]): its name, its settings, its store trait, its routes, and
 //! its proof, which it checks and gives the core to make the session with ([`Core::sign_in`]), the
 //! one way a session is made. A host names only the methods it wants; the others have no route.
 //!
@@ -90,11 +90,11 @@ pub trait SignInMethod: Send + Sync {
     fn provider_of(&self, _subject: &str) -> Option<&str> {
         None
     }
-    /// What people call it, for the e-mails that tell a user of a way in changed or of a sign-in attempt: by
-    /// the way in's `subject` where its ways in are called differently (an account, by its provider), which
-    /// is empty where none is known. Its name, unless the method has a better one.
-    fn title_of(&self, _subject: &str) -> &str {
-        self.name()
+    /// What a way in of its kind is called in every language, by the way in's `subject`: a provider's own
+    /// name. None for the word the e-mails have for its name ([`crate::core::emails::Emails`]), which is a
+    /// language's own.
+    fn title_of(&self, _subject: &str) -> Option<&str> {
+        None
     }
     /// Deletes what it keeps that has run out by `now`, once kept `kept` more, in its own tables and a
     /// batch at a time ([`crate::core::expiry::in_batches`]): how many rows. A method that keeps nothing
@@ -382,27 +382,5 @@ async fn claimed(
             tracing::warn!("the hourly e-mail limit is reached");
             trail.refuse("hourly_limit", Ok(None))
         }
-    }
-}
-
-/// Checks a template's variables against those its e-mail has, and that it uses each of `needed` (a
-/// method's proof): a template made for another e-mail, or one that sends nothing to sign in with, is
-/// refused when the method is made.
-pub(crate) fn fits(
-    template: &crate::core::template::EmailTemplate,
-    variables: &[&str],
-    needed: &[&str],
-) -> Result<(), String> {
-    if let Some(other) = template.variables().find(|used| !variables.contains(used)) {
-        return Err(format!(
-            "the e-mail template uses {{{{ {other} }}}}, which this e-mail does not have"
-        ));
-    }
-    match needed
-        .iter()
-        .find(|name| !template.variables().any(|used| used == **name))
-    {
-        Some(missing) => Err(format!("the e-mail template does not use {{{{ {missing} }}}}")),
-        None => Ok(()),
     }
 }

@@ -7,7 +7,7 @@ core                       framework-free: what every way to sign in shares
  │                         (the same, with the rules of linking), add_identity, require_fresh_proof,
  │                         sign_in_client (the one way to a client's token)
  ├─ admin                  the admin's calls
- ├─ input, template        the checks of what clients send, and of the host's e-mails
+ ├─ input, emails          the checks of what clients send; the e-mails, a file of texts for each language
  ├─ expiry                 what has run out, and when it is deleted
  ├─ logout                 the logout token, for the host's back ends
  ├─ audit                  what an audit entry is, and what it may hold
@@ -19,7 +19,7 @@ core                       framework-free: what every way to sign in shares
      ├─ LogoutReceiver     logout::HttpLogoutReceiver
      ├─ ClaimsHook         store::postgres::PgFunctionHook, core::allow::AllowList, core::ports::NoHook
      └─ Invitations        store::postgres::PgFunctionHook
-methods                    the ways to sign in, each a unit: its name, settings, store trait, e-mail,
+methods                    the ways to sign in, each a unit: its name, settings, store trait,
  │                         routes and proof
  ├─ email_code, magic_link, passkeys, oidc, clients
  └─ totp                   the second step
@@ -30,7 +30,7 @@ http                       the core's routes and each method's, as an axum Route
 cookies                    a session kept in the browser's cookies
 ```
 
-A method checks its settings and templates when it is made, and brings its routes. A session comes only from
+A method checks its settings when it is made, and brings its routes. A session comes only from
 the core: the method hands it a proof, and the core makes the session. A host's own method is made the same way ([Writing a method](writing-a-method.md)).
 
 ## One crate

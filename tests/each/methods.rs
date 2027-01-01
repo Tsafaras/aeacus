@@ -12,7 +12,6 @@ use crate::common::*;
 use aeacus::core::audit::{Trail, Who};
 use aeacus::core::error::StoreError;
 use aeacus::core::model::User as Account;
-use aeacus::core::ports::Mailer;
 use aeacus::core::service::{Core, Required};
 use aeacus::http::{bearer, origin, parse, refuse, respond};
 use aeacus::methods::magic_link::store::{AfterLink, MagicLinkStore, Redeemed};
@@ -174,7 +173,7 @@ const WITH_FAKE: Methods = Methods {
 struct FakePart;
 
 impl Part for FakePart {
-    fn method(&self, store: &Arc<Recording>, _: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
+    fn method(&self, store: &Arc<Recording>) -> Arc<dyn SignInMethod> {
         Arc::new(Fake { store: store.clone() })
     }
 
@@ -393,7 +392,8 @@ async fn a_host_that_names_no_method_or_nothing_to_ask_is_refused() {
             store: store.clone(),
             keys: Arc::new(keys),
             background: Arc::new(Later::default()),
-            notice: notice(Arc::new(Outbox::default())),
+            mailer: Arc::new(Outbox::default()),
+            emails: emails(),
         };
         let mut config = AuthConfig::new(ISSUER, SITE, AUDIENCE);
         config.sign_up = sign_up;

@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use crate::common::leaks::{EmailCodePart, MagicLinkPart, Part, Probe, Recording, Rule, SITUATIONS, check};
-use aeacus::core::ports::Mailer;
 use aeacus::core::service::Core;
 use aeacus::http::{parse, respond};
 use aeacus::{AuthConfig, AuthError, SignInMethod};
@@ -92,7 +91,7 @@ struct LeakyPart {
 }
 
 impl Part for LeakyPart {
-    fn method(&self, _: &Arc<Recording>, _: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
+    fn method(&self, _: &Arc<Recording>) -> Arc<dyn SignInMethod> {
         Arc::new(Leaky { route: self.route })
     }
 

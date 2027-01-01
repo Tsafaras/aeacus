@@ -11,9 +11,7 @@ use std::sync::Arc;
 use crate::common::*;
 use aeacus::core::ports::Mailer;
 use aeacus::core::service::Required;
-use aeacus::core::template::EmailTemplate;
 use aeacus::methods::totp::{Totp, TotpKeys, TotpSettings};
-use aeacus::methods::{email_code, magic_link};
 use aeacus::{
     AuthConfig, AuthService, ClientSettings, Clients, EmailCode, EmailCodeSettings, JwkKeys, MagicLink,
     MagicLinkSettings, Oidc, OidcSettings, PasskeySettings, Passkeys, Provider, Secret, SignInMethod,
@@ -80,22 +78,8 @@ async fn the_description_and_the_router_have_the_same_routes() {
     // Every method of the crate on, and the second step, on a store that is never reached.
     let store = Arc::new(unreached_store());
     let mailer: Arc<dyn Mailer> = Arc::new(Outbox::default());
-    let template = |body, variables| EmailTemplate::new("E-mail", body, variables).unwrap();
-    let code = EmailCode::new(
-        store.clone(),
-        mailer.clone(),
-        template("{{ code }}", email_code::VARIABLES),
-        EmailCodeSettings::default(),
-    )
-    .unwrap();
-    let link = MagicLink::new(
-        store.clone(),
-        mailer.clone(),
-        template("{{ link }}", magic_link::VARIABLES),
-        template("{{ link }}", magic_link::VARIABLES),
-        MagicLinkSettings::default(),
-    )
-    .unwrap();
+    let code = EmailCode::new(store.clone(), EmailCodeSettings::default()).unwrap();
+    let link = MagicLink::new(store.clone(), MagicLinkSettings::default()).unwrap();
     let passkeys = Passkeys::new(store.clone(), PasskeySettings::new("localhost", &[SITE])).unwrap();
     let oidc = Oidc::new(
         store.clone(),
@@ -116,7 +100,8 @@ async fn the_description_and_the_router_have_the_same_routes() {
         store,
         keys: Arc::new(keys),
         background: Arc::new(Later::default()),
-        notice: notice(mailer),
+        mailer,
+        emails: emails(),
     };
     let service = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE), required)
         .second_step(Arc::new(totp))

@@ -13,7 +13,7 @@ use crate::common::leaks::{EmailCodePart, Part, Probe, Recording, Rule, Situatio
 use crate::common::totp::{KEY, code_at, totp, totp_with, unbase32};
 use crate::common::*;
 use aeacus::core::model::{AmrEntry, User as Account};
-use aeacus::core::ports::{Clock, Mailer};
+use aeacus::core::ports::Clock;
 use aeacus::methods::totp::store::{Code, Confirm, Sealed, TotpStore, Use};
 use aeacus::store::{Grant, NewTicket};
 use aeacus::{SecondStep, Secret, SignInMethod};
@@ -893,8 +893,8 @@ struct TotpPart;
 
 #[async_trait]
 impl Part for TotpPart {
-    fn method(&self, store: &Arc<Recording>, mailer: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
-        EmailCodePart.method(store, mailer)
+    fn method(&self, store: &Arc<Recording>) -> Arc<dyn SignInMethod> {
+        EmailCodePart.method(store)
     }
 
     fn second_step(&self, store: &Arc<Recording>) -> Option<Arc<dyn SecondStep>> {

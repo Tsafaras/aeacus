@@ -14,9 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aeacus::core::allow::AllowList;
+use aeacus::core::emails::Emails;
 use aeacus::core::ports::LogMailer;
-use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
-use aeacus::core::template::EmailTemplate;
+use aeacus::core::service::Required;
 use aeacus::runtime::{Spawn, delete_expired_every};
 use aeacus::store::sqlite::{self, SqliteStore};
 use aeacus::{AuthConfig, AuthService, JwkKeys, Oidc, OidcSettings, Provider, Secret};
@@ -41,12 +41,10 @@ let required = Required {
     // The signing key: made in this file at the first start, readable by its owner alone.
     keys: Arc::new(JwkKeys::from_file(Path::new("signing.jwks"), None)?),
     background: Arc::new(work.clone()),
-    // The e-mails about a user's account. `LogMailer` sends nothing, and logs that it did not.
-    notice: Notice {
-        mailer: Arc::new(LogMailer),
-        template: EmailTemplate::new("Your ways in", "{{ kind }} was {{ change }}.", NOTICE_VARIABLES)?,
-        attempt: EmailTemplate::new("A sign-in attempt", "{{ event }} Method: {{ method }}.", ATTEMPT_VARIABLES)?,
-    },
+    // What tells a user of a change to its account. `LogMailer` sends nothing, and logs that it did not.
+    mailer: Arc::new(LogMailer),
+    // The crate's own texts, in English and in Greek: "The e-mails" says how to change them.
+    emails: Emails::default(),
 };
 let service = Arc::new(
     AuthService::builder(config, required)
@@ -101,23 +99,16 @@ postgres::migrate(&pool, &[postgres::EMAIL_CODE, postgres::MAGIC_LINK]).await?;
 let store = Arc::new(PgStore::new(pool.clone()));
 ```
 
-**E-mailed codes and links** take a mailer and the host's templates:
+**E-mailed codes and links** need a mail server, named in `Required`. [What they say](emails.md) is written already:
 
 ```rust
-let mailer: Arc<dyn Mailer> = Arc::new(SmtpMailer::new("smtp://mail:25", "App <app@example.com>")?);
-let code = EmailCode::new(
-    store.clone(),
-    mailer.clone(),
-    EmailTemplate::new("Your code", &std::fs::read_to_string("code.html")?, email_code::VARIABLES)?,
-    EmailCodeSettings::default(),
-)?;
-let link = MagicLink::new(
-    store.clone(),
-    mailer.clone(),
-    EmailTemplate::new("Sign in", &std::fs::read_to_string("link.html")?, magic_link::VARIABLES)?,
-    EmailTemplate::new("Confirm your address", &std::fs::read_to_string("confirm.html")?, magic_link::VARIABLES)?,
-    MagicLinkSettings::default(),
-)?;
+let code = EmailCode::new(store.clone(), EmailCodeSettings::default())?;
+let link = MagicLink::new(store.clone(), MagicLinkSettings::default())?;
+let required = Required {
+    mailer: Arc::new(SmtpMailer::new("smtp://mail:25", "App <app@example.com>")?),
+    emails: Emails { app_name: Some("Acme".to_owned()), ..Emails::default() },
+    // ... the rest as above.
+};
 ```
 
 **Everything else is a line of the builder.** At least one method is needed; each has its tables, passed

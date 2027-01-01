@@ -12,7 +12,7 @@ use crate::common::leaks::{Part, Probe, Recording, Rule, check};
 use crate::common::*;
 use aeacus::core::audit::Trail;
 use aeacus::core::model::AmrEntry;
-use aeacus::core::ports::{Clock, Mailer};
+use aeacus::core::ports::Clock;
 use aeacus::core::secret::sha256_hex;
 use aeacus::core::service::{Core, Required, Vouched};
 use aeacus::http::{bearer, no_store, origin, parse, refuse_stale, respond};
@@ -663,7 +663,7 @@ async fn sign_ins_and_removals_at_once_hold_the_rules() {
 struct ProviderPart;
 
 impl Part for ProviderPart {
-    fn method(&self, _: &Arc<Recording>, _: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
+    fn method(&self, _: &Arc<Recording>) -> Arc<dyn SignInMethod> {
         Arc::new(Provider { name: PROVIDER })
     }
 
@@ -696,7 +696,8 @@ async fn a_method_named_as_the_address_s_kind_is_refused() {
         store: Arc::new(unreached_store()),
         keys: Arc::new(keys),
         background: Arc::new(Later::default()),
-        notice: notice(Arc::new(Outbox::default())),
+        mailer: Arc::new(Outbox::default()),
+        emails: emails(),
     };
     let refused = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE), required)
         .method(Arc::new(Provider { name: "email" }))

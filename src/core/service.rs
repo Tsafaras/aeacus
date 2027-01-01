@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::core::audit::{AuditEntry, Origin, Trail, Who};
 use crate::core::config::{AuthConfig, SignUp};
+use crate::core::emails::{Compiled, Emails, Kind};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::{self, Deleted};
 use crate::core::input;
@@ -25,8 +26,7 @@ use crate::core::ports::{
 use crate::core::rate::EmailLimiter;
 use crate::core::redirect::is_allowed;
 use crate::core::secret::{Secret, random_hex, sha256_hex};
-use crate::core::template::EmailTemplate;
-use crate::methods::{Asked, Proof, SecondStep, SignInMethod, fits};
+use crate::methods::{Asked, Proof, SecondStep, SignInMethod};
 use crate::store::{
     Changed, Expired, Grant, Kept, Link, Linked, NewSession, NewTicket, NewUser, Removal, Rotation, Seen, SignOutScope,
     Store, UserChange,
@@ -51,7 +51,8 @@ pub struct Core {
     methods: Vec<Arc<dyn SignInMethod>>,
     second_step: Option<Arc<dyn SecondStep>>,
     background: Arc<dyn Background>,
-    notice: Notice,
+    pub(crate) mailer: Arc<dyn Mailer>,
+    emails: Compiled,
     logout: Arc<Teller>,
 }
 
@@ -84,21 +85,23 @@ pub struct AuthServiceBuilder {
 ///
 /// ```
 /// # use std::sync::Arc;
-/// # use aeacus::core::ports::{Background, Keys};
-/// # use aeacus::core::service::{Notice, Required};
+/// # use aeacus::core::emails::Emails;
+/// # use aeacus::core::ports::{Background, Keys, Mailer};
+/// # use aeacus::core::service::Required;
 /// # use aeacus::store::Store;
-/// # fn pieces(store: Arc<dyn Store>, keys: Arc<dyn Keys>, background: Arc<dyn Background>, notice: Notice) -> Required {
-/// Required { store, keys, background, notice }
+/// # fn pieces(store: Arc<dyn Store>, keys: Arc<dyn Keys>, background: Arc<dyn Background>, mailer: Arc<dyn Mailer>) -> Required {
+/// Required { store, keys, background, mailer, emails: Emails::default() }
 /// # }
 /// ```
 ///
 /// ```compile_fail,E0063
 /// # use std::sync::Arc;
+/// # use aeacus::core::emails::Emails;
 /// # use aeacus::core::ports::{Background, Keys};
-/// # use aeacus::core::service::{Notice, Required};
+/// # use aeacus::core::service::Required;
 /// # use aeacus::store::Store;
-/// # fn pieces(store: Arc<dyn Store>, keys: Arc<dyn Keys>, background: Arc<dyn Background>, notice: Notice) -> Required {
-/// Required { store, keys, background }
+/// # fn pieces(store: Arc<dyn Store>, keys: Arc<dyn Keys>, background: Arc<dyn Background>) -> Required {
+/// Required { store, keys, background, emails: Emails::default() }
 /// # }
 /// ```
 pub struct Required {
@@ -108,12 +111,16 @@ pub struct Required {
     pub keys: Arc<dyn Keys>,
     /// What runs the work a request leaves to do once it is answered: the library starts no task.
     pub background: Arc<dyn Background>,
-    /// The e-mail that tells a user a way in was added or removed.
-    pub notice: Notice,
+    /// How every e-mail leaves: a code, a link, and what a user is told of its account, which no setting
+    /// turns off (OWASP ASVS 5.0 requirement 6.3.7). A host with no mail server names
+    /// [`LogMailer`](crate::core::ports::LogMailer).
+    pub mailer: Arc<dyn Mailer>,
+    /// What the e-mails say: [`Emails::default`], or the host's own words in place of some.
+    pub emails: Emails,
 }
 
 impl AuthServiceBuilder {
-    /// A way to sign in, made with its own store, mailer and settings. At least one is required.
+    /// A way to sign in, made with its own store and settings. At least one is required.
     pub fn method(mut self, method: Arc<dyn SignInMethod>) -> Self {
         self.methods.push(method);
         self
@@ -159,8 +166,8 @@ impl AuthServiceBuilder {
 
     /// The service. Refuses a configuration that isn't safe, sign-up by invitation with nothing that says
     /// who is invited (and that with any other sign-up), no method at
-    /// all, two methods of one name, a method named as the address's kind of way in (`email`), and a
-    /// notice whose template uses a variable it does not have.
+    /// all, two methods of one name, a method named as the address's kind of way in (`email`), and e-mails
+    /// that [`Emails`] says can't be.
     pub fn build(self) -> Result<AuthService, String> {
         let Self {
             config,
@@ -176,7 +183,8 @@ impl AuthServiceBuilder {
             store,
             keys,
             background,
-            notice,
+            mailer,
+            emails,
         } = required;
         config.validate()?;
         // Named for another sign-up, it would be ignored, and a host think only the invited came in.
@@ -186,8 +194,6 @@ impl AuthServiceBuilder {
                     .to_owned(),
             );
         }
-        fits(&notice.template, NOTICE_VARIABLES, &[])?;
-        fits(&notice.attempt, ATTEMPT_VARIABLES, &[])?;
         if methods.is_empty() {
             return Err("name at least one way to sign in".to_owned());
         }
@@ -200,6 +206,7 @@ impl AuthServiceBuilder {
         if names.contains(EMAIL) {
             return Err(format!("a sign-in method can't be named {EMAIL}"));
         }
+        let emails = emails.compile(&config.site_url, &names.into_iter().collect::<Vec<_>>())?;
         let logout = Teller {
             store: store.clone(),
             clock: clock.clone(),
@@ -220,36 +227,34 @@ impl AuthServiceBuilder {
             keys,
             hook,
             background,
-            notice,
+            mailer,
+            emails,
         };
         Ok(AuthService { core: Arc::new(core) })
     }
 }
 
-/// The e-mail that tells a user a way in was added to it or removed: OWASP ASVS 5.0 requirement 6.3.7
-/// ("users are notified after updates to authentication details"). Not optional: a host can't turn
-/// the notice off.
-pub struct Notice {
-    /// How the notice leaves.
-    pub mailer: Arc<dyn Mailer>,
-    /// Made with [`NOTICE_VARIABLES`].
-    pub template: EmailTemplate,
-    /// The e-mail that tells a user of a suspicious sign-in attempt ([`Core::notify_attempt`]), made
-    /// with [`ATTEMPT_VARIABLES`]. Each of its events has a setting of [`AuthConfig`]'s that turns it off.
-    pub attempt: EmailTemplate,
+/// What happened to a way in, or to a second step or a client, that its user is told of ([`Core::notify`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Change {
+    /// The user has it from now on.
+    Added,
+    /// The user has it no more.
+    Removed,
 }
 
-/// The variables the notice's template may use: `change` is `added` or `removed`, `kind` what people
-/// call the way in ([`SignInMethod::title_of`]): `E-mail`, `Passkey`, `Google`.
-pub const NOTICE_VARIABLES: &[&str] = &["email", "site_url", "kind", "change"];
-
-/// The variables the template of a suspicious attempt's notice may use: `event` is a sentence that says what
-/// happened ([`Suspicion::sentence`]), `method` what people call the method it was made with
-/// ([`SignInMethod::title_of`]).
-pub const ATTEMPT_VARIABLES: &[&str] = &["email", "site_url", "event", "method"];
+impl Change {
+    /// The key of its sentence in the e-mails ([`Emails`]).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Removed => "removed",
+        }
+    }
+}
 
 /// What makes a sign-in attempt one its user is told of ([`Core::notify_attempt`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Suspicion {
     /// An e-mailed code was right after wrong tries at it.
     AfterFailedTries,
@@ -264,7 +269,7 @@ pub enum Suspicion {
 }
 
 impl Suspicion {
-    /// Its name, for the logs.
+    /// Its name, for the logs, and the key of its sentence in the e-mails ([`Emails`]).
     pub fn name(self) -> &'static str {
         match self {
             Self::AfterFailedTries => "after_failed_tries",
@@ -272,17 +277,6 @@ impl Suspicion {
             Self::SecondStepFailed => "second_step_failed",
             Self::NewDevice => "new_device",
             Self::NewAddress => "new_address",
-        }
-    }
-
-    /// What the user's e-mail says of it.
-    pub fn sentence(self) -> &'static str {
-        match self {
-            Self::AfterFailedTries => "The right code was entered after one or more wrong ones.",
-            Self::AfterAway => "It was the first sign-in in a long time.",
-            Self::SecondStepFailed => "The second step was tried with a wrong code.",
-            Self::NewDevice => "The sign-in was on a new browser or device.",
-            Self::NewAddress => "The sign-in was from a new network address.",
         }
     }
 }
@@ -627,9 +621,9 @@ impl Core {
         match redeemed.map_err(store_failed("Database error granting user"))? {
             Some(user) => {
                 tracing::info!(user_id = %user.id, method = method.name(), "proved");
-                self.opened(&user, method.title_of(""), away, opened);
+                self.opened(&user, method.name(), "", away, opened);
                 if self.config.notify_after_failed_tries && proof.failed_tries() > 0 {
-                    self.notify_attempt(&user, Suspicion::AfterFailedTries, method.title_of(""));
+                    self.notify_attempt(&user, Suspicion::AfterFailedTries, method.name(), "");
                 }
                 Ok(signed_in.of(user))
             }
@@ -895,10 +889,10 @@ impl Core {
             // A user just made was given its ways in, not a change to them: no notice.
             if !linked.signed_up {
                 for identity in &linked.removed {
-                    self.notify_changed(&linked.user, "removed", identity);
+                    self.notify(&linked.user, Change::Removed, &identity.kind, &identity.subject);
                 }
                 if let Some(identity) = &linked.added {
-                    self.notify_changed(&linked.user, "added", identity);
+                    self.notify(&linked.user, Change::Added, &identity.kind, &identity.subject);
                 }
             }
             signed_in
@@ -995,7 +989,7 @@ impl Core {
                 return Err(trail.refuse("unknown_or_used", no_user()));
             };
             tracing::info!(user_id = %linked.user.id, method = kind, signed_up = linked.signed_up, "proved");
-            self.opened(&linked.user, method.title_of(&vouched.subject), away, opened);
+            self.opened(&linked.user, method.name(), &vouched.subject, away, opened);
             return Ok((signed_in.of(linked.user.clone()), linked));
         }
     }
@@ -1114,7 +1108,7 @@ impl Core {
         let added = added.await;
         self.refused(origin, "identity_add_refused", trail, &added).await;
         if let Ok(identity) = &added {
-            self.notify_changed(&caller.user, "added", identity);
+            self.notify(&caller.user, Change::Added, &identity.kind, &identity.subject);
         }
         added
     }
@@ -1141,7 +1135,7 @@ impl Core {
         };
         let removed = removed.await;
         self.refused(origin, "identity_remove_refused", trail, &removed).await;
-        removed.map(|(identity, user)| self.notify_changed(&user, "removed", &identity))
+        removed.map(|(identity, user)| self.notify(&user, Change::Removed, &identity.kind, &identity.subject))
     }
 
     /// The name of the provider a way in is an account at, as the host named it. None for any other way in,
@@ -1151,34 +1145,25 @@ impl Core {
         method.provider_of(&identity.subject)
     }
 
-    /// The notice of a way in added or removed, by what people call it.
-    fn notify_changed(&self, user: &User, change: &'static str, identity: &Identity) {
-        let method = self.methods.iter().find(|method| method.name() == identity.kind);
-        let title = match method {
-            Some(method) => method.title_of(&identity.subject),
-            None if identity.kind == EMAIL => "E-mail",
-            // Of a method the host no longer names.
-            None => &identity.kind,
-        };
-        self.notify(user, change, title);
+    /// What people call a method or a way in of its kind, in the language of the e-mail that says it: the
+    /// provider's own title for an account ([`SignInMethod::title_of`]), else the word for its name.
+    fn called(&self, kind: &str, subject: &str) -> String {
+        let method = self.methods.iter().find(|method| method.name() == kind);
+        let title = method.and_then(|method| method.title_of(subject));
+        title.unwrap_or_else(|| self.emails.word(None, kind)).to_owned()
     }
 
-    /// E-mails the user's address that a way in, or its second step, was added or removed, once the
-    /// request is answered.
-    pub fn notify(&self, user: &User, change: &'static str, kind: &str) {
-        let template = &self.notice.template;
-        let html = template.render(&[
-            ("email", &user.email),
-            ("site_url", &self.config.site_url),
-            ("kind", kind),
-            ("change", change),
-        ]);
-        let email = Email {
-            to: user.email.clone(),
-            subject: template.subject().to_owned(),
-            html: Secret::new(html),
-        };
-        let (mailer, user_id) = (self.notice.mailer.clone(), user.id);
+    /// An e-mail to a user, `values` its own variables'.
+    pub(crate) fn email(&self, user: &User, kind: Kind, values: &[(&str, &str)]) -> Email {
+        self.emails.email(None, kind, &user.email, values)
+    }
+
+    /// E-mails the user's address that a way in, its second step or a client was added or removed, once the
+    /// request is answered. `kind` is the way in's, or the method's name, and `subject` the way in's, empty
+    /// where there is none.
+    pub fn notify(&self, user: &User, change: Change, kind: &str, subject: &str) {
+        let email = self.email(user, Kind::Change(change), &[("way", &self.called(kind, subject))]);
+        let (mailer, user_id) = (self.mailer.clone(), user.id);
         self.after_answer(async move {
             if let Err(error) = mailer.send(email).await {
                 tracing::error!(%user_id, error, "a notice of a way in could not be sent");
@@ -1188,35 +1173,26 @@ impl Core {
 
     /// E-mails the user's address that a sign-in attempt looks suspicious, once the request is answered:
     /// OWASP ASVS 5.0, 6.3.5 ("users are notified of suspicious authentication attempts (successful or
-    /// unsuccessful)"), which is guidance. `method` is what people call the one it was made with. Called only after
+    /// unsuccessful)"), which is guidance. `method` is the name of the one it was made with, and `subject` the
+    /// way in's, empty where there is none. Called only after
     /// a proof of the user's, so nobody else sets one off; each takes one of the hour's allowance of
     /// e-mails, and is dropped when none is left. Not held to the address's interval, which the e-mail
     /// of the code just tried has claimed.
-    pub fn notify_attempt(&self, user: &User, event: Suspicion, method: &str) {
-        let send = self.attempt(user, event, method);
+    pub fn notify_attempt(&self, user: &User, event: Suspicion, method: &str, subject: &str) {
+        let send = self.attempt(user, event, method, subject);
         self.after_answer(send());
     }
 
-    /// The notice of an attempt, rendered: what sends it, if the hour's allowance has one left.
+    /// The notice of an attempt, written: what sends it, if the hour's allowance has one left.
     fn attempt(
         &self,
         user: &User,
         event: Suspicion,
         method: &str,
+        subject: &str,
     ) -> impl FnOnce() -> BoxFuture + Send + 'static + use<> {
-        let template = &self.notice.attempt;
-        let html = template.render(&[
-            ("email", &user.email),
-            ("site_url", &self.config.site_url),
-            ("event", event.sentence()),
-            ("method", method),
-        ]);
-        let email = Email {
-            to: user.email.clone(),
-            subject: template.subject().to_owned(),
-            html: Secret::new(html),
-        };
-        let (mailer, limiter) = (self.notice.mailer.clone(), self.email_limiter.clone());
+        let email = self.email(user, Kind::Attempt(event), &[("method", &self.called(method, subject))]);
+        let (mailer, limiter) = (self.mailer.clone(), self.email_limiter.clone());
         let (user_id, now, event) = (user.id, self.clock.now(), event.name());
         move || {
             Box::pin(async move {
@@ -1232,9 +1208,9 @@ impl Core {
     /// What a session just made may tell its user: that it was away long, and that the session is on
     /// a device, or from an address, none of its other live sessions is. The others are read once the
     /// request is answered; a user with none that kept a name, or an address, is told nothing of it.
-    fn opened(&self, user: &User, method: &str, away: bool, opened: Option<(Uuid, Seen)>) {
+    fn opened(&self, user: &User, method: &str, subject: &str, away: bool, opened: Option<(Uuid, Seen)>) {
         if away {
-            self.notify_attempt(user, Suspicion::AfterAway, method);
+            self.notify_attempt(user, Suspicion::AfterAway, method, subject);
         }
         let config = &self.config;
         let Some((session_id, seen)) = opened else { return };
@@ -1243,8 +1219,8 @@ impl Core {
         if device.is_none() && address.is_none() {
             return;
         }
-        let new_device = self.attempt(user, Suspicion::NewDevice, method);
-        let new_address = self.attempt(user, Suspicion::NewAddress, method);
+        let new_device = self.attempt(user, Suspicion::NewDevice, method, subject);
+        let new_address = self.attempt(user, Suspicion::NewAddress, method, subject);
         let (store, user_id) = (self.store.clone(), user.id);
         let outlived = config.outlived(self.clock.now());
         self.after_answer(async move {

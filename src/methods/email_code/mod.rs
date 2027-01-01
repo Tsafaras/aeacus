@@ -31,17 +31,16 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient, session_of};
+use super::{NotUsed, Proof, Recipient, SignInMethod, again, caller, recipient, session_of};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, seconds, within};
+use crate::core::emails::Kind;
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, secret_text, text};
 use crate::core::model::{SignedIn, User};
-use crate::core::ports::{Email, Mailer};
 use crate::core::secret::{Secret, random_hex, sha256_hex};
 use crate::core::service::Core;
-use crate::core::template::EmailTemplate;
 use crate::store::Grant;
 
 #[cfg(feature = "axum")]
@@ -52,8 +51,6 @@ use store::{EmailCodeStore, Tried};
 
 /// The method's name: in a session's steps, the audit log and `GET /settings`.
 pub const NAME: &str = "email_code";
-/// The variables its e-mail's template may use.
-pub const VARIABLES: &[&str] = &["code", "email", "site_url", "lifetime_minutes"];
 /// How many digits a code has.
 pub const CODE_DIGITS: u32 = 6;
 
@@ -107,12 +104,9 @@ impl Default for EmailCodeSettings {
     }
 }
 
-/// Codes: their store, the mailer, the e-mail's template (a sign-in's and a confirmation's alike) and
-/// the settings.
+/// Codes: their store and the settings.
 pub struct EmailCode {
     store: Arc<dyn EmailCodeStore>,
-    mailer: Arc<dyn Mailer>,
-    template: EmailTemplate,
     settings: EmailCodeSettings,
 }
 
@@ -191,22 +185,10 @@ fn refused() -> AuthError {
 }
 
 impl EmailCode {
-    /// The method, with its store, the mailer, the template of its e-mail (made with [`VARIABLES`]) and
-    /// its settings, which are refused if they aren't safe.
-    pub fn new(
-        store: Arc<dyn EmailCodeStore>,
-        mailer: Arc<dyn Mailer>,
-        template: EmailTemplate,
-        settings: EmailCodeSettings,
-    ) -> Result<Self, String> {
+    /// The method, with its store and its settings, which are refused if they aren't safe.
+    pub fn new(store: Arc<dyn EmailCodeStore>, settings: EmailCodeSettings) -> Result<Self, String> {
         settings.validate()?;
-        fits(&template, VARIABLES, &["code"])?;
-        Ok(Self {
-            store,
-            mailer,
-            template,
-            settings,
-        })
+        Ok(Self { store, settings })
     }
 
     /// `POST /email-code`: e-mails a code to a user's confirmed address, or one signing up, once the
@@ -320,18 +302,9 @@ impl EmailCode {
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending email code"))?;
         let minutes = (self.settings.lifetime.as_secs() / 60).to_string();
-        let html = self.template.render(&[
-            ("code", code.expose()),
-            ("email", &to.user.email),
-            ("site_url", &core.config.site_url),
-            ("lifetime_minutes", &minutes),
-        ]);
-        let email = Email {
-            to: to.user.email.clone(),
-            subject: self.template.subject().to_owned(),
-            html: Secret::new(html),
-        };
-        if let Err(error) = self.mailer.send(email).await {
+        let values = [("code", code.expose().as_str()), ("lifetime_minutes", &minutes)];
+        let email = core.email(&to.user, Kind::Code, &values);
+        if let Err(error) = core.mailer.send(email).await {
             tracing::error!(user_id = %to.user.id, error, "sending a code failed");
             return trail.refuse("send_failed", Ok(()));
         }
@@ -489,10 +462,6 @@ impl Proof for CodeProof {
 impl SignInMethod for EmailCode {
     fn name(&self) -> &'static str {
         NAME
-    }
-
-    fn title_of(&self, _: &str) -> &str {
-        "E-mailed code"
     }
 
     /// `otp`: a code used once is a one-time password as RFC 4949 defines it ("each password is used

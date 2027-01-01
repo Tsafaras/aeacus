@@ -8,14 +8,13 @@ use std::sync::Arc;
 
 use aeacus::cookies::SessionCookies;
 use aeacus::core::audit::Origin;
+use aeacus::core::emails::Emails;
 use aeacus::core::error::StoreError;
 use aeacus::core::model::{Identity, SignedIn};
-use aeacus::core::ports::{Invitations, Mailer};
-use aeacus::core::service::{ATTEMPT_VARIABLES, Core, NOTICE_VARIABLES, Notice, Required};
-use aeacus::core::template::EmailTemplate;
+use aeacus::core::ports::Invitations;
+use aeacus::core::service::{Core, Required};
 use aeacus::methods::email_code::VerifyCodeRequest;
 use aeacus::methods::oidc::Landing;
-use aeacus::methods::{email_code, magic_link};
 use aeacus::runtime::Spawn;
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgStore};
@@ -53,18 +52,6 @@ pub const API: &str = "/auth/v1";
 const CLIENT_ADDRESS: &str = "x-demo-client-address";
 /// The request a code was asked for by: the code is tried with it, and it is sent when asking again.
 const CODE_REQUEST_COOKIE: &str = "demo_code_request";
-
-const CODE_EMAIL: &str = "<p>Your code for {{ site_url }}: <strong>{{ code }}</strong>. \
-    It is good for {{ lifetime_minutes }} minutes.</p>";
-const LINK_EMAIL: &str = "<p><a href=\"{{ link }}\">Sign in to {{ site_url }}</a>. \
-    The link is good for {{ lifetime_minutes }} minutes.</p>";
-const CONFIRM_EMAIL: &str = "<p><a href=\"{{ link }}\">Confirm {{ email }}</a> for {{ site_url }}. \
-    The link is good for {{ lifetime_minutes }} minutes.</p>";
-const NOTICE_EMAIL: &str = "<p>How {{ email }} signs in to {{ site_url }} has changed: {{ kind }} was {{ change }}. \
-    If this was not you, end your sessions and check your ways in.</p>";
-const ATTEMPT_EMAIL: &str = "<p>There was a sign-in attempt at {{ site_url }} for {{ email }}. {{ event }} \
-    Method: {{ method }}.</p><p>If this was you, there is nothing to do. If it was not, end your sessions and check \
-    your ways in.</p>";
 
 /// aeacus's API as the server functions call it, and the site it serves.
 #[derive(Clone)]
@@ -449,20 +436,8 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<(AuthServi
     .await
     .map_err(|error| format!("migrations: {error}"))?;
     let store = Arc::new(PgStore::new(pool));
-    let mailer: Arc<dyn Mailer> = Arc::new(SmtpMailer::new(&setting("SMTP_URL")?, &setting("MAIL_FROM")?)?);
-    let code = EmailCode::new(
-        store.clone(),
-        mailer.clone(),
-        EmailTemplate::new("Your code", CODE_EMAIL, email_code::VARIABLES)?,
-        EmailCodeSettings::default(),
-    )?;
-    let link = MagicLink::new(
-        store.clone(),
-        mailer.clone(),
-        EmailTemplate::new("Sign in", LINK_EMAIL, magic_link::VARIABLES)?,
-        EmailTemplate::new("Confirm your address", CONFIRM_EMAIL, magic_link::VARIABLES)?,
-        MagicLinkSettings::default(),
-    )?;
+    let code = EmailCode::new(store.clone(), EmailCodeSettings::default())?;
+    let link = MagicLink::new(store.clone(), MagicLinkSettings::default())?;
     // WebAuthn Level 3 section 4 (RP ID): an origin "whose host is localhost and its scheme is http"
     // is allowed, so the RP ID `localhost` works without TLS.
     let mut passkey_settings = PasskeySettings::new("localhost", &[site]);
@@ -477,10 +452,10 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<(AuthServi
         keys: Arc::new(JwkKeys::from_json(&JwkKeys::generate()?, None)?),
         // The work a request leaves once answered, on the server's runtime.
         background: Arc::new(Spawn::default()),
-        notice: Notice {
-            mailer: mailer.clone(),
-            template: EmailTemplate::new("Your ways in", NOTICE_EMAIL, NOTICE_VARIABLES)?,
-            attempt: EmailTemplate::new("A sign-in attempt", ATTEMPT_EMAIL, ATTEMPT_VARIABLES)?,
+        mailer: Arc::new(SmtpMailer::new(&setting("SMTP_URL")?, &setting("MAIL_FROM")?)?),
+        emails: Emails {
+            app_name: Some("aeacus demo".to_owned()),
+            ..Emails::default()
         },
     };
     let mut config = auth_config(site);

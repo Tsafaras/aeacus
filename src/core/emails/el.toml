@@ -1,0 +1,52 @@
+# The e-mails in Greek. The application's name and a word stand by a colon, so that no article or ending has to
+# agree with their gender. To change one, copy its line into `aeacus.toml`, under its section's name with `emails.el.`
+# before it: `[emails.el.code]`. The bodies, the same in each language, are in `mod.rs`.
+
+[code]
+subject = "{{ app_name }}: ο κωδικός σας"
+intro = "Ο κωδικός σας είναι:"
+
+[link]
+subject = "{{ app_name }}: σύνδεση στον λογαριασμό σας"
+intro = "Πατήστε το κουμπί για να συνδεθείτε ως {{ email }}."
+button = "Σύνδεση"
+
+[confirm]
+subject = "{{ app_name }}: επιβεβαιώστε τη διεύθυνσή σας"
+intro = "Πατήστε το κουμπί για να επιβεβαιώσετε ότι η διεύθυνση {{ email }} είναι δική σας και να συνδεθείτε."
+button = "Επιβεβαίωση"
+
+[change]
+subject = "{{ app_name }}: αλλαγή στον λογαριασμό σας"
+intro = "Το μήνυμα αφορά τον λογαριασμό σας, {{ email }}."
+added = "Προστέθηκε στον λογαριασμό σας: {{ way }}."
+removed = "Αφαιρέθηκε από τον λογαριασμό σας: {{ way }}."
+
+[attempt]
+subject = "{{ app_name }}: απόπειρα σύνδεσης"
+intro = "Έγινε απόπειρα σύνδεσης στον λογαριασμό σας, {{ email }}."
+how = "Τρόπος σύνδεσης: {{ method }}."
+was_you = "Αν ήσασταν εσείς, δεν χρειάζεται να κάνετε κάτι."
+
+# Said by several e-mails (`mod.rs` says which). Changed here, in each of them; under an e-mail's own section, in that
+# one alone.
+[shared]
+expiry = "Ισχύει για {{ lifetime_minutes }} λεπτά και για μία μόνο χρήση."
+ignore = "Αν δεν το ζητήσατε εσείς, αγνοήστε αυτό το μήνυμα."
+not_you = "Αν δεν ήσασταν εσείς, συνδεθείτε στο {{ site_url }}, τερματίστε τις άλλες συνδέσεις σας και ελέγξτε τους τρόπους σύνδεσής σας."
+
+[events]
+after_failed_tries = "Ο σωστός κωδικός δόθηκε μετά από μία ή περισσότερες λανθασμένες προσπάθειες."
+after_away = "Ήταν η πρώτη σύνδεση μετά από πολύ καιρό."
+second_step_failed = "Στο δεύτερο βήμα δόθηκε λάθος κωδικός."
+new_device = "Η σύνδεση έγινε από νέα συσκευή ή νέο πρόγραμμα περιήγησης."
+new_address = "Η σύνδεση έγινε από νέα διεύθυνση δικτύου."
+
+[words]
+email = "Διεύθυνση e-mail"
+email_code = "Κωδικός μέσω e-mail"
+magic_link = "Σύνδεσμος μέσω e-mail"
+passkeys = "Passkey"
+oidc = "Λογαριασμός παρόχου ταυτότητας"
+totp = "Εφαρμογή ελέγχου ταυτότητας"
+clients = "API client"
