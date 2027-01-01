@@ -1,5 +1,4 @@
--- Magic links: the PKCE flows a link's code is traded in, and the hash of a user's link token, one for
--- signing in and one for a confirmation, and beside its sign-in link one to prove the user again.
+-- Magic links: the PKCE flows a link's code is traded in, and the hash of a link's token.
 CREATE TABLE auth_magic_link_flows (
     id BLOB NOT NULL PRIMARY KEY,
     user_id BLOB NOT NULL REFERENCES auth_users ON DELETE CASCADE,
@@ -23,17 +22,18 @@ CREATE INDEX auth_magic_link_flows_created_at_idx ON auth_magic_link_flows (crea
 -- A user's deletion finds its flows by this, not by reading the table.
 CREATE INDEX auth_magic_link_flows_user_id_idx ON auth_magic_link_flows (user_id);
 
+-- A link is found by its token alone, and a new one ends none: a stranger who asks for one to an address does
+-- not take the user's away.
 CREATE TABLE auth_magic_link_tokens (
+    token_hash TEXT NOT NULL PRIMARY KEY,
     user_id BLOB NOT NULL REFERENCES auth_users ON DELETE CASCADE,
     confirmation INTEGER NOT NULL,
-    -- A link to prove the user again waits beside the user's sign-in link, which neither replaces.
-    again INTEGER NOT NULL DEFAULT 0,
-    token_hash TEXT NOT NULL UNIQUE,
     -- A PKCE link's flow. A link whose flow is gone gives no code, and is not used up by trying.
     flow_id BLOB REFERENCES auth_magic_link_flows ON DELETE SET NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (user_id, confirmation, again)
+    created_at INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX auth_magic_link_tokens_created_at_idx ON auth_magic_link_tokens (created_at);
 CREATE INDEX auth_magic_link_tokens_flow_id_idx ON auth_magic_link_tokens (flow_id);
+-- A link used ends all its user's, and a user's deletion finds them by this too.
+CREATE INDEX auth_magic_link_tokens_user_id_idx ON auth_magic_link_tokens (user_id);

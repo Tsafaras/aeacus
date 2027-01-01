@@ -24,7 +24,6 @@ length of time is the standard library's `Duration`. The other lowest versions a
 - **SQLite** is no older than the first version with no advisory against it (RUSTSEC-2026-0459). One linked in
   place of the built-in is not supported: 3.38 to 3.40 read an unconfirmed authenticator app as confirmed.
 - **The last time there is** is 9999-12-30T22:00:00Z, `jiff`'s. An `expires_at` or a `ban_duration` that ends after it
-  is refused. Version 0.11 and older took one: a migration brings it to this time.
-- **Passkeys of version 0.11 and older** are deleted by a migration, with their ways in: each user adds theirs again. Who
-  had no other way in is given their address back as one.
+  is refused.
+- **A database of version 0.11 or older** is not upgraded: it must be [made again](schema.md#migrations).
 - **A dependency's lowest version** is the first that builds, passes the tests and has no advisory against it.
