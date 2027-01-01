@@ -46,6 +46,7 @@ pub fn Page() -> impl IntoView {
         <Show when=move || !email().is_empty()>
             // The same answer whoever the address is.
             <p role="status">"If " {email} " may sign in, a code is on its way: type it in this browser."</p>
+            <super::Wait />
         </Show>
         <ActionForm action=verify>
             <input name="code" required inputmode="numeric" autocomplete="one-time-code" placeholder="123456"
