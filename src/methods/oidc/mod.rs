@@ -1,7 +1,7 @@
 //! Signing in with an account at a provider: OpenID Connect Core 1.0 (errata set 2) with any provider
 //! set up from its discovery document, presets for Google and GitLab, and GitHub by OAuth 2.0 and its
 //! API. The authorization code flow with PKCE `S256`, and nothing else (RFC 9700 section 2.1.2: no
-//! implicit flow), by the openidconnect and oauth2 crates.
+//! implicit flow).
 //!
 //! Its routes: `GET /oidc/{provider}/authorize` (the browser sent to the provider, with the app's PKCE
 //! challenge), `GET /oidc/{provider}/callback` (the provider's answer: the browser lands on the app with a
@@ -460,6 +460,11 @@ fn nonce_of(key: &Secret<String>) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(format!("nonce:{}", key.expose()).as_bytes()))
 }
 
+/// The PKCE challenge of a verifier, `S256` (RFC 7636 section 4.2): BASE64URL-ENCODE(SHA256(ASCII(code_verifier))).
+fn challenge_of(verifier: &Secret<String>) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()))
+}
+
 impl Oidc {
     /// The method, with its store and its settings, which are refused if they aren't safe. Nothing is
     /// called yet: a provider's discovery document is fetched at its first sign-in, and kept.
@@ -549,8 +554,7 @@ impl Oidc {
         // Never the page the request came from: that is the host's sign-in page.
         let page = core.landing_page(redirect_to, None);
         let verifier = random_hex::<32>().ok_or_else(|| AuthError::internal("Error starting a sign-in"))?;
-        // RFC 7636 section 4.2: BASE64URL-ENCODE(SHA256(ASCII(code_verifier))).
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
+        let challenge = challenge_of(&verifier);
         let landing = format!("{}/oidc/{}/landing", core.config.issuer, provider.name);
         let mut landing = Url::parse(&landing).map_err(|_| AuthError::internal("The issuer is not a URL"))?;
         landing.query_pairs_mut().append_pair("redirect_to", &page);
@@ -854,7 +858,7 @@ impl Oidc {
         };
         let account = self
             .http
-            .account(provider, code.into_inner(), answer.iss.as_deref(), start, now)
+            .account(provider, &code, answer.iss.as_deref(), start)
             .await
             .map_err(|why| trail.refuse(why, refused()))?;
         // RFC 6749 section 10.10: 256 random bits. Only its hash is kept.
@@ -1012,9 +1016,9 @@ impl Oidc {
         verifier: &Secret<String>,
         trail: &mut Trail,
     ) -> Result<(), AuthError> {
-        // RFC 7636 section 4.6: BASE64URL-ENCODE(SHA256(ASCII(code_verifier))) == code_challenge.
-        let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()));
-        if !bool::from(digest.as_bytes().ct_eq(answered.code_challenge.expose().as_bytes())) {
+        // RFC 7636 section 4.6: the verifier's challenge is the one the flow was started with.
+        let challenge = challenge_of(verifier);
+        if !bool::from(challenge.as_bytes().ct_eq(answered.code_challenge.expose().as_bytes())) {
             return Err(trail.refuse("wrong_verifier", invalid_grant()));
         }
         if core.clock.now() > answered.code_issued_at + self.settings.code_lifetime {

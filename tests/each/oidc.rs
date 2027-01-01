@@ -1980,19 +1980,22 @@ async fn an_id_token_is_held_to_what_it_says() {
         (json!({}), None),
         (json!({"typ": null}), None),
         (json!({"typ": "jwt"}), None),
+        (json!({"typ": "JOSE"}), None),
         (json!({"typ": "at+jwt"}), Some("invalid_id_token")),
         (json!({"typ": "logout+jwt"}), Some("invalid_id_token")),
-        // RFC 7519 section 5.2: a token in the token. RFC 7515 section 4.1.11: `crit` names what its reader
-        // has to understand.
-        (json!({"cty": "JWT"}), Some("invalid_id_token")),
-        (json!({"crit": ["exp"]}), Some("invalid_id_token")),
-        // RFC 7515 section 4.1.1.
+        // RFC 7515 section 4.1.10: `cty` is not looked at. Section 4.1.11: `crit` names what its reader has to
+        // understand.
+        (json!({"cty": "JWT"}), None),
+        (json!({"crit": ["exp"]}), Some("token_refused")),
+        // Section 4.1.1. One nobody knows is no key's.
         (json!({"alg": null}), Some("token_refused")),
-        (json!({"alg": "ES999"}), Some("token_refused")),
+        (json!({"alg": "ES999"}), Some("bad_signature")),
     ];
     let claims = [
         (json!({"aud": [CLIENT_ID]}), None),
         (json!({"exp": now + 1}), None),
+        // RFC 7519 section 2: a time may have a fraction of a second.
+        (json!({"exp": now as f64 + 1.5}), None),
         // Step 4 asks for a check only where an extension brings the claim, and none is used.
         (json!({"azp": "another-client"}), None),
         // Step 3: no audience that is not trusted, beside this client.
@@ -2016,6 +2019,8 @@ async fn an_id_token_is_held_to_what_it_says() {
         (json!({"auth_time": "now"}), Some("token_refused")),
         (json!({"email": 1}), Some("token_refused")),
         (json!({"email_verified": "true"}), Some("token_refused")),
+        // What is not, may be of any.
+        (json!({"iat": "now", "updated_at": "today", "phone_number": 1}), None),
     ];
     let headers = headers.map(|(change, why)| (change, json!({}), why));
     let claims = claims.map(|(change, why)| (json!({}), change, why));
@@ -2048,12 +2053,14 @@ async fn an_id_token_is_held_to_what_it_says() {
     // RFC 7515 section 7.1: three parts, with no padding (section 2). Step 1: a token that is encrypted has
     // five, and no encryption was asked for.
     type Form = fn(&str) -> Value;
-    let forms: [(Form, _); 7] = [
+    let forms: [(Form, _); 8] = [
         (|token| json!(token), None),
         (|token| json!(token.rsplit_once('.').unwrap().0), Some("token_refused")),
         (|token| json!(format!("{token}.AA.AA")), Some("token_refused")),
         (|token| json!(format!("{token}==")), Some("token_refused")),
         (|token| json!([token]), Some("token_refused")),
+        // RFC 7519 section 5.2: a token in the token.
+        (|token| json!(signed(&header(), token)), Some("token_refused")),
         (|_| Value::Null, Some("no_id_token")),
         // A signature of 65 octets (RFC 7518 section 3.4).
         (|token| json!(format!("{token}A")), Some("bad_signature")),
@@ -2135,8 +2142,11 @@ async fn an_id_token_s_algorithm_is_its_key_s() {
             published(p256(), ES256, json!({"kid": "ES256"})),
             published(RSA_2048.signer(), RS256, json!({"kid": "RS256"})),
             published(RSA_2048.signer(), RS384, json!({"kid": "RS384"})),
+            published(RSA_2048.signer(), RS256, json!({"kid": "RSA", "alg": null})),
             published(p384(), ES384, json!({"kid": "ES384"})),
             published(p256(), ES256, json!({"kid": "to-encrypt", "use": "enc"})),
+            published(p256(), ES256, json!({"kid": "two kinds"})),
+            published(RSA_2048.signer(), RS256, json!({"kid": "two kinds"})),
             published(p384(), ES384, json!({"kid": "P-384 as ES256", "alg": "ES256"})),
         ],
     );
@@ -2147,6 +2157,11 @@ async fn an_id_token_s_algorithm_is_its_key_s() {
         ("RS256", "RS256", RSA_2048.signer(), RS256, taken),
         ("RS384", "RS384", RSA_2048.signer(), RS384, taken),
         ("ES384", "ES384", p384(), ES384, taken),
+        ("RSA", "RS256", RSA_2048.signer(), RS256, taken),
+        ("two kinds", "ES256", p256(), ES256, taken),
+        ("two kinds", "RS256", RSA_2048.signer(), RS256, taken),
+        ("two kinds", "ES384", p384(), ES384, bad),
+        ("RSA", "PS256", RSA_2048.signer(), PS256, bad),
         ("RS256", "RS384", RSA_2048.signer(), RS384, bad),
         ("RS256", "PS256", RSA_2048.signer(), PS256, bad),
         ("ES256", "RS256", RSA_2048.signer(), RS256, bad),
@@ -2176,14 +2191,15 @@ async fn an_id_token_s_algorithm_is_its_key_s() {
 
     // OpenID Connect Core section 10.1: a `kid` is asked for where there are several keys. One alone needs
     // no name, and no `alg` where its type says it.
-    h.advance(600);
-    server().publish(&at, vec![published(p256(), ES256, json!({"kid": null, "alg": null}))]);
-    let reason = attempt(&h, &at, |started| {
+    let without_kid = |started: &Started| {
         let claims = said(&h, &at, started).to_string();
         let token = signed(&json!({"alg": "ES256"}), &claims);
         server().play(&at, "token", good(&with_id_token(token)));
-    });
-    assert_eq!(reason.await, None);
+    };
+    assert_eq!(attempt(&h, &at, without_kid).await.as_deref(), bad);
+    h.advance(600);
+    server().publish(&at, vec![published(p256(), ES256, json!({"kid": null, "alg": null}))]);
+    assert_eq!(attempt(&h, &at, without_kid).await, None);
 }
 
 /// RFC 6749 section 5.1: what the token endpoint answers a code it takes.
@@ -2211,6 +2227,8 @@ async fn a_token_endpoint_s_answer_is_held_to_its_form() {
         (200, json_type, json!({"access_token": null}), Some("token_refused")),
         (200, json_type, json!({"token_type": null}), Some("token_refused")),
         (200, json_type, json!({"id_token": null}), Some("no_id_token")),
+        // Not read.
+        (200, json_type, json!({"expires_in": "soon", "scope": 1}), None),
     ];
     for (status, said_type, change, why) in cases {
         let reason = attempt(&h, &at, |started| {
@@ -2246,10 +2264,12 @@ async fn a_document_or_keys_that_are_not_good_are_not_used() {
     let of_issuer = |issuer: String| good(&changed(&document, &json!({"issuer": issuer})));
     let text = |status, text: &str| (status, "application/json".to_owned(), text.to_owned());
     let elsewhere = || (302, format!("{}/elsewhere", issuer(&at)), String::new());
+    let unread = json!({"id_token_signing_alg_values_supported": null, "scopes_supported": 1});
     let keys = json!({"keys": [Jwk::from_encoding_key(&signing_key(JWKS), Algorithm::ES256).unwrap()]});
     let cases = [
         ("good", DOCUMENT, good(&document), None),
         ("good", "jwks", good(&keys), None),
+        ("what is not read", DOCUMENT, good(&changed(&document, &unread)), None),
         (
             "404",
             DOCUMENT,
@@ -2341,6 +2361,8 @@ async fn userinfo_is_asked_with_the_access_token_and_held_to_its_form() {
         (200, json_type, json!({}), None),
         (200, "", json!({}), None),
         (200, "text/html", json!({}), failed),
+        // Signed or encrypted, which is for a client that registered for it.
+        (200, "application/jwt", json!({}), failed),
         (201, json_type, json!({}), failed),
         (401, json_type, json!({}), failed),
         (500, json_type, json!({}), failed),

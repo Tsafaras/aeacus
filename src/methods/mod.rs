@@ -60,7 +60,9 @@ pub mod clients;
 pub mod email_code;
 #[cfg(any(feature = "oidc", feature = "clients"))]
 pub(crate) mod fetch;
-#[cfg(feature = "clients")]
+#[cfg(any(feature = "oidc", feature = "clients"))]
+pub(crate) mod issuers;
+#[cfg(any(feature = "oidc", feature = "clients"))]
 pub(crate) mod jwk;
 pub mod magic_link;
 #[cfg(feature = "oidc")]

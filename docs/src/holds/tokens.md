@@ -3,16 +3,16 @@
 - **Asymmetric tokens only.** Every token is signed with ES256, admin keys too. There is no shared secret,
   since whoever verified a token could then sign one. The algorithm is the key's, never the token's to
   choose, so `none` and HS256 are never taken.
-- **The crate reads, checks and signs tokens itself**: its own, and those [a client brings](clients.md). The
-  cryptography is not its own: `p256` signs and checks ES256, and AWS-LC checks an issuer's signature. A provider's
-  ID token is checked by the `openidconnect` crate. A token is refused:
+- **The crate reads, checks and signs tokens itself**: its own, those [a client brings](clients.md), and [a
+  provider's ID tokens](oidc.md). The cryptography is not its own: `p256` signs and checks ES256, and AWS-LC checks an
+  issuer's or a provider's signature. A token is refused:
   - that is not three parts of base64url, without padding (RFC 7515 sections 2 and 7.1);
   - whose header or claims name anything twice (RFC 7515 section 4, RFC 7519 section 4);
   - whose header has a `crit`, since no extension is understood (RFC 7515 section 4.1.11). Any other parameter but
     `alg`, `kid` and `typ` is ignored (section 4): a token never brings the key it is checked by;
   - whose `iss`, `sub`, `aud`, `exp` or `nbf` is not of the kind RFC 7519 section 4.1 gives it.
 
-  The claims are read once the signature is good.
+  What the claims say is taken only once the signature is good.
 - **A user holds no roles, and no user is an admin.** Who may do what in a host's app is the host's to
   keep, in its own tables. A host that wants roles in its tokens writes them with its claims hook, as
   `roles`, `groups` or `entitlements` (RFC 9068 section 2.2.3.1, RFC 7643 section 4.1.2). The one

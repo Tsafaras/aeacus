@@ -10,7 +10,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::{Client, Request, Response, Url};
+use reqwest::{Client, RequestBuilder, Response, Url};
 use tracing::Instrument;
 use tracing::field::Empty;
 use url::Position;
@@ -30,9 +30,9 @@ impl fmt::Display for Scrubbed<'_> {
     }
 }
 
-/// The HTTP client for the servers named `whose` (`providers'`): HTTPS only; no redirect (openidconnect's
-/// documentation: following one "opens the client up to SSRF"); the timeout; and `roots`, the root certificates
-/// (PEM) to trust in place of the system's, if given.
+/// The HTTP client for the servers named `whose` (`providers'`): HTTPS only; no redirect (guidance, OWASP
+/// ASVS 5.0 requirement 15.3.2: a server that follows one can be sent anywhere, its own network too); the timeout;
+/// and `roots`, the root certificates (PEM) to trust in place of the system's, if given.
 pub(crate) fn client(timeout: Duration, roots: Option<&str>, whose: &str) -> Result<Client, String> {
     let builder = Client::builder()
         .https_only(true)
@@ -56,7 +56,9 @@ pub(crate) fn client(timeout: Duration, roots: Option<&str>, whose: &str) -> Res
 }
 
 /// Sends a request, in a span of its own that lasts until the answer's status and headers are there.
-pub(crate) async fn execute(client: &Client, request: Request) -> Result<Response, reqwest::Error> {
+pub(crate) async fn send(request: RequestBuilder) -> Result<Response, reqwest::Error> {
+    let (client, request) = request.build_split();
+    let request = request?;
     let url = request.url();
     // Nothing here is computed when no subscriber wants the span.
     let span = tracing::info_span!(
@@ -98,13 +100,6 @@ pub(crate) async fn execute(client: &Client, request: Request) -> Result<Respons
         }
     }
     answer
-}
-
-/// [`execute`], for a request still being built.
-#[cfg(any(feature = "clients", feature = "logout"))]
-pub(crate) async fn send(request: reqwest::RequestBuilder) -> Result<Response, reqwest::Error> {
-    let (client, request) = request.build_split();
-    execute(&client, request?).await
 }
 
 /// An answer's body, or why it is not taken. What is asked for is some kilobytes: an answer with no end would

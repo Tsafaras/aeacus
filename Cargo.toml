@@ -47,9 +47,8 @@ axum = ["dep:axum", "dep:tokio"]
 totp = ["dep:chacha20poly1305", "dep:hmac", "dep:sha1"]
 # Signing in with a passkey (WebAuthn Level 3), its ceremonies those of the webauthn-rs crate.
 passkeys = ["dep:webauthn-rs"]
-# Signing in with a provider: OpenID Connect, and OAuth 2.0 alone for GitHub, by the openidconnect and
-# oauth2 crates, over reqwest with rustls.
-oidc = ["dep:openidconnect", "dep:oauth2", "dep:reqwest", "dep:tokio"]
+# Signing in with a provider: OpenID Connect, and OAuth 2.0 alone for GitHub, over reqwest with rustls.
+oidc = ["dep:aws-lc-rs", "dep:reqwest", "dep:tokio"]
 # Clients of a user's, for scripts, services and CI: a key of the client's own (RFC 7523) or a token of an
 # issuer the host trusts (RFC 8693), traded for an access token; the issuers' keys fetched over reqwest.
 clients = ["dep:aws-lc-rs", "dep:reqwest", "dep:tokio"]
@@ -65,8 +64,8 @@ testing = ["dep:tokio", "tokio/rt"]
 # floors` builds and tests them all at once. One that is higher than the code needs says why.
 [dependencies]
 async-trait = "0.1.89"
-# The signatures of an issuer's tokens. Not one crate more: reqwest's TLS is on it. Below: rcgen, which the
-# tests use, doesn't take it.
+# The signatures of a provider's and an issuer's tokens. Not one crate more: reqwest's TLS is on it. Below:
+# rcgen, which the tests use, doesn't take it.
 aws-lc-rs = { version = "1.18.0", default-features = false, features = [
     "aws-lc-sys",
 ], optional = true }
@@ -96,9 +95,6 @@ lettre = { version = "0.11.26", default-features = false, features = [
 # Not called: it keeps the SQLite that sqlx builds in at 3.54.0 or newer (RUSTSEC-2026-0459). How new
 # it may be is sqlx's to say.
 libsqlite3-sys = { version = ">=0.39.0, <1", default-features = false, optional = true }
-oauth2 = { version = "5.0.0", default-features = false, optional = true }
-# Below: it brings crates with advisories (RUSTSEC-2026-0387, RUSTSEC-2026-0620).
-openidconnect = { version = "4.1.0", default-features = false, optional = true }
 # ES256, for every token of the crate's own. The tables bring no crate, and sign in a third of the time.
 p256 = { version = "0.14.0", default-features = false, features = [
     "ecdsa",

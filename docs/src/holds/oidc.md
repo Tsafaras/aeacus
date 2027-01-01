@@ -1,8 +1,8 @@
 # Providers
 
 An account at a provider is a way in: any OpenID Connect provider, by its discovery document, and GitHub by
-OAuth 2.0 and its API. The `openidconnect` and `oauth2` crates do the protocol. The flow is the authorization
-code with PKCE `S256`, and nothing else.
+OAuth 2.0 and its API. The flow is the authorization code with PKCE `S256`, and nothing else. The client is the
+crate's own; [what it follows](#what-the-client-follows) is named by section.
 
 ## Setting one up
 
@@ -41,9 +41,17 @@ Every one of these secrets is 256 random bits, and only hashes are stored.
 - **An ID token has a signature, never a MAC.** That section lets a client register for `HS256`, `HS384` or
   `HS512`, whose key is the client secret. None is taken, even from a provider that lists them: whoever can check a
   MAC can also make one. Register the client for `RS256` or another signature.
+- **Its algorithm is its key's** (RFC 8725 section 3.1), one of [those an issuer's key may
+  have](clients.md#by-a-token-of-an-issuer-the-host-trusts). The provider's `id_token_signing_alg_values_supported` is
+  not read. A token without a `kid` is taken only if the provider has one key (Core section 10.1).
+- **Its `typ`**, if it has one, is `JWT` or `JOSE`: a token of another kind is never taken for an ID token (RFC 8725
+  section 3.11).
+- **What is not read is ignored**, whatever its type: a claim, or a member of the document or of an answer. What is
+  read is held to its type.
 - **The address** is the ID token's, if it says both the address and whether it is verified. Otherwise both
   are asked of UserInfo, whose `sub` must match (section 5.3.2). An access token with a character none may have
-  (RFC 6749 appendix A.12) is not sent there: the answer is refused.
+  (RFC 6749 appendix A.12) is not sent there: the answer is refused. So is a UserInfo answer that is signed or
+  encrypted: register the client for a plain one, which is the default (Core section 5.3.2).
 - **The provider's tokens are thrown away**, never stored.
 - **Mix-up is prevented** (RFC 9700 section 4.4.2): each provider has its own redirection URI, and the
   answer's `iss` must match when it is there, and must be there if the provider's document says so (RFC 9207).
@@ -129,16 +137,33 @@ A flow started without `intent` is a new sign-in, whoever's cookie the browser s
 
 ## Calls to a provider
 
-- **Over HTTPS, following no redirect**, with the timeout, and only to the URLs its discovery document names, or for
-  GitHub its settings. The browser is sent over HTTPS too: a document whose `authorization_endpoint` is not
-  `https://` is refused (OpenID Connect Discovery 1.0 section 3).
+- **Over HTTPS, following no redirect** (ASVS 15.3.2), with the timeout, and only to the URLs its discovery document
+  names, or for GitHub its settings. The browser is sent over HTTPS too: a document whose `authorization_endpoint` is
+  not `https://` is refused (OpenID Connect Discovery 1.0 section 3).
   The client authenticates with `client_secret_basic`, unless the provider lists only `client_secret_post`; to
   GitHub, in the body.
+- **A good answer's status is 200**, and what the token endpoint, UserInfo or GitHub answers is `application/json`, if
+  it says what it is (RFC 6749 section 5.1, Core section 5.3.2).
 - **No more than 1 MiB of an answer is read**: a longer one is refused.
 - **Its document and keys are kept in memory** for its answer's `max-age`, held between five minutes and a day;
   an hour without one.
 - **Sign-ins at once share one fetch.** One that fails keeps what was there, and those that waited on it make
   none of their own, so a provider that is down holds nobody in line.
 - **An unknown `kid`** has the keys fetched again, once a minute at most for each issuer.
-- **An RSA key under 2048 bits is left out** (RFC 7518 sections 3.3 and 3.5): an ID token under it is refused as
-  one under a key the provider never published.
+- **A key that can't be used is left out**, as [an issuer's](clients.md#by-a-token-of-an-issuer-the-host-trusts) is:
+  an ID token under it is refused as one under a key the provider never published.
+
+## What the client follows
+
+| | |
+|---|---|
+| The discovery document | OpenID Connect Discovery 1.0 sections 3, 4 and 4.3; RFC 9207 section 3 |
+| The browser sent to the provider | OpenID Connect Core sections 3.1.2.1 and 5.5; RFC 6749 section 4.1.1; RFC 7636 section 4.3 |
+| The provider's `iss` | RFC 9207 section 2.4 |
+| The code traded | Core sections 3.1.3.1 and 3.1.3.3; RFC 6749 sections 2.3.1, 4.1.3, 5.1 and 7.1; RFC 7636 section 4.5 |
+| The ID token | Core sections 2 and 3.1.3.7; RFC 7515; RFC 7519; RFC 8725 sections 3.1 and 3.11 |
+| The keys | Core sections 10.1 and 10.1.1; RFC 7517 section 5; RFC 7518 sections 3.3 to 3.5 |
+| UserInfo | Core sections 5.3.1, 5.3.2 and 5.4; RFC 6750 section 2.1 |
+
+Two things those sections leave to the client are not checked: `azp`, which only an extension brings (Core section
+3.1.3.7, step 4), and `at_hash` (section 3.1.3.8), since the access token came in the same answer.
