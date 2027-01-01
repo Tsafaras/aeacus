@@ -1164,12 +1164,12 @@ impl Core {
         title.unwrap_or_else(|| self.emails.word(language, kind)).to_owned()
     }
 
-    /// The languages the e-mails have texts in, the default first: the host's own, and the crate's.
+    /// The languages the e-mails are sent in, the default first ([`Emails::languages`]).
     pub fn languages(&self) -> &[Language] {
         &self.emails.languages
     }
 
-    /// The user's own language, of those there are texts in now.
+    /// The user's own language, of those e-mails are sent in now.
     fn language_of(&self, user: &User) -> Option<Language> {
         Language::lookup(user.language?.as_str(), self.languages())
     }

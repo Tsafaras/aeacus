@@ -116,8 +116,10 @@ fn users(key: &str) -> &'static [&'static str] {
 pub struct Emails {
     /// What the application calls itself to its users. None: the site URL's host.
     pub app_name: Option<String>,
-    /// The language of an e-mail to a user whose own is not known. None: English.
+    /// The language of an e-mail to a user whose own is not known. None: the first of `languages`, or English.
     pub language: Option<Language>,
+    /// The languages e-mails are sent in: one left out is off. None: every one there are texts in.
+    pub languages: Option<Vec<Language>>,
     /// What is around every e-mail, in every language.
     pub layout: Option<Layout>,
     /// Each language's own texts: by its tag, a section (an e-mail, `shared`, `events`, `words`), then a key. An e-mail
@@ -147,16 +149,17 @@ pub struct Layout {
 struct Read {
     app_name: Option<String>,
     language: Option<Language>,
+    languages: Option<Vec<Language>>,
     layout: Option<Layout>,
     #[serde(flatten)]
-    languages: Json,
+    texts: Json,
 }
 
 impl TryFrom<Read> for Emails {
     type Error = String;
 
     fn try_from(read: Read) -> Result<Self, String> {
-        let texts = read.languages.into_iter().map(|(tag, sections)| {
+        let texts = read.texts.into_iter().map(|(tag, sections)| {
             // A setting misspelt is read as a language too: its name is told.
             let sections = serde_json::from_value(sections).map_err(|error| format!("emails.{tag}: {error}"))?;
             Ok((tag, sections))
@@ -164,6 +167,7 @@ impl TryFrom<Read> for Emails {
         Ok(Self {
             app_name: read.app_name,
             language: read.language,
+            languages: read.languages,
             layout: read.layout,
             texts: texts.collect::<Result<_, String>>()?,
             folder: PathBuf::new(),
@@ -191,7 +195,8 @@ impl Emails {
     pub(crate) fn compile(&self, site_url: &str, methods: &[&str]) -> Result<Compiled, String> {
         let layout = self.layout_text().map_err(|why| format!("emails.layout: {why}"))?;
         let texts = self.all_texts(methods)?;
-        let default = self.language.unwrap_or(Language::ENGLISH);
+        let first = self.languages.as_ref().and_then(|on| on.first().copied());
+        let default = self.language.or(first).unwrap_or(Language::ENGLISH);
         let around = fill(&layout, &around(default, vec![Part::Variable("content")]));
         if !around
             .map_err(|why| format!("emails.layout: {why}"))?
@@ -202,6 +207,14 @@ impl Emails {
         if !texts.contains_key(&default) {
             return Err(format!("emails.language: there are no texts in {default}"));
         }
+        let on = |language: &Language| self.languages.as_ref().is_none_or(|on| on.contains(language));
+        if !on(&default) {
+            return Err(format!("emails.language: {default} is not one of emails.languages"));
+        }
+        let mut named = self.languages.iter().flatten();
+        if let Some(missing) = named.find(|language| !texts.contains_key(language)) {
+            return Err(format!("emails.languages: there are no texts in {missing}"));
+        }
         let made = |language: &Language| Made::of([*language, default, Language::ENGLISH], &texts, &layout);
         let host = Url::parse(site_url)
             .ok()
@@ -210,7 +223,8 @@ impl Emails {
         if app_name.trim().is_empty() {
             return Err("emails.app_name: it is blank".to_owned());
         }
-        let others: Vec<Language> = texts.keys().filter(|language| **language != default).copied().collect();
+        let others = texts.keys().filter(|language| **language != default && on(language));
+        let others: Vec<Language> = others.copied().collect();
         Ok(Compiled {
             app_name,
             site_url: site_url.to_owned(),
@@ -510,7 +524,7 @@ fn written(file: &str) -> Result<Sections, toml::de::Error> {
 pub(crate) struct Compiled {
     app_name: String,
     site_url: String,
-    /// The languages there are texts in, the default first and then by their tags.
+    /// The languages e-mails are sent in, the default first and then by their tags.
     pub(crate) languages: Vec<Language>,
     /// In the default language.
     default: Made,

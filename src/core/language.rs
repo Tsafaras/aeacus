@@ -20,7 +20,7 @@ pub struct Language {
 }
 
 impl Language {
-    /// English, which every service has texts in.
+    /// English.
     pub const ENGLISH: Self = Self::known(b"en");
     /// Greek.
     pub const GREEK: Self = Self::known(b"el");

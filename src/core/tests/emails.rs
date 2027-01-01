@@ -228,6 +228,40 @@ fn a_language_of_the_host_s_own_falls_back_to_the_default_one_then_to_english() 
 }
 
 #[test]
+fn a_language_left_out_is_off() {
+    let only = |languages: &[Language], language| Emails {
+        languages: Some(languages.to_vec()),
+        language,
+        ..Emails::default()
+    };
+    let (english, greek) = (Language::ENGLISH, Language::GREEK);
+    let made = compiled(&only(&[english], None)).unwrap();
+    assert_eq!(made.languages.clone(), [english]);
+    // Who had it gets the default.
+    assert_eq!(made.word(Some(greek), "email"), "E-mail");
+    // The first is the default, unless another is named.
+    assert_eq!(compiled(&only(&[greek], None)).unwrap().languages.clone(), [greek]);
+    let both = only(&[greek, english], Some(english));
+    assert_eq!(compiled(&both).unwrap().languages.clone(), [english, greek]);
+    let french: Language = "fr".parse().unwrap();
+    for (emails, said) in [
+        (
+            only(&[english], Some(greek)),
+            "emails.language: el is not one of emails.languages",
+        ),
+        (only(&[], None), "emails.language: en is not one of emails.languages"),
+        (
+            only(&[english, french], None),
+            "emails.languages: there are no texts in fr",
+        ),
+    ] {
+        assert_eq!(refused(&emails), said);
+    }
+    let read: Emails = serde_json::from_str(r#"{"languages": ["en"]}"#).unwrap();
+    assert_eq!(read.languages, Some(vec![english]));
+}
+
+#[test]
 fn what_can_t_be_sent_is_refused_with_its_place() {
     for (emails, said) in [
         (with("cdoe", "subject", "x"), "emails.en.cdoe: there is no such section"),

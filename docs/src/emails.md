@@ -10,7 +10,8 @@ hole in an e-mail.
 ```toml
 [emails]
 app_name = "Acme"         # what users know you as; left out, the site URL's host
-language = "en"           # for a user whose language is not known; left out, English
+language = "en"           # for a user whose language is not known; left out, the first of `languages`, or English
+languages = ["en", "el"]  # those e-mails are sent in; left out, every one there are texts in
 ```
 
 ## Three sizes of change
@@ -115,8 +116,10 @@ it. Its layout has its styles inline, and fetches nothing.
 
 ## Which language
 
-A user has one `language` for its e-mails, one of those there are texts in. `GET /settings` lists them.
+A user has one `language` for its e-mails, one of those e-mails are sent in. `GET /settings` lists them.
 
+- **A language is turned off** by leaving it out of `languages`: with `languages = ["en"]`, every e-mail is in English. A
+  user who had another gets the default, and has theirs again if it is turned back on.
 - **It is learned at a sign-in**, when the user has none: from the request's `Accept-Language` (RFC 9110 section
   12.5.4), in the step that makes the session. So whoever only types an address into a page sets nothing. A later sign-in
   changes nothing.
@@ -157,5 +160,6 @@ The service is not made, and the message names the language, the e-mail and the 
 - a code's e-mail in which `{{ code }}` is nowhere, in its body or in a sentence the body uses; the same for a link's and
   `{{ link }}`;
 - `{{ code }}` or `{{ link }}` in a subject: mailers log it, and what signs someone in is kept from the logs;
-- a language's tag that is not one, a default language with no texts, a language named twice;
+- a language's tag that is not one, a language named twice, one in `languages` with no texts, and a
+  default one with none or not among `languages`;
 - a file that can't be read, and a text given twice, in the file and in one of its own.

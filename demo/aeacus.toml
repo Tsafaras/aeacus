@@ -11,6 +11,8 @@ session_address = true
 app_name = "aeacus demo"
 # For a user whose language is not known yet: `en`, `el`, or one added below.
 language = "en"
+# Every language there is, unless they are named: this turns Greek off.
+# languages = ["en"]
 
 # The e-mails are aeacus's own, in English and in Greek. Take the # off any of these, and ask for a code or a
 # link, to see each size of change. The book has every key, in "The e-mails".
