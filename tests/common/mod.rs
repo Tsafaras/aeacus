@@ -13,11 +13,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub use aeacus::SignUp;
 use aeacus::core::allow::AllowList;
 use aeacus::core::audit::{AuditEntry, Who};
 use aeacus::core::model::Json;
 use aeacus::core::ports::{
-    Background, ClaimsHook, Clock, Email, LogoutReceiver, Mailer, NoHook, SystemClock, Undelivered, Work,
+    Background, ClaimsHook, Clock, Email, Invitations, LogoutReceiver, Mailer, NoHook, SystemClock, Undelivered, Work,
 };
 use aeacus::core::redirect::Pattern;
 use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
@@ -282,7 +283,8 @@ mod clients_stored {
 /// What a host application ties to the auth schema: accounts that go with their user
 /// (cascade) or hold on to it (restrict), a trigger on the names in user metadata, and the hook, which
 /// keeps names out of tokens, names the user's account of the role its session is for, and refuses a
-/// role the user has no account of.
+/// role the user has no account of; and its invitations, with the function that says who is invited, which
+/// fails for one whose `good` is null.
 #[cfg(feature = "postgres")]
 pub const HOST_APPLICATION: &str = r#"
 CREATE TABLE public.accounts (
@@ -324,6 +326,17 @@ BEGIN
     END IF;
     RETURN jsonb_set(event, '{claims}', claims);
 END $$;
+CREATE TABLE public.invitations (email text PRIMARY KEY, good boolean);
+CREATE FUNCTION public.is_invited(address text) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    invitation public.invitations;
+BEGIN
+    SELECT * INTO invitation FROM public.invitations WHERE email = address;
+    IF FOUND AND invitation.good IS NULL THEN
+        RAISE EXCEPTION 'the invitations broke';
+    END IF;
+    RETURN FOUND AND invitation.good;
+END $$;
 -- Hooks that misbehave. This one writes over the claim the user's app_metadata names as `take`, `sub`
 -- if none.
 CREATE FUNCTION public.hook_takes_over(event jsonb) RETURNS jsonb LANGUAGE sql AS $$
@@ -334,8 +347,8 @@ CREATE FUNCTION public.hook_breaks(event jsonb) RETURNS jsonb LANGUAGE plpgsql A
 BEGIN RAISE EXCEPTION 'the hook broke'; END $$;
 "#;
 
-/// What a host application ties to the `auth_` tables in SQLite: the same accounts, keepers and trigger
-/// on the names. Its hook is written in Rust (`hook`).
+/// What a host application ties to the `auth_` tables in SQLite: the same accounts, keepers, trigger
+/// on the names and invitations. What it is asked is written in Rust (`hook`).
 const SQLITE_HOST_APPLICATION: &str = "
 CREATE TABLE accounts (
     id BLOB NOT NULL PRIMARY KEY,
@@ -343,6 +356,7 @@ CREATE TABLE accounts (
     role TEXT NOT NULL
 );
 CREATE TABLE keepers (auth_user_id BLOB NOT NULL REFERENCES auth_users ON DELETE RESTRICT);
+CREATE TABLE invitations (email TEXT NOT NULL PRIMARY KEY, good INTEGER);
 CREATE TRIGGER names_fit_insert BEFORE INSERT ON auth_users
 WHEN length(NEW.user_metadata ->> 'first_name') > 200
 BEGIN SELECT RAISE(ABORT, 'a name is 200 characters at most'); END;
@@ -939,8 +953,9 @@ impl Harness {
         config.redirect_allow_list = vec![Pattern::new("https://app.example.test/**").unwrap()];
         config.emails_per_hour = 1000;
         // Off unless a test turns it on: with it off, only an admin makes users.
-        config.sign_up = false;
+        config.sign_up = SignUp::Off;
         configure(&mut config);
+        let by_invitation = config.sign_up == SignUp::Invitation;
         // To the microsecond, as the stores keep a time: a nanosecond more is past a limit reached exactly.
         let clock = Arc::new(TestClock(Mutex::new(SystemClock.now())));
         let outbox = Arc::new(Outbox::default());
@@ -981,6 +996,9 @@ impl Harness {
         let mut builder = AuthService::builder(config, required);
         if let Some(second) = (methods.second)(&store) {
             builder = builder.second_step(second);
+        }
+        if by_invitation {
+            builder = builder.invitations(db.invitations());
         }
         let received = Arc::new(Received::default());
         if methods.told {
@@ -1397,6 +1415,26 @@ impl Db {
             Self::Postgres(pool) => Arc::new(PgFunctionHook::new(pool.clone(), function).unwrap()),
             Self::Sqlite(pool) => Arc::new(hook::HostHook::new(pool.clone(), function)),
         }
+    }
+
+    /// What the host application asks of its invitations: PostgreSQL's function, or its like in Rust.
+    fn invitations(&self) -> Arc<dyn Invitations> {
+        let function = "public.is_invited";
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => Arc::new(PgFunctionHook::new(pool.clone(), function).unwrap()),
+            Self::Sqlite(pool) => Arc::new(hook::HostHook::new(pool.clone(), function)),
+        }
+    }
+
+    /// What the host says of an address from now on: invited, or not any more; None, and asked of it, it
+    /// fails. Of any other address it says that it is not invited.
+    pub async fn host_says(&self, email: &str, invited: Option<bool>) {
+        let good = invited.map_or("null", |invited| if invited { "true" } else { "false" });
+        let saved = format!("VALUES ($1, {good}) ON CONFLICT (email) DO UPDATE SET good = excluded.good");
+        let (postgres, sqlite) = ("INSERT INTO public.invitations", "INSERT INTO invitations");
+        self.execute(&format!("{postgres} {saved}"), &format!("{sqlite} {saved}"), &[email])
+            .await;
     }
 
     /// A column of the rows found, in the values' order: a text as a string, a number as one, JSON as

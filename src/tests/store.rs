@@ -113,7 +113,9 @@ pub(crate) async fn unconfirmed<S: Store>(store: &S) -> User {
 async fn made<S: Store>(store: &S, confirmed: bool, signed_up: bool, now: Timestamp) -> User {
     let new = new_user(&address(), confirmed, signed_up);
     let made = store.create_user(new, now, entry()).await.unwrap();
-    made.expect("a user made")
+    let made = made.expect("a user made");
+    assert_eq!(made.signed_up, signed_up, "how a user was made was not kept");
+    made
 }
 
 pub(crate) fn step(method: &str, seconds: i64) -> AmrEntry {
@@ -576,6 +578,7 @@ async fn signing_up<S: Store + 'static>(store: &Arc<S>) {
     let user = store.user_by_email(&email).await.unwrap().expect("the user made");
     assert!(users[0].signed_up && users[0].user.id == user.id && users[0].added.is_some());
     assert_eq!(user.confirmed_at, Some(at(5)), "a provider's address is confirmed");
+    assert!(user.signed_up, "how a user was made was not kept");
     for (session, linked) in &made {
         assert_eq!(alive(&**store, session.id).await, linked.is_some());
         let found = store.user_by_id(session.user_id).await.unwrap();

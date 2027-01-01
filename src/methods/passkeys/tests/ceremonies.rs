@@ -27,6 +27,7 @@ fn user() -> User {
         created_at: now,
         updated_at: now,
         ban: Default::default(),
+        signed_up: false,
     }
 }
 

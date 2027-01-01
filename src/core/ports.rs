@@ -1,5 +1,5 @@
 //! Everything outside the service but the store ([`crate::store`]), each behind a trait: how e-mail
-//! leaves, what time it is, who signs tokens, and who may add to a token's claims.
+//! leaves, what time it is, who signs tokens, who may add to a token's claims, and who is invited.
 
 use std::pin::Pin;
 
@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use crate::core::error::AuthError;
+use crate::core::error::{AuthError, StoreError};
 use crate::core::model::Json;
 use crate::core::secret::Secret;
 
@@ -99,6 +99,18 @@ impl ClaimsHook for NoHook {
     async fn customize(&self, input: HookInput) -> Result<Json, AuthError> {
         Ok(input.claims)
     }
+}
+
+/// The host's word on who may sign up, where sign-up is by invitation
+/// ([`SignUp::Invitation`](crate::core::config::SignUp::Invitation)). The invitations are the host's: the
+/// crate keeps none and sends none.
+#[async_trait]
+pub trait Invitations: Send + Sync {
+    /// Whether this address, in lower case as the crate keeps it, may sign up. Asked each time an e-mail
+    /// is asked for it or a provider vouches for it, when it finds no user, or one that signed up and was
+    /// never confirmed; of any other user, never. An error is a failure to say and no refusal: it is
+    /// logged, and nobody is signed up.
+    async fn invited(&self, email: &str) -> Result<bool, StoreError>;
 }
 
 /// An e-mail as its method made it: the template rendered. Its body holds a code or a link, so it is

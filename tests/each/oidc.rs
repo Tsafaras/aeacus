@@ -133,7 +133,7 @@ async fn the_address_is_asked_of_userinfo_when_the_id_token_has_none() {
 
 #[tokio::test]
 async fn an_unverified_address_is_no_user_s_and_no_user_is_made() {
-    let h = harness!(|config| config.sign_up = true, None, PROVIDERS);
+    let h = harness!(|config| config.sign_up = SignUp::Public, None, PROVIDERS);
     let user = h.user(json!({})).await;
     let sub = Uuid::new_v4().to_string();
     let refused_answer = sign_in(&h, &sub, &user.email, false).await;
@@ -161,7 +161,7 @@ async fn an_unverified_address_is_no_user_s_and_no_user_is_made() {
 /// steps to ensure ... was controlled by the End-User", the proof an e-mailed code gives.
 #[tokio::test]
 async fn a_verified_address_no_user_has_signs_a_user_up() {
-    let h = harness!(|config| config.sign_up = true, None, PROVIDERS);
+    let h = harness!(|config| config.sign_up = SignUp::Public, None, PROVIDERS);
     let sub = Uuid::new_v4().to_string();
     let email = format!("new-{}@example.test", Uuid::new_v4().simple());
 
@@ -209,7 +209,7 @@ async fn a_verified_address_no_user_has_signs_a_user_up() {
 /// outside it is refused and nobody is kept; a domain counts whole.
 #[tokio::test]
 async fn an_allow_list_signs_up_its_domain_alone_and_keeps_nobody_else() {
-    let h = harness!(|config| config.sign_up = true, Some(ALLOW_LIST), PROVIDERS);
+    let h = harness!(|config| config.sign_up = SignUp::Public, Some(ALLOW_LIST), PROVIDERS);
     let listed = format!("new-{}@{ALLOWED_DOMAIN}", Uuid::new_v4().simple());
     sign_in(&h, &Uuid::new_v4().to_string(), &listed, true).await.ok();
     assert_eq!(h.db.count("users", "email", &listed).await, 1);
@@ -232,7 +232,11 @@ async fn an_allow_list_signs_up_its_domain_alone_and_keeps_nobody_else() {
 /// The same where a second step is required of everyone: a ticket is no way round the list.
 #[tokio::test]
 async fn an_allow_list_keeps_nobody_else_where_a_second_step_is_required() {
-    let h = harness!(|config| config.sign_up = true, Some(ALLOW_LIST), WITH_SECOND_STEP);
+    let h = harness!(
+        |config| config.sign_up = SignUp::Public,
+        Some(ALLOW_LIST),
+        WITH_SECOND_STEP
+    );
     let outsider = format!("new-{}@example.test", Uuid::new_v4().simple());
     let refused = sign_in(&h, &Uuid::new_v4().to_string(), &outsider, true).await;
     refused.refused(403, "hook_refused");
@@ -254,11 +258,87 @@ async fn with_sign_up_off_a_verified_address_no_user_has_is_refused() {
     assert_eq!(h.db.count("users", "email", &nobody).await, 0);
 }
 
+/// By invitation, the host is asked of a provider's verified address as of one an e-mail is asked for.
+#[tokio::test]
+async fn by_invitation_a_verified_address_signs_up_only_while_it_is_invited() {
+    let h = harness!(
+        |config| config.sign_up = SignUp::Invitation,
+        Some(ALLOW_LIST),
+        PROVIDERS
+    );
+    let address = |domain: &str| format!("new-{}@{domain}", Uuid::new_v4().simple());
+    let account = || Uuid::new_v4().to_string();
+    let reasons = async |who: &str| {
+        h.audit(who)
+            .await
+            .iter()
+            .map(|entry| entry["reason"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    // Not invited: refused to the byte as where sign-up is off, and nobody is kept.
+    let stranger = address(ALLOWED_DOMAIN);
+    let refused = sign_in(&h, &account(), &stranger, true).await;
+    refused.refused(403, "no_user");
+    assert_eq!(reasons(&stranger).await, ["not_invited"]);
+    assert_eq!(h.db.count("users", "email", &stranger).await, 0);
+    let off = harness!(|_| {}, Some(ALLOW_LIST), PROVIDERS);
+    let where_off = sign_in(&off, &account(), &stranger, true).await;
+    assert_eq!(
+        (refused.status, &refused.headers, &refused.text),
+        (where_off.status, &where_off.headers, &where_off.text)
+    );
+
+    // Where the host can't say, a failure, whose cause is for the log: no refusal, and nobody is kept.
+    h.db.host_says(&stranger, None).await;
+    let failed = sign_in(&h, &account(), &stranger, true).await;
+    failed.refused(500, "server_error");
+    assert!(!failed.text.contains("broke"), "{}", failed.text);
+    assert_eq!(h.db.count("users", "email", &stranger).await, 0);
+
+    // Invited: signed up, and from then on never asked about, the invitation taken back or not.
+    let (invited, sub) = (address(ALLOWED_DOMAIN), account());
+    h.db.host_says(&invited, Some(true)).await;
+    let session = sign_in(&h, &sub, &invited, true).await;
+    assert!(session.ok()["user"]["confirmed_at"].is_string());
+    h.db.host_says(&invited, None).await;
+    sign_in(&h, &sub, &invited, true).await.ok();
+    sign_in(&h, &account(), &invited, true).await.ok();
+    // The claims hook has its say all the same.
+    let outsider = address("example.test");
+    h.db.host_says(&outsider, Some(true)).await;
+    let refused = sign_in(&h, &account(), &outsider, true).await;
+    refused.refused(403, "hook_refused");
+
+    // Who asked for a code and never typed it has not signed up yet.
+    let waiting = address(ALLOWED_DOMAIN);
+    h.db.host_says(&waiting, Some(true)).await;
+    h.ask_code(&waiting).await.ok();
+    h.db.host_says(&waiting, Some(false)).await;
+    sign_in(&h, &account(), &waiting, true).await.refused(403, "no_user");
+    let id = h.db.the_cell("users", "id", "email", &waiting).await;
+    let id = id.as_str().unwrap();
+    assert!(h.db.the_cell("users", "confirmed_at", "id", id).await.is_null());
+    assert!(h.told(id).await.contains(&"sign_in_refused:not_invited".to_owned()));
+    h.db.host_says(&waiting, Some(true)).await;
+    let session = sign_in(&h, &account(), &waiting, true).await;
+    assert_eq!(session.ok()["user"]["id"], id);
+    // A user an admin made and nobody confirmed is not asked about.
+    let made = h
+        .user(json!({"confirmed": false, "email": address(ALLOWED_DOMAIN)}))
+        .await;
+    let email = h.db.the_cell("users", "email", "id", &made.id).await;
+    let email = email.as_str().unwrap();
+    h.db.host_says(email, None).await;
+    let session = sign_in(&h, &account(), email, true).await;
+    assert_eq!(session.ok()["user"]["id"], made.id.as_str());
+}
+
 /// Two codes of one account, traded at once: one makes the user, the other finds the account linked and
 /// only signs in.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_sign_ups_at_once_with_one_account_make_one_user() {
-    let h = harness!(|config| config.sign_up = true, None, PROVIDERS);
+    let h = harness!(|config| config.sign_up = SignUp::Public, None, PROVIDERS);
     let sub = Uuid::new_v4().to_string();
     let email = format!("new-{}@example.test", Uuid::new_v4().simple());
     let mut landed = Vec::new();
@@ -883,7 +963,7 @@ async fn land(h: &Harness, path: &str, cookie: &str) -> Answer {
 /// Issue 33 with issue 32: a provider's button works for someone new with a link and the hook alone.
 #[tokio::test]
 async fn a_host_signs_a_new_user_in_with_only_a_link_and_its_hook() {
-    let h = harness!(|config| config.sign_up = true, None, HOSTED);
+    let h = harness!(|config| config.sign_up = SignUp::Public, None, HOSTED);
     let email = format!("new-{}@example.test", Uuid::new_v4().simple());
     let sub = Uuid::new_v4().to_string();
     let (path, verifier) = sent_to_landing(&h, &sub, &email, LANDING).await;

@@ -20,7 +20,7 @@ use crate::store::{Changed, EmailClaim, NewUser, UserAfter, UserChange, Users};
 macro_rules! user_columns {
     () => {
         "id, email, confirmed_at, email_sent_at, last_sign_in_at, app_metadata, user_metadata, created_at, \
-         updated_at, banned, banned_until"
+         updated_at, banned, banned_until, signed_up"
     };
 }
 
@@ -43,6 +43,7 @@ fn user_of(row: &sqlx::postgres::PgRow) -> Result<User, sqlx::Error> {
         created_at: at(row, "created_at")?,
         updated_at: at(row, "updated_at")?,
         ban: Ban::of(row.try_get("banned")?, at(row, "banned_until")?),
+        signed_up: row.try_get("signed_up")?,
     })
 }
 

@@ -45,7 +45,7 @@ pub mod store;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use crate::core::config::AuthConfig;
+pub use crate::core::config::{AuthConfig, SignUp};
 pub use crate::core::error::AuthError;
 pub use crate::core::keys::JwkKeys;
 pub use crate::core::secret::Secret;

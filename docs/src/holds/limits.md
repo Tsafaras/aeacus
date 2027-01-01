@@ -36,6 +36,7 @@ every turn it has, so that its user is sent nothing. Limiting each client is the
 
 An unsafe configuration is refused when the service or the method is made: no ES256 signing key, an admin
 key with its private part, a plain HTTP issuer that isn't local, a lifetime or a number of tries out of
-range, no method, two methods of one name or one named `email`, a template with a variable its e-mail does
-not have, or a method's template without its `{{ code }}` or `{{ link }}`. Settings read
-[from a file](../getting-started.md#settings-from-a-file) go through the same checks.
+range, sign-up by invitation with [nothing to ask](users.md#by-invitation) who is invited, no method, two methods of
+one name or one named `email`, a template with a variable its e-mail does not have, or a method's template without its
+`{{ code }}` or `{{ link }}`. Settings read [from a file](../getting-started.md#settings-from-a-file) go through the
+same checks.

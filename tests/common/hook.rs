@@ -1,9 +1,10 @@
-//! The host application's claims hook on SQLite, written in Rust as a host would: what PostgreSQL's
-//! functions of the same names do (`HOST_APPLICATION`).
+//! The host application's claims hook on SQLite, and what says who is invited, written in Rust as a host
+//! would: what PostgreSQL's functions of the same names do (`HOST_APPLICATION`).
 
 use aeacus::AuthError;
+use aeacus::core::error::StoreError;
 use aeacus::core::model::Json;
-use aeacus::core::ports::{ClaimsHook, HookInput};
+use aeacus::core::ports::{ClaimsHook, HookInput, Invitations};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -56,6 +57,21 @@ impl HostHook {
                 Ok(claims)
             }
             (None, _) => Ok(claims),
+        }
+    }
+}
+
+#[async_trait]
+impl Invitations for HostHook {
+    async fn invited(&self, email: &str) -> Result<bool, StoreError> {
+        let good: Option<Option<bool>> = sqlx::query_scalar("SELECT good FROM invitations WHERE email = $1")
+            .bind(email)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| StoreError::Other(error.to_string()))?;
+        match good {
+            Some(None) => Err(StoreError::Other("the invitations broke".to_owned())),
+            good => Ok(good.flatten().unwrap_or_default()),
         }
     }
 }

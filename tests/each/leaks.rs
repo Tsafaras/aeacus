@@ -115,7 +115,7 @@ async fn the_harness_fails_a_method_that_answers_differently_for_an_unknown_addr
         return;
     };
     assert!(
-        failed.starts_with("POST /leaky/body (sign-up on): answered (200"),
+        failed.starts_with("POST /leaky/body (sign-up Public): answered (200"),
         "{failed}"
     );
     assert!(
@@ -125,7 +125,7 @@ async fn the_harness_fails_a_method_that_answers_differently_for_an_unknown_addr
     assert!(
         failed
             .lines()
-            .all(|line| line.starts_with("POST /leaky/body (sign-up o") && line.contains("): answered")),
+            .all(|line| line.starts_with("POST /leaky/body (sign-up ") && line.contains("): answered")),
         "{failed}"
     );
 }
@@ -136,9 +136,9 @@ async fn the_harness_fails_a_method_that_asks_the_store_before_answering() {
         return;
     };
     // Answered the same, and the same calls in each situation, but made before the answer: with
-    // sign-up on and off.
-    assert_eq!(failed.lines().count(), 2 * SITUATIONS.len(), "{failed}");
-    for sign_up in ["on", "off"] {
+    // each kind of sign-up.
+    assert_eq!(failed.lines().count(), 3 * SITUATIONS.len(), "{failed}");
+    for sign_up in ["Public", "Invitation", "Off"] {
         let said =
             format!(r#"POST /leaky/early (sign-up {sign_up}): the store was asked ["user_by_email"] before answering"#);
         assert_eq!(

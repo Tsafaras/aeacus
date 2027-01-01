@@ -10,23 +10,48 @@
 
 ## Signing up
 
-- **Asking for an e-mail signs up**, unless `AuthConfig::sign_up` is off; then only an admin makes users. An
-  address no user has gets an unconfirmed user, and a code or a link that confirms it and signs it in. A
-  user never confirmed is deleted by `delete_expired`. A confirmation (`/resend`) signs nobody up.
+- **Who may sign up is `AuthConfig::sign_up`**, which `GET /settings` says too: `public`, anyone (the default);
+  `invitation`, [whoever the host says](#by-invitation); `off`, nobody, and only an admin makes users.
+- **Asking for an e-mail signs up.** An address no user has gets an unconfirmed user, and a code or a link that
+  confirms it and signs it in. A user never confirmed is deleted by `delete_expired`. A confirmation (`/resend`)
+  signs nobody up.
 - **So does a provider's verified address** ([below](#linking-an-account)).
-- **Who may sign up is the claims hook's to restrict.** It is asked at every token, renewals too, so it also
-  restricts who signs in. It is asked before a proof makes or confirms a user, so one it refuses is neither. When
-  a second step is required of everyone, that is before the ticket: it is told of the token the second step
-  would end in, and asked again once that step is made.
+- **The claims hook restricts who signs in**, and so who signs up. It is asked at every token, renewals too, and
+  before a proof makes or confirms a user, so one it refuses is neither. When a second step is required of everyone,
+  that is before the ticket: it is told of the token the second step would end in, and asked again once that step is
+  made.
 - **`core::allow::AllowList` is such a hook**: `AllowList::new(&["ann@other.example", "example.com"])` lets
   in those addresses and domains, compared whole in lower case. A subdomain is listed by itself. An
   unconfirmed address is refused; so are an empty list, `*`, and a leading or trailing dot, when it is
   made. `.then(hook)` asks the host's own hook after it.
 
+### By invitation
+
+The host says who is invited: `core::ports::Invitations`, given to `AuthServiceBuilder::invitations`, is asked one
+question, whether an address may sign up.
+
+- **It is asked before a user is made**, so an address not invited leaves no user, and takes nothing from the hour's
+  allowance of e-mails.
+- **It is asked at each request, until the user is confirmed**: each time an e-mail is asked for the address, and each
+  time a provider vouches for it. A user who signed up and was never confirmed counts as not signed up yet. One who is
+  confirmed, or whom an admin made, is never asked about, and is e-mailed as where sign-up is `public`.
+- **An invitation taken back holds the next request, not the proof.** A code or a link e-mailed before is good. Until
+  one is used, the user gets no other e-mail, and is left to `delete_expired`. A provider's address is known only as its
+  flow ends, so the host is asked then, and not at a second step that follows.
+- **No answer tells a stranger who is invited.** Asking for an e-mail is answered before the host is asked. A provider's
+  address is refused with `no_user`, as where sign-up is `off`. The audit log says `not_invited`.
+- **If the host fails to say, nobody is signed up.** That is a failure and no refusal: an error in the log, and for a
+  provider's address a `server_error`, or a 503 when the host can't be asked now.
+- **The rest is the host's**: who may invite, how many and for how long, and what an invitation is good for. The crate
+  keeps none and sends none. It proves the address, and the host then does what its invitation says. The claims hook
+  goes on being asked at every token.
+- **`invitation` with nothing to ask is refused** when the service is made. So is something to ask with `public` or
+  `off`, which would never be asked.
+
 ## Asking tells nothing
 
 - **Every well-formed request for an e-mail gets the same 200, to the byte**: whether the address has a
-  user, is confirmed or banned, asked too soon, or the hour's allowance is spent. The body is the method's
+  user, is invited, confirmed or banned, asked too soon, or the hour's allowance is spent. The body is the method's
   terms. A malformed request is a 400, about the request alone.
 - **Nor does the time it takes.** The answer is made before the address is looked at. The rest runs in
   `core::ports::Background`, on the host's runtime. The audit log says what became of each request.
@@ -44,8 +69,9 @@ matches another's. If no user has it:
 | not verified, says the provider | never looked up; refused with `no_user` |
 | verified, of a user who confirmed it | the account becomes a way in of that user's |
 | verified, of a user who never did | the same; and it confirms the address, and removes the sessions and the other ways in the user had, since whoever made it did not own the address |
-| verified, of no user, sign-up on | a confirmed user is made, with the address and the account as its ways in |
-| verified, of no user, sign-up off | refused with `no_user` |
+| verified, of no user, and may sign up | a confirmed user is made, with the address and the account as its ways in |
+| verified, of no user, and may not | refused with `no_user` |
+| verified, not invited, of a user who signed up and never confirmed it | the same: that one [has not signed up yet](#by-invitation) |
 
 A caller already signed in is only proving itself again, and signs nobody up. It is all one step of the
 store, under the user's lock, so of two sign-ins at once the second finds what the first made.

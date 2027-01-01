@@ -2754,11 +2754,11 @@ async fn the_keys_the_settings_and_the_health_are_public() {
     );
     assert!(key.get("d").is_none() && !jwks.text.contains(PRIVATE_PART));
 
-    // The ways to sign in that are on, each with its terms, and whether sign-up is.
+    // The ways to sign in that are on, each with its terms, and who may sign up.
     let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
     assert_eq!(
         settings,
-        json!({"methods": {"email_code": code_terms(), "magic_link": link_terms()}, "sign_up": false})
+        json!({"methods": {"email_code": code_terms(), "magic_link": link_terms()}, "sign_up": "off"})
     );
     assert!(h.send("GET", "/health", &[], None).await.ok()["version"].is_string());
 

@@ -17,7 +17,8 @@ core                       framework-free: what every way to sign in shares
      ├─ Keys               core::keys::JwkKeys
      ├─ Background         runtime::Spawn: what a request leaves to do once answered
      ├─ LogoutReceiver     logout::HttpLogoutReceiver
-     └─ ClaimsHook         store::postgres::PgFunctionHook, core::allow::AllowList, core::ports::NoHook
+     ├─ ClaimsHook         store::postgres::PgFunctionHook, core::allow::AllowList, core::ports::NoHook
+     └─ Invitations        store::postgres::PgFunctionHook
 methods                    the ways to sign in, each a unit: its name, settings, store trait, e-mail,
  │                         routes and proof
  ├─ email_code, magic_link, passkeys, oidc, clients

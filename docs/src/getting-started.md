@@ -77,7 +77,7 @@ The core has no feature. The rest is optional:
 
 | Feature | Adds |
 |---|---|
-| `postgres` | `store::postgres`: `connect`, `PgStore` on the `auth` schema, `migrate` and `pending`, and `PgFunctionHook`, a claims hook written as a database function |
+| `postgres` | `store::postgres`: `connect`, `PgStore` on the `auth` schema, `migrate` and `pending`, and `PgFunctionHook`: a claims hook, or what says who is invited, written as a database function |
 | `sqlite` | `store::sqlite`: `connect`, `SqliteStore` on tables named `auth_`, in a file, `migrate` and `pending`. SQLite is built in |
 | `axum` | `http::router`: the API as a `Router`; `cookies::SessionCookies`: a session kept in cookies |
 | `smtp` | `SmtpMailer`: sends each e-mail as HTML |
@@ -150,7 +150,9 @@ let service = AuthService::builder(config, required)
     // Back ends to tell when a session ends, any number of them.
     .logout_receiver(Arc::new(HttpLogoutReceiver::new("https://api.example.com/logout", None)?))
     // The host's say over a token's claims, and over who may sign in.
-    .hook(Arc::new(PgFunctionHook::new(pool, "public.access_token_hook")?))
+    .hook(Arc::new(PgFunctionHook::new(pool.clone(), "public.access_token_hook")?))
+    // With `config.sign_up = SignUp::Invitation`, and then alone: who may sign up.
+    .invitations(Arc::new(PgFunctionHook::new(pool, "public.is_invited")?))
     .build()?;
 ```
 

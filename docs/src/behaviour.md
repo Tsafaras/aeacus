@@ -9,7 +9,7 @@ byte. A host's own store is not supported. A host sees these differences:
 |---|---|---|
 | Tables | in the `auth` schema | named `auth_`, in a file the host may share |
 | A step of several statements | row locks, in one order | a transaction with the write lock from its start; readers never wait (WAL) |
-| The claims hook | a database function (`PgFunctionHook`) or Rust | Rust |
+| The claims hook, and who is invited | a database function (`PgFunctionHook`) or Rust | Rust |
 | Times and ids | `timestamptz`, `uuid` | microseconds since the epoch, 16 bytes |
 | Several servers | yes | no |
 
@@ -80,6 +80,12 @@ in the log, when none is left.
   answers it with its `claims` changed, or `{"error": {"status", "message", "code"?}}`. It has two seconds. One that
   fails, or answers no claims, is a `server_error`; one that can't be asked, a 503. Its codes are lower-case letters, digits and `_`, 64 characters
   at most.
+
+## Who is invited
+
+- **Asked only where [sign-up is by invitation](holds/users.md#by-invitation)**, of one address, in lower case.
+- **The PostgreSQL function**, a `PgFunctionHook` too, takes a `text` and answers a `boolean`. It has two seconds. One
+  that fails, or answers null, has not said: nobody is signed up, and the next request asks again.
 
 ## Users
 

@@ -3,11 +3,24 @@
 use std::time::Duration;
 
 use jiff::Timestamp;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
 use crate::core::redirect::Pattern;
 use crate::store::Outlived;
+
+/// Who may sign up: whose address is given a user, where none has it, when an e-mail is asked for it or a
+/// provider vouches for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignUp {
+    /// Anyone.
+    Public,
+    /// Whoever the host says is invited ([`crate::core::ports::Invitations`]).
+    Invitation,
+    /// Nobody: only an admin makes users.
+    Off,
+}
 
 /// What the service is set up with: what every way to sign in shares. Each method has its own settings
 /// (`methods::*`), checked when it is made. There is no setting for passwords, anonymous users or
@@ -33,9 +46,9 @@ pub struct AuthConfig {
     /// Its tokens' `client_id` (RFC 9068 section 2.2): the host's application, the one client there
     /// is, since the API takes no client registration. None: the site URL ([`AuthConfig::client_id`]).
     pub client_id: Option<String>,
-    /// Whether asking for an e-mail with an address no user has makes one, unconfirmed, which the
-    /// e-mailed proof confirms. On by default; off, only an admin makes users.
-    pub sign_up: bool,
+    /// Who may sign up, with an address no user has: asking for an e-mail makes an unconfirmed user, which
+    /// the e-mailed proof confirms, and a provider's verified address a confirmed one. Anyone, by default.
+    pub sign_up: SignUp,
     /// How long an access token is good for.
     #[serde(deserialize_with = "seconds")]
     pub access_token_lifetime: Duration,
@@ -155,7 +168,7 @@ impl AuthConfig {
             redirect_allow_list: Vec::new(),
             audience: audience.to_owned(),
             client_id: None,
-            sign_up: true,
+            sign_up: SignUp::Public,
             access_token_lifetime: Duration::from_secs(3600),
             // "The expiration time is at the discretion of the authorization server" (RFC 9700 section
             // 4.14.2): a week, the figure of OAuth 2.1's own example (draft 17, section 1.3.2).

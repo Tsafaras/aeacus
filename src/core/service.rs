@@ -12,14 +12,15 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::core::audit::{AuditEntry, Origin, Trail, Who};
-use crate::core::config::AuthConfig;
+use crate::core::config::{AuthConfig, SignUp};
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::{self, Deleted};
 use crate::core::input;
 use crate::core::logout::Teller;
 use crate::core::model::{AmrEntry, Ban, EMAIL, Factor, Identity, Json, Session, SignedIn, Ticket, User};
 use crate::core::ports::{
-    Background, ClaimsHook, Clock, Email, HookInput, Keys, LogoutReceiver, Mailer, NoHook, SystemClock, VerifiedToken,
+    Background, ClaimsHook, Clock, Email, HookInput, Invitations, Keys, LogoutReceiver, Mailer, NoHook, SystemClock,
+    VerifiedToken,
 };
 use crate::core::rate::EmailLimiter;
 use crate::core::redirect::is_allowed;
@@ -45,6 +46,8 @@ pub struct Core {
     pub hook: Arc<dyn ClaimsHook>,
     /// The limit on e-mails sent, shared by every method.
     pub email_limiter: Arc<EmailLimiter>,
+    /// There when sign-up is by invitation, and then alone.
+    invitations: Option<Arc<dyn Invitations>>,
     second_step: Option<Arc<dyn SecondStep>>,
     background: Arc<dyn Background>,
     notice: Notice,
@@ -71,6 +74,7 @@ pub struct AuthServiceBuilder {
     second_step: Option<Arc<dyn SecondStep>>,
     clock: Arc<dyn Clock>,
     hook: Arc<dyn ClaimsHook>,
+    invitations: Option<Arc<dyn Invitations>>,
     logout_receivers: Vec<Arc<dyn LogoutReceiver>>,
 }
 
@@ -132,6 +136,13 @@ impl AuthServiceBuilder {
         self
     }
 
+    /// What says who is invited: for sign-up by invitation ([`SignUp::Invitation`]), which is refused
+    /// without it, and for no other, where it would be asked nothing.
+    pub fn invitations(mut self, invitations: Arc<dyn Invitations>) -> Self {
+        self.invitations = Some(invitations);
+        self
+    }
+
     /// A back end of the host's to tell when a session ends, in a logout token (OpenID Connect
     /// Back-Channel Logout 1.0): any number, each told of every session. None, and nobody is told.
     pub fn logout_receiver(mut self, receiver: Arc<dyn LogoutReceiver>) -> Self {
@@ -145,7 +156,8 @@ impl AuthServiceBuilder {
         self
     }
 
-    /// The service. Refuses a configuration that isn't safe, no method at
+    /// The service. Refuses a configuration that isn't safe, sign-up by invitation with nothing that says
+    /// who is invited (and that with any other sign-up), no method at
     /// all, two methods of one name, a method named as the address's kind of way in (`email`), and a
     /// notice whose template uses a variable it does not have.
     pub fn build(self) -> Result<AuthService, String> {
@@ -156,6 +168,7 @@ impl AuthServiceBuilder {
             second_step,
             clock,
             hook,
+            invitations,
             logout_receivers,
         } = self;
         let Required {
@@ -165,6 +178,13 @@ impl AuthServiceBuilder {
             notice,
         } = required;
         config.validate()?;
+        // Named for another sign-up, it would be ignored, and a host think only the invited came in.
+        if invitations.is_some() != (config.sign_up == SignUp::Invitation) {
+            return Err(
+                "sign-up by invitation needs what says who is invited (`invitations`), and no other sign-up takes it"
+                    .to_owned(),
+            );
+        }
         fits(&notice.template, NOTICE_VARIABLES, &[])?;
         fits(&notice.attempt, ATTEMPT_VARIABLES, &[])?;
         if methods.is_empty() {
@@ -190,6 +210,7 @@ impl AuthServiceBuilder {
         let core = Core {
             logout: Arc::new(logout),
             email_limiter: Arc::new(EmailLimiter::new(config.emails_per_hour)),
+            invitations,
             second_step,
             config,
             store,
@@ -775,9 +796,10 @@ impl Core {
     /// - If that user's own address was never confirmed, the method's proof confirms it, and every
     ///   session and every other way in it had is removed: whoever made the user for an address not
     ///   theirs is locked out.
-    /// - A verified address no user has signs a user up when [`AuthConfig::sign_up`] is on, confirmed
+    /// - A verified address no user has signs a user up when [`AuthConfig::sign_up`] allows it, confirmed
     ///   (the method's word is the proof an e-mailed code gives), with the address and the account as
-    ///   its ways in; of two at once, one makes the user and the other finds it. Sign-up off, or a
+    ///   its ways in; of two at once, one makes the user and the other finds it. Sign-up off, an address
+    ///   not invited (one whose user signed up and was never confirmed too), or a
     ///   caller signed in: refused. The refusal is the same whether or not an unverified address has a
     ///   user, after the same store calls.
     ///
@@ -879,13 +901,16 @@ impl Core {
                         _ => return Err(trail.refuse("no_user", no_user())),
                     };
                     let found = self.store.user_by_email(&email).await.map_err(store_failed(failed))?;
+                    trail.who = Who::of(found.as_ref(), &email);
+                    // A caller signed in proves itself again: never a user made.
+                    if found.is_none() && (self.config.sign_up == SignUp::Off || bearer.is_some()) {
+                        return Err(trail.refuse("no_user", no_user()));
+                    }
+                    if self.uninvited(&email, found.as_ref()).await? {
+                        return Err(trail.refuse("not_invited", no_user()));
+                    }
                     match found {
                         Some(user) => (user, Some(email), None),
-                        // A caller signed in proves itself again: never a user made.
-                        None if !self.config.sign_up || bearer.is_some() => {
-                            trail.who = Who::Address(email);
-                            return Err(trail.refuse("no_user", no_user()));
-                        }
                         None => {
                             let new = self.signing_up(&email);
                             (new.0, Some(email), Some(new.1))
@@ -936,6 +961,26 @@ impl Core {
         }
     }
 
+    /// Whether the address may not sign up for want of an invitation, `found` being its user: the host is
+    /// asked where sign-up is by invitation, of an address no user has, and of one whose user signed up
+    /// and was never confirmed, which counts as not signed up yet. Of any other user it is never asked.
+    pub(crate) async fn uninvited(&self, email: &str, found: Option<&User>) -> Result<bool, AuthError> {
+        let Some(invitations) = &self.invitations else {
+            return Ok(false);
+        };
+        if found.is_some_and(|user| user.is_confirmed() || !user.signed_up) {
+            return Ok(false);
+        }
+        match invitations.invited(email).await {
+            Ok(invited) => Ok(!invited),
+            // What the host's function raised is for the log alone, as the claims hook's is.
+            Err(error) => Err(AuthError {
+                database: None,
+                ..AuthError::from_store(error, "Error asking whether an address is invited")
+            }),
+        }
+    }
+
     /// A user to make for an address its provider verified, confirmed by that (OpenID Connect Core
     /// section 5.1), as the tokens will find it and as the store is to make it.
     fn signing_up(&self, email: &str) -> (User, NewUser) {
@@ -960,6 +1005,7 @@ impl Core {
             created_at: now,
             updated_at: now,
             ban: Ban::None,
+            signed_up: true,
         };
         (user, new)
     }
@@ -1616,6 +1662,7 @@ impl AuthService {
             second_step: None,
             clock: Arc::new(SystemClock),
             hook: Arc::new(NoHook),
+            invitations: None,
             logout_receivers: Vec::new(),
         }
     }
@@ -1952,8 +1999,7 @@ impl AuthService {
         self.core.keys.jwks()
     }
 
-    /// `GET /settings`: the ways to sign in that are on, each with its terms, and whether an address
-    /// with no user may sign up.
+    /// `GET /settings`: the ways to sign in that are on, each with its terms, and who may sign up.
     pub fn settings(&self) -> Value {
         let methods: Json = self
             .methods
