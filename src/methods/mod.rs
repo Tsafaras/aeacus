@@ -90,6 +90,11 @@ pub trait SignInMethod: Send + Sync {
     fn provider_of(&self, _subject: &str) -> Option<&str> {
         None
     }
+    /// What people call a way in of its kind, by the way in's `subject`: what the notice of one added or
+    /// removed says. Its name, unless the method has a better one.
+    fn title_of(&self, _subject: &str) -> &str {
+        self.name()
+    }
     /// Deletes what it keeps that has run out by `now`, once kept `kept` more, in its own tables and a
     /// batch at a time ([`crate::core::expiry::in_batches`]): how many rows. A method that keeps nothing
     /// deletes nothing.

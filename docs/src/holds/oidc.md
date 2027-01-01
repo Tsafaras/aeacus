@@ -13,6 +13,8 @@ crate's own; [what it follows](#what-the-client-follows) is named by section.
   the host's own is `Provider { protocol: Protocol::OpenIdConnect { issuer }, ..Provider::gitlab(id, secret) }`),
   and `Provider::github` (scope `user:email`), whose account is the user's id and whose address is the
   primary one, verified only if GitHub marks it so.
+- **`title`** is what the user's e-mail calls a provider when an account at it is added or removed: `Google`, `GitLab`
+  and `GitHub` for the presets, the name for any other unless the host gives one.
 - **`OidcSettings`**: `lifetime` of a sign-in at the provider (ten minutes; one to thirty), `code_lifetime`
   (five minutes; thirty seconds to ten), `timeout` of a call (ten seconds; one to sixty), and `roots`,
   certificates to trust in place of the system's.

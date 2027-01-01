@@ -59,6 +59,8 @@ use store::{Attempt, Code, Confirm, Sealed, TotpStore, Use};
 
 /// Its name: in a session's steps, the audit log and `GET /settings`.
 pub const NAME: &str = "totp";
+/// What the notice of one added or removed calls it.
+const TITLE: &str = "Authenticator app";
 /// What the authenticator apps make: RFC 4226 section 5.3's six digits, the least it allows.
 pub const DIGITS: u32 = 6;
 /// The time step X of RFC 6238 section 4.1, in seconds: its default, and the apps'.
@@ -590,7 +592,7 @@ impl Totp {
         };
         let signed_in = core.sign_in(origin, self, proof, None, bearer, trail).await?;
         if let (Some(_), Some(user)) = (&recovery_codes, user) {
-            core.notify(user, "added", NAME);
+            core.notify(user, "added", TITLE);
         }
         Ok(Verified {
             signed_in,
@@ -630,7 +632,7 @@ impl Totp {
         core.refused(origin, "second_step_remove_refused", trail, &removed)
             .await;
         if removed.is_ok() {
-            core.notify(&user, "removed", NAME);
+            core.notify(&user, "removed", TITLE);
         }
         removed
     }
@@ -709,7 +711,7 @@ impl Totp {
         core.refused(origin, "second_step_remove_refused", trail, &removed)
             .await;
         if removed.is_ok() {
-            core.notify(&user, "removed", NAME);
+            core.notify(&user, "removed", TITLE);
         }
         removed
     }

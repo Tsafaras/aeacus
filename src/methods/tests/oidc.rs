@@ -181,16 +181,20 @@ fn an_account_is_told_by_its_provider() {
         Provider::github("id", secret()),
     ];
     let oidc = made(presets).unwrap();
-    for (subject, provider) in [
-        ("https://accounts.google.com 1", Some("google")),
+    for (subject, provider, title) in [
+        ("https://accounts.google.com 1", Some("google"), "Google"),
         // A `sub` may hold spaces.
-        ("https://gitlab.com a b", Some("gitlab")),
-        ("https://github.com 1", Some("github")),
+        ("https://gitlab.com a b", Some("gitlab"), "GitLab"),
+        ("https://github.com 1", Some("github"), "GitHub"),
         // A provider the host named once, and an issuer that only starts as one does.
-        ("https://idp.example.test 1", None),
-        ("https://gitlab.com.example.test 1", None),
-        ("", None),
+        ("https://idp.example.test 1", None, "Provider account"),
+        ("https://gitlab.com.example.test 1", None, "Provider account"),
+        ("", None, "Provider account"),
     ] {
-        assert_eq!(oidc.provider_of(subject), provider, "{subject}");
+        assert_eq!(
+            (oidc.provider_of(subject), oidc.title_of(subject)),
+            (provider, title),
+            "{subject}"
+        );
     }
 }

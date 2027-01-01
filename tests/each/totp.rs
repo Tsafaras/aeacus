@@ -203,7 +203,7 @@ async fn it_is_turned_on_after_a_proof_made_again_and_asked_at_the_next_sign_in(
             .await;
     assert_eq!(hashes.len(), 10);
     assert!(hashes.iter().all(|hash| hash.as_str().unwrap().len() == 64));
-    assert_eq!(notices(&h, &user.email), ["totp added"]);
+    assert_eq!(notices(&h, &user.email), ["Authenticator app added"]);
 
     // Signing in: the first step makes a ticket and no session, nothing a host could take for one.
     let sessions = count(&h, "sessions", &user).await;
@@ -551,7 +551,10 @@ async fn turning_it_off_needs_a_code_or_a_recovery_code_not_just_a_session() {
     off(json!({"code": code(&h, &on.secret, 0)}))
         .await
         .refused(401, REFUSED);
-    assert_eq!(notices(&h, &user.email), ["totp added", "totp removed"]);
+    assert_eq!(
+        notices(&h, &user.email),
+        ["Authenticator app added", "Authenticator app removed"]
+    );
     let audit = h.audit(&user.id).await;
     let removed = audit
         .iter()
@@ -594,7 +597,10 @@ async fn an_admin_removes_a_user_s_second_step_and_the_audit_log_says_so() {
         .find(|entry| entry["action"] == "second_step_removed")
         .unwrap();
     assert_eq!(entry["by"], "admin");
-    assert_eq!(notices(&h, &user.email), ["totp added", "totp removed"]);
+    assert_eq!(
+        notices(&h, &user.email),
+        ["Authenticator app added", "Authenticator app removed"]
+    );
 
     // The phone lost, the user signs in by its first step, and may turn a second on again.
     assert!(first(&h, &user).await["access_token"].is_string());

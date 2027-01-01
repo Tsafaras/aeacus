@@ -54,8 +54,10 @@ pub mod store;
 
 use store::{Added, Assertion, Client, ClientStore, Credential, Found, NewClient};
 
-/// Its name: in the audit log, `GET /settings` and the notice of a client made or revoked.
+/// Its name: in the audit log, and `GET /settings`.
 pub const NAME: &str = "clients";
+/// What the notice of one added or removed calls it.
+const TITLE: &str = "API client";
 /// RFC 6749 section 4.4.2's grant: a client's key.
 pub const CLIENT_CREDENTIALS: &str = "client_credentials";
 /// RFC 8693 section 2.1's grant: an issuer's token.
@@ -831,7 +833,7 @@ impl Clients {
         let made = made.await;
         core.refused(origin, "client_add_refused", trail, &made).await;
         if made.is_ok() {
-            core.notify(user, "added", NAME);
+            core.notify(user, "added", TITLE);
         }
         made.map(|client| shown(&client))
     }
@@ -848,7 +850,7 @@ impl Clients {
         let revoked = revoked.await.map(|_| ());
         core.refused(origin, "client_revoke_refused", trail, &revoked).await;
         if revoked.is_ok() {
-            core.notify(user, "removed", NAME);
+            core.notify(user, "removed", TITLE);
         }
         revoked
     }

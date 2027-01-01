@@ -239,8 +239,8 @@ pub struct Notice {
     pub attempt: EmailTemplate,
 }
 
-/// The variables the notice's template may use: `change` is `added` or `removed`, `kind` the way in's
-/// ([`Identity::kind`]), or the provider's name for an account at one ([`Core::provider_of`]).
+/// The variables the notice's template may use: `change` is `added` or `removed`, `kind` what people
+/// call the way in ([`SignInMethod::title_of`]): `E-mail`, `Passkey`, `Google`.
 pub const NOTICE_VARIABLES: &[&str] = &["email", "site_url", "kind", "change"];
 
 /// The variables the template of a suspicious attempt's notice may use: `event` is `after_failed_tries`,
@@ -1111,9 +1111,16 @@ impl Core {
         method.provider_of(&identity.subject)
     }
 
-    /// The notice of a way in added or removed, which names an account's provider.
+    /// The notice of a way in added or removed, by what people call it.
     fn notify_changed(&self, user: &User, change: &'static str, identity: &Identity) {
-        self.notify(user, change, self.provider_of(identity).unwrap_or(&identity.kind));
+        let method = self.methods.iter().find(|method| method.name() == identity.kind);
+        let title = match method {
+            Some(method) => method.title_of(&identity.subject),
+            None if identity.kind == EMAIL => "E-mail",
+            // Of a method the host no longer names.
+            None => &identity.kind,
+        };
+        self.notify(user, change, title);
     }
 
     /// E-mails the user's address that a way in, or its second step, was added or removed, once the

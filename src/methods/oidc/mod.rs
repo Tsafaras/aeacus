@@ -135,6 +135,9 @@ pub struct Provider {
     /// Its name in the routes (`/oidc/{name}/...`) and in a token's `amr`: lower-case letters, digits,
     /// `-` and `_`, 32 at most.
     pub name: String,
+    /// What people call it, for the notice of an account added or removed: `Google`. Its name, for one made
+    /// with [`Provider::openid_connect`].
+    pub title: String,
     /// How it is spoken to.
     pub protocol: Protocol,
     /// The id the provider gave this server.
@@ -175,6 +178,7 @@ impl Provider {
     pub fn openid_connect(name: &str, issuer: &str, client_id: &str, client_secret: Secret<String>) -> Self {
         Self {
             name: name.to_owned(),
+            title: name.to_owned(),
             protocol: Protocol::OpenIdConnect {
                 issuer: issuer.to_owned(),
             },
@@ -200,6 +204,7 @@ impl Provider {
     pub fn google(client_id: &str, client_secret: Secret<String>) -> Self {
         let pick = || vec![("prompt".to_owned(), "select_account".to_owned())];
         Self {
+            title: "Google".to_owned(),
             sign_in_parameters: pick(),
             again_parameters: pick(),
             ..Self::openid_connect("google", "https://accounts.google.com", client_id, client_secret)
@@ -231,6 +236,7 @@ impl Provider {
     /// any provider with an ID token (`prompt=login` stays, and asks for nothing more).
     pub fn gitlab(client_id: &str, client_secret: Secret<String>) -> Self {
         Self {
+            title: "GitLab".to_owned(),
             weak_proof_again: true,
             again_parameters: vec![("prompt".to_owned(), "login".to_owned())],
             ..Self::openid_connect("gitlab", "https://gitlab.com", client_id, client_secret)
@@ -244,6 +250,7 @@ impl Provider {
     pub fn github(client_id: &str, client_secret: Secret<String>) -> Self {
         Self {
             name: "github".to_owned(),
+            title: "GitHub".to_owned(),
             protocol: Protocol::GitHub {
                 authorization: "https://github.com/login/oauth/authorize".to_owned(),
                 token: "https://github.com/login/oauth/access_token".to_owned(),
@@ -530,6 +537,16 @@ impl Oidc {
     pub fn landing(mut self, landing: Arc<dyn Landing>) -> Self {
         self.landing = Some(landing);
         self
+    }
+
+    /// The provider an account is at, by the issuer in its subject, which no space is part of. Of two at one
+    /// issuer, whose accounts are the same, the first named.
+    fn provider_at(&self, subject: &str) -> Option<&Provider> {
+        let (issuer, _) = subject.split_once(' ')?;
+        self.settings
+            .providers
+            .iter()
+            .find(|provider| provider.issuer() == issuer)
     }
 
     fn provider(&self, name: &str) -> Result<&Provider, AuthError> {
@@ -1306,14 +1323,13 @@ impl SignInMethod for Oidc {
         json!({"providers": providers, "lifetime": self.settings.lifetime.as_secs()})
     }
 
-    /// By the issuer, which no space is part of. Of two providers at one issuer, whose accounts are the same,
-    /// the first named.
     fn provider_of(&self, subject: &str) -> Option<&str> {
-        let (issuer, _) = subject.split_once(' ')?;
-        let mut providers = self.settings.providers.iter();
-        providers
-            .find(|provider| provider.issuer() == issuer)
-            .map(|provider| provider.name.as_str())
+        self.provider_at(subject).map(|provider| provider.name.as_str())
+    }
+
+    fn title_of(&self, subject: &str) -> &str {
+        self.provider_at(subject)
+            .map_or("Provider account", |provider| provider.title.as_str())
     }
 
     /// A flow goes `kept` after it ran out, answered, traded or not.
