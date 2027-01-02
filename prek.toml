@@ -39,6 +39,15 @@ rev = "v0.10.1"
 id = "cargo-machete"
 types_or = ["rust", "toml"]
 
+# Markdown, as .rumdl.toml says: it mends what it can, and fails on the rest. The hook installs the tool itself.
+[[repos]]
+repo = "https://github.com/rvben/rumdl-pre-commit"
+rev = "v0.5.0"
+
+[[repos.hooks]]
+id = "rumdl-check"
+args = ["--fix"]
+
 # The quick checks of docs/src/working-on-it.md: GitHub runs the tests, on a pull request. deny runs on a
 # commit that changes the dependencies.
 [[repos]]

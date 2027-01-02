@@ -12,7 +12,8 @@ cargo cov                   # the tests, failing under 85 % of lines
 cargo xtask docs            # the documentation site; needs mdbook, and fails on a doc link that leads nowhere
 ```
 
-The hooks run the first two on a commit. GitHub runs on a pull request those that its files can fail (`.github/`), and
+The hooks (`prek.toml`) run the first two on a commit, and `rumdl` on its Markdown, which it wraps and mends itself
+(`.rumdl.toml`); `prek run --all-files rumdl-check` runs that one alone. GitHub runs on a pull request those that its files can fail (`.github/`), and
 `main` takes a change only when they pass there.
 
 `unsafe` is forbidden. `unwrap`, `expect` and `panic!` are denied outside tests, and so is a statement not made by
