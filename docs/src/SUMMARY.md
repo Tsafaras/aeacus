@@ -7,6 +7,7 @@
 - [Getting started](getting-started.md)
 - [What it runs on](versions.md)
 - [Behaviour to know](behaviour.md)
+- [The e-mails](emails.md)
 - [The audit log](audit-log.md)
 - [Traces](traces.md)
 - [The schema](schema.md)

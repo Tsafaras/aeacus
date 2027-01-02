@@ -47,6 +47,7 @@ each!(
 );
 each!(expiry, "expiry.rs");
 each!(identities, "identities.rs");
+each!(language, "language.rs");
 each!(leaks, "leaks.rs");
 each!(logout, "logout.rs");
 each!(methods, "methods.rs");

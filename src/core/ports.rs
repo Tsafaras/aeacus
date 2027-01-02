@@ -113,7 +113,7 @@ pub trait Invitations: Send + Sync {
     async fn invited(&self, email: &str) -> Result<bool, StoreError>;
 }
 
-/// An e-mail as its method made it: the template rendered. Its body holds a code or a link, so it is
+/// An e-mail as it is sent ([`crate::core::emails`]). Its body holds a code or a link, so it is
 /// a secret.
 #[derive(Debug, Clone)]
 pub struct Email {
@@ -133,10 +133,10 @@ pub trait Mailer: Send + Sync {
 }
 
 /// No mail server: each e-mail is dropped, and the log says one was, by its subject alone. For a host
-/// whose ways in mail nothing (a provider, passkeys), named as the notice's mailer so that a user whose
-/// ways in changed is told in the log at least. Its body is never logged, since a method's holds a
-/// code or a link, nor its address, which is a person's: the audit log's entry of the change names the
-/// user. Named as a method's mailer, that method's e-mails never arrive, and nothing of them is logged.
+/// whose ways in mail nothing (a provider, passkeys), so that a change to a user's ways in is told in the
+/// log at least. Its body is never logged, since one may hold a code or a link, nor its address, which is a
+/// person's: the audit log's entry of the change names the user. With it, a code or a link asked for never
+/// arrives.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LogMailer;
 

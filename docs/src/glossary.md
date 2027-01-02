@@ -12,6 +12,7 @@ The words this book and the tokens use, in two lists. Each links to where it is 
 | **hook**, claims hook | the host's own code, asked before an access token is signed: it may add *claims*, or refuse ([the claims hook](behaviour.md#the-claims-hook)) |
 | **host** | your application, which the library runs inside |
 | **identity** | a *way in*, as the API and the database call it. Its `kind` is `email`, or the *method*'s name |
+| **language** | of a user: that of its e-mails, as a tag, such as `el` ([which language](emails.md#which-language)) |
 | **method** | one way to sign in, as code: `email_code`, `magic_link`, `passkeys`, `oidc` ([writing one](writing-a-method.md)) |
 | **notice** | an e-mail that tells a user of a change to its ways in, or of a sign-in that needs its attention ([what the user is told](holds/users.md#what-the-user-is-told)) |
 | **proof** | what shows who someone is, once checked: a right code, an opened link, a passkey's signature |

@@ -32,6 +32,7 @@ pub mod logout;
 pub mod methods;
 #[cfg(feature = "tokio")]
 pub mod runtime;
+pub mod settings;
 #[cfg(feature = "smtp")]
 pub mod smtp;
 // The calls out of the process are tested by the spans they make.
@@ -46,6 +47,7 @@ pub mod store;
 pub mod testing;
 
 pub use crate::core::config::{AuthConfig, SignUp};
+pub use crate::core::emails::Emails;
 pub use crate::core::error::AuthError;
 pub use crate::core::keys::JwkKeys;
 pub use crate::core::secret::Secret;
@@ -61,3 +63,4 @@ pub use crate::methods::passkeys::{PasskeySettings, Passkeys};
 #[cfg(feature = "totp")]
 pub use crate::methods::totp::{Totp, TotpKeys, TotpSettings};
 pub use crate::methods::{Proof, SecondStep, SignInMethod};
+pub use crate::settings::Settings;

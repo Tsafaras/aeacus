@@ -21,6 +21,9 @@ CREATE TABLE auth_users (
     -- When an e-mail was last sent to the address, by any method: one in an interval.
     email_sent_at INTEGER,
     last_sign_in_at INTEGER,
+    -- The language of the user's e-mails, a tag (RFC 5646) of one the host has texts in: learned at a sign-in,
+    -- or chosen by the user. Null until then.
+    language TEXT,
     user_metadata TEXT NOT NULL DEFAULT '{}',
     app_metadata TEXT NOT NULL DEFAULT '{}',
     -- Made by signing up, not by an admin: deleted if never confirmed.

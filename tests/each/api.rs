@@ -33,7 +33,7 @@ const BACKEND: Backend = Backend::of(module_path!());
 const LINK_REFUSED: &str = "The link is wrong, used or has run out";
 const CODE_REFUSED: &str = "The code is wrong, used or has run out";
 /// What a user is shown by, in order.
-const USER_FIELDS: [&str; 10] = [
+const USER_FIELDS: [&str; 11] = [
     "app_metadata",
     "ban_seconds_left",
     "banned",
@@ -41,6 +41,7 @@ const USER_FIELDS: [&str; 10] = [
     "created_at",
     "email",
     "id",
+    "language",
     "last_sign_in_at",
     "updated_at",
     "user_metadata",
@@ -1671,7 +1672,7 @@ async fn a_user_s_metadata_is_held_to_its_size_whoever_writes_it() {
     // What was refused has no entry.
     let audited = h.audited(&user.id).await;
     let times = |action: &str| audited.iter().filter(|entry| *entry == action).count();
-    assert_eq!((times("user_metadata_changed"), times("user_changed")), (2, 1));
+    assert_eq!(times("user_changed"), 3);
 
     // The limit is the host's to set: `{"k":1}` is seven bytes.
     let h = harness!(|config| config.max_user_metadata = 7, None);
@@ -2568,9 +2569,9 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
             "token_refreshed",
             "token_refreshed",
             "user_changed",
+            "user_changed",
             "user_created",
             "user_deleted",
-            "user_metadata_changed",
         ]
     );
     // An address is written only where there is no user to name: the stranger's, never the user's.
@@ -2594,13 +2595,15 @@ async fn what_matters_to_security_leaves_an_audit_entry() {
     assert!(entries.iter().any(|entry| signed_in(&entry)), "{entries:?}");
     assert_eq!(of("signed_in")["method"], "magic_link");
     assert_eq!(of("signed_out")["revoked"], "access_token");
-    assert_eq!(
-        of("user_metadata_changed")["keys"],
-        json!(["account_role", "first_name"])
-    );
+    let changed = |by: &str| {
+        let change = |entry: &&Value| entry["action"] == "user_changed" && entry["by"] == by;
+        entries.iter().find(change).unwrap_or_else(|| panic!("changed by {by}"))
+    };
+    assert_eq!(changed("user")["changed"], json!(["user_metadata"]));
+    assert_eq!(changed("user")["keys"], json!(["account_role", "first_name"]));
     assert!(!entries.iter().any(|entry| entry.to_string().contains("Maria")));
-    assert_eq!(of("user_changed")["changed"], json!(["app_metadata", "banned"]));
-    assert_eq!(of("user_changed")["ban"], "timed");
+    assert_eq!(changed("admin")["changed"], json!(["app_metadata", "banned"]));
+    assert_eq!(changed("admin")["ban"], "timed");
     assert_eq!(of("user_created")["by"], "admin");
     assert_eq!(of("sign_in_requested")["method"], "magic_link");
     assert_eq!(of("link_opened")["method"], "magic_link");
@@ -2758,7 +2761,7 @@ async fn the_keys_the_settings_and_the_health_are_public() {
     let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
     assert_eq!(
         settings,
-        json!({"methods": {"email_code": code_terms(), "magic_link": link_terms()}, "sign_up": "off"})
+        json!({"methods": {"email_code": code_terms(), "magic_link": link_terms()}, "sign_up": "off", "languages": ["en", "el"]})
     );
     assert!(h.send("GET", "/health", &[], None).await.ok()["version"].is_string());
 

@@ -28,6 +28,7 @@ fn user() -> User {
         updated_at: now,
         ban: Default::default(),
         signed_up: false,
+        language: None,
     }
 }
 

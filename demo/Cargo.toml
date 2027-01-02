@@ -85,6 +85,8 @@ site-root = "demo/target/site"
 site-pkg-dir = "pkg"
 site-addr = "127.0.0.1:3000"
 reload-port = 3001
+# From the workspace's root too. What it says is in the binary as well (`src/server.rs`).
+watch-additional-files = ["demo/aeacus.toml"]
 bin-features = ["ssr"]
 bin-default-features = false
 lib-features = ["hydrate"]

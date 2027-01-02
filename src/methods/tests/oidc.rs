@@ -182,14 +182,14 @@ fn an_account_is_told_by_its_provider() {
     ];
     let oidc = made(presets).unwrap();
     for (subject, provider, title) in [
-        ("https://accounts.google.com 1", Some("google"), "Google"),
+        ("https://accounts.google.com 1", Some("google"), Some("Google")),
         // A `sub` may hold spaces.
-        ("https://gitlab.com a b", Some("gitlab"), "GitLab"),
-        ("https://github.com 1", Some("github"), "GitHub"),
+        ("https://gitlab.com a b", Some("gitlab"), Some("GitLab")),
+        ("https://github.com 1", Some("github"), Some("GitHub")),
         // A provider the host named once, and an issuer that only starts as one does.
-        ("https://idp.example.test 1", None, "Provider account"),
-        ("https://gitlab.com.example.test 1", None, "Provider account"),
-        ("", None, "Provider account"),
+        ("https://idp.example.test 1", None, None),
+        ("https://gitlab.com.example.test 1", None, None),
+        ("", None, None),
     ] {
         assert_eq!(
             (oidc.provider_of(subject), oidc.title_of(subject)),

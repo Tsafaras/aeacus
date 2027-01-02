@@ -16,14 +16,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub use aeacus::SignUp;
 use aeacus::core::allow::AllowList;
 use aeacus::core::audit::{AuditEntry, Who};
+use aeacus::core::emails::{Emails, Layout};
 use aeacus::core::model::Json;
 use aeacus::core::ports::{
     Background, ClaimsHook, Clock, Email, Invitations, LogoutReceiver, Mailer, NoHook, SystemClock, Undelivered, Work,
 };
 use aeacus::core::redirect::Pattern;
-use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
-use aeacus::core::template::EmailTemplate;
-use aeacus::methods::{email_code, magic_link};
+use aeacus::core::service::Required;
 #[cfg(feature = "postgres")]
 use aeacus::store::postgres::{self, PgFunctionHook, PgStore};
 use aeacus::store::sqlite::{self, SqliteStore};
@@ -903,7 +902,6 @@ impl Methods {
     };
 }
 
-/// The test templates: each e-mail is its code, or its link, alone.
 /// The name the harness knows the crate's allow list by, and the one domain it lets in.
 pub const ALLOW_LIST: &str = "aeacus.allow_list";
 pub const ALLOWED_DOMAIN: &str = "allowed.example.test";
@@ -919,14 +917,31 @@ pub const NOTICE_SUBJECT: &str = "Your ways in";
 /// The notice of a suspicious attempt: what happened and the method.
 pub const ATTEMPT_SUBJECT: &str = "A sign-in attempt";
 
-pub fn notice(mailer: Arc<dyn Mailer>) -> Notice {
-    let template = EmailTemplate::new(NOTICE_SUBJECT, "{{ kind }} {{ change }}", NOTICE_VARIABLES).unwrap();
-    let attempt = EmailTemplate::new(ATTEMPT_SUBJECT, "{{ event }} {{ method }}", ATTEMPT_VARIABLES).unwrap();
-    Notice {
-        mailer,
-        template,
-        attempt,
-    }
+/// The tests' e-mails in English: each is its code, or its link, alone, or what happened. In Greek they are
+/// the crate's own sentences, with nothing around them.
+pub fn emails() -> Emails {
+    let bodies = [
+        ("code", CODE_SUBJECT, "{{ code }}"),
+        ("link", LINK_SUBJECT, "{{ link }}"),
+        ("confirm", CONFIRMATION_SUBJECT, "{{ link }}"),
+        ("change", NOTICE_SUBJECT, "{{ way }} {{ change }}"),
+        ("attempt", ATTEMPT_SUBJECT, "{{ event }} {{ method }}"),
+    ];
+    let bare = Emails {
+        app_name: Some("Test".to_owned()),
+        layout: Some(Layout {
+            html: Some("{{ content }}".to_owned()),
+            file: None,
+        }),
+        ..Emails::default()
+    };
+    let written = bodies.into_iter().fold(bare, |emails, (name, subject, body)| {
+        emails
+            .text("en", name, "subject", subject)
+            .text("en", name, "body", body)
+    });
+    let changes = ["added", "removed"].into_iter();
+    changes.fold(written, |emails, change| emails.text("en", "change", change, change))
 }
 
 impl Harness {
@@ -968,15 +983,12 @@ impl Harness {
         let later = Arc::new(Later::default());
         let mailer: Arc<dyn Mailer> = outbox.clone();
         let code = methods.code.then(|| {
-            let template = EmailTemplate::new(CODE_SUBJECT, "{{ code }}", email_code::VARIABLES).unwrap();
             let settings = EmailCodeSettings::default();
-            Arc::new(EmailCode::new(store.clone(), mailer.clone(), template, settings).unwrap())
+            Arc::new(EmailCode::new(store.clone(), settings).unwrap())
         });
         let link = methods.link.then(|| {
-            let template = |subject| EmailTemplate::new(subject, "{{ link }}", magic_link::VARIABLES).unwrap();
-            let (sign_in, confirmation) = (template(LINK_SUBJECT), template(CONFIRMATION_SUBJECT));
             let settings = MagicLinkSettings::default();
-            Arc::new(MagicLink::new(store.clone(), mailer.clone(), sign_in, confirmation, settings).unwrap())
+            Arc::new(MagicLink::new(store.clone(), settings).unwrap())
         });
         let mut named: Vec<Arc<dyn SignInMethod>> = Vec::new();
         if let Some(code) = &code {
@@ -991,7 +1003,8 @@ impl Harness {
             store: store.clone(),
             keys: keys.clone(),
             background: later.clone(),
-            notice: notice(mailer.clone()),
+            mailer: mailer.clone(),
+            emails: emails(),
         };
         let mut builder = AuthService::builder(config, required);
         if let Some(second) = (methods.second)(&store) {

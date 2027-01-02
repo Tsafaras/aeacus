@@ -488,10 +488,6 @@ impl SignInMethod for Passkeys {
         NAME
     }
 
-    fn title_of(&self, _: &str) -> &str {
-        "Passkey"
-    }
-
     /// `pop`: "Proof-of-possession of a key", registered by OpenID Connect EAP ACR Values 1.0 section 3
     /// for a key that may be hardware- or software-secured, which a passkey (a synced one too) is. Not
     /// `hwk` or `swk` (RFC 8176 section 2): the server can't tell which, with no attestation; not `user`,

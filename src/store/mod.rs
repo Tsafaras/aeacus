@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
+use crate::core::language::Language;
 use crate::core::model::{AmrEntry, Ban, Identity, Json, Ticket, User};
 use crate::core::secret::Secret;
 
@@ -100,6 +101,9 @@ pub struct NewSession {
     pub limit: Option<u32>,
     /// Where it is opened from, as far as the host keeps it.
     pub seen: Seen,
+    /// The language its request asked for, of those the host has: kept as the user's in the same step, if the
+    /// user has none.
+    pub language: Option<Language>,
     /// Its entry in the audit log, written in the step that makes it.
     pub entry: AuditEntry,
 }
@@ -314,6 +318,8 @@ pub struct UserChange {
     pub app_metadata: Option<Json>,
     /// Confirms the address, if it is not confirmed yet.
     pub confirm: bool,
+    /// The language of the user's e-mails: `Some(None)` forgets it.
+    pub language: Option<Option<Language>>,
     /// `Some(Ban::None)` lifts a ban. A ban set ends the user's sessions in the same step.
     pub ban: Option<Ban>,
 }

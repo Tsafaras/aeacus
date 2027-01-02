@@ -14,6 +14,7 @@ use super::users::{lock_user, user};
 use super::{PgStore, at, at_or_never, failed};
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
+use crate::core::language::Language;
 use crate::core::model::{AmrEntry, Ticket};
 use crate::core::secret::Secret;
 use crate::store::trace;
@@ -105,11 +106,15 @@ async fn create_session(connection: &mut PgConnection, new: &NewSession, now: Ti
         .bind(now.to_sqlx())
         .execute(&mut *connection)
         .await?;
-    trace::query("UPDATE users SET last_sign_in_at = $2, updated_at = $2 WHERE id = $1")
-        .bind(new.user_id)
-        .bind(now.to_sqlx())
-        .execute(&mut *connection)
-        .await?;
+    // A language kept is never changed by a sign-in: it is the user's own.
+    trace::query(
+        "UPDATE users SET last_sign_in_at = $2, updated_at = $2, language = COALESCE(language, $3) WHERE id = $1",
+    )
+    .bind(new.user_id)
+    .bind(now.to_sqlx())
+    .bind(new.language.as_ref().map(Language::as_str))
+    .execute(&mut *connection)
+    .await?;
     let Some(limit) = new.limit else { return Ok(()) };
     // Past the limit, the sessions last used longest ago give way, never the one just made: a
     // sign-in is not refused for it, or whoever holds one session could lock the user out.

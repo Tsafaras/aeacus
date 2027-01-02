@@ -16,8 +16,6 @@ use aeacus::core::audit::Origin;
 use aeacus::core::model::{Session, SignedIn};
 use aeacus::core::ports::{Clock, Keys, Mailer};
 use aeacus::core::service::{Authenticated, Required};
-use aeacus::core::template::EmailTemplate;
-use aeacus::methods::email_code;
 use aeacus::methods::magic_link::VerifyLinkRequest;
 use aeacus::methods::totp::{CodeRequest, EnrollRequest, Totp};
 use aeacus::{AuthConfig, AuthService, EmailCode, EmailCodeSettings, JwkKeys, Secret};
@@ -854,14 +852,14 @@ async fn the_crate_s_routes_take_the_cookies_only_for_a_host_that_turned_them_on
 async fn a_request_that_could_not_be_checked_is_refused_and_keeps_its_cookies() {
     let store = Arc::new(unreached_store());
     let mailer: Arc<dyn Mailer> = Arc::new(Outbox::default());
-    let template = EmailTemplate::new("E-mail", "{{ code }}", email_code::VARIABLES).unwrap();
-    let code = EmailCode::new(store.clone(), mailer.clone(), template, EmailCodeSettings::default()).unwrap();
+    let code = EmailCode::new(store.clone(), EmailCodeSettings::default()).unwrap();
     let keys = Arc::new(JwkKeys::from_json(&Secret::new(JWKS.to_owned()), None).unwrap());
     let required = Required {
         store,
         keys: keys.clone(),
         background: Arc::new(Later::default()),
-        notice: notice(mailer),
+        mailer,
+        emails: emails(),
     };
     let service = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE), required)
         .method(Arc::new(code))

@@ -46,18 +46,10 @@ byte. A host's own store is not supported. A host sees these differences:
 - **A user who removed its address as a way in** is as an address with no user, and what was e-mailed before stops
   working at once (ASVS 6.5.6).
 
-### Templates
+### What they say
 
-A template that uses a variable its e-mail does not have is refused when it is made. Values are HTML-escaped.
-
-| Template | Variables |
-|---|---|
-| `email_code::VARIABLES` | `code`, `email`, `site_url`, `lifetime_minutes` |
-| `magic_link::VARIABLES` | `link`, `email`, `site_url`, `redirect_to`, `lifetime_minutes` |
-| `NOTICE_VARIABLES` | `email`, `site_url`, `kind` (what people call it: `E-mail`, `Passkey`, `Authenticator app`, `API client`, a provider's `title`; a method of the host's own, its name unless it gives one), `change` (`added`, `removed`) |
-| `ATTEMPT_VARIABLES` | `email`, `site_url`, `method`, `event` (a sentence, [one of these](holds/users.md#what-the-user-is-told)); `method` is what people call it: `E-mailed code`, `E-mailed link`, `Passkey`, `Authenticator app`, a provider's `title` |
-
-The first notice is held by no limit. The second takes one of the hour's allowance, and is dropped, with a warning
+[The e-mails](emails.md) has their texts, and how to change them. The notice of a way in added or removed is held by no
+limit. That of a suspicious attempt takes one of the hour's allowance, and is dropped, with a warning
 in the log, when none is left.
 
 ## Sessions
@@ -91,5 +83,5 @@ in the log, when none is left.
 
 - **`app_metadata` is the host's**: the crate writes nothing in it. `user_metadata` is the user's own,
   [of a limited size](holds/users.md#metadata).
-- **`PATCH /me` changes `user_metadata` alone**, and refuses a body with any other field. The admin API changes no
+- **`PATCH /me` changes `user_metadata` and `language` alone**, and refuses a body with any other field. The admin API changes no
   user's address.

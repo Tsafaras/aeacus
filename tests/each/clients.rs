@@ -14,7 +14,7 @@ use crate::common::leaks::{Part, Probe, Recording, Rule, Situation, check};
 use crate::common::tokens::*;
 use crate::common::*;
 use aeacus::core::model::User as Account;
-use aeacus::core::ports::{Clock, Keys, Mailer};
+use aeacus::core::ports::{Clock, Keys};
 use aeacus::methods::clients::store::{ClientStore, Credential, NewClient};
 use aeacus::methods::clients::{JWT_BEARER, TOKEN_EXCHANGE};
 use aeacus::{Clients, Secret, SignInMethod};
@@ -1065,7 +1065,7 @@ struct ClientsPart;
 
 #[async_trait]
 impl Part for ClientsPart {
-    fn method(&self, store: &Arc<Recording>, _: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
+    fn method(&self, store: &Arc<Recording>) -> Arc<dyn SignInMethod> {
         Arc::new(Clients::new(store.clone(), settings()).unwrap())
     }
 

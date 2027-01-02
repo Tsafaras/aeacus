@@ -21,10 +21,9 @@ use aeacus::core::model::{Ban, Identity, Json, Ticket, User as Account};
 use aeacus::core::ports::{Invitations, Mailer};
 use aeacus::core::secret::sha256_hex;
 use aeacus::core::service::Required;
-use aeacus::core::template::EmailTemplate;
+use aeacus::methods::NotUsed;
 use aeacus::methods::email_code::store::{EmailCodeStore, Tried};
 use aeacus::methods::magic_link::store::{AfterLink, CodeTry, LinkToken, MagicLinkStore, NewFlow, Redeemed};
-use aeacus::methods::{NotUsed, email_code, magic_link};
 use aeacus::store::{
     AuditLog, Changed, EmailClaim, Ended, Expired, Expiry, Grant, Identities, Kept, Link, Linked, NewUser, Outlived,
     RefreshTokenOwner, Removal, Rotation, Sessions, SignOutScope, UserAfter, UserChange, Users,
@@ -41,7 +40,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{AUDIENCE, Backend, Db, ISSUER, JWKS, Later, Outbox, SITE, TestStore, entry, notice};
+use super::{AUDIENCE, Backend, Db, ISSUER, JWKS, Later, Outbox, SITE, TestStore, emails, entry};
 
 /// What the address a probe names is, or what is true of the server, when the probe is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +148,7 @@ impl Probe {
 #[async_trait]
 pub trait Part: Send + Sync {
     /// The method, on the harness's store and mailer.
-    fn method(&self, store: &Arc<Recording>, mailer: Arc<dyn Mailer>) -> Arc<dyn SignInMethod>;
+    fn method(&self, store: &Arc<Recording>) -> Arc<dyn SignInMethod>;
     /// The second step, if the part is one's: asked after the part's method.
     fn second_step(&self, _store: &Arc<Recording>) -> Option<Arc<dyn SecondStep>> {
         None
@@ -498,7 +497,8 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation, sig
         keys: Arc::new(keys),
         // What the request leaves to do is never run: it comes after the answer, which is all that is judged.
         background: Arc::new(Later::default()),
-        notice: notice(mailer.clone()),
+        mailer: mailer.clone(),
+        emails: emails(),
     };
     let mut builder = AuthService::builder(config, required);
     if sign_up == SignUp::Invitation {
@@ -507,9 +507,7 @@ fn server(store: &Arc<Recording>, parts: &[&dyn Part], situation: Situation, sig
     if let Some(second) = parts.iter().find_map(|part| part.second_step(store)) {
         builder = builder.second_step(second);
     }
-    let service = builder
-        .methods(parts.iter().map(|part| part.method(store, mailer.clone())))
-        .build();
+    let service = builder.methods(parts.iter().map(|part| part.method(store))).build();
     Arc::new(service.unwrap())
 }
 
@@ -552,7 +550,11 @@ async fn send(db: &Db, parts: &[&dyn Part], probe: &Probe, situation: Situation,
         while service.core().email_limiter.allow(now) {}
     }
 
-    let mut request = Request::builder().method(probe.method).uri(&probe.uri);
+    // A language the service has: it changes no answer, and no store call.
+    let mut request = Request::builder()
+        .method(probe.method)
+        .uri(&probe.uri)
+        .header("accept-language", "el");
     let mut body = probe
         .body
         .as_ref()
@@ -613,9 +615,8 @@ const REQUEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef012345678
 
 #[async_trait]
 impl Part for EmailCodePart {
-    fn method(&self, store: &Arc<Recording>, mailer: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
-        let template = EmailTemplate::new("Your code", "{{ code }}", email_code::VARIABLES).unwrap();
-        Arc::new(EmailCode::new(store.clone(), mailer, template, EmailCodeSettings::default()).unwrap())
+    fn method(&self, store: &Arc<Recording>) -> Arc<dyn SignInMethod> {
+        Arc::new(EmailCode::new(store.clone(), EmailCodeSettings::default()).unwrap())
     }
 
     fn probes(&self, email: &str) -> Vec<Probe> {
@@ -654,11 +655,8 @@ const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
 #[async_trait]
 impl Part for MagicLinkPart {
-    fn method(&self, store: &Arc<Recording>, mailer: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
-        let template = |subject| EmailTemplate::new(subject, "{{ link }}", magic_link::VARIABLES).unwrap();
-        let (sign_in, confirmation) = (template("Sign in"), template("Confirm your address"));
-        let settings = MagicLinkSettings::default();
-        Arc::new(MagicLink::new(store.clone(), mailer, sign_in, confirmation, settings).unwrap())
+    fn method(&self, store: &Arc<Recording>) -> Arc<dyn SignInMethod> {
+        Arc::new(MagicLink::new(store.clone(), MagicLinkSettings::default()).unwrap())
     }
 
     fn probes(&self, email: &str) -> Vec<Probe> {

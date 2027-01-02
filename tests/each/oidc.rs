@@ -18,7 +18,7 @@ use crate::common::leaks::{Part, Probe, Recording, Rule, check};
 use crate::common::provider::*;
 use crate::common::tokens::{compact, encoded as base64url};
 use crate::common::*;
-use aeacus::core::ports::{Clock, Mailer};
+use aeacus::core::ports::Clock;
 use aeacus::methods::oidc::{Protocol, Provider};
 use aeacus::{Oidc, Secret, SignInMethod};
 use base64::Engine;
@@ -1808,7 +1808,7 @@ async fn a_host_with_the_crate_s_cookies_signs_in_proves_again_and_links_with_no
 struct OidcPart;
 
 impl Part for OidcPart {
-    fn method(&self, store: &Arc<Recording>, _: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
+    fn method(&self, store: &Arc<Recording>) -> Arc<dyn SignInMethod> {
         Arc::new(Oidc::new(store.clone(), settings()).unwrap().landing(Arc::new(Host)))
     }
 

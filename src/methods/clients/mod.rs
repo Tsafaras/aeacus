@@ -46,7 +46,7 @@ use crate::core::input::text;
 use crate::core::jwt::{Token, audiences, es256};
 use crate::core::model::{Json, User};
 use crate::core::secret::{Secret, sha256_hex};
-use crate::core::service::{ClientToken, Core, Delegated};
+use crate::core::service::{Change, ClientToken, Core, Delegated};
 
 #[cfg(feature = "axum")]
 mod http;
@@ -56,8 +56,6 @@ use store::{Added, Assertion, Client, ClientStore, Credential, Found, NewClient}
 
 /// Its name: in the audit log, and `GET /settings`.
 pub const NAME: &str = "clients";
-/// What the notice of one added or removed calls it.
-const TITLE: &str = "API client";
 /// RFC 6749 section 4.4.2's grant: a client's key.
 pub const CLIENT_CREDENTIALS: &str = "client_credentials";
 /// RFC 8693 section 2.1's grant: an issuer's token.
@@ -116,7 +114,7 @@ pub struct ClientSettings {
 }
 
 impl ClientSettings {
-    fn unnamed() -> Self {
+    pub(crate) fn unnamed() -> Self {
         Self::new(&[])
     }
 
@@ -833,7 +831,7 @@ impl Clients {
         let made = made.await;
         core.refused(origin, "client_add_refused", trail, &made).await;
         if made.is_ok() {
-            core.notify(user, "added", TITLE);
+            core.notify(user, Change::Added, NAME, "");
         }
         made.map(|client| shown(&client))
     }
@@ -850,7 +848,7 @@ impl Clients {
         let revoked = revoked.await.map(|_| ());
         core.refused(origin, "client_revoke_refused", trail, &revoked).await;
         if revoked.is_ok() {
-            core.notify(user, "removed", TITLE);
+            core.notify(user, Change::Removed, NAME, "");
         }
         revoked
     }

@@ -1,7 +1,8 @@
 # Getting started
 
 The host builds an `AuthService` from the pieces it wants, and serves it as an `axum` router. The crate
-starts no task, reads no file and no environment variable by itself: every piece is named in code.
+starts no task, reads no file and no environment variable by itself: every piece is named in code, and the settings may be
+read [from a file](#settings-from-a-file).
 
 ## The smallest server
 
@@ -14,9 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aeacus::core::allow::AllowList;
+use aeacus::core::emails::Emails;
 use aeacus::core::ports::LogMailer;
-use aeacus::core::service::{ATTEMPT_VARIABLES, NOTICE_VARIABLES, Notice, Required};
-use aeacus::core::template::EmailTemplate;
+use aeacus::core::service::Required;
 use aeacus::runtime::{Spawn, delete_expired_every};
 use aeacus::store::sqlite::{self, SqliteStore};
 use aeacus::{AuthConfig, AuthService, JwkKeys, Oidc, OidcSettings, Provider, Secret};
@@ -41,12 +42,10 @@ let required = Required {
     // The signing key: made in this file at the first start, readable by its owner alone.
     keys: Arc::new(JwkKeys::from_file(Path::new("signing.jwks"), None)?),
     background: Arc::new(work.clone()),
-    // The e-mails about a user's account. `LogMailer` sends nothing, and logs that it did not.
-    notice: Notice {
-        mailer: Arc::new(LogMailer),
-        template: EmailTemplate::new("Your ways in", "{{ kind }} was {{ change }}.", NOTICE_VARIABLES)?,
-        attempt: EmailTemplate::new("A sign-in attempt", "{{ event }} Method: {{ method }}.", ATTEMPT_VARIABLES)?,
-    },
+    // What tells a user of a change to its account. `LogMailer` sends nothing, and logs that it did not.
+    mailer: Arc::new(LogMailer),
+    // The crate's own texts, in English and in Greek: "The e-mails" says how to change them.
+    emails: Emails::default(),
 };
 let service = Arc::new(
     AuthService::builder(config, required)
@@ -101,23 +100,16 @@ postgres::migrate(&pool, &[postgres::EMAIL_CODE, postgres::MAGIC_LINK]).await?;
 let store = Arc::new(PgStore::new(pool.clone()));
 ```
 
-**E-mailed codes and links** take a mailer and the host's templates:
+**E-mailed codes and links** need a mail server, named in `Required`. [What they say](emails.md) is written already:
 
 ```rust
-let mailer: Arc<dyn Mailer> = Arc::new(SmtpMailer::new("smtp://mail:25", "App <app@example.com>")?);
-let code = EmailCode::new(
-    store.clone(),
-    mailer.clone(),
-    EmailTemplate::new("Your code", &std::fs::read_to_string("code.html")?, email_code::VARIABLES)?,
-    EmailCodeSettings::default(),
-)?;
-let link = MagicLink::new(
-    store.clone(),
-    mailer.clone(),
-    EmailTemplate::new("Sign in", &std::fs::read_to_string("link.html")?, magic_link::VARIABLES)?,
-    EmailTemplate::new("Confirm your address", &std::fs::read_to_string("confirm.html")?, magic_link::VARIABLES)?,
-    MagicLinkSettings::default(),
-)?;
+let code = EmailCode::new(store.clone(), EmailCodeSettings::default())?;
+let link = MagicLink::new(store.clone(), MagicLinkSettings::default())?;
+let required = Required {
+    mailer: Arc::new(SmtpMailer::new("smtp://mail:25", "App <app@example.com>")?),
+    emails: Emails { app_name: Some("Acme".to_owned()), ..Emails::default() },
+    // ... the rest as above.
+};
 ```
 
 **Everything else is a line of the builder.** At least one method is needed; each has its tables, passed
@@ -237,37 +229,49 @@ let app = Router::new()
 
 ## Settings from a file
 
-`AuthConfig` and each method's settings implement `serde::Deserialize`, so a host can read them with
-whatever it already uses:
+`Settings::load()` reads every setting from `aeacus.toml`, in the folder the server runs in, and `Settings::read(path)`
+from any other file:
 
 ```toml
-[auth]
+[auth]                    # `AuthConfig`
 issuer = "https://example.com/auth/v1"
 site_url = "https://example.com"
 audience = "https://api.example.com"
 access_token_lifetime = 600
 
-[email_code]
+[emails]                  # `Emails`: see "The e-mails"
+app_name = "Acme"
+
+[email_code]              # `EmailCodeSettings`
 attempts = 3
+
+[totp]                    # `TotpSettings`
+issuer = "Acme"
 ```
 
 ```rust
-#[derive(serde::Deserialize)]
-struct Settings {
-    auth: AuthConfig,
-    #[serde(default)]
-    email_code: EmailCodeSettings,
-}
-let settings: Settings = toml::from_str(&std::fs::read_to_string("server.toml")?)?;
+let settings = aeacus::Settings::load()?;
+let required = Required { emails: settings.emails, /* ... the rest as above */ };
+let service = AuthService::builder(settings.auth, required)
+    .method(Arc::new(EmailCode::new(store.clone(), settings.email_code)?))
 ```
 
-- A field has its Rust name, and an unknown field is an error.
+The sections are `auth`, `emails`, `email_code`, `magic_link`, and with their features `passkeys`, `totp`, `oidc` and
+`clients`.
+
+- **A section turns nothing on.** The host names its methods in code, and gives each its settings. `[auth]` must be there.
+  `passkeys` and `totp`, in which the host names something, are `None` without their section.
+- A field has its Rust name. An unknown field is an error, and so is an unknown section, or one of a feature that is off.
 - A length of time is in whole seconds.
 - A field left out has the default of the type's `new` or `default`. What `new` takes is refused if missing,
   but for `ClientSettings`' scopes: without them there are none.
 - What is read is checked as what is built in code is, when the service or the method is made.
 - Nothing secret is read. A file that names `OidcSettings::providers`, which hold client secrets, is
-  refused: add them in code (`OidcSettings { providers, ..read }`).
+  refused: add them in code (`OidcSettings { providers, ..settings.oidc }`).
+
+**In a file of the host's own**, whatever its format, each type is nested as it is: `AuthConfig`, `Emails` and each
+method's settings implement `serde::Deserialize`. A relative path in `Emails` then starts where the server runs, or at the
+`folder` the host sets.
 
 ## In the host's tests
 

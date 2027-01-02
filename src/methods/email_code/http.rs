@@ -25,7 +25,7 @@ pub(super) fn routes(method: Arc<EmailCode>, core: Arc<Core>) -> Vec<(&'static s
 
 /// The answer names the request, which tries its code: never cached (`no_store`).
 async fn request(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
-    let from = origin(&core.config, &headers);
+    let from = origin(&core, &headers);
     let asked = match (parse(&body), bearer(&headers)) {
         // Signed in, maybe: a code to prove the caller again.
         (Ok(request), Some(bearer)) => method.request_again(&core, from, request, &bearer).await,
@@ -36,14 +36,14 @@ async fn request(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> 
 }
 
 async fn resend(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
-    let asked = parse(&body).and_then(|request| method.resend(&core, origin(&core.config, &headers), request));
+    let asked = parse(&body).and_then(|request| method.resend(&core, origin(&core, &headers), request));
     no_store(respond(asked))
 }
 
 async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let session = match parse(&body) {
         Ok(request) => {
-            let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+            let (from, bearer) = (origin(&core, &headers), bearer(&headers));
             method.verify(&core, from, request, bearer.as_ref()).await
         }
         Err(error) => Err(error),

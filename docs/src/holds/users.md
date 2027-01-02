@@ -103,20 +103,20 @@ only to whoever passed the first. A way in that is two factors by itself (a pass
 
 ## What the user is told
 
-**Every way in added or removed** is an audit entry and an e-mail to the user (`Notice`, not optional; ASVS
-6.3.7), to an unconfirmed address too. A host with no mail server names `core::ports::LogMailer`, which
-sends nothing and logs that it did not, without the body or the address.
+**Every way in added or removed**, and every second step and client, is an audit entry and an e-mail to the user, which
+no setting turns off (ASVS 6.3.7), to an unconfirmed address too. A host with no mail server names
+`core::ports::LogMailer`, which sends nothing and logs that it did not, without the body or the address.
 
-**A suspicious sign-in attempt** is an e-mail of its own template (`Notice::attempt`; ASVS 6.3.5). Each
-event has a setting:
+**A suspicious sign-in attempt** is an e-mail of its own (ASVS 6.3.5). Each event has a setting, and its key in the logs
+is that of [its sentence](../emails.md#each-e-mail):
 
-| `event` in the e-mail | In the logs | Sent when | Setting |
-|---|---|---|---|
-| The right code was entered after one or more wrong ones. | `after_failed_tries` | an e-mailed code is right after wrong tries at the same code | `notify_after_failed_tries`: on |
-| It was the first sign-in in a long time. | `after_away` | a session is made, and the last sign-in is older than the setting | `notify_after_away`: 90 days; none, never |
-| The second step was tried with a wrong code. | `second_step_failed` | whoever passed the first step gets the second wrong; the first time in a run | `notify_second_step_failed`: on |
-| The sign-in was on a new browser or device. | `new_device` | a session is made on a browser and system none of the user's live sessions is on | `notify_new_device`: on, but silent while `session_device_name` is off |
-| The sign-in was from a new network address. | `new_address` | a session is made from an address none of them was last used from | `notify_new_address`: off; needs `session_address` |
+| Event | Sent when | Setting |
+|---|---|---|
+| `after_failed_tries` | an e-mailed code is right after wrong tries at the same code | `notify_after_failed_tries`: on |
+| `after_away` | a session is made, and the last sign-in is older than the setting | `notify_after_away`: 90 days; none, never |
+| `second_step_failed` | whoever passed the first step gets the second wrong; the first time in a run | `notify_second_step_failed`: on |
+| `new_device` | a session is made on a browser and system none of the user's live sessions is on | `notify_new_device`: on, but silent while `session_device_name` is off |
+| `new_address` | a session is made from an address none of them was last used from | `notify_new_address`: off; needs `session_address` |
 
 - ASVS gives no figures: one failed try and ninety days are the crate's own choice.
 - Each follows a proof that was checked, so a stranger who knows only an address causes none.
@@ -125,6 +125,8 @@ event has a setting:
 - A code whose tries ran out tells nothing: anyone can ask for one to an address, and guess at it. The audit log
   has it. Such guesses are not counted at the user's own code, so they are not told with its sign-in either.
 - One sign-in can set off more than one.
+- **Every notice is in the user's own language, or in the default one**, never in
+  [the request's](../emails.md#which-language).
 
 ## Metadata
 

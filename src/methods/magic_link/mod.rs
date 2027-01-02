@@ -22,18 +22,17 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use super::{CODE_REUSED, NotUsed, Proof, Recipient, SignInMethod, again, caller, fits, recipient, session_of};
+use super::{CODE_REUSED, NotUsed, Proof, Recipient, SignInMethod, again, caller, recipient, session_of};
 use crate::core::audit::{Origin, Trail, Who};
 use crate::core::config::{AuthConfig, seconds, within};
+use crate::core::emails::Kind;
 use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::input::{self, secret_text, text};
 use crate::core::model::{EMAIL, SignedIn, User};
-use crate::core::ports::{Email, Mailer};
 use crate::core::redirect::{action_link, landing};
 use crate::core::secret::{Secret, random_hex, sha256_hex};
 use crate::core::service::Core;
-use crate::core::template::EmailTemplate;
 use crate::store::Grant;
 
 #[cfg(feature = "axum")]
@@ -44,8 +43,6 @@ use store::{AfterLink, CodeOutcome, MagicLinkStore, NewFlow, Redeemed};
 
 /// The method's name: in a session's steps, the audit log and `GET /settings`.
 pub const NAME: &str = "magic_link";
-/// The variables its e-mails' templates may use.
-pub const VARIABLES: &[&str] = &["link", "email", "site_url", "redirect_to", "lifetime_minutes"];
 /// What marks a link's token as one whose opening gives a code, not a session.
 pub const PKCE_PREFIX: &str = "pkce_";
 
@@ -83,18 +80,11 @@ impl Default for MagicLinkSettings {
     }
 }
 
-/// Links: their store, their e-mails (none when only an admin makes links) and the settings.
+/// Links: their store, whether users ask for them or only an admin makes them, and the settings.
 pub struct MagicLink {
     store: Arc<dyn MagicLinkStore>,
-    emails: Option<Emails>,
+    public: bool,
     settings: MagicLinkSettings,
-}
-
-/// The mailer, and the templates of the e-mail that signs in and of the one that confirms an address.
-struct Emails {
-    mailer: Arc<dyn Mailer>,
-    sign_in: EmailTemplate,
-    confirmation: EmailTemplate,
 }
 
 /// `POST /magic-link` and `POST /magic-link/resend`.
@@ -194,45 +184,31 @@ fn invalid_grant() -> AuthError {
 }
 
 impl MagicLink {
-    /// The method, with its store, the mailer, the templates of its two e-mails (made with
-    /// [`VARIABLES`]) and its settings, which are refused if they aren't safe.
-    pub fn new(
-        store: Arc<dyn MagicLinkStore>,
-        mailer: Arc<dyn Mailer>,
-        sign_in: EmailTemplate,
-        confirmation: EmailTemplate,
-        settings: MagicLinkSettings,
-    ) -> Result<Self, String> {
+    /// The method, with its store and its settings, which are refused if they aren't safe.
+    pub fn new(store: Arc<dyn MagicLinkStore>, settings: MagicLinkSettings) -> Result<Self, String> {
         settings.validate()?;
-        fits(&sign_in, VARIABLES, &["link"])?;
-        fits(&confirmation, VARIABLES, &["link"])?;
-        let emails = Some(Emails {
-            mailer,
-            sign_in,
-            confirmation,
-        });
         Ok(Self {
             store,
-            emails,
+            public: true,
             settings,
         })
     }
 
-    /// Links an admin makes alone: no e-mail, so no mailer or templates. It has `POST /admin/magic-links`
+    /// Links an admin makes alone, none of them e-mailed. It has `POST /admin/magic-links`
     /// and `POST /magic-link/verify` only, and `GET /settings` does not list it: a host that signs users
     /// in by code alone keeps an admin's way to a session.
     pub fn admin_links(store: Arc<dyn MagicLinkStore>, settings: MagicLinkSettings) -> Result<Self, String> {
         settings.validate()?;
         Ok(Self {
             store,
-            emails: None,
+            public: false,
             settings,
         })
     }
 
     /// Whether users ask for links themselves.
     pub fn is_public(&self) -> bool {
-        self.emails.is_some()
+        self.public
     }
 
     /// `POST /magic-link`: e-mails a link to a user's confirmed address, or one signing up, once the request is answered. A
@@ -268,7 +244,7 @@ impl MagicLink {
         };
         let mut trail = Trail::of(caller.0.id).with("method", NAME).with("again", true);
         let sent = match again(core, caller, &mut trail) {
-            Ok(to) => self.send(core, to, asked, false, &mut trail).await,
+            Ok(to) => self.send(core, origin, to, asked, false, &mut trail).await,
             Err(refused) => Err(refused),
         };
         let (done, refused) = ("sign_in_requested", "sign_in_request_refused");
@@ -313,7 +289,11 @@ impl MagicLink {
         let (method, work_core) = (self.clone(), core.clone());
         core.after_answer(async move {
             let sent = match recipient(&work_core, origin, &asked.email, confirmation, &mut trail).await {
-                Ok(Some(to)) => method.send(&work_core, to, asked, confirmation, &mut trail).await,
+                Ok(Some(to)) => {
+                    method
+                        .send(&work_core, origin, to, asked, confirmation, &mut trail)
+                        .await
+                }
                 Ok(None) => Ok(()),
                 Err(failed) => Err(failed),
             };
@@ -327,15 +307,12 @@ impl MagicLink {
     async fn send(
         &self,
         core: &Core,
+        origin: Origin,
         to: Recipient,
         asked: Asked,
         confirmation: bool,
         trail: &mut Trail,
     ) -> Result<(), AuthError> {
-        // Refused by `asked` before this.
-        let Some(emails) = &self.emails else {
-            return Ok(());
-        };
         let Asked { challenge, page, .. } = asked;
         let flow = Some(NewFlow {
             id: Uuid::new_v4(),
@@ -355,25 +332,15 @@ impl MagicLink {
             .await
             .map_err(|error| AuthError::from_store(error, "Error sending magic link email"))?;
         let link = action_link(&core.config.issuer, token.expose(), confirmation, &page);
-        let template = if confirmation {
-            &emails.confirmation
-        } else {
-            &emails.sign_in
-        };
+        let kind = if confirmation { Kind::Confirm } else { Kind::Link };
         let minutes = (self.settings.lifetime.as_secs() / 60).to_string();
-        let html = template.render(&[
-            ("link", &link),
-            ("email", &to.user.email),
-            ("site_url", &core.config.site_url),
+        let values = [
+            ("link", link.as_str()),
             ("redirect_to", &page),
             ("lifetime_minutes", &minutes),
-        ]);
-        let email = Email {
-            to: to.user.email.clone(),
-            subject: template.subject().to_owned(),
-            html: Secret::new(html),
-        };
-        if let Err(error) = emails.mailer.send(email).await {
+        ];
+        let email = core.email(&to.user, origin, kind, &values);
+        if let Err(error) = core.mailer.send(email).await {
             tracing::error!(user_id = %to.user.id, error, "sending a link failed");
             return trail.refuse("send_failed", Ok(()));
         }
@@ -723,10 +690,6 @@ impl Proof for TradeProof {
 impl SignInMethod for MagicLink {
     fn name(&self) -> &'static str {
         NAME
-    }
-
-    fn title_of(&self, _: &str) -> &str {
-        "E-mailed link"
     }
 
     /// `otp`: no value of RFC 8176's registry names a secret e-mailed and opened. The link's token is

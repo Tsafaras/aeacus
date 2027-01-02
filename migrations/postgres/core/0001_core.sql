@@ -19,6 +19,9 @@ CREATE TABLE auth.users (
     -- When an e-mail was last sent to the address, by any method: one in an interval.
     email_sent_at timestamptz,
     last_sign_in_at timestamptz,
+    -- The language of the user's e-mails, a tag (RFC 5646) of one the host has texts in: learned at a sign-in,
+    -- or chosen by the user. Null until then.
+    language text,
     user_metadata jsonb NOT NULL DEFAULT '{}',
     app_metadata jsonb NOT NULL DEFAULT '{}',
     -- A ban's end: the zero time (the epoch) for a ban with no end, and for a user never banned.

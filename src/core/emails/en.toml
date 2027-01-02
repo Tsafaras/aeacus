@@ -1,0 +1,51 @@
+# The e-mails in English, which has every key there is. To change one, copy its line into `aeacus.toml`, under its
+# section's name with `emails.en.` before it: `[emails.en.code]`. The bodies, the same in each language, are in `mod.rs`.
+
+[code]
+subject = "Your {{ app_name }} code"
+intro = "Your code for {{ app_name }} is:"
+
+[link]
+subject = "Sign in to {{ app_name }}"
+intro = "Press the button to sign in to {{ app_name }} as {{ email }}."
+button = "Sign in"
+
+[confirm]
+subject = "Confirm your address for {{ app_name }}"
+intro = "Press the button to confirm that {{ email }} is yours, and to sign in to {{ app_name }}."
+button = "Confirm"
+
+[change]
+subject = "Your {{ app_name }} account has changed"
+intro = "This is about your {{ app_name }} account, {{ email }}."
+added = "Added to your account: {{ way }}."
+removed = "Removed from your account: {{ way }}."
+
+[attempt]
+subject = "A sign-in attempt at {{ app_name }}"
+intro = "There was a sign-in attempt at {{ app_name }} for {{ email }}."
+how = "Method: {{ method }}."
+was_you = "If this was you, there is nothing to do."
+
+# Said by several e-mails (`mod.rs` says which). Changed here, in each of them; under an e-mail's own section, in that
+# one alone.
+[shared]
+expiry = "It can be used once, within {{ lifetime_minutes }} minutes."
+ignore = "If you did not ask for it, ignore this e-mail."
+not_you = "If this was not you, sign in to {{ site_url }}, end your other sessions and check your ways to sign in."
+
+[events]
+after_failed_tries = "The right code was entered after one or more wrong ones."
+after_away = "It was the first sign-in in a long time."
+second_step_failed = "The second step was tried with a wrong code."
+new_device = "The sign-in was on a new browser or device."
+new_address = "The sign-in was from a new network address."
+
+[words]
+email = "E-mail"
+email_code = "E-mailed code"
+magic_link = "E-mailed link"
+passkeys = "Passkey"
+oidc = "Provider account"
+totp = "Authenticator app"
+clients = "API client"

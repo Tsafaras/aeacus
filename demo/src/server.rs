@@ -10,18 +10,16 @@ use aeacus::cookies::SessionCookies;
 use aeacus::core::audit::Origin;
 use aeacus::core::error::StoreError;
 use aeacus::core::model::{Identity, SignedIn};
-use aeacus::core::ports::{Invitations, Mailer};
-use aeacus::core::service::{ATTEMPT_VARIABLES, Core, NOTICE_VARIABLES, Notice, Required};
-use aeacus::core::template::EmailTemplate;
+use aeacus::core::ports::Invitations;
+use aeacus::core::service::{Core, Required};
 use aeacus::methods::email_code::VerifyCodeRequest;
 use aeacus::methods::oidc::Landing;
-use aeacus::methods::{email_code, magic_link};
 use aeacus::runtime::Spawn;
 use aeacus::smtp::SmtpMailer;
 use aeacus::store::postgres::{self, PgStore};
 use aeacus::{
-    AuthConfig, AuthError, AuthService, EmailCode, EmailCodeSettings, JwkKeys, MagicLink, MagicLinkSettings, Oidc,
-    OidcSettings, PasskeySettings, Passkeys, Provider, Secret, SignUp, Totp, TotpKeys, TotpSettings,
+    AuthConfig, AuthError, AuthService, EmailCode, JwkKeys, MagicLink, Oidc, OidcSettings, PasskeySettings, Passkeys,
+    Provider, Secret, Settings, SignUp, Totp, TotpKeys,
 };
 use axum::Router;
 use axum::body::Body;
@@ -29,7 +27,7 @@ use axum::handler::Handler;
 use std::net::SocketAddr;
 
 use axum::extract::ConnectInfo;
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, SET_COOKIE, USER_AGENT};
+use axum::http::header::{ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, SET_COOKIE, USER_AGENT};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request};
 use axum::middleware::Next;
@@ -54,18 +52,6 @@ const CLIENT_ADDRESS: &str = "x-demo-client-address";
 /// The request a code was asked for by: the code is tried with it, and it is sent when asking again.
 const CODE_REQUEST_COOKIE: &str = "demo_code_request";
 
-const CODE_EMAIL: &str = "<p>Your code for {{ site_url }}: <strong>{{ code }}</strong>. \
-    It is good for {{ lifetime_minutes }} minutes.</p>";
-const LINK_EMAIL: &str = "<p><a href=\"{{ link }}\">Sign in to {{ site_url }}</a>. \
-    The link is good for {{ lifetime_minutes }} minutes.</p>";
-const CONFIRM_EMAIL: &str = "<p><a href=\"{{ link }}\">Confirm {{ email }}</a> for {{ site_url }}. \
-    The link is good for {{ lifetime_minutes }} minutes.</p>";
-const NOTICE_EMAIL: &str = "<p>How {{ email }} signs in to {{ site_url }} has changed: {{ kind }} was {{ change }}. \
-    If this was not you, end your sessions and check your ways in.</p>";
-const ATTEMPT_EMAIL: &str = "<p>There was a sign-in attempt at {{ site_url }} for {{ email }}. {{ event }} \
-    Method: {{ method }}.</p><p>If this was you, there is nothing to do. If it was not, end your sessions and check \
-    your ways in.</p>";
-
 /// aeacus's API as the server functions call it, and the site it serves.
 #[derive(Clone)]
 pub struct Api {
@@ -86,10 +72,11 @@ pub struct Methods {
     pub totp: Arc<Totp>,
 }
 
-/// What a browser's request says of where it comes from, which the API keeps with a session: its
-/// `User-Agent`, and the address the demo wrote. The API is called in the process, so they are passed on.
+/// What a browser's request says of where it comes from, which the API keeps with a session, its `User-Agent` and
+/// the address the demo wrote; and the language it asks for, which an e-mail is in. The API is called in the
+/// process, so they are passed on.
 fn seen(headers: &HeaderMap) -> HeaderMap {
-    let passed_on = [USER_AGENT.as_str(), CLIENT_ADDRESS].into_iter();
+    let passed_on = [USER_AGENT.as_str(), ACCEPT_LANGUAGE.as_str(), CLIENT_ADDRESS].into_iter();
     passed_on
         .filter_map(|name| Some((HeaderName::from_static(name), headers.get(name)?.clone())))
         .collect()
@@ -174,7 +161,7 @@ impl Api {
 
     /// Where the request a server function answers came from, for the audit log and the session.
     pub fn origin(&self) -> Origin {
-        aeacus::http::origin(self.service.config(), &headers())
+        aeacus::http::origin(self.service.core(), &headers())
     }
 
     /// What a code typed got, with the request the browser asked for it by: for the user signed in, who
@@ -377,8 +364,9 @@ pub async fn run() -> Result<(), String> {
     let address = options.site_addr;
     // `localhost` rather than the address bound: the origin the browser, and WebAuthn, see.
     let site = format!("http://localhost:{}", address.port());
-    let cookies = SessionCookies::new(&auth_config(&site));
-    let (service, methods) = auth_service(&site, &cookies).await?;
+    let settings = settings(&site)?;
+    let cookies = SessionCookies::new(&settings.auth);
+    let (service, methods) = auth_service(&site, settings, &cookies).await?;
     let service = Arc::new(service);
     let api = Api {
         router: aeacus::http::router(service.clone()),
@@ -432,7 +420,11 @@ async fn client_address(
 
 /// aeacus's ways to sign in (a code, a link, a passkey, and the providers set up), and the second step offered, on PostgreSQL,
 /// e-mailing through SMTP (Mailpit, locally).
-async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<(AuthService, Methods), String> {
+async fn auth_service(
+    site: &str,
+    settings: Settings,
+    cookies: &SessionCookies,
+) -> Result<(AuthService, Methods), String> {
     let pool = postgres::connect(&setting("DATABASE_URL")?, 5)
         .await
         .map_err(|error| format!("PostgreSQL: {error}"))?;
@@ -449,27 +441,15 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<(AuthServi
     .await
     .map_err(|error| format!("migrations: {error}"))?;
     let store = Arc::new(PgStore::new(pool));
-    let mailer: Arc<dyn Mailer> = Arc::new(SmtpMailer::new(&setting("SMTP_URL")?, &setting("MAIL_FROM")?)?);
-    let code = EmailCode::new(
-        store.clone(),
-        mailer.clone(),
-        EmailTemplate::new("Your code", CODE_EMAIL, email_code::VARIABLES)?,
-        EmailCodeSettings::default(),
-    )?;
-    let link = MagicLink::new(
-        store.clone(),
-        mailer.clone(),
-        EmailTemplate::new("Sign in", LINK_EMAIL, magic_link::VARIABLES)?,
-        EmailTemplate::new("Confirm your address", CONFIRM_EMAIL, magic_link::VARIABLES)?,
-        MagicLinkSettings::default(),
-    )?;
+    let code = EmailCode::new(store.clone(), settings.email_code)?;
+    let link = MagicLink::new(store.clone(), settings.magic_link)?;
     // WebAuthn Level 3 section 4 (RP ID): an origin "whose host is localhost and its scheme is http"
     // is allowed, so the RP ID `localhost` works without TLS.
     let mut passkey_settings = PasskeySettings::new("localhost", &[site]);
     passkey_settings.rp_name = Some("aeacus demo".to_owned());
     let passkeys = Passkeys::new(store.clone(), passkey_settings)?;
     let keys = TotpKeys::new(vec![("demo".to_owned(), totp_key()?)])?;
-    let totp = Totp::new(store.clone(), keys, TotpSettings::new("aeacus demo"))?;
+    let totp = Totp::new(store.clone(), keys, settings.totp.ok_or("aeacus.toml has no [totp]")?)?;
     let required = Required {
         store: store.clone(),
         // A key made at each start: none is kept in the repository, and an access token of an earlier
@@ -477,13 +457,10 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<(AuthServi
         keys: Arc::new(JwkKeys::from_json(&JwkKeys::generate()?, None)?),
         // The work a request leaves once answered, on the server's runtime.
         background: Arc::new(Spawn::default()),
-        notice: Notice {
-            mailer: mailer.clone(),
-            template: EmailTemplate::new("Your ways in", NOTICE_EMAIL, NOTICE_VARIABLES)?,
-            attempt: EmailTemplate::new("A sign-in attempt", ATTEMPT_EMAIL, ATTEMPT_VARIABLES)?,
-        },
+        mailer: Arc::new(SmtpMailer::new(&setting("SMTP_URL")?, &setting("MAIL_FROM")?)?),
+        emails: settings.emails,
     };
-    let mut config = auth_config(site);
+    let mut config = settings.auth;
     let by_invitation = optional("INVITED").is_some();
     if by_invitation {
         config.sign_up = SignUp::Invitation;
@@ -508,7 +485,11 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<(AuthServi
     }));
     if !providers.is_empty() {
         let landed = Arc::new(Landed(cookies.clone()));
-        let oidc = Oidc::new(store.clone(), OidcSettings::new(providers))?.landing(landed);
+        let oidc = OidcSettings {
+            providers,
+            ..settings.oidc
+        };
+        let oidc = Oidc::new(store.clone(), oidc)?.landing(landed);
         builder = builder.method(Arc::new(oidc));
     }
     let methods = Methods {
@@ -526,15 +507,26 @@ async fn auth_service(site: &str, cookies: &SessionCookies) -> Result<(AuthServi
     Ok((service, methods))
 }
 
-/// The settings: the defaults, and a session kept with its device's name and its address, for the
-/// session page to tell sessions apart.
-fn auth_config(site: &str) -> AuthConfig {
-    AuthConfig {
-        client_address_header: Some(CLIENT_ADDRESS.to_owned()),
-        session_device_name: true,
-        session_address: true,
-        ..AuthConfig::new(&format!("{site}{API}"), site, &format!("{site}/resources"))
-    }
+/// The settings' file: read as the demo starts, and in the binary too, since `cargo leptos watch` starts a
+/// server again only when its binary has changed.
+const SETTINGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/aeacus.toml");
+#[used]
+static WATCHED: &str = include_str!("../aeacus.toml");
+
+/// The settings of `demo/aeacus.toml`, with what only the demo knows: where it listens, and the header it
+/// writes.
+fn settings(site: &str) -> Result<Settings, String> {
+    let read = Settings::read(SETTINGS)?;
+    Ok(Settings {
+        auth: AuthConfig {
+            issuer: format!("{site}{API}"),
+            site_url: site.to_owned(),
+            audience: format!("{site}/resources"),
+            client_address_header: Some(CLIENT_ADDRESS.to_owned()),
+            ..read.auth
+        },
+        ..read
+    })
 }
 
 /// The key the second step's secrets are encrypted under: made at the first start and kept in

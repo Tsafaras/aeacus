@@ -36,7 +36,7 @@ fn done(result: Result<(), crate::core::error::AuthError>) -> Response {
 
 async fn enroll(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let enrolled = async {
-        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        let (from, bearer) = (origin(&core, &headers), bearer(&headers));
         method.enroll(&core, from, parse(&body)?, bearer.as_ref()).await
     };
     // A secret is answered here: never stored, and neither is its refusal.
@@ -48,7 +48,7 @@ async fn enroll(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> R
 
 async fn verify(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let verified = async {
-        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        let (from, bearer) = (origin(&core, &headers), bearer(&headers));
         method.verify(&core, from, parse(&body)?, bearer.as_ref()).await
     };
     let answer = |verified: Verified| {
@@ -67,7 +67,7 @@ async fn status(State((method, core)): Of, headers: HeaderMap) -> Response {
 
 async fn recovery_codes(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let renewed = async {
-        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        let (from, bearer) = (origin(&core, &headers), bearer(&headers));
         method
             .renew_recovery_codes(&core, from, parse(&body)?, bearer.as_ref())
             .await
@@ -77,7 +77,7 @@ async fn recovery_codes(State((method, core)): Of, headers: HeaderMap, body: Byt
 
 async fn disable(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let disabled = async {
-        let (from, bearer) = (origin(&core.config, &headers), bearer(&headers));
+        let (from, bearer) = (origin(&core, &headers), bearer(&headers));
         method.disable(&core, from, parse(&body)?, bearer.as_ref()).await
     };
     no_store(done(disabled.await))
@@ -85,7 +85,7 @@ async fn disable(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> 
 
 async fn admin_remove(State((method, core)): Of, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let removed = async {
-        let from = origin(&core.config, &headers);
+        let from = origin(&core, &headers);
         core.authorize_admin(from, bearer(&headers).as_ref()).await?;
         method.admin_remove(&core, from, &id).await
     };

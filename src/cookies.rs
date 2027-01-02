@@ -200,7 +200,7 @@ impl SessionCookies {
             SignedIn::Session(session) => {
                 self.set(answer, session);
                 if let Some(token) = self.held(request) {
-                    let from = origin(&core.config, request);
+                    let from = origin(core, request);
                     if let Err(error) = core.revoke(from, &token, Some(session)).await {
                         tracing::error!(%error, "the session a sign-in took the place of could not be ended");
                     }
@@ -229,7 +229,7 @@ impl SessionCookies {
         answer: &mut HeaderMap,
     ) -> Result<(), AuthError> {
         if let Some(token) = self.held(request) {
-            let from = origin(service.config(), request);
+            let from = origin(service.core(), request);
             service.revoke(from, &token).await?;
         }
         self.clear(answer);
@@ -395,7 +395,7 @@ async fn layer(State((cookies, service, mode)): Layered, mut request: Request, n
             "A request that changes something with the session's cookies comes from the site's own pages",
         ));
     }
-    let from = origin(config, request.headers());
+    let from = origin(service.core(), request.headers());
     // What becomes of the cookies: left (None), set anew (a session), or cleared (no session).
     let (response, renewed) = match cookies.caller(&service, from, access.as_ref(), refresh).await {
         Ok((caller, token, renewed)) => {

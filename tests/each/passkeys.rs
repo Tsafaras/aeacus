@@ -14,7 +14,6 @@ use std::time::Duration;
 use crate::common::leaks::{Part, Probe, Recording, Rule, Situation, check};
 use crate::common::*;
 use aeacus::core::model::User as Account;
-use aeacus::core::ports::Mailer;
 use aeacus::methods::passkeys::store::{NewPasskey, PasskeyStore, Record};
 use aeacus::methods::totp::{Totp, TotpSettings};
 use aeacus::{PasskeySettings, Passkeys, Secret, SignInMethod, TotpKeys};
@@ -1724,7 +1723,7 @@ struct PasskeysPart;
 
 #[async_trait]
 impl Part for PasskeysPart {
-    fn method(&self, store: &Arc<Recording>, _: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
+    fn method(&self, store: &Arc<Recording>) -> Arc<dyn SignInMethod> {
         Arc::new(Passkeys::new(store.clone(), settings()).unwrap())
     }
 

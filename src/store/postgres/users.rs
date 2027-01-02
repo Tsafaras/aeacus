@@ -13,6 +13,7 @@ use super::audit::record;
 use super::{PgStore, at, at_or_never, failed};
 use crate::core::audit::AuditEntry;
 use crate::core::error::StoreError;
+use crate::core::language::Language;
 use crate::core::model::{Ban, EMAIL, Json, User, json_size};
 use crate::store::trace;
 use crate::store::{Changed, EmailClaim, Grant, NewUser, UserAfter, UserChange, Users};
@@ -20,7 +21,7 @@ use crate::store::{Changed, EmailClaim, Grant, NewUser, UserAfter, UserChange, U
 macro_rules! user_columns {
     () => {
         "id, email, confirmed_at, email_sent_at, last_sign_in_at, app_metadata, user_metadata, created_at, \
-         updated_at, banned, banned_until, signed_up"
+         updated_at, banned, banned_until, signed_up, language"
     };
 }
 
@@ -44,6 +45,10 @@ fn user_of(row: &sqlx::postgres::PgRow) -> Result<User, sqlx::Error> {
         updated_at: at(row, "updated_at")?,
         ban: Ban::of(row.try_get("banned")?, at(row, "banned_until")?),
         signed_up: row.try_get("signed_up")?,
+        // One written by other hands, and no tag, is none.
+        language: row
+            .try_get::<Option<String>, _>("language")?
+            .and_then(|tag| tag.parse().ok()),
     })
 }
 
@@ -250,6 +255,15 @@ impl Users for PgStore {
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
+        }
+        if let Some(language) = change.language {
+            trace::query("UPDATE users SET language = $2, updated_at = $3 WHERE id = $1")
+                .bind(id)
+                .bind(language.as_ref().map(Language::as_str))
+                .bind(now.to_sqlx())
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
         }
         if let Some(ban) = change.ban {
             let (banned, banned_until) = ban.kept();

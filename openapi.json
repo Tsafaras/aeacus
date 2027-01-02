@@ -196,6 +196,7 @@
           "app_metadata",
           "banned",
           "ban_seconds_left",
+          "language",
           "last_sign_in_at",
           "created_at",
           "updated_at"
@@ -230,6 +231,16 @@
             "type": "integer",
             "minimum": 0,
             "description": "The seconds a timed ban has left, rounded up; 0 for a ban with no end, and when not banned."
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The language of the user's e-mails, a tag (RFC 5646) of `GET /settings`' `languages`: chosen with `PATCH /me`, or that of the first sign-in since there was none. Null until one is known.",
+            "examples": [
+              "el"
+            ]
           },
           "last_sign_in_at": {
             "type": [
@@ -346,9 +357,23 @@
         "type": "object",
         "required": [
           "methods",
-          "sign_up"
+          "sign_up",
+          "languages"
         ],
         "properties": {
+          "languages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The languages of the e-mails, by their tags (RFC 5646), the default first.",
+            "examples": [
+              [
+                "en",
+                "el"
+              ]
+            ]
+          },
           "sign_up": {
             "type": "string",
             "enum": [
@@ -531,6 +556,13 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The language of the user's e-mails: a tag (RFC 5646), for the one of `GET /settings`' `languages` that matches it (RFC 4647 section 3.4, so that `el-CY` finds `el`), which is saved; none matching is a 400 `invalid_request`, and nothing is saved. Null forgets it, and the next sign-in says it again."
+          },
           "user_metadata": {
             "type": "object",
             "description": "Saved over the keys held; a key with null is removed. The whole, once merged, is 2048 bytes of compact JSON at most, or the settings' number: else a 400 `user_metadata_too_large`, and nothing is saved."
@@ -1415,7 +1447,7 @@
     },
     "/settings": {
       "get": {
-        "summary": "The ways to sign in that are on, each with its terms, and who may sign up.",
+        "summary": "The ways to sign in that are on, each with its terms, who may sign up, and the languages of the e-mails.",
         "responses": {
           "200": {
             "description": "OK",
@@ -1658,7 +1690,7 @@
       },
     "/me": {
       "patch": {
-        "summary": "The caller's user metadata changed.",
+        "summary": "The caller's user metadata, or the language of its e-mails, changed.",
         "security": [
           {
             "bearer": []

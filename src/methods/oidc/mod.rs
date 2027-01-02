@@ -352,7 +352,7 @@ pub struct OidcSettings {
 }
 
 impl OidcSettings {
-    fn unnamed() -> Self {
+    pub(crate) fn unnamed() -> Self {
         Self::new(Vec::new())
     }
 
@@ -1327,9 +1327,8 @@ impl SignInMethod for Oidc {
         self.provider_at(subject).map(|provider| provider.name.as_str())
     }
 
-    fn title_of(&self, subject: &str) -> &str {
-        self.provider_at(subject)
-            .map_or("Provider account", |provider| provider.title.as_str())
+    fn title_of(&self, subject: &str) -> Option<&str> {
+        self.provider_at(subject).map(|provider| provider.title.as_str())
     }
 
     /// A flow goes `kept` after it ran out, answered, traded or not.

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::core::language::Language;
 use crate::core::secret::Secret;
 
 /// A JSON object: metadata, a token's claims, an audit entry's details.
@@ -42,6 +43,8 @@ pub struct User {
     pub ban: Ban,
     /// Made by signing up, not by an admin.
     pub signed_up: bool,
+    /// The language of its e-mails: its first sign-in's since it had none, or the one it chose.
+    pub language: Option<Language>,
 }
 
 /// A user's ban, as an admin set it.
@@ -89,6 +92,7 @@ impl User {
             "app_metadata": self.app_metadata,
             "banned": self.is_banned(now),
             "ban_seconds_left": self.ban_seconds_left(now),
+            "language": self.language,
             "last_sign_in_at": time(self.last_sign_in_at),
             "created_at": self.created_at.to_string(),
             "updated_at": self.updated_at.to_string(),

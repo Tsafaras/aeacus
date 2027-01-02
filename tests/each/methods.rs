@@ -12,7 +12,6 @@ use crate::common::*;
 use aeacus::core::audit::{Trail, Who};
 use aeacus::core::error::StoreError;
 use aeacus::core::model::User as Account;
-use aeacus::core::ports::Mailer;
 use aeacus::core::service::{Core, Required};
 use aeacus::http::{bearer, origin, parse, refuse, respond};
 use aeacus::methods::magic_link::store::{AfterLink, MagicLinkStore, Redeemed};
@@ -147,7 +146,7 @@ async fn fake_sign_in(
     let mut trail = Trail::default();
     let email = request.email.unwrap_or_default();
     let proof = method.check(&core, &email, request.user_id, &mut trail).await;
-    let from = origin(&core.config, &headers);
+    let from = origin(&core, &headers);
     let session = core
         .sign_in(
             from,
@@ -174,7 +173,7 @@ const WITH_FAKE: Methods = Methods {
 struct FakePart;
 
 impl Part for FakePart {
-    fn method(&self, store: &Arc<Recording>, _: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
+    fn method(&self, store: &Arc<Recording>) -> Arc<dyn SignInMethod> {
         Arc::new(Fake { store: store.clone() })
     }
 
@@ -204,7 +203,7 @@ async fn a_method_of_the_host_s_own_is_added_without_changing_the_core() {
     let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
     assert_eq!(
         settings,
-        json!({"methods": {"magic_link": link_terms(), "fake": {"trusts": "anyone"}}, "sign_up": "off"})
+        json!({"methods": {"magic_link": link_terms(), "fake": {"trusts": "anyone"}}, "sign_up": "off", "languages": ["en", "el"]})
     );
     let off = h.ask_code(&user.email).await;
     assert_eq!((off.status, off.text.as_str()), (StatusCode::NOT_FOUND, ""));
@@ -327,7 +326,10 @@ async fn a_server_with_one_method_has_no_route_of_the_other() {
             );
         }
         let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
-        assert_eq!(settings, json!({"methods": {named: terms}, "sign_up": "off"}));
+        assert_eq!(
+            settings,
+            json!({"methods": {named: terms}, "sign_up": "off", "languages": ["en", "el"]})
+        );
         // The method that is on works.
         let user = h.user(json!({})).await;
         if named == "email_code" {
@@ -370,7 +372,7 @@ async fn links_that_are_not_public_are_an_admin_s_alone() {
     let settings = h.send("GET", "/settings", &[], None).await.ok().clone();
     assert_eq!(
         settings,
-        json!({"methods": {"email_code": code_terms()}, "sign_up": "off"})
+        json!({"methods": {"email_code": code_terms()}, "sign_up": "off", "languages": ["en", "el"]})
     );
     let user = h.user(json!({})).await;
     let link = h
@@ -393,7 +395,8 @@ async fn a_host_that_names_no_method_or_nothing_to_ask_is_refused() {
             store: store.clone(),
             keys: Arc::new(keys),
             background: Arc::new(Later::default()),
-            notice: notice(Arc::new(Outbox::default())),
+            mailer: Arc::new(Outbox::default()),
+            emails: emails(),
         };
         let mut config = AuthConfig::new(ISSUER, SITE, AUDIENCE);
         config.sign_up = sign_up;

@@ -12,7 +12,7 @@ use crate::common::leaks::{Part, Probe, Recording, Rule, check};
 use crate::common::*;
 use aeacus::core::audit::Trail;
 use aeacus::core::model::AmrEntry;
-use aeacus::core::ports::{Clock, Mailer};
+use aeacus::core::ports::Clock;
 use aeacus::core::secret::sha256_hex;
 use aeacus::core::service::{Core, Required, Vouched};
 use aeacus::http::{bearer, no_store, origin, parse, refuse_stale, respond};
@@ -87,7 +87,7 @@ async fn provider_sign_in(State((method, core)): Of, headers: HeaderMap, body: B
         amr: None,
         authenticated_at: None,
     });
-    let from = origin(&core.config, &headers);
+    let from = origin(&core, &headers);
     let token = bearer(&headers);
     let session = core
         .sign_in_vouched(from, method.as_ref(), vouched, None, token.as_ref(), Trail::default())
@@ -99,7 +99,7 @@ async fn provider_link(State((method, core)): Of, headers: HeaderMap, body: Byte
     let added = async {
         let caller = core.authenticate(bearer(&headers).as_ref()).await?;
         let vouch: Vouch = parse(&body)?;
-        let from = origin(&core.config, &headers);
+        let from = origin(&core, &headers);
         let identity = core
             .add_identity(from, &caller, method.as_ref(), &vouch.subject)
             .await?;
@@ -215,9 +215,13 @@ async fn a_verified_address_links_the_account_to_its_confirmed_user() {
     let h = harness!(|_| {}, None, WITH_PROVIDER);
     let user = h.user(json!({})).await;
 
-    let session = vouch(&h, &named(&user, "owner"), &user.email.to_uppercase(), true).await;
+    let body = json!({"subject": named(&user, "owner"), "email": user.email.to_uppercase(), "email_verified": true})
+        .to_string();
+    let greek = [("accept-language", "el")];
+    let session = h.send("POST", "/test-provider/sign-in", &greek, Some(&body)).await;
     assert!(session.not_stored());
     let session = session.ok().clone();
+    assert_eq!(session["user"]["language"], "el");
     assert_eq!(session["user"]["id"], user.id.as_str());
     assert_eq!(
         claims_of(session["access_token"].as_str().unwrap())["amr"],
@@ -235,6 +239,7 @@ async fn a_verified_address_links_the_account_to_its_confirmed_user() {
     let added = h.audit(&user.id).await;
     let added = added.iter().find(|entry| entry["action"] == "identity_added").unwrap();
     assert_eq!((&added["kind"], &added["by"]), (&json!(PROVIDER), &json!("sign_in")));
+    // In the default language: the user had none before this sign-in, which may be anyone's.
     assert_eq!(notices(&h, &user.email), [format!("{PROVIDER} added")]);
 }
 
@@ -598,6 +603,7 @@ async fn a_code_is_not_used_up_once_its_address_is_no_way_in() {
         account_role: None,
         limit: None,
         seen: Seen::default(),
+        language: None,
         entry: entry("signed_in"),
     });
     let store = h.store();
@@ -663,7 +669,7 @@ async fn sign_ins_and_removals_at_once_hold_the_rules() {
 struct ProviderPart;
 
 impl Part for ProviderPart {
-    fn method(&self, _: &Arc<Recording>, _: Arc<dyn Mailer>) -> Arc<dyn SignInMethod> {
+    fn method(&self, _: &Arc<Recording>) -> Arc<dyn SignInMethod> {
         Arc::new(Provider { name: PROVIDER })
     }
 
@@ -696,7 +702,8 @@ async fn a_method_named_as_the_address_s_kind_is_refused() {
         store: Arc::new(unreached_store()),
         keys: Arc::new(keys),
         background: Arc::new(Later::default()),
-        notice: notice(Arc::new(Outbox::default())),
+        mailer: Arc::new(Outbox::default()),
+        emails: emails(),
     };
     let refused = AuthService::builder(AuthConfig::new(ISSUER, SITE, AUDIENCE), required)
         .method(Arc::new(Provider { name: "email" }))

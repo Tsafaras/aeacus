@@ -9,7 +9,7 @@ host names its method; any other is a 404 with no body. In the tables, a field w
 | Route | |
 |---|---|
 | `GET /health` | the server's name, version and description |
-| `GET /settings` | the ways to sign in, each with its terms; [who may sign up](holds/users.md#signing-up): `public`, `invitation` or `off`; the second step, if any |
+| `GET /settings` | the ways to sign in, each with its terms; [who may sign up](holds/users.md#signing-up): `public`, `invitation` or `off`; `languages`, [those of the e-mails](emails.md#which-language), the default first; the second step, if any |
 | `GET /.well-known/jwks.json` | the public keys |
 
 ## The caller
@@ -21,7 +21,7 @@ host names its method; any other is a 404 with no body. In the tables, a field w
 | `GET /session` | the caller's sessions, newest first |
 | `DELETE /session/{id}` | one of them ended; fresh proof |
 | `DELETE /session?scope=others\|all` | the others ended, or all (the default); fresh proof |
-| `PATCH /me` | `{user_metadata}`: merged over the keys held, [2,048 bytes at most](holds/users.md#metadata) |
+| `PATCH /me` | `{user_metadata?, language?}`: metadata merged over the keys held, [2,048 bytes at most](holds/users.md#metadata); [the language of the user's e-mails](emails.md#which-language), or `null` to forget it |
 | `GET /me/identities` | the caller's ways in, oldest first |
 | `DELETE /me/identities/{id}` | one removed, never the last; fresh proof |
 
@@ -109,8 +109,8 @@ One of three things, each a 200:
   issued: the one held is good for what needed the proof, and the next renewal's says so. Another user's proof is
   refused (`other_user`), and not used up.
 
-A user is `{id, email, confirmed_at, user_metadata, app_metadata, banned, ban_seconds_left, last_sign_in_at,
-created_at, updated_at}`. `ban_seconds_left` is rounded up, and 0 for a ban with no end. A change that would leave
+A user is `{id, email, confirmed_at, user_metadata, app_metadata, banned, ban_seconds_left, language,
+last_sign_in_at, created_at, updated_at}`. `ban_seconds_left` is rounded up, and 0 for a ban with no end. A change that would leave
 `user_metadata` larger than [its limit](holds/users.md#metadata), the user's or an admin's, is a 400
 `user_metadata_too_large`, and none of it is saved.
 
