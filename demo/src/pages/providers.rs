@@ -52,7 +52,8 @@ pub fn Page() -> impl IntoView {
             "weaker proof again (" <code>"Provider::weak_proof_again"</code> "), a new round trip that "
             "comes back as the account already linked. GitLab's preset takes it too: GitLab does "
             "not record every sign-in, so its sign-in time cannot be held to the proof. Linking "
-            "needs a fresh proof first."
+            "needs a fresh proof first: any of the above, or a passkey."
         </p>
+        <super::passkeys::Again back="/providers" />
     }
 }

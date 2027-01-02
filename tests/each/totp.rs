@@ -529,8 +529,16 @@ async fn turning_it_off_needs_a_code_or_a_recovery_code_not_just_a_session() {
     let on = turn_on(&h, &user).await;
     let off = |body: Value| h.as_user(&on.token, "POST", "/totp/disable", body);
 
-    // A session alone, however freshly proved, turns nothing off.
-    off(json!({})).await.refused(400, "invalid_request");
+    // A session alone turns nothing off, nor does a fresh proof by one factor, made before the step was on.
+    let stale = off(json!({})).await;
+    stale.refused(401, "insufficient_user_authentication");
+    assert!(
+        stale.headers["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .contains("max_age=\"300\"")
+    );
+    off(json!({"code": ""})).await.refused(400, "invalid_request");
     h.call("POST", "/totp/disable", json!({"code": "000000"}))
         .await
         .refused(401, "token_missing");
@@ -602,6 +610,17 @@ async fn an_admin_removes_a_user_s_second_step_and_the_audit_log_says_so() {
         ["Authenticator app added", "Authenticator app removed"]
     );
 
+    // A secret never confirmed is no second step: there is none to remove, and nobody is told of one.
+    let other = h.user(json!({})).await;
+    let session = first(&h, &other).await;
+    let token = session["access_token"].as_str().unwrap();
+    again(&h, &other, token).await.ok();
+    h.as_user(token, "POST", "/totp/enroll", json!({})).await.ok();
+    h.admin("DELETE", &format!("/admin/users/{}/totp", other.id), json!(null))
+        .await
+        .refused(404, "second_step_not_found");
+    assert_eq!(notices(&h, &other.email), [""; 0]);
+
     // The phone lost, the user signs in by its first step, and may turn a second on again.
     assert!(first(&h, &user).await["access_token"].is_string());
     h.admin("DELETE", &path, json!(null))
@@ -657,7 +676,10 @@ async fn new_recovery_codes_need_a_code_and_the_old_ones_stop() {
     let on = turn_on(&h, &user).await;
     let renew = |body: Value| h.as_user(&on.token, "POST", "/totp/recovery-codes", body);
 
-    renew(json!({})).await.refused(400, "invalid_request");
+    renew(json!({})).await.refused(401, "insufficient_user_authentication");
+    renew(json!({"recovery_code": ""}))
+        .await
+        .refused(400, "invalid_request");
     h.call("POST", "/totp/recovery-codes", json!({"code": "000000"}))
         .await
         .refused(401, "token_missing");
@@ -679,6 +701,11 @@ async fn new_recovery_codes_need_a_code_and_the_old_ones_stop() {
         .map(|code| code.as_str().unwrap().to_owned())
         .collect();
     assert_eq!(fresh.len(), 10);
+    // The user is told, and of no refusal.
+    assert_eq!(
+        notices(&h, &user.email),
+        ["Authenticator app added", "Authenticator app renewed"]
+    );
     assert!(fresh.iter().all(|code| !on.recovery_codes.contains(code)));
     assert_eq!(count(&h, "totp_recovery_codes", &user).await, 10);
     // The old ones are refused at sign-in, the new work.

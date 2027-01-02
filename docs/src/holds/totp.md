@@ -14,8 +14,13 @@ to the test vectors of RFC 4226 and RFC 6238.
   `/totp/verify`, which answers ten recovery codes, once. An unconfirmed secret
   is replaced by the next; one turned on is never made over (`second_step_on`).
 - **Turning it off, or making new recovery codes**, needs a code or a recovery
-  code, not just a session. An admin can remove a user's (ASVS 6.5.6). The user
-  is e-mailed when it is turned on or off.
+  code, not just a session. With neither, it needs a
+  [fresh proof](users.md#proving-oneself-again) by a passkey, which is the "full
+  re-authentication" of ASVS 7.5.1: two factors by itself. So a user whose phone
+  is lost needs no admin. Any other way in's proof is one factor, and is refused
+  there (`insufficient_user_authentication`). An admin can remove a user's (ASVS
+  6.5.6). The user is e-mailed when it is turned on or off, and when
+  new recovery codes are made.
 - **A code is accepted once.** The store keeps the time step of the last one
   accepted and takes only a later one (RFC 6238 section 5.2; ASVS 6.5.1).
 - **The step before and after the server's are accepted too** (RFC 6238 sections

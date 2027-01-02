@@ -61,8 +61,8 @@ with no body. In the tables, a field with `?` may be left out, and
 | `GET /totp` | `{on, recovery_codes}`: whether the caller has a second step, and its recovery codes left |
 | `POST /totp/enroll` | `{ticket?}`: a secret, once: `{secret, uri}`; fresh proof, or the ticket |
 | `POST /totp/verify` | `{ticket?, code}` or `{ticket?, recovery_code}`: a proof; the first code turns it on and answers `recovery_codes` too |
-| `POST /totp/recovery-codes` | `{code}` or `{recovery_code}`: ten new ones, once |
-| `POST /totp/disable` | `{code}` or `{recovery_code}`: turned off |
+| `POST /totp/recovery-codes` | `{code}`, `{recovery_code}`, or `{}` after a fresh proof by a passkey: ten new ones, once |
+| `POST /totp/disable` | `{code}`, `{recovery_code}`, or `{}` after a fresh proof by a passkey: turned off |
 
 ## Clients
 

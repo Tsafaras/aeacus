@@ -202,7 +202,7 @@ mod totp_stored {
             fn save_secret(user_id: Uuid, sealed: &Sealed, now: Timestamp) -> Result<bool, StoreError>;
             fn attempt(user_id: Uuid, recovery_hash: Option<&Secret<String>>, now: Timestamp, quiet_before: Timestamp) -> Result<Option<Attempt>, StoreError>;
             fn redeem(used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError>;
-            fn replace_recovery_codes(used: Use, hashes: Vec<Secret<String>>, now: Timestamp, entry: AuditEntry) -> Result<bool, StoreError>;
+            fn replace_recovery_codes(user_id: Uuid, used: Option<Use>, hashes: Vec<Secret<String>>, now: Timestamp, entry: AuditEntry) -> Result<bool, StoreError>;
             fn remove(user_id: Uuid, used: Option<Use>, now: Timestamp, entry: AuditEntry) -> Result<bool, StoreError>;
             fn delete_unconfirmed(made_before: Timestamp, limit: u32) -> Result<u64, StoreError>;
             fn count_by_key() -> Result<Vec<(String, u64)>, StoreError>;
@@ -911,7 +911,7 @@ pub const SECOND_STEP_ONLY: &str = "tests.second_step_only";
 pub const CODE_SUBJECT: &str = "Your code";
 pub const LINK_SUBJECT: &str = "Sign in";
 pub const CONFIRMATION_SUBJECT: &str = "Confirm your address";
-/// The notice of a way in added or removed: its kind and the change, as `Passkey added`.
+/// The notice of a way in added or removed, or of new recovery codes: its kind and the change, as `Passkey added`.
 pub const NOTICE_SUBJECT: &str = "Your ways in";
 
 /// The notice of a suspicious attempt: what happened and the method.
@@ -940,7 +940,7 @@ pub fn emails() -> Emails {
             .text("en", name, "subject", subject)
             .text("en", name, "body", body)
     });
-    let changes = ["added", "removed"].into_iter();
+    let changes = ["added", "removed", "renewed"].into_iter();
     changes.fold(written, |emails, change| emails.text("en", "change", change, change))
 }
 

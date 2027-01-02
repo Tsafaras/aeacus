@@ -43,7 +43,8 @@ It needs Docker, `cargo install cargo-leptos` and
   key does not: an access token of an earlier run is refused.
 - **Passkeys**: open the site as `localhost`, not `127.0.0.1`. They need
   JavaScript (Chrome 129, Firefox 119, Safari 18.4), and the desktop app has
-  none.
+  none. One is taken wherever a fresh proof is asked, and where the app's code
+  is, since it is [two factors by itself](holds/passkeys.md).
 - **Providers**: Google, GitLab and GitHub are each on when `demo/.env` has
   their client's id and secret; `demo/.env.example` says where to make one. The
   redirect URI is

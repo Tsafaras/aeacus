@@ -36,7 +36,8 @@ impl TotpStore for NoStore {
     }
     async fn replace_recovery_codes(
         &self,
-        _: Use,
+        _: Uuid,
+        _: Option<Use>,
         _: Vec<Secret<String>>,
         _: Timestamp,
         _: AuditEntry,

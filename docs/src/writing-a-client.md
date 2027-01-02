@@ -41,7 +41,11 @@ refusal's `code`, never its `title` or `detail`.
 - **An answer with a `ticket` is not a session.** Ask for the authenticator
   app's code and trade both at `POST /totp/verify`. With `"enroll": true`, show
   the secret of `POST /totp/enroll` first. Show the recovery codes when they
-  come: they come once.
+  come: they come once. Offer a passkey beside the code: it is two factors by
+  itself, so `POST /passkeys/verify` answers the session, without the ticket.
+- **Offer a passkey wherever a fresh proof is asked**, sent with the user's
+  token. After one, `POST /totp/disable` and `POST /totp/recovery-codes` take
+  `{}`, for a user whose phone is lost.
 - **Keep the `request` that asking for a code answers**, and send it with the
   code typed. Keep it in the tab's own storage (`sessionStorage`), which
   outlives the tab's reload when a phone goes to read the e-mail, and never in

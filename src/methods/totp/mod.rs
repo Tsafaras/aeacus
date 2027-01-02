@@ -48,7 +48,7 @@ use crate::core::error::{AuthError, StoreError};
 use crate::core::expiry::in_batches;
 use crate::core::model::{Factor, SignedIn, Ticket, User};
 use crate::core::secret::{Secret, sha256_hex};
-use crate::core::service::{Change, Core, Suspicion};
+use crate::core::service::{Authenticated, Change, Core, Suspicion};
 use crate::store::Grant;
 
 #[cfg(feature = "axum")]
@@ -172,7 +172,8 @@ pub struct EnrollRequest {
     pub ticket: Option<Secret<String>>,
 }
 
-/// `POST /totp/verify` and `POST /totp/disable`: a code, or a recovery code.
+/// `POST /totp/verify`, `POST /totp/disable` and `POST /totp/recovery-codes`: a code, or a recovery code.
+/// The last two take neither from a user who has just proved itself again with a passkey.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct CodeRequest {
@@ -307,6 +308,11 @@ impl Given {
             _ => Err(AuthError::validation("A code or a recovery code is required, not both")),
         }
     }
+}
+
+/// The refusal of a user signed in that has no second step to change.
+fn not_found() -> AuthError {
+    AuthError::not_found("second_step_not_found", "The user has no second step")
 }
 
 /// A right try, not yet used up.
@@ -598,8 +604,38 @@ impl Totp {
         })
     }
 
-    /// `POST /totp/disable`: the caller's second step turned off, with a code or a recovery code: a
-    /// session alone does not turn it off.
+    /// What lets the caller change its second step: a right code or recovery code, to use up in the step
+    /// that changes it; or, with neither sent, None, if it has just proved itself again with both factors
+    /// ([`Core::require_fresh_proof_of_both`]). OWASP ASVS 5.0 requirement 7.5.1 asks for "full
+    /// re-authentication", which a passkey is; and a user whose phone is lost can't show a code (6.5.6).
+    async fn allowed(
+        &self,
+        core: &Core,
+        caller: &Authenticated,
+        request: &CodeRequest,
+        now: Timestamp,
+        trail: &mut Trail,
+    ) -> Result<Option<Use>, AuthError> {
+        // Left out, not left empty: a form sent with nothing typed in it is malformed, as ever.
+        if request.code.is_none() && request.recovery_code.is_none() {
+            trail.set("with", "fresh_proof");
+            core.require_fresh_proof_of_both(caller)?;
+            return Ok(None);
+        }
+        let given = Given::of(request)?;
+        if matches!(given, Given::Recovery(_)) {
+            trail.set("with", "recovery_code");
+        }
+        let checked = self.check(core, Some(&caller.user), None, &given, now, trail).await?;
+        // A secret never turned on is not changed by the code that would turn it on.
+        if checked.recovery_codes.is_some() {
+            return Err(trail.refuse("no_second_step", refused()));
+        }
+        Ok(Some(checked.used))
+    }
+
+    /// `POST /totp/disable`: the caller's second step turned off, with a code or a recovery code, or after
+    /// a fresh proof by a passkey: a session alone does not turn it off.
     #[tracing::instrument(skip_all)]
     pub async fn disable(
         &self,
@@ -608,20 +644,18 @@ impl Totp {
         request: CodeRequest,
         bearer: Option<&Secret<String>>,
     ) -> Result<(), AuthError> {
-        let user = core.authenticate(bearer).await?.user;
-        let given = Given::of(&request)?;
+        let caller = core.authenticate(bearer).await?;
+        let user = &caller.user;
         let mut trail = Trail::of(user.id).with("by", "user");
         let now = core.clock.now();
         let removed = async {
-            let checked = self.check(core, Some(&user), None, &given, now, &mut trail).await?;
-            // A secret never turned on is not turned off by the code that would turn it on.
-            if checked.recovery_codes.is_some() {
-                return Err(trail.refuse("no_second_step", refused()));
-            }
+            let used = self.allowed(core, &caller, &request, now, &mut trail).await?;
+            let by_proof = used.is_none();
             let entry = core.entry(origin, "second_step_removed", trail.clone());
-            let removed = self.store.remove(user.id, Some(checked.used), now, entry).await;
+            let removed = self.store.remove(user.id, used, now, entry).await;
             match removed.map_err(store_failed)? {
                 true => Ok(()),
+                false if by_proof => Err(not_found()),
                 // Another request used the code up between the check and here.
                 false => Err(trail.refuse("unknown_or_used", refused())),
             }
@@ -630,7 +664,7 @@ impl Totp {
         core.refused(origin, "second_step_remove_refused", trail, &removed)
             .await;
         if removed.is_ok() {
-            core.notify(&user, Change::Removed, NAME, "");
+            core.notify(user, Change::Removed, NAME, "");
         }
         removed
     }
@@ -646,8 +680,9 @@ impl Totp {
     }
 
     /// `POST /totp/recovery-codes`: ten new recovery codes for the caller, shown once, with a code or a
-    /// recovery code, as for turning it off: a session alone gets none (OWASP ASVS 5.0 requirement 7.5.1
-    /// names "MFA configuration"). The old ones stop in the step that keeps the new.
+    /// recovery code, or after a fresh proof by a passkey, as for turning it off: a session alone gets
+    /// none (OWASP ASVS 5.0 requirement 7.5.1 names "MFA configuration"). The old ones stop in the step
+    /// that keeps the new, and the user is told (6.3.7).
     #[tracing::instrument(skip_all)]
     pub async fn renew_recovery_codes(
         &self,
@@ -656,27 +691,23 @@ impl Totp {
         request: CodeRequest,
         bearer: Option<&Secret<String>>,
     ) -> Result<Value, AuthError> {
-        let user = core.authenticate(bearer).await?.user;
-        let given = Given::of(&request)?;
+        let caller = core.authenticate(bearer).await?;
+        let user = &caller.user;
         let mut trail = Trail::of(user.id).with("by", "user");
-        if matches!(given, Given::Recovery(_)) {
-            trail.set("with", "recovery_code");
-        }
         let now = core.clock.now();
         let renewed = async {
-            let checked = self.check(core, Some(&user), None, &given, now, &mut trail).await?;
-            if checked.recovery_codes.is_some() {
-                return Err(trail.refuse("no_second_step", refused()));
-            }
+            let used = self.allowed(core, &caller, &request, now, &mut trail).await?;
+            let by_proof = used.is_none();
             let codes = new_recovery_codes()?;
             let hashes = codes.iter().map(recovery_hash).collect();
             let entry = core.entry(origin, "recovery_codes_renewed", trail.clone());
             let replaced = self
                 .store
-                .replace_recovery_codes(checked.used, hashes, now, entry)
+                .replace_recovery_codes(user.id, used, hashes, now, entry)
                 .await;
             match replaced.map_err(store_failed)? {
                 true => Ok(codes),
+                false if by_proof => Err(not_found()),
                 false => Err(trail.refuse("unknown_or_used", refused())),
             }
         };
@@ -684,6 +715,7 @@ impl Totp {
         core.refused(origin, "recovery_codes_renew_refused", trail, &renewed)
             .await;
         let codes = renewed?;
+        core.notify(user, Change::Renewed, NAME, "");
         Ok(json!({ "recovery_codes": codes.iter().map(|code| code.expose().as_str()).collect::<Vec<_>>() }))
     }
 
@@ -701,10 +733,7 @@ impl Totp {
         let removed = self.store.remove(user.id, None, core.clock.now(), entry).await;
         let removed = match removed.map_err(store_failed)? {
             true => Ok(()),
-            false => Err(AuthError::not_found(
-                "second_step_not_found",
-                "The user has no second step",
-            )),
+            false => Err(not_found()),
         };
         core.refused(origin, "second_step_remove_refused", trail, &removed)
             .await;

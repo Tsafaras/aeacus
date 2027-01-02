@@ -26,14 +26,6 @@ pub(super) fn routes(method: Arc<Totp>, core: Arc<Core>) -> Vec<(&'static str, M
     ]
 }
 
-/// A 204, or the refusal.
-fn done(result: Result<(), crate::core::error::AuthError>) -> Response {
-    match result {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => refuse(error),
-    }
-}
-
 async fn enroll(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
     let enrolled = async {
         let (from, bearer) = (origin(&core, &headers), bearer(&headers));
@@ -72,7 +64,10 @@ async fn recovery_codes(State((method, core)): Of, headers: HeaderMap, body: Byt
             .renew_recovery_codes(&core, from, parse(&body)?, bearer.as_ref())
             .await
     };
-    no_store(respond(renewed.await))
+    no_store(match renewed.await {
+        Ok(codes) => respond(Ok(codes)),
+        Err(error) => refuse_stale(&core.config, error),
+    })
 }
 
 async fn disable(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> Response {
@@ -80,7 +75,10 @@ async fn disable(State((method, core)): Of, headers: HeaderMap, body: Bytes) -> 
         let (from, bearer) = (origin(&core, &headers), bearer(&headers));
         method.disable(&core, from, parse(&body)?, bearer.as_ref()).await
     };
-    no_store(done(disabled.await))
+    no_store(match disabled.await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => refuse_stale(&core.config, error),
+    })
 }
 
 async fn admin_remove(State((method, core)): Of, headers: HeaderMap, Path(id): Path<String>) -> Response {
@@ -89,5 +87,8 @@ async fn admin_remove(State((method, core)): Of, headers: HeaderMap, Path(id): P
         core.authorize_admin(from, bearer(&headers).as_ref()).await?;
         method.admin_remove(&core, from, &id).await
     };
-    done(removed.await)
+    match removed.await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => refuse(error),
+    }
 }

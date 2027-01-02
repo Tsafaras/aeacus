@@ -242,6 +242,8 @@ pub enum Change {
     Added,
     /// The user has it no more.
     Removed,
+    /// The user has new recovery codes for it, and the old ones no more.
+    Renewed,
 }
 
 impl Change {
@@ -250,6 +252,7 @@ impl Change {
         match self {
             Self::Added => "added",
             Self::Removed => "removed",
+            Self::Renewed => "renewed",
         }
     }
 }
@@ -1063,8 +1066,20 @@ impl Core {
     /// such as email address, phone number, MFA configuration". Refused as RFC 9470 section 3 says
     /// (`insufficient_user_authentication`; the HTTP API adds its `max_age`).
     pub fn require_fresh_proof(&self, caller: &Authenticated) -> Result<(), AuthError> {
+        self.proved_again(caller, |factor| factor != Factor::Second)
+    }
+
+    /// The same, by a proof that is two factors by itself ([`Factor::Both`], a passkey's): what stands in for
+    /// a second step's own code where that step is changed. One factor made again is not enough, even if the
+    /// second was none of the user's when it was.
+    pub fn require_fresh_proof_of_both(&self, caller: &Authenticated) -> Result<(), AuthError> {
+        self.proved_again(caller, |factor| factor == Factor::Both)
+    }
+
+    /// Whether the caller proved itself again, within [`AuthConfig::fresh_proof`], by a step that `counts`.
+    fn proved_again(&self, caller: &Authenticated, counts: impl Fn(Factor) -> bool) -> Result<(), AuthError> {
         let since = (self.clock.now() - self.config.fresh_proof).as_second();
-        let again = |step: &AmrEntry| step.again && step.factor != Factor::Second && step.at >= since;
+        let again = |step: &AmrEntry| step.again && counts(step.factor) && step.at >= since;
         if caller.steps.iter().any(again) {
             return Ok(());
         }
@@ -1181,8 +1196,8 @@ impl Core {
         self.emails.email(language, kind, &user.email, values)
     }
 
-    /// E-mails the user's address that a way in, its second step or a client was added or removed, once the
-    /// request is answered. `kind` is the way in's, or the method's name, and `subject` the way in's, empty
+    /// E-mails the user's address that a way in, its second step or a client was added or removed, or has
+    /// new recovery codes, once the request is answered. `kind` is the way in's, or the method's name, and `subject` the way in's, empty
     /// where there is none. It is in the user's own language or the default one, never in the request's: whoever
     /// made the change may not be the user, and would choose the language of the warning.
     pub fn notify(&self, user: &User, change: Change, kind: &str, subject: &str) {

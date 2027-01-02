@@ -1,12 +1,13 @@
 //! The second step by an authenticator app: whether it is on (`GET /totp`); turning it on after
-//! proving oneself again by an e-mailed code sent with the access token, the secret shown as text and
-//! as a QR code, confirmed by a first code (`POST /totp/enroll`, `POST /totp/verify`); at sign-in, the
-//! ticket of a first step traded with a code or a recovery code; new recovery codes; turning it off.
+//! proving oneself again by a passkey or an e-mailed code sent with the access token, the secret shown as
+//! text and as a QR code, confirmed by a first code (`POST /totp/enroll`, `POST /totp/verify`); at sign-in,
+//! the ticket of a first step traded with a code or a recovery code, or left for a passkey, which is two
+//! factors by itself; new recovery codes; turning it off.
 
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{refusal, refused};
+use super::{passkeys, refusal, refused};
 
 /// A secret made and not yet confirmed, as `/totp/enroll` answered it, in base64url: kept only until
 /// it is confirmed, for the page to show it again after a reload.
@@ -88,11 +89,13 @@ fn qr_svg(uri: &str) -> Result<String, String> {
     Ok(drawn.find("<svg").map_or(drawn.clone(), |at| drawn[at..].to_owned()))
 }
 
-/// A code, or a recovery code: six digits are a code.
+/// A code, or a recovery code: six digits are a code. Nothing typed is neither: a passkey's fresh proof.
 #[cfg(feature = "ssr")]
 fn code_body(code: &str) -> serde_json::Value {
     let code = code.trim();
-    if code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit()) {
+    if code.is_empty() {
+        serde_json::json!({})
+    } else if code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit()) {
         serde_json::json!({ "code": code })
     } else {
         serde_json::json!({ "recovery_code": code })
@@ -204,7 +207,7 @@ pub async fn second_step(code: String) -> Result<(), ServerFnError> {
     Ok(())
 }
 
-/// Ten new recovery codes, with a code or a recovery code.
+/// Ten new recovery codes, with a code, a recovery code or a passkey's fresh proof.
 #[server]
 pub async fn renew_codes(code: String) -> Result<(), ServerFnError> {
     use crate::server;
@@ -218,7 +221,7 @@ pub async fn renew_codes(code: String) -> Result<(), ServerFnError> {
     Ok(())
 }
 
-/// The second step turned off, with a code or a recovery code.
+/// The second step turned off, with a code, a recovery code or a passkey's fresh proof.
 #[server]
 pub async fn turn_off(code: String) -> Result<(), ServerFnError> {
     use crate::server;
@@ -233,9 +236,13 @@ pub async fn turn_off(code: String) -> Result<(), ServerFnError> {
 /// A form of one code field and its button, and the refusal of its last post.
 macro_rules! code_form {
     ($action:expr, $button:expr, $placeholder:expr) => {
+        code_form!($action, $button, $placeholder, true)
+    };
+    ($action:expr, $button:expr, $placeholder:expr, $required:expr) => {
         view! {
             <ActionForm action=$action>
-                <input name="code" required autocomplete="one-time-code" placeholder=$placeholder aria-label="Code" />
+                <input name="code" required=$required autocomplete="one-time-code" placeholder=$placeholder
+                    aria-label="Code" />
                 <button>{$button}</button>
             </ActionForm>
             <p role="alert">{refused($action)}</p>
@@ -263,6 +270,7 @@ pub fn Page() -> impl IntoView {
     let state = Resource::new(versions, |_| totp_state());
     let query = leptos_router::hooks::use_query_map();
     let sent = move || query.read().get("sent").is_some();
+    let proved = Callback::new(move |()| state.refetch());
 
     let shown = move |state: State| {
         let codes = (!state.recovery_codes.is_empty()).then(|| {
@@ -273,9 +281,18 @@ pub fn Page() -> impl IntoView {
             }
         });
         let body = if state.ticket {
+            // Signed in, the proof is added to the session; else it makes one. Either clears the ticket.
+            let passkey = if state.email.is_some() {
+                view! { <passkeys::Again proved back="/totp" /> }.into_any()
+            } else {
+                view! { <passkeys::SignIn /> }.into_any()
+            };
             view! {
                 <p>"Your first step is done. Type the code your authenticator app shows, or a recovery code."</p>
                 {code_form!(step, "Continue", "123456 or a recovery code")}
+                <h2>"Or use a passkey"</h2>
+                <p>"It is two factors by itself, so no code is asked."</p>
+                {passkey}
             }
             .into_any()
         } else if state.email.is_none() {
@@ -283,11 +300,16 @@ pub fn Page() -> impl IntoView {
         } else if state.on {
             view! {
                 <p>"On, with " {state.recovery_left} " recovery codes left. Signing in asks for a code."</p>
+                <p>
+                    "Both of these need a code or a recovery code. Or, if the phone is lost, a passkey: use it, "
+                    "then leave the field empty."
+                </p>
+                <passkeys::Again back="/totp" />
                 <h2>"New recovery codes"</h2>
-                <p>"With a code or a recovery code: the ones you have stop working."</p>
-                {code_form!(renew, "Make new recovery codes", "123456 or a recovery code")}
+                <p>"The ones you have stop working."</p>
+                {code_form!(renew, "Make new recovery codes", "123456 or a recovery code", false)}
                 <h2>"Turn it off"</h2>
-                {code_form!(off, "Turn it off", "123456 or a recovery code")}
+                {code_form!(off, "Turn it off", "123456 or a recovery code", false)}
             }
             .into_any()
         } else if let Some((secret, qr)) = state.enrolling {
@@ -303,9 +325,10 @@ pub fn Page() -> impl IntoView {
             view! {
                 <p>"Off."</p>
                 <p>
-                    "Turning it on needs a fresh proof: e-mail yourself a code and type it "
-                    "here, then turn it on within five minutes."
+                    "Turning it on needs a fresh proof: use a passkey if you have one, or e-mail yourself a "
+                    "code and type it here, then turn it on within five minutes."
                 </p>
+                <passkeys::Again back="/totp" />
                 <ActionForm action=send>
                     <button>"E-mail me a code to " {state.email.clone()}</button>
                 </ActionForm>

@@ -96,13 +96,13 @@ user's address.
 | `code` | to sign in, or to prove oneself again | `intro`, `expiry`, `ignore` | `code`, `lifetime_minutes` |
 | `link` | the same, with a link | `intro`, `button`, `expiry`, `ignore` | `link`, `redirect_to` (where it lands), `lifetime_minutes` |
 | `confirm` | when a confirmation's link is asked for again (`/magic-link/resend`) | `intro`, `button`, `expiry`, `ignore` | `link`, `redirect_to`, `lifetime_minutes` |
-| `change` | when a way in, a second step or a client [is added or removed](holds/users.md#what-the-user-is-told) | `intro`, `added`, `removed`, `not_you` | `way`: what was |
+| `change` | when a way in, a second step or a client [is added or removed, or recovery codes are made again](holds/users.md#what-the-user-is-told) | `intro`, `added`, `removed`, `renewed`, `not_you` | `way`: what was |
 | `attempt` | of [a sign-in attempt to look at](holds/users.md#what-the-user-is-told) | `intro`, `how`, `was_you`, `not_you` | `method`: what it was made with |
 | `shared` | not by itself: what several of the above say | `expiry` and `ignore` (`code`, `link`, `confirm`), `not_you` (`change`, `attempt`) | `lifetime_minutes`, in `expiry` and `ignore` |
 
-Two names are for a body alone. `{{ change }}` is `added` or `removed`,
-whichever is so, and a body does not use those two themselves. `{{ event }}` is
-what happened in an attempt, one of the events:
+Two names are for a body alone. `{{ change }}` is `added`, `removed` or
+`renewed`, whichever is so, and a body does not use those three themselves.
+`{{ event }}` is what happened in an attempt, one of the events:
 
 | Section | Keys | Variables |
 |---|---|---|

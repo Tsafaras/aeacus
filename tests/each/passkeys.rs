@@ -12,8 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::leaks::{Part, Probe, Recording, Rule, Situation, check};
+use crate::common::totp::{code_at, totp, unbase32};
 use crate::common::*;
 use aeacus::core::model::User as Account;
+use aeacus::core::ports::Clock;
 use aeacus::methods::passkeys::store::{NewPasskey, PasskeyStore, Record};
 use aeacus::methods::totp::{Totp, TotpSettings};
 use aeacus::{PasskeySettings, Passkeys, Secret, SignInMethod, TotpKeys};
@@ -67,6 +69,13 @@ const REQUIRED: Methods = Methods {
             .unwrap(),
         ))
     },
+    ..Methods::BOTH
+};
+
+/// With a second step for whoever turns it on.
+const OFFERED: Methods = Methods {
+    others: passkeys,
+    second: |store| Some(totp(store.clone(), false)),
     ..Methods::BOTH
 };
 
@@ -762,6 +771,67 @@ async fn a_passkey_proves_its_user_again_and_no_other() {
         .send("POST", "/passkeys/verify", &[("authorization", &theirs)], Some(&body))
         .await;
     refused.refused(403, "other_user");
+}
+
+/// The phone lost, and the recovery codes: a passkey is two factors, and stands in for the app's code where
+/// the second step is changed.
+#[tokio::test]
+async fn a_fresh_proof_by_a_passkey_renews_recovery_codes_and_turns_the_second_step_off() {
+    let h = harness!(|_| {}, None, OFFERED);
+    let user = h.user(json!({})).await;
+    let token = fresh(&h, &user).await;
+    let mut device = ByHand::new(&PKCS_ECDSA_P256_SHA256, &user);
+    device.add(&h, &token, 0, right).await.ok();
+    let post = |path: &'static str, body: Value| h.as_user(&token, "POST", path, body);
+    let stale = "insufficient_user_authentication";
+
+    // A way in's fresh proof is one factor: it turns the step on, and not off.
+    let enrolled = post("/totp/enroll", json!({})).await.ok().clone();
+    let secret = unbase32(enrolled["secret"].as_str().unwrap());
+    let code = code_at(&secret, h.clock.now().as_second());
+    post("/totp/verify", json!({"code": code})).await.ok();
+    post("/totp/disable", json!({})).await.refused(401, stale);
+
+    // The passkey's, and for as long as a proof is fresh.
+    let (id, options) = ask(&h).await;
+    let body = json!({"challenge_id": id, "credential": device.answer(&options, 0)});
+    post("/passkeys/verify", body).await.ok();
+    let renewed = post("/totp/recovery-codes", json!({})).await;
+    assert!(renewed.not_stored());
+    let codes = renewed.ok()["recovery_codes"].as_array().unwrap().clone();
+    assert_eq!(codes.len(), 10);
+    h.advance(301);
+    post("/totp/recovery-codes", json!({})).await.refused(401, stale);
+    post("/totp/disable", json!({})).await.refused(401, stale);
+    assert_eq!(h.db.count("totp_secrets", "user_id", &user.id).await, 1);
+
+    // The sign-in that opened a session is no fresh proof, a passkey's neither.
+    let opened = device.sign_in(&h, 0, right).await.ok().clone();
+    let opened = opened["access_token"].as_str().unwrap();
+    let refused = h.as_user(opened, "POST", "/totp/disable", json!({})).await;
+    refused.refused(401, stale);
+
+    let (id, options) = ask(&h).await;
+    let body = json!({"challenge_id": id, "credential": device.answer(&options, 0)});
+    post("/passkeys/verify", body).await.ok();
+    // A code typed is held to being right, however fresh the proof.
+    post("/totp/disable", json!({"recovery_code": "AAAA"}))
+        .await
+        .refused(401, "second_step_invalid");
+    assert_eq!(post("/totp/disable", json!({})).await.status, 204);
+    assert_eq!(h.db.count("totp_secrets", "user_id", &user.id).await, 0);
+    let told = notices(&h, &user.email);
+    let app = ["added", "renewed", "removed"].map(|change| format!("Authenticator app {change}"));
+    assert_eq!(told[1..], app, "after the passkey's own");
+    // None is left to change.
+    for path in ["/totp/disable", "/totp/recovery-codes"] {
+        post(path, json!({})).await.refused(404, "second_step_not_found");
+    }
+    let audit = h.audit(&user.id).await;
+    for action in ["recovery_codes_renewed", "second_step_removed"] {
+        let entry = audit.iter().find(|entry| entry["action"] == action).unwrap();
+        assert_eq!((&entry["by"], &entry["with"]), (&json!("user"), &json!("fresh_proof")));
+    }
 }
 
 #[tokio::test]
