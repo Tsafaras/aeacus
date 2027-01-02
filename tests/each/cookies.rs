@@ -314,12 +314,59 @@ async fn the_cookies_are_the_safest_a_browser_takes_where_the_server_is() {
         ["__Host-a", "b", "c"],
         ["a", "b=c", "d"],
         ["a", "b", "__c"],
+        ["a", "aeacus_last_used", "c"],
     ] {
         assert!(
             SessionCookies::new(&config).named(access, refresh, ticket).is_err(),
             "{access} {refresh} {ticket}"
         );
     }
+}
+
+/// What `keep` has the browser remember as the way in last used, of a host that asked for it.
+async fn remembered(h: &Harness, signed_in: &SignedIn) -> Option<String> {
+    let cookies = SessionCookies::new(h.service.config()).remembering_last_used();
+    let mut answer = HeaderMap::new();
+    cookies
+        .keep(h.service.core(), &HeaderMap::new(), signed_in, &mut answer)
+        .await;
+    let mut set = answer
+        .get_all("set-cookie")
+        .iter()
+        .map(|cookie| cookie.to_str().unwrap());
+    let cookie = set.find_map(|cookie| cookie.strip_prefix("__Host-aeacus_last_used="))?;
+    let (value, attributes) = cookie.split_once("; ").unwrap();
+    assert_eq!(attributes, "Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax; Secure");
+    Some(value.to_owned())
+}
+
+/// The way in last used is a hint for the sign-in page: kept only if the host asks, and past a sign-out.
+#[tokio::test]
+async fn the_way_in_last_used_is_remembered_past_a_sign_out_if_the_host_asks() {
+    let Some(h) = Harness::new(BACKEND).await else {
+        return;
+    };
+    let session = signed_in(&h).await;
+    let got = SignedIn::Session(Box::new(session.clone()));
+    assert_eq!(remembered(&h, &got).await.as_deref(), Some("testing"));
+
+    let forgetful = SessionCookies::new(h.service.config());
+    let remembering = forgetful.clone().remembering_last_used();
+    let sent = |value: &str| {
+        let cookie = format!("{}; __Host-aeacus_last_used={value}", kept(&session));
+        HeaderMap::from_iter([(axum::http::header::COOKIE, cookie.parse().unwrap())])
+    };
+    let request = sent("oidc:google");
+    assert_eq!(remembering.last_used(&request).as_deref(), Some("oidc:google"));
+    assert_eq!(remembering.last_used(&sent("")), None);
+    assert_eq!(remembering.last_used(&HeaderMap::new()), None);
+    assert_eq!(forgetful.last_used(&request), None);
+
+    // Signing out clears the three others, and no more.
+    let mut answer = HeaderMap::new();
+    remembering.sign_out(&h.service, &request, &mut answer).await.unwrap();
+    let cleared: Vec<_> = written(&answer).into_keys().collect();
+    assert_eq!(cleared, [ACCESS, REFRESH, TICKET]);
 }
 
 /// What the audit log says ended of a user's sessions without a sign-out: which, for which, and why.
@@ -499,14 +546,15 @@ async fn a_ticket_is_kept_between_the_two_steps_and_the_session_before_until_the
     let stepped = Stepped { h, totp, user, secret };
     let h = &stepped.h;
     // A sign-in's first step: the ticket, and the session as it was.
-    assert_eq!(
-        browser.signs_in(h, stepped.first(None).await).await,
-        [(TICKET.to_owned(), true)]
-    );
+    let asked = stepped.first(None).await;
+    assert_eq!(remembered(h, &asked).await, None);
+    assert_eq!(browser.signs_in(h, asked).await, [(TICKET.to_owned(), true)]);
     assert_eq!(browser.holds(), [ACCESS, REFRESH, TICKET]);
     assert!(h.service.authenticate(token).await.is_ok());
-    // The second: a session, in place of the one before.
-    browser.signs_in(h, stepped.second(&browser).await).await;
+    // The second: a session, in place of the one before, and the way in remembered is the first step's.
+    let both = stepped.second(&browser).await;
+    assert_eq!(remembered(h, &both).await.as_deref(), Some("magic_link"));
+    browser.signs_in(h, both).await;
     assert_eq!(browser.holds(), [ACCESS, REFRESH]);
     assert_ne!(browser.0, held.0);
     assert_eq!(sessions(h, &session).await, 1);
@@ -519,6 +567,7 @@ async fn a_ticket_is_kept_between_the_two_steps_and_the_session_before_until_the
     assert_eq!(browser.holds(), [ACCESS, REFRESH, TICKET]);
     let step = stepped.second(&browser).await;
     assert!(matches!(step, SignedIn::Step { .. }), "{step:?}");
+    assert_eq!(remembered(h, &step).await, None);
     browser.signs_in(h, step).await;
     assert_eq!(browser.0, held.0);
     assert_eq!(sessions(h, &session).await, 1);

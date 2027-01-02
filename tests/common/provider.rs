@@ -772,7 +772,7 @@ impl aeacus::methods::oidc::Landing for CookieHost {
 
 pub fn cookie_hosted(store: &Arc<TestStore>) -> Vec<Arc<dyn SignInMethod>> {
     let config = aeacus::AuthConfig::new(ISSUER, SITE, super::AUDIENCE);
-    let host = CookieHost(aeacus::cookies::SessionCookies::new(&config));
+    let host = CookieHost(aeacus::cookies::SessionCookies::new(&config).remembering_last_used());
     let method = Oidc::new(store.clone(), settings()).unwrap();
     vec![Arc::new(method.landing(Arc::new(host)))]
 }

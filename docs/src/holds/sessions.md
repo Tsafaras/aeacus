@@ -181,7 +181,22 @@ session's cookies.
 - **The second step** is one more such route: it sends `cookies.ticket(...)`
   with the code typed.
 - **Signing out** is `cookies.sign_out(...)`, in a `POST` route behind `guard`
-  or `open`. It clears all three.
+  or `open`. It clears these three cookies.
+- **The way in last used** can be remembered, for the sign-in page to mark:
+  `remembering_last_used()` has `keep` set a fourth cookie, `aeacus_last_used`,
+  with the attributes of the others, and `cookies.last_used(...)` reads it.
+  - It is a method's name (`email_code`, `magic_link`, `passkeys`) or
+    `oidc:{provider}`, and never who signed in.
+  - Only a session made sets it. After a second step it is the first step's way
+    in, and a proof made again leaves it.
+  - It is kept a year, and signing out leaves it: that is when it is of use. So
+    it is off by default. Whoever opens the browser next sees which way in was
+    used there, and the host may have to tell its users of the cookie, or ask
+    them first.
+  - It is a hint the browser sends, and decides nothing but what the page shows.
+    It may name a way in since removed: show the others too.
+  - The server is never asked which way in an address used last: the answer
+    would tell who has an account.
 - **The host still decides** its pages and its `Content-Security-Policy`: an
   injected script can't read the cookies, but can ask with them.
 

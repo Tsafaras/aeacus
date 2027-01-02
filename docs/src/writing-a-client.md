@@ -65,6 +65,12 @@ refusal's `code`, never its `title` or `detail`.
   `POST /oidc/session`. Do one at a time in a browser, since a second takes the
   cookie. A host that renders its pages links to `/oidc/{provider}/start`
   instead.
+- **To mark the way in last used**, keep its name in the browser
+  (`localStorage`) once a session is there, never when a button is pressed: a
+  provider's has to wait for the trade of its `?code=`. Keep no address with it,
+  leave it at a sign-out, and go on showing every way in. Nothing in the API
+  says it, since that would tell who has an account. A host with cookies has
+  [one for it](holds/sessions.md#sessions-in-cookies).
 
 ## Proving the user again
 

@@ -807,7 +807,7 @@ impl Core {
             id,
             user_id: user.id,
             refresh_token_hash: sha256_hex(&refresh_token),
-            steps,
+            steps: steps.clone(),
             account_role,
             limit: self.config.max_sessions,
             seen: self.seen(origin),
@@ -818,7 +818,7 @@ impl Core {
         let last = user.last_sign_in_at.zip(self.config.notify_after_away);
         let away = last.is_some_and(|(last, away)| last < now - away);
         let opened = Some((session.id, session.seen.clone()));
-        let signed_in = self.session(access_token, expires_at, refresh_token, user, now);
+        let signed_in = self.session(access_token, expires_at, refresh_token, user, now, steps);
         Ok(Planned {
             grant: Grant::Session(session),
             signed_in: SignedIn::Session(Box::new(signed_in)),
@@ -1299,6 +1299,7 @@ impl Core {
         refresh_token: Secret<String>,
         user: User,
         now: Timestamp,
+        steps: Vec<AmrEntry>,
     ) -> Session {
         Session {
             access_token,
@@ -1307,6 +1308,7 @@ impl Core {
             refresh_token,
             user,
             at: now,
+            steps,
         }
     }
 
@@ -1850,7 +1852,7 @@ impl AuthService {
             .map_err(store_failed("Database error rotating refresh token"))?;
         *ended = matches!(rotation, Rotation::AlreadyUsed | Rotation::Ended(_));
         match rotation {
-            Rotation::Issued => Ok(core.session(access_token, expires_at, replacement, owner.user, now)),
+            Rotation::Issued => Ok(core.session(access_token, expires_at, replacement, owner.user, now, steps)),
             Rotation::AlreadyUsed => {
                 tracing::warn!(user_id = %owner.user.id, %session_id, "refresh token reused: the session is ended");
                 Err(AuthError::new(

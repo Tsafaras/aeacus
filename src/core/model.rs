@@ -285,6 +285,8 @@ pub struct Session {
     pub user: User,
     /// When it was made or renewed: the time its user is shown as of.
     pub at: Timestamp,
+    /// Its steps, newest first, for the host: no answer has them but as the token's `amr`.
+    pub steps: Vec<AmrEntry>,
 }
 
 impl Session {
