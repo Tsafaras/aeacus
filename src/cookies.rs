@@ -24,7 +24,7 @@ use tokio::sync::OnceCell;
 use crate::core::audit::Origin;
 use crate::core::config::AuthConfig;
 use crate::core::error::AuthError;
-use crate::core::model::{Session, SignedIn};
+use crate::core::model::{AmrEntry, Session, SignedIn};
 use crate::core::secret::{Secret, sha256_hex};
 use crate::core::service::{AuthService, Authenticated, Core, RefreshRequest};
 use crate::http::{bearer, cookie, from_the_host, no_store, origin, refuse};
@@ -37,6 +37,11 @@ const LARGEST: usize = 4096;
 /// same token: long enough for the requests one page makes at once to arrive, and no longer. The
 /// crate's own figure: no standard names one.
 const AT_ONCE: u64 = 2;
+
+/// The cookie of the way in last used, and how long it is kept: a year, in seconds. The crate's own
+/// figure, under the 400 days the cookie draft has browsers stop at (section 5.5).
+const LAST_USED: &str = "aeacus_last_used";
+const REMEMBERED: u64 = 365 * 86_400;
 
 /// One renewal, and when it was started: what every request that came with its refresh token is given.
 struct Renewal {
@@ -63,6 +68,8 @@ pub struct SessionCookies {
     access: String,
     refresh: String,
     ticket: String,
+    /// The cookie of the way in last used, for a host that turned it on.
+    last_used: Option<String>,
     secure: bool,
     refresh_age: u64,
     refusal: Arc<dyn Fn(AuthError) -> Response + Send + Sync>,
@@ -101,6 +108,7 @@ impl SessionCookies {
             access: name("aeacus_access"),
             refresh: name("aeacus_refresh"),
             ticket: name("aeacus_ticket"),
+            last_used: None,
             secure,
             refresh_age: config.session_inactivity.as_secs(),
             refusal: Arc::new(refuse),
@@ -126,11 +134,30 @@ impl SessionCookies {
                 name.to_owned()
             })
         };
-        if access == refresh || ticket == access || ticket == refresh {
+        if access == refresh || ticket == access || ticket == refresh || [access, refresh, ticket].contains(&LAST_USED)
+        {
             return Err("the cookies must have different names".to_owned());
         }
         (self.access, self.refresh, self.ticket) = (name(access)?, name(refresh)?, name(ticket)?);
         Ok(self)
+    }
+
+    /// Has [`SessionCookies::keep`] remember the way in each sign-in used, in a cookie of its own
+    /// (`aeacus_last_used`), for the sign-in page to mark ([`SessionCookies::last_used`]). Off by
+    /// default: it stays for a year and outlives signing out, so whoever opens the browser next sees
+    /// which way in was used there, and the host may have to tell its users of it, or ask them.
+    pub fn remembering_last_used(mut self) -> Self {
+        let prefix = if self.secure { "__Host-" } else { "" };
+        self.last_used = Some(format!("{prefix}{LAST_USED}"));
+        self
+    }
+
+    /// The way in this browser last signed in with, if the host has it remembered
+    /// ([`SessionCookies::remembering_last_used`]): a method's name (`email_code`, `magic_link`,
+    /// `passkeys`), or `oidc:{provider}`. Only a hint of what to show first. It is what the browser sent,
+    /// so any text at all: compare it with the ways in the page offers, and decide nothing else by it.
+    pub fn last_used(&self, request: &HeaderMap) -> Option<String> {
+        kept(request, self.last_used.as_ref()?).map(Secret::into_inner)
     }
 
     /// How [`SessionCookies::guard`] refuses a request with nobody signed in: by default the problem
@@ -182,7 +209,8 @@ impl SessionCookies {
     ///
     /// - **A session**: its cookies are set, and the session the request's own cookies hold is ended,
     ///   whoever's it is: the browser holds one (OWASP ASVS 5.0, 7.2.4, as guidance: a sign-in
-    ///   "terminates the current session token"). The ticket's cookie is cleared.
+    ///   "terminates the current session token"). The ticket's cookie is cleared, and the way in is
+    ///   remembered if the host asked for it ([`SessionCookies::remembering_last_used`]).
     /// - **A second step to make**: the ticket is kept for as long as it is good, for
     ///   [`SessionCookies::ticket`]. Nobody is signed in yet, so the session there is, if any, stays.
     /// - **A step added to the session there is**: its cookies stay as they are, and the ticket's is
@@ -199,6 +227,10 @@ impl SessionCookies {
             }
             SignedIn::Session(session) => {
                 self.set(answer, session);
+                // The oldest step: after a second step too, the way in is the first.
+                if let (Some(name), Some(first)) = (&self.last_used, session.steps.last()) {
+                    self.put(answer, name, way_in(first), REMEMBERED);
+                }
                 if let Some(token) = self.held(request) {
                     let from = origin(core, request);
                     if let Err(error) = core.revoke(from, &token, Some(session)).await {
@@ -346,6 +378,16 @@ impl SessionCookies {
             None => renew().await?,
         }
     }
+}
+
+/// What a sign-in page calls the way in a step was made by: its method, or the step's `amr` where that
+/// says more than the method does (`oidc:google`).
+fn way_in(step: &AmrEntry) -> &str {
+    let more = step
+        .amr
+        .strip_prefix(&step.method)
+        .is_some_and(|rest| rest.starts_with(':'));
+    if more { &step.amr } else { &step.method }
 }
 
 /// What a cookie of the request keeps: nothing, for an empty one.
