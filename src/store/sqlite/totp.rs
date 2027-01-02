@@ -86,6 +86,27 @@ async fn use_code(connection: &mut SqliteConnection, used: &Use, now: Timestamp)
     Ok(done.rows_affected() == 1)
 }
 
+/// Whether the user has a second step to change: with a try, one that is good, which is used up; without, one
+/// that is on.
+async fn holds(
+    connection: &mut SqliteConnection,
+    user_id: Uuid,
+    used: Option<&Use>,
+    now: Timestamp,
+) -> Result<bool, sqlx::Error> {
+    match used {
+        Some(used) => use_code(connection, used, now).await,
+        None => {
+            trace::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM auth_totp_secrets WHERE user_id = $1 AND confirmed_at IS NOT NULL)",
+            )
+            .bind(user_id)
+            .fetch_one(connection)
+            .await
+        }
+    }
+}
+
 #[async_trait]
 impl TotpStore for SqliteStore {
     async fn is_on(&self, user_id: Uuid) -> Result<bool, StoreError> {
@@ -207,26 +228,25 @@ impl TotpStore for SqliteStore {
 
     async fn replace_recovery_codes(
         &self,
-        used: Use,
+        user_id: Uuid,
+        used: Option<Use>,
         hashes: Vec<Secret<String>>,
         now: Timestamp,
         entry: AuditEntry,
     ) -> Result<bool, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
         // The old codes stop in the step that makes the new: whatever is found gone, nothing changes.
-        if !is_there(&mut tx, used.user_id).await.map_err(failed)?
-            || !use_code(&mut tx, &used, now).await.map_err(failed)?
+        if !is_there(&mut tx, user_id).await.map_err(failed)?
+            || !holds(&mut tx, user_id, used.as_ref(), now).await.map_err(failed)?
         {
             return Ok(false);
         }
         trace::query("DELETE FROM auth_totp_recovery_codes WHERE user_id = $1")
-            .bind(used.user_id)
+            .bind(user_id)
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        add_recovery_codes(&mut tx, used.user_id, &hashes)
-            .await
-            .map_err(failed)?;
+        add_recovery_codes(&mut tx, user_id, &hashes).await.map_err(failed)?;
         record(&mut *tx, &entry).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(true)
@@ -240,23 +260,17 @@ impl TotpStore for SqliteStore {
         entry: AuditEntry,
     ) -> Result<bool, StoreError> {
         let mut tx = self.write().await.map_err(failed)?;
-        if !is_there(&mut tx, user_id).await.map_err(failed)? {
-            return Ok(false);
-        }
-        if let Some(used) = &used
-            && !use_code(&mut tx, used, now).await.map_err(failed)?
+        if !is_there(&mut tx, user_id).await.map_err(failed)?
+            || !holds(&mut tx, user_id, used.as_ref(), now).await.map_err(failed)?
         {
             return Ok(false);
         }
         // Its recovery codes go with it (ON DELETE CASCADE).
-        let removed = trace::query("DELETE FROM auth_totp_secrets WHERE user_id = $1")
+        trace::query("DELETE FROM auth_totp_secrets WHERE user_id = $1")
             .bind(user_id)
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        if removed.rows_affected() == 0 {
-            return Ok(false);
-        }
         record(&mut *tx, &entry).await.map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(true)

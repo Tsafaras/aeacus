@@ -260,7 +260,7 @@ async fn secrets<S: Store + TotpStore>(store: &S) {
         "a key with no secret under it was counted"
     );
 
-    // Removed by the user only with a try that is good; by an admin without.
+    // Removed with a try only if it is good; without one, if it is on.
     let remove = |used| store.remove(user.id, Some(used), at(5), entry());
     assert!(!remove(right(&user, &newest, Code::Step(200))).await.unwrap());
     assert!(
@@ -273,13 +273,22 @@ async fn secrets<S: Store + TotpStore>(store: &S) {
     let (user, ..) = turned_on(store).await;
     assert!(store.remove(user.id, None, at(5), entry()).await.unwrap());
     assert!(!store.remove(user.id, None, at(5), entry()).await.unwrap());
+    // A secret never confirmed is no second step: nothing is removed, nor given recovery codes.
+    assert!(store.save_secret(user.id, &sealed(), at(6)).await.unwrap());
+    assert!(!store.remove(user.id, None, at(7), entry()).await.unwrap());
+    let given = store.replace_recovery_codes(user.id, None, vec![hash()], at(7), entry());
+    assert!(!given.await.unwrap());
+    assert!(
+        store.attempt(user.id, None, at(8), at(0)).await.unwrap().is_some(),
+        "a secret never confirmed was removed"
+    );
 }
 
 async fn recovery_codes<S: Store + TotpStore>(store: &S) {
     let (user, secret, old) = turned_on(store).await;
     let new = vec![hash(), hash()];
     // New ones in place of all the user's, only with a try that is good.
-    let replace = |used| store.replace_recovery_codes(used, new.clone(), at(1), entry());
+    let replace = |used| store.replace_recovery_codes(user.id, Some(used), new.clone(), at(1), entry());
     assert!(!replace(right(&user, &secret, Code::Step(100))).await.unwrap());
     assert_eq!(store.recovery_codes_left(user.id).await.unwrap(), Some(3));
     assert!(replace(right(&user, &secret, Code::Step(200))).await.unwrap());
@@ -289,6 +298,13 @@ async fn recovery_codes<S: Store + TotpStore>(store: &S) {
         "a recovery code replaced was used"
     );
     assert!(redeemed(store, right(&user, &secret, Code::Recovery(new[0].clone()))).await);
+    // Without a try, for one whose second step is on.
+    let newest = vec![hash()];
+    let replaced = store.replace_recovery_codes(user.id, None, newest.clone(), at(2), entry());
+    assert!(replaced.await.unwrap());
+    assert_eq!(store.recovery_codes_left(user.id).await.unwrap(), Some(1));
+    assert!(!redeemed(store, right(&user, &secret, Code::Recovery(new[1].clone()))).await);
+    assert!(redeemed(store, right(&user, &secret, Code::Recovery(newest[0].clone()))).await);
     // A recovery code is one user's.
     let (other, theirs, _) = turned_on(store).await;
     assert!(!redeemed(store, right(&other, &theirs, Code::Recovery(new[1].clone()))).await);
@@ -310,7 +326,7 @@ async fn entries<S: Store + TotpStore>(store: &S) {
         wrote(store, entries, "a code used").await;
     }
     for (step, entries) in [(300, 1), (300, 0)] {
-        let renewed = store.replace_recovery_codes(try_at(step), vec![hash()], at(1), entry());
+        let renewed = store.replace_recovery_codes(user.id, Some(try_at(step)), vec![hash()], at(1), entry());
         assert_eq!(renewed.await.unwrap(), entries == 1);
         wrote(store, entries, "recovery codes renewed").await;
     }

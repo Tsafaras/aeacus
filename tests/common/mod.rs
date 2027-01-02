@@ -202,7 +202,7 @@ mod totp_stored {
             fn save_secret(user_id: Uuid, sealed: &Sealed, now: Timestamp) -> Result<bool, StoreError>;
             fn attempt(user_id: Uuid, recovery_hash: Option<&Secret<String>>, now: Timestamp, quiet_before: Timestamp) -> Result<Option<Attempt>, StoreError>;
             fn redeem(used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError>;
-            fn replace_recovery_codes(used: Use, hashes: Vec<Secret<String>>, now: Timestamp, entry: AuditEntry) -> Result<bool, StoreError>;
+            fn replace_recovery_codes(user_id: Uuid, used: Option<Use>, hashes: Vec<Secret<String>>, now: Timestamp, entry: AuditEntry) -> Result<bool, StoreError>;
             fn remove(user_id: Uuid, used: Option<Use>, now: Timestamp, entry: AuditEntry) -> Result<bool, StoreError>;
             fn delete_unconfirmed(made_before: Timestamp, limit: u32) -> Result<u64, StoreError>;
             fn count_by_key() -> Result<Vec<(String, u64)>, StoreError>;

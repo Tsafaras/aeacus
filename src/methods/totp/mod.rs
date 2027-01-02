@@ -673,7 +673,7 @@ impl Totp {
             let entry = core.entry(origin, "recovery_codes_renewed", trail.clone());
             let replaced = self
                 .store
-                .replace_recovery_codes(checked.used, hashes, now, entry)
+                .replace_recovery_codes(user.id, Some(checked.used), hashes, now, entry)
                 .await;
             match replaced.map_err(store_failed)? {
                 true => Ok(codes),

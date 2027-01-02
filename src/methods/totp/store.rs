@@ -101,18 +101,20 @@ pub trait TotpStore: Send + Sync {
     /// user's lock: None when the code's time step is no longer after the last accepted, the recovery
     /// code or the ticket is gone, the secret is no longer the one checked, or nothing could be made.
     async fn redeem(&self, used: Use, grant: Grant, now: Timestamp) -> Result<Option<User>, StoreError>;
-    /// Uses a right try up and puts these recovery codes, as their hashes, in place of all the user's,
-    /// in one step under the user's lock: false when the try is no longer good, and nothing changed.
+    /// Puts these recovery codes, as their hashes, in place of all the user's, in one step under the
+    /// user's lock: with `used`, only if that try is used up in the same step; without, only if the
+    /// second step is on. False when nothing changed.
     async fn replace_recovery_codes(
         &self,
-        used: Use,
+        user_id: Uuid,
+        used: Option<Use>,
         hashes: Vec<Secret<String>>,
         now: Timestamp,
         entry: AuditEntry,
     ) -> Result<bool, StoreError>;
     /// Removes the user's second step, its secret and its recovery codes: with `used`, only if that try
-    /// is used up in the same step (the user's own removal); without, an admin's. False when nothing was
-    /// removed.
+    /// is used up in the same step; without, only if it is on: a secret never confirmed is no second step,
+    /// and is left. False when nothing was removed.
     async fn remove(
         &self,
         user_id: Uuid,
