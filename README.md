@@ -14,6 +14,9 @@
 A sign-in library for Rust servers. It runs inside your own application, on your
 own database, and gives it strong ways to sign in, sessions and an HTTP API.
 
+- **Batteries included.** Multiple authentication methods. Stores for PostgreSQL
+  and SQLite, with their migrations. E-mail templates, with multilanguage
+  support.
 - **Yours to compose.** Pick the ways to sign in and the database. What needs
   more dependencies is a Cargo feature, off until you ask for it.
 - **No weak methods.** No passwords, SMS codes, security questions or
@@ -50,6 +53,26 @@ the crate does. Good places to start:
 - [What it holds to](https://tsafaras.github.io/aeacus/holds.html): the rules,
   and the standard each comes from
 - [The Rust reference](https://tsafaras.github.io/aeacus/api/aeacus/index.html)
+
+## E-mail templates
+
+The e-mails are written in these languages so far:
+
+- English: [`en.toml`](src/core/emails/en.toml)
+- Greek: [`el.toml`](src/core/emails/el.toml)
+
+Translations into other languages are welcome, and so are corrections to these.
+A language is one file, and needs no Rust:
+
+1. Copy `en.toml` to a file named by the language's tag, such as `fr.toml` or
+   `pt-BR.toml`.
+2. Translate the text between the quotes. Leave the keys as they are, and what
+   is in `{{ }}` too: it is filled in when the e-mail is sent.
+3. Open a pull request. We add the language to the code.
+
+To change the wording in your own application only, or to use a language we
+don't have yet, see
+[The e-mails](https://tsafaras.github.io/aeacus/emails.html).
 
 ## Security
 

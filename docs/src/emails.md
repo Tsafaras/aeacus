@@ -169,6 +169,9 @@ intro = "Seu código do {{ app_name }}:"
 
 A text it does not have is taken from the default language, then from English.
 
+To have it in the crate, for everyone,
+[send us the translation](https://github.com/Tsafaras/aeacus#e-mail-templates).
+
 ## What is refused
 
 The service is not made, and the message names the language, the e-mail and the
