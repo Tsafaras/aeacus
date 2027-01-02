@@ -1,8 +1,9 @@
 # Getting started
 
-The host builds an `AuthService` from the pieces it wants, and serves it as an `axum` router. The crate
-starts no task, reads no file and no environment variable by itself: every piece is named in code, and the settings may be
-read [from a file](#settings-from-a-file).
+The host builds an `AuthService` from the pieces it wants, and serves it as an
+`axum` router. The crate starts no task, reads no file and no environment
+variable by itself: every piece is named in code, and the settings may be read
+[from a file](#settings-from-a-file).
 
 ## The smallest server
 
@@ -100,7 +101,8 @@ postgres::migrate(&pool, &[postgres::EMAIL_CODE, postgres::MAGIC_LINK]).await?;
 let store = Arc::new(PgStore::new(pool.clone()));
 ```
 
-**E-mailed codes and links** need a mail server, named in `Required`. [What they say](emails.md) is written already:
+**E-mailed codes and links** need a mail server, named in `Required`.
+[What they say](emails.md) is written already:
 
 ```rust
 let code = EmailCode::new(store.clone(), EmailCodeSettings::default())?;
@@ -112,8 +114,8 @@ let required = Required {
 };
 ```
 
-**Everything else is a line of the builder.** At least one method is needed; each has its tables, passed
-to `migrate`:
+**Everything else is a line of the builder.** At least one method is needed;
+each has its tables, passed to `migrate`:
 
 ```rust
 let service = AuthService::builder(config, required)
@@ -148,17 +150,19 @@ let service = AuthService::builder(config, required)
     .build()?;
 ```
 
-**Keys on more than one server**: make a JWKS once with `JwkKeys::generate()`, keep it where the host's
-other secrets are, and load it with `JwkKeys::from_json(&jwks, Some(&admin_keys))`. `admin_keys` is the
-public half of the key that signs the host's [admin keys](holds/tokens.md), or `None` for a host that
-serves no `/admin/*`.
+**Keys on more than one server**: make a JWKS once with `JwkKeys::generate()`,
+keep it where the host's other secrets are, and load it with
+`JwkKeys::from_json(&jwks, Some(&admin_keys))`. `admin_keys` is the public half
+of the key that signs the host's [admin keys](holds/tokens.md), or `None` for a
+host that serves no `/admin/*`.
 
 ## Pages rendered on the server
 
-The session can live in cookies, so that no script holds a token and the host writes no token code. The
-host names the cookies, says where a browser goes after a provider (`Landing`), and puts its own routes
-behind the guard. A route of its own for any other way in calls the method (`EmailCode::verify`, say) and hands
-what it answers to `keep`, as `Landed` does here. The rules are under
+The session can live in cookies, so that no script holds a token and the host
+writes no token code. The host names the cookies, says where a browser goes
+after a provider (`Landing`), and puts its own routes behind the guard. A route
+of its own for any other way in calls the method (`EmailCode::verify`, say) and
+hands what it answers to `keep`, as `Landed` does here. The rules are under
 [Sessions in cookies](holds/sessions.md#sessions-in-cookies).
 
 ```rust
@@ -229,8 +233,8 @@ let app = Router::new()
 
 ## Settings from a file
 
-`Settings::load()` reads every setting from `aeacus.toml`, in the folder the server runs in, and `Settings::read(path)`
-from any other file:
+`Settings::load()` reads every setting from `aeacus.toml`, in the folder the
+server runs in, and `Settings::read(path)` from any other file:
 
 ```toml
 [auth]                    # `AuthConfig`
@@ -256,32 +260,41 @@ let service = AuthService::builder(settings.auth, required)
     .method(Arc::new(EmailCode::new(store.clone(), settings.email_code)?))
 ```
 
-The sections are `auth`, `emails`, `email_code`, `magic_link`, and with their features `passkeys`, `totp`, `oidc` and
-`clients`.
+The sections are `auth`, `emails`, `email_code`, `magic_link`, and with their
+features `passkeys`, `totp`, `oidc` and `clients`.
 
-- **A section turns nothing on.** The host names its methods in code, and gives each its settings. `[auth]` must be there.
-  `passkeys` and `totp`, in which the host names something, are `None` without their section.
-- A field has its Rust name. An unknown field is an error, and so is an unknown section, or one of a feature that is off.
+- **A section turns nothing on.** The host names its methods in code, and gives
+  each its settings. `[auth]` must be there. `passkeys` and `totp`, in which the
+  host names something, are `None` without their section.
+- A field has its Rust name. An unknown field is an error, and so is an unknown
+  section, or one of a feature that is off.
 - A length of time is in whole seconds.
-- A field left out has the default of the type's `new` or `default`. What `new` takes is refused if missing,
-  but for `ClientSettings`' scopes: without them there are none.
-- What is read is checked as what is built in code is, when the service or the method is made.
-- Nothing secret is read. A file that names `OidcSettings::providers`, which hold client secrets, is
-  refused: add them in code (`OidcSettings { providers, ..settings.oidc }`).
+- A field left out has the default of the type's `new` or `default`. What `new`
+  takes is refused if missing, but for `ClientSettings`' scopes: without them
+  there are none.
+- What is read is checked as what is built in code is, when the service or the
+  method is made.
+- Nothing secret is read. A file that names `OidcSettings::providers`, which
+  hold client secrets, is refused: add them in code
+  (`OidcSettings { providers, ..settings.oidc }`).
 
-**In a file of the host's own**, whatever its format, each type is nested as it is: `AuthConfig`, `Emails` and each
-method's settings implement `serde::Deserialize`. A relative path in `Emails` then starts where the server runs, or at the
-`folder` the host sets.
+**In a file of the host's own**, whatever its format, each type is nested as it
+is: `AuthConfig`, `Emails` and each method's settings implement
+`serde::Deserialize`. A relative path in `Emails` then starts where the server
+runs, or at the `folder` the host sets.
 
 ## In the host's tests
 
-With the `testing` feature, in `[dev-dependencies]` alone, `aeacus::testing::sign_in(&service,
-"ann@example.com")` gives a `Session` as any sign-in makes it, and makes the user if there is none. It
-refuses a banned user and one with a second step. A server must never be built with this feature.
+With the `testing` feature, in `[dev-dependencies]` alone,
+`aeacus::testing::sign_in(&service, "ann@example.com")` gives a `Session` as any
+sign-in makes it, and makes the user if there is none. It refuses a banned user
+and one with a second step. A server must never be built with this feature.
 
 ## A token of the host's own
 
-A host that issues a token beside the crate's (an invitation, say) can make it the same way:
-`core::secret::random_hex::<32>()` is 256 random bits in hex, a `Secret` (`None` if the system's generator
-fails), and `core::secret::sha256_hex` is what to store of it: SHA-256 in lower-case hex, which will not change. Checking such a token and
-limiting its use are the host's.
+A host that issues a token beside the crate's (an invitation, say) can make it
+the same way: `core::secret::random_hex::<32>()` is 256 random bits in hex, a
+`Secret` (`None` if the system's generator fails), and
+`core::secret::sha256_hex` is what to store of it: SHA-256 in lower-case hex,
+which will not change. Checking such a token and limiting its use are the
+host's.

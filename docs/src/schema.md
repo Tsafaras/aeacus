@@ -1,8 +1,9 @@
 # The schema
 
-The tables are in the `auth` schema; on SQLite, they are named `auth_` (`auth_users`). Each has one owner, whose
-numbered steps make it. Codes, tokens and keys are there only as hashes (SHA-256). Every table but `migrations` has
-a `created_at`, unless its columns say otherwise.
+The tables are in the `auth` schema; on SQLite, they are named `auth_`
+(`auth_users`). Each has one owner, whose numbered steps make it. Codes, tokens
+and keys are there only as hashes (SHA-256). Every table but `migrations` has a
+`created_at`, unless its columns say otherwise.
 
 ## The core's
 
@@ -33,14 +34,16 @@ a `created_at`, unless its columns say otherwise.
 | `clients` | `clients` | `id`, `user_id`, `name`, `scope`, `public_key` or `issuer` and `subject`, `created_at`, `expires_at`, `revoked_at`, `used_at` |
 | `clients` | `client_assertions` | `client_id`, `jti_hash`, `expires_at` |
 
-A user's rows go with it (`ON DELETE CASCADE`), and a session's refresh tokens with the session.
+A user's rows go with it (`ON DELETE CASCADE`), and a session's refresh tokens
+with the session.
 
 ## Migrations
 
-`migrate(&pool, methods)` applies the core's steps, then those of each method named (`postgres::EMAIL_CODE`,
-`MAGIC_LINK`, `TOTP`, `PASSKEYS`, `OIDC`, `CLIENTS`; the same in `sqlite`), and answers how many. Run it at every
-start: it applies only what is not recorded, and a method named later has its tables made then. A host's own method
-brings its own:
+`migrate(&pool, methods)` applies the core's steps, then those of each method
+named (`postgres::EMAIL_CODE`, `MAGIC_LINK`, `TOTP`, `PASSKEYS`, `OIDC`,
+`CLIENTS`; the same in `sqlite`), and answers how many. Run it at every start:
+it applies only what is not recorded, and a method named later has its tables
+made then. A host's own method brings its own:
 
 ```rust
 const FAKE: Migrations = Migrations {
@@ -50,11 +53,15 @@ const FAKE: Migrations = Migrations {
 postgres::migrate(&pool, &[postgres::EMAIL_CODE, FAKE]).await?;
 ```
 
-- **Servers starting at once apply each step once.** On PostgreSQL each step is a transaction with its record,
-  under an advisory lock; on SQLite the whole run is one transaction with the write lock.
-- **It refuses, and changes nothing**, when an owner it is given has more steps recorded than this build knows, or, on
-  PostgreSQL, when the `auth` schema has tables but no record of migrations.
-- **`pending(&pool, methods)` says how many steps `migrate` would apply**, for a host that copies its database before
-  an upgrade. It decides as `migrate` does, refuses what it refuses, and changes nothing.
-- **A step once published never changes**: a change is a step added. A database made by version 0.11 or older must be
-  made again: each owner's steps were merged into one, and not every such database is refused.
+- **Servers starting at once apply each step once.** On PostgreSQL each step is
+  a transaction with its record, under an advisory lock; on SQLite the whole run
+  is one transaction with the write lock.
+- **It refuses, and changes nothing**, when an owner it is given has more steps
+  recorded than this build knows, or, on PostgreSQL, when the `auth` schema has
+  tables but no record of migrations.
+- **`pending(&pool, methods)` says how many steps `migrate` would apply**, for a
+  host that copies its database before an upgrade. It decides as `migrate` does,
+  refuses what it refuses, and changes nothing.
+- **A step once published never changes**: a change is a step added. A database
+  made by version 0.11 or older must be made again: each owner's steps were
+  merged into one, and not every such database is refused.

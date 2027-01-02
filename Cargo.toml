@@ -19,6 +19,7 @@ exclude = [
     "/clippy.toml",
     "/compose.yaml",
     "/deny.toml",
+    "/prek.toml",
     "/rust-toolchain.toml",
     "/rustfmt.toml",
 ]

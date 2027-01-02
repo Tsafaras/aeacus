@@ -1,6 +1,7 @@
 # Glossary
 
-The words this book and the tokens use, in two lists. Each links to where it is told in full.
+The words this book and the tokens use, in two lists. Each links to where it is
+told in full.
 
 ## The book's own words
 
