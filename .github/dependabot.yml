@@ -34,8 +34,8 @@ updates:
       prefix: build
       include: scope
 
-  # The versions of mdbook, cargo-deny, cargo-machete and PostgreSQL in the workflows are not seen: those
-  # are raised by hand.
+  # The versions of mdbook, rumdl, cargo-deny, cargo-machete and PostgreSQL in the workflows are not seen: those
+  # are raised by hand, and rumdl's in prek.toml with it.
   - package-ecosystem: github-actions
     directory: /
     schedule:

@@ -15,9 +15,9 @@ cargo xtask docs            # the documentation site; needs mdbook, and fails on
 
 The hooks (`prek.toml`) run the first two on a commit, and `rumdl` on its
 Markdown, which it wraps and mends itself (`.rumdl.toml`);
-`prek run --all-files rumdl-check` runs that one alone. GitHub runs on a pull
-request those that its files can fail (`.github/`), and `main` takes a change
-only when they pass there.
+`prek run --all-files rumdl-check` runs that one alone. GitHub checks the
+Markdown of every pull request, and runs those of the above that its files can
+fail (`.github/`), and `main` takes a change only when they pass there.
 
 `unsafe` is forbidden. `unwrap`, `expect` and `panic!` are denied outside tests,
 and so is a statement not made by `store::trace` ([Traces](traces.md)).
