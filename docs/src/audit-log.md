@@ -1,22 +1,32 @@
 # The audit log
 
-An entry in `auth.audit_log_entries` for each event below, to answer whether someone tried to get in, and why someone
-who should can't. `created_at` is its time, `ip_address` the client's address or empty, and `payload` its JSON: `action`,
-`user_id`, `reason` and the details named here. A sign-in's has its `method`, and a provider's its `provider`.
+An entry in `auth.audit_log_entries` for each event below, to answer whether
+someone tried to get in, and why someone who should can't. `created_at` is its
+time, `ip_address` the client's address or empty, and `payload` its JSON:
+`action`, `user_id`, `reason` and the details named here. A sign-in's has its
+`method`, and a provider's its `provider`.
 
-- **What is done has its entry, or is not done.** The step of the store that does it writes it. If the log can't be
-  written the request fails, and nothing is used up.
-- **A refusal is written after, by itself**, unless it ends a session. If that can't be written it is logged as an error,
-  and the answer stands. So are an e-mail sent, a back end not told, and the sum of everyone's sessions ended.
-- **Nothing secret is in an entry**: no token, code, link, hash, e-mail text or metadata value.
-- **An entry names a user by `user_id`.** An address is kept, as `email`, only where no user has it.
+- **What is done has its entry, or is not done.** The step of the store that
+  does it writes it. If the log can't be written the request fails, and nothing
+  is used up.
+- **A refusal is written after, by itself**, unless it ends a session. If that
+  can't be written it is logged as an error, and the answer stands. So are an
+  e-mail sent, a back end not told, and the sum of everyone's sessions ended.
+- **Nothing secret is in an entry**: no token, code, link, hash, e-mail text or
+  metadata value.
+- **An entry names a user by `user_id`.** An address is kept, as `email`, only
+  where no user has it.
 - **A malformed request leaves no entry.**
-- **The client's address** comes only from `AuthConfig::client_address_header`; by default none is recorded. Name a header
-  only if the proxy in front sets it on every request, over whatever came in. Of a list, the last address is taken.
-- **An entry goes before it is older than `audit_retention`** (90 days), while the host runs `delete_expired`.
-- **`by: admin`** means the host's admin key. Which person it was for is the host's to record.
+- **The client's address** comes only from `AuthConfig::client_address_header`;
+  by default none is recorded. Name a header only if the proxy in front sets it
+  on every request, over whatever came in. Of a list, the last address is taken.
+- **An entry goes before it is older than `audit_retention`** (90 days), while
+  the host runs `delete_expired`.
+- **`by: admin`** means the host's admin key. Which person it was for is the
+  host's to record.
 
-A refusal's `reason` is one named here, or else the [error code](api.md#refusals) answered.
+A refusal's `reason` is one named here, or else the
+[error code](api.md#refusals) answered.
 
 ## Signing in
 

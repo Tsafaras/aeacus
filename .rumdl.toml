@@ -1,2 +1,12 @@
 [MD013]
 code-blocks = false
+# A paragraph is wrapped by the tool, not by hand.
+reflow = true
+
+[per-file-ignores]
+# The logo comes first, and only HTML centres it.
+"README.md" = ["MD033", "MD041"]
+# mdbook takes each part's title from a heading of level 1.
+"docs/src/SUMMARY.md" = ["MD025"]
+# Its links lead to what `cargo xtask docs` puts beside the book.
+"docs/src/reference.md" = ["MD057"]

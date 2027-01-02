@@ -1,8 +1,10 @@
 # The API
 
-`openapi.json` describes it in full (OpenAPI 3.1), and a test holds the router to it. A route exists only when the
-host names its method; any other is a 404 with no body. In the tables, a field with `?` may be left out, and
-**fresh proof** marks a route that wants [the user proved again](holds/users.md#proving-oneself-again).
+`openapi.json` describes it in full (OpenAPI 3.1), and a test holds the router
+to it. A route exists only when the host names its method; any other is a 404
+with no body. In the tables, a field with `?` may be left out, and
+**fresh proof** marks a route that wants
+[the user proved again](holds/users.md#proving-oneself-again).
 
 ## The server
 
@@ -90,29 +92,40 @@ These take [the admin key](holds/tokens.md#the-admin-key) alone.
 | `DELETE /admin/users/{id}/clients/{client}` | one revoked |
 | `POST /admin/magic-links` | `{email, redirect_to?}`: a link's token, answered and not e-mailed |
 
-A host that signs users in by code alone can keep `/admin/magic-links` and `/magic-link/verify` with
-`MagicLink::admin_links(store, settings)`, which e-mails nothing and is not in `GET /settings`.
+A host that signs users in by code alone can keep `/admin/magic-links` and
+`/magic-link/verify` with `MagicLink::admin_links(store, settings)`, which
+e-mails nothing and is not in `GET /settings`.
 
 ## Who is asking
 
-A route for a user takes its access token as `Authorization: Bearer`, or, where the host serves the routes with
+A route for a user takes its access token as `Authorization: Bearer`, or, where
+the host serves the routes with
 [`SessionCookies::api`](holds/sessions.md#sessions-in-cookies), its cookie.
 
 ## What a proof answers
 
 One of three things, each a 200:
 
-- **a session**: `{access_token, token_type: "bearer", expires_in, expires_at, refresh_token, user}`;
-- **a ticket**: `{second_step, ticket, expires_in, enroll}`, when the user has a second step to make first. It is
-  no session;
-- **`{auth_time}`**, when the request carried a user's token: the proof is now a step of that session. No token is
-  issued: the one held is good for what needed the proof, and the next renewal's says so. Another user's proof is
-  refused (`other_user`), and not used up.
+- **a session**:
+  `{access_token, token_type: "bearer", expires_in, expires_at, refresh_token, user}`;
+- **a ticket**: `{second_step, ticket, expires_in, enroll}`, when the user has a
+  second step to make first. It is no session;
+- **`{auth_time}`**, when the request carried a user's token: the proof is now a
+  step of that session. No token is issued: the one held is good for what needed
+  the proof, and the next renewal's says so. Another user's proof is refused
+  (`other_user`), and not used up.
 
-A user is `{id, email, confirmed_at, user_metadata, app_metadata, banned, ban_seconds_left, language,
-last_sign_in_at, created_at, updated_at}`. `ban_seconds_left` is rounded up, and 0 for a ban with no end. A change that would leave
-`user_metadata` larger than [its limit](holds/users.md#metadata), the user's or an admin's, is a 400
-`user_metadata_too_large`, and none of it is saved.
+A user is:
+
+```text
+{id, email, confirmed_at, user_metadata, app_metadata, banned,
+ ban_seconds_left, language, last_sign_in_at, created_at, updated_at}
+```
+
+`ban_seconds_left` is rounded up, and 0 for a ban with no end. A change that
+would leave `user_metadata` larger than [its limit](holds/users.md#metadata),
+the user's or an admin's, is a 400 `user_metadata_too_large`, and none of it is
+saved.
 
 ## Refusals
 
@@ -122,39 +135,52 @@ A refusal is an RFC 9457 problem, `application/problem+json`:
 {"type": "about:blank", "status": 401, "title": "Unauthorized", "code": "code_invalid", "detail": "The code is wrong or has run out"}
 ```
 
-`code` is what a client switches on: `invalid_request`, `invalid_json`, `token_missing`,
-`token_invalid`, `user_not_found`, `session_ended`, `user_banned`, `not_admin`, `cross_site_request`, `code_invalid`,
-`second_step_invalid`, `second_step_on`, `second_step_not_found`, `passkey_invalid`, `link_invalid`,
-`link_without_flow`, `not_public`, `provider_invalid`, `provider_not_found`, `provider_unavailable`, `invalid_grant`,
-`refresh_token_invalid`, `refresh_token_reused`, `email_taken`, `user_metadata_too_large`, `no_user`, `other_user`,
-`insufficient_user_authentication`, `identity_not_found`, `session_not_found`, `identity_taken`, `identity_linked`,
-`last_identity`, `hook_refused`, `too_many_emails`, `too_many_clients`, `client_token`, `client_revoked`,
-`client_not_found`, `invalid_client`, `invalid_scope`, `invalid_target`, `unsupported_grant_type`, `server_error`,
-`temporarily_unavailable`. The host's claims hook may refuse with codes of its own.
+`code` is what a client switches on: `invalid_request`, `invalid_json`,
+`token_missing`, `token_invalid`, `user_not_found`, `session_ended`,
+`user_banned`, `not_admin`, `cross_site_request`, `code_invalid`,
+`second_step_invalid`, `second_step_on`, `second_step_not_found`,
+`passkey_invalid`, `link_invalid`, `link_without_flow`, `not_public`,
+`provider_invalid`, `provider_not_found`, `provider_unavailable`,
+`invalid_grant`, `refresh_token_invalid`, `refresh_token_reused`, `email_taken`,
+`user_metadata_too_large`, `no_user`, `other_user`,
+`insufficient_user_authentication`, `identity_not_found`, `session_not_found`,
+`identity_taken`, `identity_linked`, `last_identity`, `hook_refused`,
+`too_many_emails`, `too_many_clients`, `client_token`, `client_revoked`,
+`client_not_found`, `invalid_client`, `invalid_scope`, `invalid_target`,
+`unsupported_grant_type`, `server_error`, `temporarily_unavailable`. The host's
+claims hook may refuse with codes of its own.
 
-- **A refusal that must not tell its causes apart** is the same to the byte for each, `detail` too. A body that is not
-  the JSON asked for is told where it is wrong, and never quoted.
-- **A database function's own refusal** is told under `database` of a `server_error`, only when the host's code
-  raised it on purpose (SQLSTATE `P0001` or `PTxxx`; on SQLite, `RAISE(ABORT, …)`).
-- **503 `temporarily_unavailable`** means the database can't be asked now, and may be soon: ask again after
-  `Retry-After` (five seconds). **500 `server_error`** is any other failure. After either, what was asked may have
-  been done. **502 `provider_unavailable`** means a provider can't be reached.
+- **A refusal that must not tell its causes apart** is the same to the byte for
+  each, `detail` too. A body that is not the JSON asked for is told where it is
+  wrong, and never quoted.
+- **A database function's own refusal** is told under `database` of a
+  `server_error`, only when the host's code raised it on purpose (SQLSTATE
+  `P0001` or `PTxxx`; on SQLite, `RAISE(ABORT, …)`).
+- **503 `temporarily_unavailable`** means the database can't be asked now, and
+  may be soon: ask again after `Retry-After` (five seconds).
+  **500 `server_error`** is any other failure. After either, what was asked may
+  have been done. **502 `provider_unavailable`** means a provider can't be
+  reached.
 
-An answer that can carry a token or a code has `Cache-Control: no-store`, its refusals too (RFC 6749 section 5.1).
+An answer that can carry a token or a code has `Cache-Control: no-store`, its
+refusals too (RFC 6749 section 5.1).
 
 ## Signing out
 
 `POST /session/revoke` is RFC 7009's revocation: a form, with one `token`.
 
 - A **refresh token** ends its session, whether live or already renewed.
-- An **access token** ends its session too, if it would pass as a bearer. An expired one ends nothing.
-- **Every token gets the same 200** with no body, an unknown one too. Only a request without exactly one `token` is
-  refused (`invalid_request`). `token_type_hint` is ignored.
-- **There is no client authentication**: a session's client is public, and holding the token is what allows
-  revoking it.
+- An **access token** ends its session too, if it would pass as a bearer. An
+  expired one ends nothing.
+- **Every token gets the same 200** with no body, an unknown one too. Only a
+  request without exactly one `token` is refused (`invalid_request`).
+  `token_type_hint` is ignored.
+- **There is no client authentication**: a session's client is public, and
+  holding the token is what allows revoking it.
 
 ## Listing users
 
-`GET /admin/users` answers `{users, total, next?}`, newest first. `email` keeps the users whose address holds it, as
-written and in any case. `per_page` is 1 to 1000 (50). `next`, given back as `after`, asks for the page that follows;
-the last page has none. There are no page numbers: a `page` is refused, not ignored.
+`GET /admin/users` answers `{users, total, next?}`, newest first. `email` keeps
+the users whose address holds it, as written and in any case. `per_page` is 1 to
+1000 (50). `next`, given back as `after`, asks for the page that follows; the
+last page has none. There are no page numbers: a `page` is refused, not ignored.
