@@ -14,25 +14,30 @@
 A sign-in library for Rust servers. It runs inside your own application, on your
 own database, and gives it strong ways to sign in, sessions and an HTTP API.
 
-- **Yours to compose.** Name the ways to sign in and the database you want; each
-  is a Cargo feature.
+- **Yours to compose.** Pick the ways to sign in and the database. What needs
+  more dependencies is a Cargo feature, off until you ask for it.
 - **No weak methods.** No passwords, SMS codes, security questions or
   shared-secret tokens.
-- **Standards first.** OAuth 2.0, OpenID Connect and WebAuthn, with every
-  deviation written down.
-- **Quiet.** No answer tells who has an account.
+- **Standards first.** It follows the standards of the IETF, the W3C and the
+  OpenID Foundation, and the guidance of OWASP ASVS for stronger security on
+  top. Where it deviates,
+  [the book](https://tsafaras.github.io/aeacus/holds.html) says so, and why.
+- **Our own code, few dependencies.** OAuth 2.0, OpenID Connect, WebAuthn and
+  JWT are implemented here, not wrapped. Only the cryptography is left to
+  others: RustCrypto and AWS-LC.
 
 ## Adding it
 
 ```sh
-cargo add aeacus --features axum,oidc,sqlite,tokio
+cargo add aeacus --features axum,tokio,postgres,smtp,passkeys
 ```
 
-These features are for the server in
-[Getting started](https://tsafaras.github.io/aeacus/getting-started.html), which
-signs its users in with Google and keeps them in SQLite. None is on by default:
-[the list](https://tsafaras.github.io/aeacus/getting-started.html#features) says
-what each one adds.
+This example serves the HTTP API, keeps its users in PostgreSQL, and signs them
+in with an e-mailed code or a passkey. No feature is on by default: see
+[all the features](https://tsafaras.github.io/aeacus/getting-started.html#features)
+to pick your own, and
+[Getting started](https://tsafaras.github.io/aeacus/getting-started.html) for a
+whole server.
 
 ## Documentation
 
