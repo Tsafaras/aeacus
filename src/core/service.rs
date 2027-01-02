@@ -1063,8 +1063,20 @@ impl Core {
     /// such as email address, phone number, MFA configuration". Refused as RFC 9470 section 3 says
     /// (`insufficient_user_authentication`; the HTTP API adds its `max_age`).
     pub fn require_fresh_proof(&self, caller: &Authenticated) -> Result<(), AuthError> {
+        self.proved_again(caller, |factor| factor != Factor::Second)
+    }
+
+    /// The same, by a proof that is two factors by itself ([`Factor::Both`], a passkey's): what stands in for
+    /// a second step's own code where that step is changed. One factor made again is not enough, even if the
+    /// second was none of the user's when it was.
+    pub fn require_fresh_proof_of_both(&self, caller: &Authenticated) -> Result<(), AuthError> {
+        self.proved_again(caller, |factor| factor == Factor::Both)
+    }
+
+    /// Whether the caller proved itself again, within [`AuthConfig::fresh_proof`], by a step that `counts`.
+    fn proved_again(&self, caller: &Authenticated, counts: impl Fn(Factor) -> bool) -> Result<(), AuthError> {
         let since = (self.clock.now() - self.config.fresh_proof).as_second();
-        let again = |step: &AmrEntry| step.again && step.factor != Factor::Second && step.at >= since;
+        let again = |step: &AmrEntry| step.again && counts(step.factor) && step.at >= since;
         if caller.steps.iter().any(again) {
             return Ok(());
         }

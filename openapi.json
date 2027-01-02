@@ -928,7 +928,7 @@
       },
       "TotpCodeRequest": {
         "type": "object",
-        "description": "A code or a recovery code, exactly one.",
+        "description": "A code or a recovery code, exactly one; or neither, to change the second step after a fresh proof by a passkey (`/totp/disable` and `/totp/recovery-codes`).",
         "properties": {
           "ticket": {
             "type": "string",
@@ -2833,7 +2833,7 @@
     },
     "/totp/recovery-codes": {
       "post": {
-        "summary": "Ten new recovery codes for the caller, shown once, with a code or a recovery code: a session alone gets none. The old ones stop in the same step. Every refusal of the code is the same `second_step_invalid`, to the byte, a user without a second step's too.",
+        "summary": "Ten new recovery codes for the caller, shown once, with a code or a recovery code; or with neither (`{}`), from a user signed in who has just proved itself again with a passkey, which is two factors (else a 401 `insufficient_user_authentication` with `WWW-Authenticate`, RFC 9470 section 3; 404 `second_step_not_found` without a second step). A session alone gets none. The old ones stop in the same step. Every refusal of a code is the same `second_step_invalid`, to the byte, a user without a second step's too.",
         "tags": [
           "totp"
         ],
@@ -2873,6 +2873,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
             "$ref": "#/components/responses/Problem"
           },
           "500": {
@@ -2997,7 +3000,7 @@
     },
     "/totp/disable": {
       "post": {
-        "summary": "The caller's second step turned off, with a code or a recovery code: a session alone does not. The user is e-mailed.",
+        "summary": "The caller's second step turned off, with a code or a recovery code; or with neither (`{}`), from a user signed in who has just proved itself again with a passkey, which is two factors (else a 401 `insufficient_user_authentication` with `WWW-Authenticate`, RFC 9470 section 3; 404 `second_step_not_found` without a second step). A session alone does not turn it off. The user is e-mailed.",
         "tags": [
           "totp"
         ],
@@ -3030,6 +3033,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
             "$ref": "#/components/responses/Problem"
           },
           "500": {

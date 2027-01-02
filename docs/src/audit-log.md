@@ -64,8 +64,8 @@ A refusal's `reason` is one named here, or else the
 | `identity_add_refused`, `identity_remove_refused` | or not | `insufficient_user_authentication`, `identity_taken`, `identity_linked`, `identity_not_found`, `last_identity`; a passkey's or a provider's reasons, as [below](#why-a-proof-was-refused), with `credential_id_too_long`, and a link's `no_start`, `other_session` |
 | `passkey_renamed`, `passkey_rename_refused` | a passkey named again, or not | `identity_id`; `identity_not_found` |
 | `second_step_added`, `second_step_add_refused` | a second step turned on, or not | `by: user`; `no_ticket`, `insufficient_user_authentication`, `second_step_on`, `second_step_invalid` |
-| `second_step_removed`, `second_step_remove_refused` | turned off, or not | `by`; a second step's reasons, `second_step_not_found` |
-| `recovery_codes_renewed`, `recovery_codes_renew_refused` | new recovery codes, or not | `with: recovery_code`; a second step's reasons |
+| `second_step_removed`, `second_step_remove_refused` | turned off, or not | `by`; `with`: `recovery_code`, `fresh_proof` (a passkey's); a second step's reasons, `insufficient_user_authentication`, `second_step_not_found` |
+| `recovery_codes_renewed`, `recovery_codes_renew_refused` | new recovery codes, or not | `by`; `with`, and the reasons, as for turning it off |
 
 ## Clients
 
