@@ -336,7 +336,7 @@ pub fn Page() -> impl IntoView {
                     <button>"Confirm and end"</button>
                 </ActionForm>
                 <p role="alert">{refused(confirm)}</p>
-                <passkeys::Again proved />
+                <passkeys::Again proved back="/session" />
             </Show>
         }
     };

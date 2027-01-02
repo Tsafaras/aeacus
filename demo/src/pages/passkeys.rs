@@ -1,5 +1,5 @@
-//! Passkeys: the user's listed (`GET /passkeys`), one added after proving oneself again by an e-mailed
-//! code (`POST /passkeys/register`, the device, `POST /passkeys`), named again (`PATCH /passkeys/{id}`)
+//! Passkeys: the user's listed (`GET /passkeys`), one added after proving oneself again by a passkey or an
+//! e-mailed code (`POST /passkeys/register`, the device, `POST /passkeys`), named again (`PATCH /passkeys/{id}`)
 //! or removed as any way in (`DELETE /me/identities/{id}`); and signing in with one, naming nobody
 //! (`POST /passkeys/challenge`, the device, `POST /passkeys/verify`). The device is asked by the
 //! hydrated page (`crate::webauthn`); the API is called by the server functions, with the cookies.
@@ -117,10 +117,10 @@ pub async fn sign_in(challenge_id: String, credential: String) -> Result<String,
 }
 
 /// The device's answer sent with the access token: the user signed in proved again, a step added to
-/// its session and no new one made. The page to go to.
+/// its session and no new one made.
 #[server]
-pub async fn prove_by_passkey(challenge_id: String, credential: String) -> Result<String, ServerFnError> {
-    prove(&challenge_id, &credential, true).await
+pub async fn prove_by_passkey(challenge_id: String, credential: String) -> Result<(), ServerFnError> {
+    prove(&challenge_id, &credential, true).await.map(drop)
 }
 
 /// A registration's challenge for the user signed in, after a fresh proof.
@@ -186,8 +186,8 @@ async fn sign_in_by_device() -> Result<String, String> {
     sign_in(challenge.id, credential).await.map_err(refusal)
 }
 
-/// A fresh proof by the device: the page to go to.
-async fn prove_by_device() -> Result<String, String> {
+/// A fresh proof by the device.
+async fn prove_by_device() -> Result<(), String> {
     let challenge = sign_in_challenge().await.map_err(refusal)?;
     let credential = webauthn::get(&challenge.public_key).await.map_err(device_refused)?;
     prove_by_passkey(challenge.id, credential).await.map_err(refusal)
@@ -234,20 +234,26 @@ pub fn SignIn() -> impl IntoView {
 }
 
 /// "Use a passkey", for a user signed in to prove itself again where a page asks a fresh proof:
-/// `proved` runs once it has. Nothing without the wasm: the page's e-mailed code works there.
+/// once it has, `proved` runs, and the page is `back`. Nothing without the wasm: the page's e-mailed code
+/// works there.
 #[component]
-pub fn Again(proved: Callback<()>) -> impl IntoView {
+pub fn Again(#[prop(optional)] proved: Option<Callback<()>>, back: &'static str) -> impl IntoView {
     let hydrated = hydrated();
+    let done = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let navigate = leptos_router::hooks::use_navigate();
     let click = move |_| {
         let navigate = navigate.clone();
+        done.set(false);
         error.set(None);
         leptos::task::spawn_local(async move {
             match prove_by_device().await {
-                Ok(next) => {
-                    proved.run(());
-                    navigate(&next, Default::default());
+                Ok(()) => {
+                    done.set(true);
+                    if let Some(proved) = proved {
+                        proved.run(());
+                    }
+                    navigate(back, Default::default());
                 }
                 Err(refused) => error.set(Some(refused)),
             }
@@ -257,6 +263,7 @@ pub fn Again(proved: Callback<()>) -> impl IntoView {
         <Show when=move || hydrated.get()>
             <p><button on:click=click.clone()>"Use a passkey"</button></p>
         </Show>
+        <p role="status">{move || done.get().then_some("Proved: go on within five minutes.")}</p>
         <p role="alert">{move || error.get()}</p>
     }
 }
@@ -316,6 +323,7 @@ pub fn Page() -> impl IntoView {
         .into_any(),
         Some(email) => {
             let none = state.passkeys.is_empty().then_some(view! { <p>"None yet."</p> });
+            let again = (!state.passkeys.is_empty()).then_some(view! { <Again back="/passkeys" /> });
             view! {
                 <h2>"Your passkeys"</h2>
                 {none}
@@ -324,9 +332,10 @@ pub fn Page() -> impl IntoView {
                 <p role="alert">{refused(remove)}</p>
                 <h2>"Prove it is you"</h2>
                 <p>
-                    "Adding or removing a passkey needs a fresh proof: e-mail yourself a code and type it "
-                    "here, then add or remove within five minutes."
+                    "Adding or removing a passkey needs a fresh proof: use a passkey you have, or e-mail "
+                    "yourself a code and type it here, then add or remove within five minutes."
                 </p>
+                {again}
                 <ActionForm action=send>
                     <input type="hidden" name="back" value="/passkeys" />
                     <button>"E-mail me a code to " {email}</button>

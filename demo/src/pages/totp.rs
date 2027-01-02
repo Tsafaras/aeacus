@@ -1,12 +1,13 @@
 //! The second step by an authenticator app: whether it is on (`GET /totp`); turning it on after
-//! proving oneself again by an e-mailed code sent with the access token, the secret shown as text and
-//! as a QR code, confirmed by a first code (`POST /totp/enroll`, `POST /totp/verify`); at sign-in, the
-//! ticket of a first step traded with a code or a recovery code; new recovery codes; turning it off.
+//! proving oneself again by a passkey or an e-mailed code sent with the access token, the secret shown as
+//! text and as a QR code, confirmed by a first code (`POST /totp/enroll`, `POST /totp/verify`); at sign-in,
+//! the ticket of a first step traded with a code or a recovery code, or left for a passkey, which is two
+//! factors by itself; new recovery codes; turning it off.
 
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{refusal, refused};
+use super::{passkeys, refusal, refused};
 
 /// A secret made and not yet confirmed, as `/totp/enroll` answered it, in base64url: kept only until
 /// it is confirmed, for the page to show it again after a reload.
@@ -263,6 +264,7 @@ pub fn Page() -> impl IntoView {
     let state = Resource::new(versions, |_| totp_state());
     let query = leptos_router::hooks::use_query_map();
     let sent = move || query.read().get("sent").is_some();
+    let proved = Callback::new(move |()| state.refetch());
 
     let shown = move |state: State| {
         let codes = (!state.recovery_codes.is_empty()).then(|| {
@@ -273,9 +275,18 @@ pub fn Page() -> impl IntoView {
             }
         });
         let body = if state.ticket {
+            // Signed in, the proof is added to the session; else it makes one. Either clears the ticket.
+            let passkey = if state.email.is_some() {
+                view! { <passkeys::Again proved back="/totp" /> }.into_any()
+            } else {
+                view! { <passkeys::SignIn /> }.into_any()
+            };
             view! {
                 <p>"Your first step is done. Type the code your authenticator app shows, or a recovery code."</p>
                 {code_form!(step, "Continue", "123456 or a recovery code")}
+                <h2>"Or use a passkey"</h2>
+                <p>"It is two factors by itself, so no code is asked."</p>
+                {passkey}
             }
             .into_any()
         } else if state.email.is_none() {
@@ -303,9 +314,10 @@ pub fn Page() -> impl IntoView {
             view! {
                 <p>"Off."</p>
                 <p>
-                    "Turning it on needs a fresh proof: e-mail yourself a code and type it "
-                    "here, then turn it on within five minutes."
+                    "Turning it on needs a fresh proof: use a passkey if you have one, or e-mail yourself a "
+                    "code and type it here, then turn it on within five minutes."
                 </p>
+                <passkeys::Again back="/totp" />
                 <ActionForm action=send>
                     <button>"E-mail me a code to " {state.email.clone()}</button>
                 </ActionForm>
