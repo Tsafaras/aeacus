@@ -242,6 +242,8 @@ pub enum Change {
     Added,
     /// The user has it no more.
     Removed,
+    /// The user has new recovery codes for it, and the old ones no more.
+    Renewed,
 }
 
 impl Change {
@@ -250,6 +252,7 @@ impl Change {
         match self {
             Self::Added => "added",
             Self::Removed => "removed",
+            Self::Renewed => "renewed",
         }
     }
 }
@@ -1193,8 +1196,8 @@ impl Core {
         self.emails.email(language, kind, &user.email, values)
     }
 
-    /// E-mails the user's address that a way in, its second step or a client was added or removed, once the
-    /// request is answered. `kind` is the way in's, or the method's name, and `subject` the way in's, empty
+    /// E-mails the user's address that a way in, its second step or a client was added or removed, or has
+    /// new recovery codes, once the request is answered. `kind` is the way in's, or the method's name, and `subject` the way in's, empty
     /// where there is none. It is in the user's own language or the default one, never in the request's: whoever
     /// made the change may not be the user, and would choose the language of the warning.
     pub fn notify(&self, user: &User, change: Change, kind: &str, subject: &str) {

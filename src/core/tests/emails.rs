@@ -99,6 +99,7 @@ fn the_crate_s_own_e_mails_are_whole_in_each_language() {
     assert!(html(Kind::Code).contains(">123456<"));
     assert!(html(Kind::Link).contains("href=\"https://auth.example.test/open?a=1&amp;b=2\""));
     assert!(html(Kind::Change(Change::Removed)).contains("Removed from your account: Google."));
+    assert!(html(Kind::Change(Change::Renewed)).contains("for your second step (Google). The old ones"));
     assert!(
         html(Kind::Attempt(Suspicion::AfterAway)).contains("first sign-in in a long time.</strong> Method: Passkey.")
     );

@@ -61,7 +61,7 @@ sees these differences:
 ### What they say
 
 [The e-mails](emails.md) has their texts, and how to change them. The notice of
-a way in added or removed is held by no limit. That of a suspicious attempt
+a change to an account is held by no limit. That of a suspicious attempt
 takes one of the hour's allowance, and is dropped, with a warning in the log,
 when none is left.
 

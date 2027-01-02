@@ -391,12 +391,13 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Code,
         Self::Link,
         Self::Confirm,
         Self::Change(Change::Added),
         Self::Change(Change::Removed),
+        Self::Change(Change::Renewed),
         Self::Attempt(Suspicion::AfterFailedTries),
         Self::Attempt(Suspicion::AfterAway),
         Self::Attempt(Suspicion::SecondStepFailed),
@@ -476,8 +477,8 @@ impl Made {
             let keys = texts.get(&Language::ENGLISH).into_iter().flat_map(BTreeMap::keys);
             let keys = keys.filter(|(name, key)| name == section || name == "shared" && users(key).contains(&section));
             for key in keys.map(|(_, key)| key).collect::<BTreeSet<_>>() {
-                // Which of these two is so, `{{ change }}` says.
-                if !matches!(key.as_str(), "subject" | "body" | "added" | "removed") {
+                // Which of these three is so, `{{ change }}` says.
+                if !matches!(key.as_str(), "subject" | "body" | "added" | "removed" | "renewed") {
                     inside.push((key.as_str(), sentence(section, key)?));
                 }
             }

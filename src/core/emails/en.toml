@@ -20,6 +20,7 @@ subject = "Your {{ app_name }} account has changed"
 intro = "This is about your {{ app_name }} account, {{ email }}."
 added = "Added to your account: {{ way }}."
 removed = "Removed from your account: {{ way }}."
+renewed = "New recovery codes were made for your second step ({{ way }}). The old ones no longer work."
 
 [attempt]
 subject = "A sign-in attempt at {{ app_name }}"

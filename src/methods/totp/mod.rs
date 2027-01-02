@@ -682,7 +682,7 @@ impl Totp {
     /// `POST /totp/recovery-codes`: ten new recovery codes for the caller, shown once, with a code or a
     /// recovery code, or after a fresh proof by a passkey, as for turning it off: a session alone gets
     /// none (OWASP ASVS 5.0 requirement 7.5.1 names "MFA configuration"). The old ones stop in the step
-    /// that keeps the new.
+    /// that keeps the new, and the user is told (6.3.7).
     #[tracing::instrument(skip_all)]
     pub async fn renew_recovery_codes(
         &self,
@@ -715,6 +715,7 @@ impl Totp {
         core.refused(origin, "recovery_codes_renew_refused", trail, &renewed)
             .await;
         let codes = renewed?;
+        core.notify(user, Change::Renewed, NAME, "");
         Ok(json!({ "recovery_codes": codes.iter().map(|code| code.expose().as_str()).collect::<Vec<_>>() }))
     }
 

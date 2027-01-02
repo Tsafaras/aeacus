@@ -34,7 +34,7 @@ exceptions:
   allowance gets a 429 `too_many_emails` with `Retry-After` (RFC 6585 section
   4);
 - **[the notices](users.md#what-the-user-is-told)** are held by no interval
-  either. That of a way in added or removed is always sent; that of a suspicious
+  either. That of a change to an account is always sent; that of a suspicious
   attempt takes one of the hour's allowance.
 
 Whoever names enough users can spend the hour's allowance, and whoever asks for

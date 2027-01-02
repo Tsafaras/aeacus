@@ -132,7 +132,8 @@ that is two factors by itself (a passkey) is asked none.
 
 ## What the user is told
 
-**Every way in added or removed**, and every second step and client, is an audit
+**Every way in added or removed**, and every second step and client, and
+recovery codes made again, is an audit
 entry and an e-mail to the user, which no setting turns off (ASVS 6.3.7), to an
 unconfirmed address too. A host with no mail server names
 `core::ports::LogMailer`, which sends nothing and logs that it did not, without

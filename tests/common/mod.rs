@@ -911,7 +911,7 @@ pub const SECOND_STEP_ONLY: &str = "tests.second_step_only";
 pub const CODE_SUBJECT: &str = "Your code";
 pub const LINK_SUBJECT: &str = "Sign in";
 pub const CONFIRMATION_SUBJECT: &str = "Confirm your address";
-/// The notice of a way in added or removed: its kind and the change, as `Passkey added`.
+/// The notice of a way in added or removed, or of new recovery codes: its kind and the change, as `Passkey added`.
 pub const NOTICE_SUBJECT: &str = "Your ways in";
 
 /// The notice of a suspicious attempt: what happened and the method.
@@ -940,7 +940,7 @@ pub fn emails() -> Emails {
             .text("en", name, "subject", subject)
             .text("en", name, "body", body)
     });
-    let changes = ["added", "removed"].into_iter();
+    let changes = ["added", "removed", "renewed"].into_iter();
     changes.fold(written, |emails, change| emails.text("en", "change", change, change))
 }
 

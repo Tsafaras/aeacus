@@ -821,7 +821,8 @@ async fn a_fresh_proof_by_a_passkey_renews_recovery_codes_and_turns_the_second_s
     assert_eq!(post("/totp/disable", json!({})).await.status, 204);
     assert_eq!(h.db.count("totp_secrets", "user_id", &user.id).await, 0);
     let told = notices(&h, &user.email);
-    assert_eq!(told.last().unwrap(), "Authenticator app removed");
+    let app = ["added", "renewed", "removed"].map(|change| format!("Authenticator app {change}"));
+    assert_eq!(told[1..], app, "after the passkey's own");
     // None is left to change.
     for path in ["/totp/disable", "/totp/recovery-codes"] {
         post(path, json!({})).await.refused(404, "second_step_not_found");

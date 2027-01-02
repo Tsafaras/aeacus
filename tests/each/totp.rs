@@ -701,6 +701,11 @@ async fn new_recovery_codes_need_a_code_and_the_old_ones_stop() {
         .map(|code| code.as_str().unwrap().to_owned())
         .collect();
     assert_eq!(fresh.len(), 10);
+    // The user is told, and of no refusal.
+    assert_eq!(
+        notices(&h, &user.email),
+        ["Authenticator app added", "Authenticator app renewed"]
+    );
     assert!(fresh.iter().all(|code| !on.recovery_codes.contains(code)));
     assert_eq!(count(&h, "totp_recovery_codes", &user).await, 10);
     // The old ones are refused at sign-in, the new work.

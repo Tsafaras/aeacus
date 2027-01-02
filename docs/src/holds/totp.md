@@ -19,7 +19,8 @@ to the test vectors of RFC 4226 and RFC 6238.
   re-authentication" of ASVS 7.5.1: two factors by itself. So a user whose phone
   is lost needs no admin. Any other way in's proof is one factor, and is refused
   there (`insufficient_user_authentication`). An admin can remove a user's (ASVS
-  6.5.6). The user is e-mailed when it is turned on or off.
+  6.5.6). The user is e-mailed when it is turned on or off, and when
+  new recovery codes are made.
 - **A code is accepted once.** The store keeps the time step of the last one
   accepted and takes only a later one (RFC 6238 section 5.2; ASVS 6.5.1).
 - **The step before and after the server's are accepted too** (RFC 6238 sections
