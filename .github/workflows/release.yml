@@ -47,7 +47,7 @@ jobs:
           # The commits since the last tag, and the tags.
           fetch-depth: 0
           persist-credentials: false
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: git-cliff@2.14.2
           fallback: none
@@ -168,7 +168,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: git-cliff@2.14.2
           fallback: none
