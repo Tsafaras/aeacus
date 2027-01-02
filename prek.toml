@@ -24,10 +24,14 @@ id = "check-yaml"
 
 [[repos]]
 repo = "https://gitlab.com/arcadia-utopia/git-hooks"
-rev = "0.0.1"
+rev = "0.0.4"
 
 [[repos.hooks]]
 id = "conventional-commits"
+
+# Stricter than the standard: a `!` alone leaves the changelog saying that something breaks, and not what.
+[[repos.hooks]]
+id = "breaking-change-footer"
 
 # No dependency left unused. The hook builds the tool itself: nothing to install. It reads the
 # code, so it runs on a change to it too, where the last use of a dependency may go.

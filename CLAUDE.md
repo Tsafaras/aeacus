@@ -107,5 +107,7 @@ a "user".
 ## Git and GitHub
 
 - Do not push or open pull requests unless asked.
-- The commit hook allows a 50-character title and 72-character body lines.
+- The commit hook allows a 50-character title and 72-character body lines, and
+  asks for a `BREAKING CHANGE:` footer, after an empty line, when the title has
+  a `!`.
 - Issues are written as Problem, Where, Proposal, Must still hold, Done when.
