@@ -109,5 +109,6 @@ a "user".
 - Do not push or open pull requests unless asked.
 - The commit hook allows a 50-character title and 72-character body lines, and
   asks for a `BREAKING CHANGE:` footer, after an empty line, when the title has
-  a `!`.
+  a `!`. It refuses a `Co-Authored-By` trailer. A push refuses a commit that is
+  not signed.
 - Issues are written as Problem, Where, Proposal, Must still hold, Done when.

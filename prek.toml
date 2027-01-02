@@ -1,7 +1,7 @@
 #:schema https://www.schemastore.org/prek.json
 
 # `prek install` sets up every stage below.
-default_install_hook_types = ["pre-commit", "commit-msg"]
+default_install_hook_types = ["pre-commit", "commit-msg", "pre-push"]
 default_stages = ["pre-commit"]
 
 [[repos]]
@@ -24,7 +24,7 @@ id = "check-yaml"
 
 [[repos]]
 repo = "https://gitlab.com/arcadia-utopia/git-hooks"
-rev = "0.0.4"
+rev = "0.0.5"
 
 [[repos.hooks]]
 id = "conventional-commits"
@@ -32,6 +32,20 @@ id = "conventional-commits"
 # Stricter than the standard: a `!` alone leaves the changelog saying that something breaks, and not what.
 [[repos.hooks]]
 id = "breaking-change-footer"
+
+[[repos.hooks]]
+id = "co-authored-by"
+args = ["deny"]
+
+# Only said, since a contributor may choose a public address. Without `verbose` a warning is not shown.
+[[repos.hooks]]
+id = "commit-email"
+args = ["private", "warn"]
+verbose = true
+
+# At a push: git signs a commit after its hooks.
+[[repos.hooks]]
+id = "signed-commits"
 
 # No dependency left unused. The hook builds the tool itself: nothing to install. It reads the
 # code, so it runs on a change to it too, where the last use of a dependency may go.
