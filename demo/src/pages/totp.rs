@@ -89,11 +89,13 @@ fn qr_svg(uri: &str) -> Result<String, String> {
     Ok(drawn.find("<svg").map_or(drawn.clone(), |at| drawn[at..].to_owned()))
 }
 
-/// A code, or a recovery code: six digits are a code.
+/// A code, or a recovery code: six digits are a code. Nothing typed is neither: a passkey's fresh proof.
 #[cfg(feature = "ssr")]
 fn code_body(code: &str) -> serde_json::Value {
     let code = code.trim();
-    if code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit()) {
+    if code.is_empty() {
+        serde_json::json!({})
+    } else if code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit()) {
         serde_json::json!({ "code": code })
     } else {
         serde_json::json!({ "recovery_code": code })
@@ -205,7 +207,7 @@ pub async fn second_step(code: String) -> Result<(), ServerFnError> {
     Ok(())
 }
 
-/// Ten new recovery codes, with a code or a recovery code.
+/// Ten new recovery codes, with a code, a recovery code or a passkey's fresh proof.
 #[server]
 pub async fn renew_codes(code: String) -> Result<(), ServerFnError> {
     use crate::server;
@@ -219,7 +221,7 @@ pub async fn renew_codes(code: String) -> Result<(), ServerFnError> {
     Ok(())
 }
 
-/// The second step turned off, with a code or a recovery code.
+/// The second step turned off, with a code, a recovery code or a passkey's fresh proof.
 #[server]
 pub async fn turn_off(code: String) -> Result<(), ServerFnError> {
     use crate::server;
@@ -234,9 +236,13 @@ pub async fn turn_off(code: String) -> Result<(), ServerFnError> {
 /// A form of one code field and its button, and the refusal of its last post.
 macro_rules! code_form {
     ($action:expr, $button:expr, $placeholder:expr) => {
+        code_form!($action, $button, $placeholder, true)
+    };
+    ($action:expr, $button:expr, $placeholder:expr, $required:expr) => {
         view! {
             <ActionForm action=$action>
-                <input name="code" required autocomplete="one-time-code" placeholder=$placeholder aria-label="Code" />
+                <input name="code" required=$required autocomplete="one-time-code" placeholder=$placeholder
+                    aria-label="Code" />
                 <button>{$button}</button>
             </ActionForm>
             <p role="alert">{refused($action)}</p>
@@ -294,11 +300,16 @@ pub fn Page() -> impl IntoView {
         } else if state.on {
             view! {
                 <p>"On, with " {state.recovery_left} " recovery codes left. Signing in asks for a code."</p>
+                <p>
+                    "Both of these need a code or a recovery code. Or, if the phone is lost, a passkey: use it, "
+                    "then leave the field empty."
+                </p>
+                <passkeys::Again back="/totp" />
                 <h2>"New recovery codes"</h2>
-                <p>"With a code or a recovery code: the ones you have stop working."</p>
-                {code_form!(renew, "Make new recovery codes", "123456 or a recovery code")}
+                <p>"The ones you have stop working."</p>
+                {code_form!(renew, "Make new recovery codes", "123456 or a recovery code", false)}
                 <h2>"Turn it off"</h2>
-                {code_form!(off, "Turn it off", "123456 or a recovery code")}
+                {code_form!(off, "Turn it off", "123456 or a recovery code", false)}
             }
             .into_any()
         } else if let Some((secret, qr)) = state.enrolling {
