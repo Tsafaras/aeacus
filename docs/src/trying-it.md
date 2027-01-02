@@ -34,6 +34,9 @@ It needs Docker, `cargo install cargo-leptos` and
   save it.
 - **Who you are**: the session page says who is signed in, and by which ways.
   Linking a provider's account ends there.
+- **The way in last used**: sign out, and the first page marks the one you
+  signed in with, as the providers' page does the provider. A private window has
+  none.
 - **Sessions**: sign in from a second browser to have two; again in the same
   one, and the new session takes the old one's place. Ending one asks for a
   fresh proof first, which then holds for five minutes. Devices' names and

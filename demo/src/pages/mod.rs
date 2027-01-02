@@ -41,6 +41,27 @@ where
     }
 }
 
+/// The way in this browser last signed in with, as aeacus's cookie has it.
+#[server]
+pub async fn last_used() -> Result<Option<String>, ServerFnError> {
+    use crate::server;
+    Ok(server::api()?.cookies.last_used(&server::headers()))
+}
+
+/// Marks a way in as the one last used: `way` is its name, or `oidc:` for any provider.
+#[component]
+pub fn LastUsed(last: Resource<Result<Option<String>, ServerFnError>>, way: &'static str) -> impl IntoView {
+    view! {
+        <Suspense>
+            {move || Suspend::new(async move {
+                let last = last.await.ok().flatten();
+                let marked = last.is_some_and(|last| last.starts_with(way));
+                marked.then_some(view! { " " <span class="last-used">"Last used"</span> })
+            })}
+        </Suspense>
+    }
+}
+
 /// Said to everyone who asked for an e-mail, whoever the address is: why none may come. The API answers
 /// one held back as one sent. The minute is `AuthConfig::email_interval`'s default.
 #[component]

@@ -365,7 +365,7 @@ pub async fn run() -> Result<(), String> {
     // `localhost` rather than the address bound: the origin the browser, and WebAuthn, see.
     let site = format!("http://localhost:{}", address.port());
     let settings = settings(&site)?;
-    let cookies = SessionCookies::new(&settings.auth);
+    let cookies = SessionCookies::new(&settings.auth).remembering_last_used();
     let (service, methods) = auth_service(&site, settings, &cookies).await?;
     let service = Arc::new(service);
     let api = Api {

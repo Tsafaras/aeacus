@@ -21,11 +21,13 @@ pub fn Page() -> impl IntoView {
     let query = use_query_map();
     let refused = move || query.read().get("error");
     // Full page loads (`rel="external"`): the links are the API's routes, not pages of the router's.
-    let links = |name: &'static str| {
+    let last = Resource::new(|| (), |_| super::last_used());
+    let links = |name: &'static str, way: &'static str| {
         let start = format!("/auth/v1/oidc/{name}/start");
         view! {
             <li>
                 <a href=start.clone() rel="external">"Continue with " {title(name)}</a>
+                <super::LastUsed last way />
                 ", or once signed in: "
                 <a href=format!("{start}?intent=again") rel="external">"prove yourself again"</a>
                 ", "
@@ -37,9 +39,9 @@ pub fn Page() -> impl IntoView {
     view! {
         <h1>"Sign in with a provider"</h1>
         <ul>
-            {links("google")}
-            {links("gitlab")}
-            {links("github")}
+            {links("google", "oidc:google")}
+            {links("gitlab", "oidc:gitlab")}
+            {links("github", "oidc:github")}
         </ul>
         <p role="alert">{refused}</p>
         <p>
